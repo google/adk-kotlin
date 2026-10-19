@@ -17,6 +17,7 @@
 package com.google.adk.kt.artifacts
 
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.testing.DummyArtifactService
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testToolContext
 import com.google.adk.kt.types.Part
@@ -25,6 +26,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.time.Instant
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
@@ -40,7 +42,7 @@ class ForwardingArtifactServiceTest {
     val forwarder = ForwardingArtifactService(toolContext)
     val artifact = Part(text = "bytes-1")
 
-    forwarder.saveArtifact(unusedChildSessionKey, "a", artifact)
+    val unused = forwarder.saveArtifact(unusedChildSessionKey, "a", artifact)
 
     // The parent service stores under the parent's session key, not the incoming child key.
     assertEquals(
@@ -185,6 +187,68 @@ class ForwardingArtifactServiceTest {
     val error =
       assertFailsWith<IllegalStateException> {
         forwarder.saveAndReloadArtifact(unusedChildSessionKey, callerFilename, Part(text = "y"))
+      }
+    assertThat(error).hasMessageThat().doesNotContain(callerFilename)
+  }
+
+  @Test
+  fun listArtifactVersions_returnsParentSessionsVersions(): Unit = runBlocking {
+    val parentService = InMemoryArtifactService()
+    val toolContext = testToolContext(testInvocationContext(artifactService = parentService))
+    val parentKey = toolContext.invocationContext.session.key
+    val unused = parentService.saveArtifact(parentKey, "m", Part(text = "v0"))
+    val forwarder = ForwardingArtifactService(toolContext)
+
+    val versions = forwarder.listArtifactVersions(unusedChildSessionKey, "m")
+
+    // The child key holds nothing, so a match proves the parent key was used.
+    assertEquals(parentService.listArtifactVersions(parentKey, "m"), versions)
+  }
+
+  @Test
+  fun getArtifactVersion_callsParentGetArtifactVersionDirectly(): Unit = runBlocking {
+    val calls = mutableListOf<Triple<SessionKey, String, Int?>>()
+    // Leaves listArtifactVersions unsupported, so only a direct call can succeed.
+    val parentService =
+      object : DummyArtifactService() {
+        override suspend fun getArtifactVersion(
+          sessionKey: SessionKey,
+          filename: String,
+          version: Int?,
+        ): ArtifactVersion {
+          calls += Triple(sessionKey, filename, version)
+          return ArtifactVersion(version ?: 7, "test://m", Instant.fromEpochSeconds(0))
+        }
+      }
+    val toolContext = testToolContext(testInvocationContext(artifactService = parentService))
+    val parentKey = toolContext.invocationContext.session.key
+    val forwarder = ForwardingArtifactService(toolContext)
+
+    assertThat(forwarder.getArtifactVersion(unusedChildSessionKey, "m", 0)?.version).isEqualTo(0)
+    assertThat(forwarder.getArtifactVersion(unusedChildSessionKey, "m")?.version).isEqualTo(7)
+    assertThat(calls).containsExactly(Triple(parentKey, "m", 0), Triple(parentKey, "m", null))
+  }
+
+  @Test
+  fun listArtifactVersions_throwsWhenParentInvocationHasNoArtifactService(): Unit = runBlocking {
+    val toolContext = testToolContext(testInvocationContext(artifactService = null))
+    val forwarder = ForwardingArtifactService(toolContext)
+
+    val error =
+      assertFailsWith<IllegalStateException> {
+        forwarder.listArtifactVersions(unusedChildSessionKey, callerFilename)
+      }
+    assertThat(error).hasMessageThat().doesNotContain(callerFilename)
+  }
+
+  @Test
+  fun getArtifactVersion_throwsWhenParentInvocationHasNoArtifactService(): Unit = runBlocking {
+    val toolContext = testToolContext(testInvocationContext(artifactService = null))
+    val forwarder = ForwardingArtifactService(toolContext)
+
+    val error =
+      assertFailsWith<IllegalStateException> {
+        forwarder.getArtifactVersion(unusedChildSessionKey, callerFilename)
       }
     assertThat(error).hasMessageThat().doesNotContain(callerFilename)
   }
