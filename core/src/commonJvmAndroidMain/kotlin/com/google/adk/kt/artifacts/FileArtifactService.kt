@@ -29,6 +29,9 @@ import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -39,14 +42,16 @@ import kotlinx.serialization.SerializationException
 /**
  * An [ArtifactService] that persists artifacts on the local filesystem.
  *
- * The on-disk layout mirrors the other ADK file-backed artifact services so the same directory can
- * be opened interchangeably across language ports. Each artifact version is a directory holding the
- * raw payload (named after the artifact's basename) plus a `metadata.json` sidecar:
+ * Each artifact version is a directory holding the raw payload (named after the artifact's
+ * basename) plus a `metadata.json` sidecar:
  * ```
  * <baseDir>/users/<userId>/sessions/<sessionId>/artifacts/<artifactPath>/versions/<v>/<basename>
  * <baseDir>/users/<userId>/sessions/<sessionId>/artifacts/<artifactPath>/versions/<v>/metadata.json
  * <baseDir>/users/<userId>/artifacts/<artifactPath>/versions/<v>/<basename>            # user-scoped
  * ```
+ *
+ * The layout has no app level: apps that share a [baseDir] share artifacts, so give each app (or
+ * agent) its own directory.
  *
  * An artifact is user-scoped when the session id is `null` or the filename starts with `user:` (the
  * prefix is stripped from the path and preserved in metadata). `<artifactPath>` is derived from the
@@ -64,8 +69,9 @@ import kotlinx.serialization.SerializationException
  * separate OS processes.
  *
  * This impl lives in `commonJvmAndroidMain` because it only needs [java.io.File], so the same code
- * serves both Android and the JVM. On Android, prefer the `fromContext` factory (in the
- * `androidMain` source set) which roots [baseDir] at the app-specific external files directory.
+ * serves both Android and the JVM. On Android, prefer the `fromExternalFilesDir` or
+ * `fromInternalFilesDir` factories (in the `androidMain` source set), which root [baseDir] under an
+ * app-specific files directory.
  *
  * @property baseDir path to the root directory under which all artifacts are stored.
  */
@@ -84,6 +90,9 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 
   private fun lockFor(artifactDir: File): Mutex =
     locks.computeIfAbsent(artifactDir.path) { Mutex() }
+
+  /** Test hook, run after each attempt to create a staging directory. */
+  internal var afterStagingDirAttempt: (File) -> Unit = {}
 
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
@@ -112,20 +121,18 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
         val nextVersion = (listVersionsOnDisk(artifactDir).lastOrNull() ?: -1) + 1
         val basename = artifactDir.name
         val finalVersionDir = File(versionsDir, nextVersion.toString())
-        val canonicalUri = File(finalVersionDir, basename).toURI().toString()
 
         // Stage payload + metadata in a temp dir, then publish with a single atomic move so a
         // reader never sees a version missing either file.
-        versionsDir.mkdirs()
         val staging = File(versionsDir, ".staging-$nextVersion-${System.nanoTime()}")
-        staging.mkdirs()
+        createStagingDir(staging)
         try {
           File(staging, basename).writeBytes(data)
           val metadata =
             FileArtifactMetadata(
               version = nextVersion,
               fileName = filename,
-              canonicalUri = canonicalUri,
+              canonicalUri = canonicalUri(artifactDir, nextVersion),
               createTime = System.currentTimeMillis() / 1000.0,
               mimeType = inlineData.mimeType,
               displayName = inlineData.displayName,
@@ -151,13 +158,9 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
     artifact: Part,
   ): Part {
     val version = saveArtifact(sessionKey, filename, artifact)
-    // File.toURI() calls isDirectory(), a blocking stat, so resolve it on the IO dispatcher.
     val uri =
       withContext(Dispatchers.IO) {
-        val artifactDir = resolveArtifactDir(sessionKey, filename)
-        File(File(versionsDir(artifactDir), version.toString()), artifactDir.name)
-          .toURI()
-          .toString()
+        canonicalUri(resolveArtifactDir(sessionKey, filename), version)
       }
     return Part(
       fileData =
@@ -182,7 +185,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
           else -> if (version in versions) version else return@withContext null
         }
 
-      val versionDir = File(versionsDir(artifactDir), versionToLoad.toString())
+      val versionDir = versionDir(artifactDir, versionToLoad)
       val payload = File(versionDir, artifactDir.name)
       val metadata = readMetadata(File(versionDir, METADATA_FILE_NAME))
       try {
@@ -237,10 +240,14 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun deleteArtifact(sessionKey: SessionKey, filename: String): Unit =
     withContext(Dispatchers.IO) {
-      val artifactDir = resolveArtifactDir(sessionKey, filename)
+      val scopeRoot = artifactScopeRoot(sessionKey, filename)
+      val artifactDir = resolveScopedArtifactDir(scopeRoot, filename)
       lockFor(artifactDir).withLock {
-        if (artifactDir.exists()) {
-          val deleted = artifactDir.deleteRecursively()
+        val versionsDir = versionsDir(artifactDir)
+        if (versionsDir.exists()) {
+          // Delete only the versions: the artifact's directory may also hold nested artifacts.
+          val deleted = versionsDir.deleteRecursively()
+          pruneEmptyDirs(artifactDir, scopeRoot)
           logger.debug { "Deleted artifact (success=$deleted)." }
         } else {
           logger.debug { "Delete requested for missing artifact; nothing to do." }
@@ -251,6 +258,34 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> =
     withContext(Dispatchers.IO) { listVersionsOnDisk(resolveArtifactDir(sessionKey, filename)) }
+
+  @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
+  override suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> =
+    withContext(Dispatchers.IO) {
+      val artifactDir = resolveArtifactDir(sessionKey, filename)
+      listVersionsOnDisk(artifactDir).map { readArtifactVersion(artifactDir, it) }
+    }
+
+  @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
+  override suspend fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int?,
+  ): ArtifactVersion? =
+    withContext(Dispatchers.IO) {
+      val artifactDir = resolveArtifactDir(sessionKey, filename)
+      val versions = listVersionsOnDisk(artifactDir)
+      val versionToRead =
+        when (version) {
+          null -> versions.lastOrNull()
+          in versions -> version
+          else -> null
+        } ?: return@withContext null
+      readArtifactVersion(artifactDir, versionToRead)
+    }
 
   // ---------------------------------------------------------------------------------------------
   // Path resolution
@@ -289,7 +324,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 
   /**
    * Joins [filename] under [scopeRoot], rejecting absolute paths or paths that escape the scope.
-   * Empty names resolve to a stable `artifact` directory, matching the other ADK ports.
+   * Empty names resolve to a stable `artifact` directory.
    */
   private fun resolveScopedArtifactDir(scopeRoot: File, filename: String): File {
     // Normalize Windows separators so the same name resolves identically on every platform.
@@ -337,6 +372,33 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 
   private fun versionsDir(artifactDir: File): File = File(artifactDir, VERSIONS_DIR_NAME)
 
+  private fun versionDir(artifactDir: File, version: Int): File =
+    File(versionsDir(artifactDir), version.toString())
+
+  /** The `file:` URI of a version's payload. [File.toURI] stats the path, so call it off-thread. */
+  private fun canonicalUri(artifactDir: File, version: Int): String =
+    File(versionDir(artifactDir, version), artifactDir.name).toURI().toString()
+
+  /**
+   * Reads the metadata of one version from its directory and `metadata.json` sidecar. The version
+   * and URI come from the layout, never the sidecar, so a tampered sidecar cannot redirect callers.
+   * Without a readable sidecar the time is now and the MIME type unknown.
+   */
+  private fun readArtifactVersion(artifactDir: File, version: Int): ArtifactVersion {
+    val metadata = readMetadata(File(versionDir(artifactDir, version), METADATA_FILE_NAME))
+    return ArtifactVersion(
+      version = version,
+      canonicalUri = canonicalUri(artifactDir, version),
+      createTime =
+        if (metadata != null) {
+          Instant.fromEpochSeconds(0) + metadata.createTime.seconds
+        } else {
+          Clock.System.now()
+        },
+      mimeType = metadata?.mimeType,
+    )
+  }
+
   /** Lists the published version numbers under an artifact, sorted ascending. */
   private fun listVersionsOnDisk(artifactDir: File): List<Int> =
     versionsDir(artifactDir)
@@ -350,19 +412,44 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
     if (!root.exists()) return emptyList()
     val result = mutableListOf<File>()
     fun walk(dir: File) {
-      if (File(dir, VERSIONS_DIR_NAME).exists()) {
-        result.add(dir)
-        return // An artifact directory is a leaf; do not descend into its versions.
-      }
-      dir.listFiles()?.forEach { if (it.isDirectory) walk(it) }
+      if (File(dir, VERSIONS_DIR_NAME).exists()) result.add(dir)
+      // Keep walking past an artifact: its directory may also hold nested ones ("doc/nested").
+      dir.listFiles()?.forEach { if (it.isDirectory && it.name != VERSIONS_DIR_NAME) walk(it) }
     }
     walk(root)
     return result
   }
 
+  /**
+   * Creates [staging] and its missing parents. Deleting a sibling artifact can prune an empty
+   * parent this save just created, so creation is retried; once [staging] exists, its parents are
+   * not empty and pruning leaves them alone.
+   */
+  private fun createStagingDir(staging: File) {
+    repeat(STAGING_DIR_ATTEMPTS) {
+      staging.mkdirs()
+      afterStagingDirAttempt(staging)
+      if (staging.isDirectory) return
+    }
+    // No path in the message: it would carry the user, session and filename.
+    throw IOException("Failed to create a staging directory for an artifact.")
+  }
+
+  /**
+   * Deletes [leaf] if empty and each parent it leaves empty, up to but never including [scopeRoot].
+   */
+  private fun pruneEmptyDirs(leaf: File, scopeRoot: File) {
+    val stop = scopeRoot.toPath()
+    var dir = leaf.toPath()
+    // File.delete only removes an empty directory, so the walk ends at the first one still in use.
+    while (dir != stop && dir.startsWith(stop) && dir.toFile().delete()) {
+      dir = dir.parent ?: break
+    }
+  }
+
   private fun latestMetadata(artifactDir: File): FileArtifactMetadata? {
     val latest = listVersionsOnDisk(artifactDir).lastOrNull() ?: return null
-    return readMetadata(File(File(versionsDir(artifactDir), latest.toString()), METADATA_FILE_NAME))
+    return readMetadata(File(versionDir(artifactDir, latest), METADATA_FILE_NAME))
   }
 
   private fun readMetadata(file: File): FileArtifactMetadata? {
@@ -391,6 +478,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
     private const val USER_NAMESPACE_PREFIX: String = "user:"
     private const val METADATA_FILE_NAME: String = "metadata.json"
     private const val VERSIONS_DIR_NAME: String = "versions"
+    private const val STAGING_DIR_ATTEMPTS: Int = 3
     private const val DEFAULT_MIME_TYPE: String = "application/octet-stream"
   }
 }
@@ -398,10 +486,9 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 /**
  * On-disk metadata sidecar for a single artifact version.
  *
- * The field names are the JSON keys and intentionally match the camelCase schema written by the
- * other ADK file-backed artifact services, so versions written by one port are readable by another.
- * Unknown keys (such as `customMetadata`, which this port does not surface) are ignored on read via
- * [adkJson]; null optional fields are omitted on write.
+ * The field names are the JSON keys of a stored format, so renaming one breaks reading artifacts
+ * already on disk. Unknown keys (such as `customMetadata`, which this service does not surface) are
+ * ignored on read via [adkJson]; null optional fields are omitted on write.
  */
 @Serializable
 internal data class FileArtifactMetadata(

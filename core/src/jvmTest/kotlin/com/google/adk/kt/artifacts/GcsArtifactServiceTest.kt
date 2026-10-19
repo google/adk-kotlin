@@ -34,10 +34,15 @@ import com.google.cloud.storage.Storage
 import com.google.cloud.storage.Storage.BlobListOption
 import com.google.cloud.storage.StorageException
 import com.google.common.truth.Truth.assertThat
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
+import kotlin.time.Instant
+import kotlin.time.toJavaInstant
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.mockito.kotlin.any
 import org.mockito.kotlin.doReturn
@@ -47,6 +52,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.stub
 import org.mockito.kotlin.verify
+import org.mockito.kotlin.verifyNoInteractions
 
 class GcsArtifactServiceTest {
 
@@ -102,17 +108,225 @@ class GcsArtifactServiceTest {
   }
 
   @Test
-  fun listArtifactKeys_returnsOnlyUniqueFilenames() = runTest {
-    val blob1 = mock<GcsBlob> { on { name } doReturn "$APP_NAME/$USER_ID/$SESSION_ID/file1.txt/0" }
-    val blob2 = mock<GcsBlob> { on { name } doReturn "$APP_NAME/$USER_ID/$SESSION_ID/file1.txt/1" }
-    val blob3 = mock<GcsBlob> { on { name } doReturn "$APP_NAME/$USER_ID/$SESSION_ID/file2.txt/0" }
-    val mockPage = mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(blob1, blob2, blob3) }
+  fun saveArtifact_nestedArtifactBlob_doesNotBumpVersion(): Unit = runBlocking {
+    val artifact =
+      Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
+    stubList(blob("$PREFIX/0"), blob("$PREFIX/nested/3"))
+    val savedBlob = mock<GcsBlob>()
+    storage.stub {
+      on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
+        savedBlob
+    }
 
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doReturn mockPage }
+    assertThat(service.saveArtifact(SESSION_KEY, FILENAME, artifact)).isEqualTo(1)
+  }
+
+  @Test
+  fun listArtifactKeys_returnsOnlyUniqueFilenames(): Unit = runBlocking {
+    stubList(
+      "$SESSION_SCOPE/",
+      blob("$SESSION_SCOPE/file1.txt/0"),
+      blob("$SESSION_SCOPE/file1.txt/1"),
+      blob("$SESSION_SCOPE/file2.txt/0"),
+    )
+    stubList("$USER_SCOPE/")
 
     val filenames = service.listArtifactKeys(SESSION_KEY)
 
     assertThat(filenames).containsExactly("file1.txt", "file2.txt")
+  }
+
+  @Test
+  fun listArtifactKeys_nestedNames_listsFullNames(): Unit = runBlocking {
+    stubList("$SESSION_SCOPE/", blob("$SESSION_SCOPE/a/0"), blob("$SESSION_SCOPE/a/b/3"))
+    stubList("$USER_SCOPE/", blob("$USER_SCOPE/user:c/d/0"))
+
+    assertThat(service.listArtifactKeys(SESSION_KEY))
+      .containsExactly("a", "a/b", "user:c/d")
+      .inOrder()
+  }
+
+  @Test
+  fun listVersions_nestedArtifactBlob_isSkipped(): Unit = runBlocking {
+    stubList(blob("$PREFIX/0"), blob("$PREFIX/nested/3"))
+
+    assertThat(service.listVersions(SESSION_KEY, FILENAME)).containsExactly(0)
+  }
+
+  @Test
+  fun loadArtifact_latest_skipsNestedArtifactBlob(): Unit = runBlocking {
+    stubList(blob("$PREFIX/0"), blob("$PREFIX/nested/3"))
+    val storedBlob =
+      mock<GcsBlob> {
+        on { exists() } doReturn true
+        on { getContent() } doReturn "version 0".toByteArray()
+      }
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn storedBlob }
+
+    val loaded = service.loadArtifact(SESSION_KEY, FILENAME)
+
+    assertThat(loaded?.inlineData?.data?.decodeToString()).isEqualTo("version 0")
+  }
+
+  @Test
+  fun deleteArtifact_parentOfNestedArtifact_keepsNested(): Unit = runBlocking {
+    stubList(blob("$PREFIX/0"), blob("$PREFIX/nested/3"))
+
+    service.deleteArtifact(SESSION_KEY, FILENAME)
+
+    verify(storage).delete(listOf(BlobId.of(bucketName, "$PREFIX/0")))
+  }
+
+  @Test
+  fun listArtifactVersions_sortsVersionsAndSkipsOtherBlobs(): Unit = runBlocking {
+    stubList(
+      blob("$PREFIX/1", Instant.fromEpochMilliseconds(20_250)),
+      blob("$PREFIX/0", Instant.fromEpochSeconds(10)),
+      // A version of the nested artifact "test-file.txt/nested", not of this one.
+      blob("$PREFIX/nested/3"),
+      blob("$PREFIX/latest"),
+    )
+
+    assertThat(service.listArtifactVersions(SESSION_KEY, FILENAME))
+      .containsExactly(
+        ArtifactVersion(
+          version = 0,
+          canonicalUri = "gs://$bucketName/$PREFIX/0",
+          createTime = Instant.fromEpochSeconds(10),
+          mimeType = "text/plain",
+        ),
+        ArtifactVersion(
+          version = 1,
+          canonicalUri = "gs://$bucketName/$PREFIX/1",
+          createTime = Instant.fromEpochMilliseconds(20_250),
+          mimeType = "text/plain",
+        ),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun listArtifactVersions_userScoped_readsTheUserPrefix(): Unit = runBlocking {
+    val userBlob = "$APP_NAME/$USER_ID/user/user:doc.txt/0"
+    stubList(blob(userBlob))
+
+    val versions = service.listArtifactVersions(SESSION_KEY, "user:doc.txt")
+
+    assertThat(versions.map { it.canonicalUri }).containsExactly("gs://$bucketName/$userBlob")
+  }
+
+  @Test
+  fun listArtifactVersions_missingArtifact_returnsEmpty(): Unit = runBlocking {
+    stubList()
+
+    assertThat(service.listArtifactVersions(SESSION_KEY, FILENAME)).isEmpty()
+  }
+
+  @Test
+  fun getArtifactVersion_missingArtifact_returnsNull(): Unit = runBlocking {
+    stubList()
+
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME)).isNull()
+  }
+
+  @Test
+  fun getArtifactVersion_noVersion_returnsLatestListed(): Unit = runBlocking {
+    stubList(blob("$PREFIX/2"), blob("$PREFIX/0"))
+
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME)?.version).isEqualTo(2)
+  }
+
+  @Test
+  fun getArtifactVersion_explicitVersion_getsThatBlobOrNull(): Unit = runBlocking {
+    val created = Instant.fromEpochSeconds(30)
+    // Built before stubbing: Mockito rejects creating a mock inside another mock's stubbing.
+    val storedBlob = blob("$PREFIX/1", created)
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/1")) } doReturn storedBlob }
+
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME, 1))
+      .isEqualTo(
+        ArtifactVersion(
+          version = 1,
+          canonicalUri = "gs://$bucketName/$PREFIX/1",
+          createTime = created,
+          mimeType = "text/plain",
+        )
+      )
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME, 2)).isNull()
+  }
+
+  @Test
+  fun listArtifactVersions_storageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
+    val storageException = listFailure()
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+
+    val error =
+      assertFailsWith<IllegalStateException> { service.listArtifactVersions(SESSION_KEY, FILENAME) }
+
+    assertThat(error).hasMessageThat().doesNotContain(FILENAME)
+    assertThat(error).hasMessageThat().doesNotContain(USER_ID)
+    assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
+    assertCausedBy(error, storageException)
+  }
+
+  @Test
+  fun loadArtifact_storageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
+    val storageException = listFailure()
+    storage.stub { on { get(any<BlobId>()) } doThrow storageException }
+
+    val error =
+      assertFailsWith<IllegalStateException> { service.loadArtifact(SESSION_KEY, FILENAME, 0) }
+
+    assertThat(error).hasMessageThat().doesNotContain(FILENAME)
+    assertThat(error).hasMessageThat().doesNotContain(USER_ID)
+    assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
+    assertCausedBy(error, storageException)
+  }
+
+  @Test
+  fun loadArtifact_blobNotFound_returnsNull(): Unit = runBlocking {
+    storage.stub { on { get(any<BlobId>()) } doThrow StorageException(404, "Not Found") }
+
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 0)).isNull()
+  }
+
+  @Test
+  fun getArtifactVersion_storageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
+    val storageException = listFailure()
+    storage.stub { on { get(any<BlobId>()) } doThrow storageException }
+
+    val error =
+      assertFailsWith<IllegalStateException> {
+        service.getArtifactVersion(SESSION_KEY, FILENAME, 0)
+      }
+
+    assertThat(error).hasMessageThat().doesNotContain(FILENAME)
+    assertThat(error).hasMessageThat().doesNotContain(USER_ID)
+    assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
+    assertCausedBy(error, storageException)
+  }
+
+  @Test
+  fun getArtifactVersion_blobNotFound_returnsNull(): Unit = runBlocking {
+    storage.stub { on { get(any<BlobId>()) } doThrow StorageException(404, "Not Found") }
+
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME, 0)).isNull()
+  }
+
+  @Test
+  fun getArtifactVersion_negativeVersion_returnsNull(): Unit = runBlocking {
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME, -1)).isNull()
+    verifyNoInteractions(storage)
+  }
+
+  @Test
+  fun listArtifactVersions_blobWithoutCreateTime_throws(): Unit = runBlocking {
+    stubList(mock<GcsBlob> { on { name } doReturn "$PREFIX/0" })
+
+    val error =
+      assertFailsWith<IllegalStateException> { service.listArtifactVersions(SESSION_KEY, FILENAME) }
+
+    assertThat(error.message).doesNotContain(FILENAME)
   }
 
   @Test
@@ -308,11 +522,32 @@ class GcsArtifactServiceTest {
     assertThat(cause).isSameInstanceAs(expected)
   }
 
+  private fun stubList(vararg blobs: GcsBlob) {
+    val page = mock<Page<GcsBlob>> { on { iterateAll() } doReturn blobs.toList() }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doReturn page }
+  }
+
+  private fun stubList(prefix: String, vararg blobs: GcsBlob) {
+    val page = mock<Page<GcsBlob>> { on { iterateAll() } doReturn blobs.toList() }
+    storage.stub { on { list(bucketName, BlobListOption.prefix(prefix)) } doReturn page }
+  }
+
+  private fun blob(blobName: String, created: Instant = Instant.fromEpochSeconds(0)): GcsBlob =
+    mock {
+      on { name } doReturn blobName
+      on { contentType } doReturn "text/plain"
+      on { createTimeOffsetDateTime } doReturn
+        OffsetDateTime.ofInstant(created.toJavaInstant(), ZoneOffset.UTC)
+    }
+
   private companion object {
     const val APP_NAME = "test-app"
     const val USER_ID = "test-user"
     const val SESSION_ID = "test-session"
     const val FILENAME = "test-file.txt"
+    const val SESSION_SCOPE = "$APP_NAME/$USER_ID/$SESSION_ID"
+    const val PREFIX = "$SESSION_SCOPE/$FILENAME"
+    const val USER_SCOPE = "$APP_NAME/$USER_ID/user"
     val SESSION_KEY = SessionKey(appName = APP_NAME, userId = USER_ID, id = SESSION_ID)
   }
 }

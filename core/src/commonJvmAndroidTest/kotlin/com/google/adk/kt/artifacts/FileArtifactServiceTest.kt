@@ -20,6 +20,7 @@ import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -29,8 +30,11 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
@@ -455,6 +459,65 @@ class FileArtifactServiceTest {
   }
 
   @Test
+  fun deleteArtifact_parentOfNestedArtifact_keepsNested(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/nested", part("child"))
+
+    service.deleteArtifact(SESSION_KEY, "doc")
+
+    assertNull(service.loadArtifact(SESSION_KEY, "doc"))
+    assertEquals(part("child"), service.loadArtifact(SESSION_KEY, "doc/nested"))
+    assertContentEquals(listOf("doc/nested"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun deleteArtifact_nested_prunesEmptyParentsUpToScopeRoot(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/a/b", part("child"))
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+
+    service.deleteArtifact(SESSION_KEY, "doc/a/b")
+
+    assertFalse(File(sessionRoot, "doc/a").exists())
+    assertEquals(part("parent"), service.loadArtifact(SESSION_KEY, "doc"))
+
+    service.deleteArtifact(SESSION_KEY, "doc")
+
+    assertContentEquals(emptyArray<String>(), sessionRoot.list())
+  }
+
+  @Test
+  fun saveArtifact_siblingDeletePrunesNewParent_retriesAndSaves(): Unit = runBlocking {
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+    var pruned = false
+    // Once, do what a sibling's delete can do mid-save: prune the empty `doc` chain just created.
+    service.afterStagingDirAttempt = {
+      if (!pruned) {
+        pruned = true
+        assertTrue(File(sessionRoot, "doc").deleteRecursively())
+      }
+    }
+
+    val version = service.saveArtifact(SESSION_KEY, "doc/other", part("x"))
+
+    assertTrue(pruned)
+    assertEquals(0, version)
+    assertEquals(part("x"), service.loadArtifact(SESSION_KEY, "doc/other"))
+  }
+
+  @Test
+  fun saveArtifact_stagingDirKeepsVanishing_throwsWithoutTheFilename(): Unit = runBlocking {
+    val artifactDir = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts/$FILENAME")
+    service.afterStagingDirAttempt = { assertTrue(artifactDir.deleteRecursively()) }
+
+    val error =
+      assertFailsWith<IOException> { service.saveArtifact(SESSION_KEY, FILENAME, part("x")) }
+
+    assertEquals(IOException::class, error::class)
+    assertFalse(FILENAME in error.message.orEmpty())
+  }
+
+  @Test
   fun userNamespacedArtifact_isVisibleAcrossSessionsForSameUser() = runTest {
     val userFile = "user:profile.json"
     val unused = service.saveArtifact(SESSION_KEY, userFile, part("shared"))
@@ -514,7 +577,15 @@ class FileArtifactServiceTest {
   }
 
   @Test
-  fun saveArtifact_sessionScoped_usesCrossLanguageLayout() = runTest {
+  fun listArtifactKeys_parentAndNestedArtifact_listsBoth(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/nested", part("child"))
+
+    assertContentEquals(listOf("doc", "doc/nested"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun saveArtifact_sessionScoped_usesDocumentedLayout() = runTest {
     val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
 
     val payload =
@@ -544,6 +615,93 @@ class FileArtifactServiceTest {
 
     assertEquals(part("durable"), reopened.loadArtifact(SESSION_KEY, FILENAME))
   }
+
+  @Test
+  fun listArtifactVersions_sessionScoped_returnsAscendingVersionsWithPayloadUris(): Unit =
+    runBlocking {
+      val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
+      val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("b"))
+
+      val versions = service.listArtifactVersions(SESSION_KEY, FILENAME)
+
+      assertEquals(listOf(0, 1), versions.map { it.version })
+      assertEquals(listOf(sessionUri(0), sessionUri(1)), versions.map { it.canonicalUri })
+      assertEquals(listOf("text/plain", "text/plain"), versions.map { it.mimeType })
+      assertTrue(versions.all { it.customMetadata.isEmpty() })
+    }
+
+  @Test
+  fun listArtifactVersions_userScoped_returnsUserUri(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, "user:global.txt", part("a"))
+    val expected =
+      File(baseDir, "users/$USER_ID/artifacts/global.txt/versions/0/global.txt").toURI().toString()
+
+    val versions = service.listArtifactVersions(SESSION_KEY.copy(id = null), "user:global.txt")
+
+    assertEquals(listOf(expected), versions.map { it.canonicalUri })
+  }
+
+  @Test
+  fun listArtifactVersions_missingArtifact_returnsEmpty(): Unit = runBlocking {
+    assertContentEquals(emptyList(), service.listArtifactVersions(SESSION_KEY, FILENAME))
+  }
+
+  @Test
+  fun getArtifactVersion_twoVersions_returnsLatestRequestedOrNull(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("b"))
+    val all = service.listArtifactVersions(SESSION_KEY, FILENAME)
+
+    assertEquals(all[1], service.getArtifactVersion(SESSION_KEY, FILENAME))
+    assertEquals(all[0], service.getArtifactVersion(SESSION_KEY, FILENAME, 0))
+    assertNull(service.getArtifactVersion(SESSION_KEY, FILENAME, 2))
+    assertNull(service.getArtifactVersion(SESSION_KEY, FILENAME, -1))
+    assertNull(service.getArtifactVersion(SESSION_KEY, "missing.txt"))
+  }
+
+  @Test
+  fun getArtifactVersion_tamperedSidecar_takesVersionAndUriFromLayout(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
+    sidecar(0)
+      .writeText(
+        """{"version":7,"fileName":"x","canonicalUri":"file:///elsewhere","createTime":1.5,""" +
+          """"mimeType":"image/png"}"""
+      )
+
+    val version = assertNotNull(service.getArtifactVersion(SESSION_KEY, FILENAME))
+
+    assertEquals(
+      ArtifactVersion(
+        version = 0,
+        canonicalUri = sessionUri(0),
+        createTime = Instant.fromEpochMilliseconds(1_500),
+        mimeType = "image/png",
+      ),
+      version,
+    )
+  }
+
+  @Test
+  fun getArtifactVersion_missingSidecar_usesNowAndNoMimeType(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
+    assertTrue(sidecar(0).delete())
+
+    val before = Clock.System.now()
+    val version = assertNotNull(service.getArtifactVersion(SESSION_KEY, FILENAME, 0))
+    val after = Clock.System.now()
+
+    assertEquals(sessionUri(0), version.canonicalUri)
+    assertTrue(version.createTime in before..after)
+    assertNull(version.mimeType)
+  }
+
+  private fun versionDir(version: Int): File =
+    File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts/$FILENAME/versions/$version")
+
+  private fun sessionUri(version: Int): String =
+    File(versionDir(version), FILENAME).toURI().toString()
+
+  private fun sidecar(version: Int): File = File(versionDir(version), "metadata.json")
 
   private fun part(content: String): Part =
     Part(inlineData = Blob(data = content.toByteArray(), mimeType = "text/plain"))
