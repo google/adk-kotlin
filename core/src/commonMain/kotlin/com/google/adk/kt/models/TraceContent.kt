@@ -27,14 +27,29 @@ internal fun Part.withoutThoughtSignature(): Part =
   if (thoughtSignature == null) this else copy(thoughtSignature = null)
 
 /**
+ * Returns this part with the bytes left out of its function response's inline media, so a span
+ * never carries raw media.
+ */
+internal fun Part.withoutFunctionResponseBytes(): Part {
+  val response = functionResponse ?: return this
+  val parts = response.parts ?: return this
+  if (parts.none { it.inlineData != null }) return this
+  val stripped = parts.map { it.copy(inlineData = it.inlineData?.copy(data = null)) }
+  return copy(functionResponse = response.copy(parts = stripped))
+}
+
+/**
  * Returns this content with each inline media part replaced by its MIME type and byte count, and
- * the other parts [withoutThoughtSignature], so a span stays small and readable.
+ * the other parts [withoutThoughtSignature] and [withoutFunctionResponseBytes], so a span stays
+ * small and readable.
  */
 internal fun Content.withInlineDataSummarized(): Content =
   copy(
     parts =
       parts.map { part ->
-        val blob = part.inlineData ?: return@map part.withoutThoughtSignature()
+        val blob =
+          part.inlineData
+            ?: return@map part.withoutThoughtSignature().withoutFunctionResponseBytes()
         val mimeType = blob.mimeType?.takeIf { it.isNotEmpty() } ?: "unknown"
         Part(text = "<inline_data: $mimeType, ${blob.data?.size ?: 0} bytes>")
       }

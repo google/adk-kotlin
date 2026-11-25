@@ -21,6 +21,8 @@ import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FileData
+import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.fromGenaiSdk
@@ -109,6 +111,33 @@ class GeminiTest {
     assertThat(fileData?.displayName).isNull()
     assertThat(fileData?.mimeType).isEqualTo("application/pdf")
     assertThat(fileData?.fileUri).isEqualTo("gs://bucket/file")
+  }
+
+  @Test
+  fun sanitizeRequestForGeminiApi_functionResponseMediaWithDisplayName_preservesDisplayName() {
+    val inline = Blob(mimeType = "image/png", displayName = "c.png", data = byteArrayOf(1, 2, 3))
+    val file = FileData(mimeType = "image/png", displayName = "c.png", fileUri = "gs://b/c.png")
+    val response =
+      FunctionResponse(
+        name = "render_chart",
+        parts =
+          listOf(FunctionResponsePart(inlineData = inline), FunctionResponsePart(fileData = file)),
+      )
+    val request =
+      LlmRequest(
+        model = null,
+        contents = mutableListOf(userMessage(Part(functionResponse = response))),
+        config = GenerateContentConfig(),
+      )
+
+    val sanitized = request.sanitizeForGeminiApi()
+
+    assertThat(sanitized.contents.single().parts.single().functionResponse?.parts)
+      .containsExactly(
+        FunctionResponsePart(inlineData = inline),
+        FunctionResponsePart(fileData = file),
+      )
+      .inOrder()
   }
 
   @Test

@@ -19,10 +19,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -138,6 +141,47 @@ class GenaiPromptTracingTest {
 
     assertThat(trace).doesNotContain("20C")
     assertThat(trace).contains("temperature=[REDACTED - length 3 chars]")
+  }
+
+  @Test
+  fun formatLlmRequest_redactsFunctionResponseMediaButKeepsMimeTypes() {
+    val response =
+      FunctionResponse(
+        name = "render_chart",
+        parts =
+          listOf(
+            FunctionResponsePart(
+              inlineData =
+                Blob(
+                  mimeType = "image/png",
+                  displayName = "secret.png",
+                  data = byteArrayOf(7, 7, 7),
+                )
+            ),
+            FunctionResponsePart(
+              fileData =
+                FileData(
+                  mimeType = "application/pdf",
+                  displayName = "secret-report.pdf",
+                  fileUri = "gs://secret/report.pdf",
+                )
+            ),
+          ),
+      )
+    val request =
+      LlmRequest(
+        model = fakeModel,
+        contents =
+          listOf(Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))),
+      )
+
+    val trace = GenaiPromptTracing.format(request)
+
+    assertThat(trace).doesNotContain("secret")
+    assertThat(trace).doesNotContain("7, 7, 7")
+    assertThat(trace).contains("mimeType=image/png")
+    assertThat(trace).contains("mimeType=application/pdf")
+    assertThat(trace).contains("fileUri=[REDACTED - length 22 chars]")
   }
 
   @Test

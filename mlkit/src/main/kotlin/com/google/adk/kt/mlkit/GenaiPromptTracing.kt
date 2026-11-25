@@ -18,9 +18,12 @@ package com.google.adk.kt.mlkit
 
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.Part
 import com.google.mlkit.genai.prompt.GenerateContentRequest
 import com.google.mlkit.genai.prompt.GenerateContentResponse
@@ -91,9 +94,22 @@ internal object GenaiPromptTracing {
   /** Returns a copy of this [FunctionCall] with its argument values redacted. */
   private fun FunctionCall.redacted(): FunctionCall = copy(args = args.redactValues())
 
-  /** Returns a copy of this [FunctionResponse] with its response values redacted. */
+  /** Returns a copy of this [FunctionResponse] with its response values and media redacted. */
   private fun FunctionResponse.redacted(): FunctionResponse =
-    copy(response = response.redactValues())
+    copy(response = response.redactValues(), parts = parts?.map { it.redacted() })
+
+  /** Returns a copy of this media keeping only its MIME type and the length of its URI. */
+  private fun FunctionResponsePart.redacted(): FunctionResponsePart =
+    FunctionResponsePart(
+      inlineData = inlineData?.let { Blob(mimeType = it.mimeType) },
+      fileData =
+        fileData?.let {
+          FileData(
+            mimeType = it.mimeType,
+            fileUri = it.fileUri?.let { uri -> redactedText(uri.length) },
+          )
+        },
+    )
 
   /** Redacts the values of a map while keeping the keys intact. */
   private fun Map<String, Any?>.redactValues(): Map<String, Any?> = mapValues { (_, value) ->

@@ -64,6 +64,35 @@ class GenaiConvertersTest {
   }
 
   @Test
+  fun functionResponse_withParts_carriesThemBothWays() {
+    val inline = Blob(mimeType = "image/png", displayName = "c.png", data = byteArrayOf(1, 2, 3))
+    val file =
+      FileData(mimeType = "application/pdf", displayName = "r.pdf", fileUri = "gs://b/r.pdf")
+    val adkFunctionResponse =
+      FunctionResponse(
+        name = "renderChart",
+        parts =
+          listOf(FunctionResponsePart(inlineData = inline), FunctionResponsePart(fileData = file)),
+      )
+
+    val genaiFunctionResponse = adkFunctionResponse.toGenaiSdk()
+
+    val (genaiInline, genaiFile) = assertNotNull(genaiFunctionResponse.parts)
+    assertEquals("image/png", genaiInline.inlineData?.mimeType)
+    assertEquals("c.png", genaiInline.inlineData?.displayName)
+    assertContentEquals(byteArrayOf(1, 2, 3), genaiInline.inlineData?.data)
+    assertEquals(
+      com.google.genai.kotlin.types.FunctionResponseFileData(
+        fileUri = "gs://b/r.pdf",
+        mimeType = "application/pdf",
+        displayName = "r.pdf",
+      ),
+      genaiFile.fileData,
+    )
+    assertEquals(adkFunctionResponse, genaiFunctionResponse.fromGenaiSdk())
+  }
+
+  @Test
   fun functionResponse_toGenaiSdk_preservesTopLevelNullValue() {
     // A top-level `null` response value reaches the GenAI SDK as JsonNull, not dropped.
     val adkFunctionResponse =
