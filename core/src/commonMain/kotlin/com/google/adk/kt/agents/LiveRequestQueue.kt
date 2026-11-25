@@ -267,10 +267,12 @@ class LiveRequestQueue : AutoCloseable {
   }
 
   /**
-   * Closes the queue; calling it again is harmless.
+   * Closes the queue; calling it again is harmless, and the queue cannot be reopened.
    *
    * Close is ordered: requests sent before it are still delivered, and anything sent after it is
-   * silently dropped. The queue cannot be reopened.
+   * silently dropped. If background tool calls are running, the live run waits up to
+   * [LiveRunConfig.toolFinishTimeout] (10 seconds by default; zero skips the wait) before stopping
+   * them (up to 1 second more for cancellation).
    */
   override fun close() {
     // Returns false on a second close.
