@@ -124,6 +124,22 @@ tasks.register<JavaExec>("runLiveServer") {
   classpath = sourceSets["main"].runtimeClasspath
 }
 
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveSingleAgent
+tasks.register<JavaExec>("runLiveSingleAgent") {
+  group = "application"
+  description = "Serves a live dice agent and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveSingleAgentKt")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveStreamingToolEvents
+tasks.register<JavaExec>("runLiveStreamingToolEvents") {
+  group = "application"
+  description = "Serves a live agent with tool messages and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveStreamingToolEventsKt")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
 // e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveToolCallbacksAgent
 tasks.register<JavaExec>("runLiveToolCallbacksAgent") {
   group = "application"
