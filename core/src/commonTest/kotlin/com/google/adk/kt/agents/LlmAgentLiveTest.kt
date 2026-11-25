@@ -18,6 +18,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterToolCallback
+import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
@@ -38,6 +39,7 @@ import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.audioFrame
+import com.google.adk.kt.testing.goAway
 import com.google.adk.kt.testing.inputTranscription
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
@@ -55,6 +57,7 @@ import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -105,6 +108,12 @@ class LlmAgentLiveTest {
 
   private fun clientContents(model: DummyLiveModel) =
     model.connections.single().sent.filterIsInstance<ContentInput>()
+
+  /** Waits for the caller's turn, so the model cannot reply before it is sent. */
+  private fun awaitContent() = AwaitSent("the caller's turn") { it is ContentInput }
+
+  /** A part answering the model's `lookup` call. */
+  private fun lookupAnswer() = Part(functionResponse = FunctionResponse(name = "lookup", id = "c1"))
 
   private fun textOf(events: List<Event>) = events.mapNotNull { e ->
     e.content?.parts?.mapNotNull { it.text }?.joinToString()
@@ -356,6 +365,82 @@ class LlmAgentLiveTest {
 
     assertThat(clientContents(model).map { it.partial }).isEqualTo(listOf(false))
   }
+
+  @Test
+  fun runLive_functionResponseBesideText_reachesTheConnectionAsSent(): Unit = runBlocking {
+    // Unlike typed text alone, a turn holding a function response keeps its unset role.
+    val model = DummyLiveModel(listOf(awaitContent()) + replyingWith("ok"))
+    val queue = LiveRequestQueue()
+    val mixed = Content(parts = listOf(Part(text = "a note"), lookupAnswer()))
+    queue.sendContent(mixed)
+
+    val unused = runUntilTurnsComplete(runnerFor(model), queue)
+
+    assertThat(clientContents(model)).containsExactly(ContentInput(mixed))
+  }
+
+  @Test
+  fun runLive_functionResponseBesideText_isScreenedByBeforeModelCallbacks(): Unit = runBlocking {
+    val screened = mutableListOf<String>()
+    val recordText = BeforeModelCallback { _, request ->
+      screened += request.contents.flatMap { it.parts }.mapNotNull { it.text }
+      CallbackChoice.Continue(request)
+    }
+    val model = DummyLiveModel(listOf(awaitContent()) + replyingWith("ok"))
+    val agent = LlmAgent(name = "replier", model = model, beforeModelCallbacks = listOf(recordText))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage(lookupAnswer(), Part(text = "hello")))
+
+    val unused = runUntilTurnsComplete(InMemoryRunner(agent = agent), queue)
+
+    assertThat(screened).containsExactly("hello")
+  }
+
+  @Test
+  fun runLive_functionResponseBesideText_storesOnlyItsStateDelta(): Unit = runBlocking {
+    // Like a lone tool answer, only the turn's state change is stored.
+    val runner = runnerFor(DummyLiveModel(listOf(awaitContent()) + replyingWith("ok")))
+    val queue = LiveRequestQueue()
+    val mixed = userMessage(Part(text = "a note"), lookupAnswer())
+    queue.send(LiveRequest(ContentInput(mixed), stateDelta = mapOf("k" to "v")))
+
+    val unused = runUntilTurnsComplete(runner, queue)
+
+    val stored = runner.storedEvents().single { it.author == "user" }
+    assertThat(stored.content).isNull()
+    assertThat(stored.actions.stateDelta).containsExactly("k", "v")
+  }
+
+  @Test
+  fun runLive_functionResponseBesideText_replaysAcrossFreshRestartWithoutRescreening(): Unit =
+    runBlocking {
+      var screens = 0
+      val countScreens = BeforeModelCallback { _, request ->
+        screens++
+        CallbackChoice.Continue(request)
+      }
+      val mixed = Content(parts = listOf(Part(text = "a note"), lookupAnswer()))
+      val model =
+        DummyLiveModel.perConnection(
+          listOf(
+            listOf(awaitContent(), Respond(goAway())),
+            listOf(awaitContent()) + replyingWith("ok"),
+          )
+        ) { connection, message ->
+          // Hold the first write open until go-away cancels it, after storeRequest has persisted.
+          if (connection == 0 && message is ContentInput) awaitCancellation()
+        }
+      val agent =
+        LlmAgent(name = "replier", model = model, beforeModelCallbacks = listOf(countScreens))
+      val queue = LiveRequestQueue()
+      queue.sendContent(mixed)
+
+      val unused = runUntilTurnsComplete(InMemoryRunner(agent = agent), queue)
+
+      assertThat(screens).isEqualTo(1)
+      assertThat(model.connections[1].sent.filterIsInstance<ContentInput>())
+        .containsExactly(ContentInput(mixed))
+    }
 
   @Test
   fun runLive_sendsRealtimeInputToTheConnection(): Unit = runBlocking {

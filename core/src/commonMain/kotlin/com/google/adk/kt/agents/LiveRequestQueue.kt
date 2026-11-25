@@ -340,9 +340,10 @@ class LiveRequestQueue : AutoCloseable {
   /**
    * Sends content in turn-by-turn mode.
    *
-   * Throws [IllegalArgumentException] if [content] breaks a [ContentInput] rule. A complete turn is
-   * recorded in the session by the `LlmAgent` live flow; a partial one is not, nor is a function
-   * response unless it answers a long-running call that a workflow node waits on.
+   * Throws [IllegalArgumentException] if [content] breaks a [ContentInput] rule. A complete turn
+   * with no function response is recorded in the session by the `LlmAgent` live flow; a partial one
+   * is not, and one holding a function response records only answers to long-running calls a
+   * workflow node waits on.
    *
    * @param partial Whether this update leaves the model's current turn open.
    */

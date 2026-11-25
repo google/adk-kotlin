@@ -19,17 +19,19 @@ package com.google.adk.kt.models
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import kotlin.jvm.JvmOverloads
+import kotlin.jvm.JvmSynthetic
 
 /** What one live request sends to the model: a [ContentInput] turn or a [RealtimeInput]. */
 sealed interface LiveInput
 
 /**
- * A user turn, or the function responses that answer the model's calls.
+ * A user turn, the function responses that answer the model's calls, or both in one content.
  *
- * The constructor throws [IllegalArgumentException] unless [content] has at least one part, carries
- * no function calls, and holds either only function responses or none of them.
+ * The constructor throws [IllegalArgumentException] unless [content] has at least one part and
+ * carries no function calls.
  *
- * @property content The turn to send.
+ * @property content The turn to send. Its function responses answer the model's calls, and its
+ *   other parts, if any, are one turn.
  * @property partial Whether more of the same turn follows, so the model waits instead of answering;
  *   not allowed with function responses.
  */
@@ -41,13 +43,19 @@ constructor(val content: Content, val partial: Boolean = false) : LiveInput {
     require(content.parts.none { it.functionCall != null }) {
       "User message cannot contain function calls."
     }
-    val functionResponses = content.parts.count { it.functionResponse != null }
-    require(functionResponses == 0 || functionResponses == content.parts.size) {
-      "Function responses must be sent on their own, not mixed with other parts."
-    }
-    require(!partial || functionResponses == 0) { "partial does not apply to function responses." }
+    require(!partial || !hasFunctionResponse) { "partial does not apply to function responses." }
   }
 }
+
+/** Whether the content holds a function response, alone or beside other parts. */
+@get:JvmSynthetic
+internal val ContentInput.hasFunctionResponse: Boolean
+  get() = content.parts.any { it.functionResponse != null }
+
+/** Whether every part is a function response, so the content only answers the model's calls. */
+@get:JvmSynthetic
+internal val ContentInput.answersCallsOnly: Boolean
+  get() = content.parts.all { it.functionResponse != null }
 
 /**
  * Input streamed to a live model outside the turn-by-turn content exchange.

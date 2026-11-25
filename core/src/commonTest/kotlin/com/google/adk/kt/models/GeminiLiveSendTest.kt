@@ -281,8 +281,7 @@ class GeminiLiveSendTest {
   @Test
   fun sendContent_toolResponseWithText_stillGoesAsAToolResponse(): Unit = runBlocking {
     // A tool response carrying text is still sent as a tool response: pins tool response over
-    // client
-    // content.
+    // client content.
     val (connection, session) = connectionOn(MODEL)
 
     connection.sendContent(
@@ -298,8 +297,43 @@ class GeminiLiveSendTest {
       )
     )
 
-    // Name and id, not a count: every branch of the send path makes exactly one call.
+    // Name and id, not a count: the assertion pins which frame the content went out as.
     assertThat(session.calls).containsExactly("toolResponse(GetWeather#call-1)")
+  }
+
+  @Test
+  fun sendContent_functionResponseBesideText_goesAsAToolResponseThenOneTurn(): Unit = runBlocking {
+    // Gemini Live ignores a function response inside client content, so it gets its own frame.
+    val (connection, session) = connectionOn(MODEL)
+    val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+
+    connection.sendContent(
+      Content(
+        parts = listOf(Part(text = "first"), Part(functionResponse = answer), Part(text = "second"))
+      )
+    )
+
+    assertThat(session.calls)
+      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+      .inOrder()
+    assertThat(session.sentTurns.single().single().parts?.map { it.text })
+      .containsExactly("first", "second")
+      .inOrder()
+  }
+
+  @Test
+  fun sendContent_functionResponseBesideTextOnRealtimeTextModel_goesAsToolResponseThenRealtimeText():
+    Unit = runBlocking {
+    val (connection, session) = connectionOn(MODEL, LlmCapabilities(liveRealtimeText = true))
+    val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+
+    connection.sendContent(
+      Content(parts = listOf(Part(functionResponse = answer), Part(text = "hello")))
+    )
+
+    assertThat(session.calls)
+      .containsExactly("toolResponse(GetWeather#call-1)", "realtimeText(hello)")
+      .inOrder()
   }
 
   @Test

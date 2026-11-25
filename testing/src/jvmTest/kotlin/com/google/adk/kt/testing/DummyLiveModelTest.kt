@@ -23,6 +23,7 @@ import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Tool
 import com.google.common.truth.Truth.assertThat
@@ -318,6 +319,20 @@ class DummyLiveModelTest {
     assertFailsWith<IllegalArgumentException> { connection.sendContextUpdate() }
 
     assertThat(connection.sent).isEmpty()
+  }
+
+  @Test
+  fun sendContent_functionResponseBesideText_isRecordedAsOneInput(): Unit = runBlocking {
+    val connection = DummyLiveConnection(emptyList())
+    val content =
+      userMessage(
+        Part(functionResponse = FunctionResponse(name = "GetWeather", id = "call-1")),
+        Part(text = "and thanks"),
+      )
+
+    connection.sendContent(content)
+
+    assertThat(connection.sent).containsExactly(ContentInput(content))
   }
 
   @Test
