@@ -40,6 +40,7 @@ import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.plugins.Plugin
+import com.google.adk.kt.sessions.GetSessionConfig
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -404,6 +405,29 @@ class RunLiveTest {
     val events = runner.runLive("u", "s", queue).toList()
 
     assertThat(events.map { it.content?.parts?.single()?.text }).containsExactly("echo: one")
+  }
+
+  @Test
+  fun runLive_getSessionConfig_agentSeesOnlyTheSelectedEvents(): Unit = runBlocking {
+    val agent = LiveEchoAgent()
+    val runner = InMemoryRunner(agent = agent)
+    val session = runner.sessionService.createSession(SessionKey(runner.appName, "u", "s"))
+    for (text in listOf("one", "two", "three")) {
+      val unused =
+        runner.sessionService.appendEvent(
+          session,
+          Event(author = "user", content = userMessage(text)),
+        )
+    }
+    val queue = LiveRequestQueue()
+    queue.close()
+
+    runner
+      .runLive("u", "s", queue, RunConfig(getSessionConfig = GetSessionConfig(numRecentEvents = 1)))
+      .toList()
+
+    assertThat(agent.seenContext?.session?.events?.map { it.content?.parts?.single()?.text })
+      .containsExactly("three")
   }
 
   @Test

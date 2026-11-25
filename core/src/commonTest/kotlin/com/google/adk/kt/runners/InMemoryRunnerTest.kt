@@ -32,8 +32,12 @@ import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.plugins.Plugin
+import com.google.adk.kt.sessions.GetSessionConfig
+import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionNotFoundException
+import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.summarizer.EventSummarizer
 import com.google.adk.kt.summarizer.EventsCompactionConfig
@@ -1091,6 +1095,63 @@ class InMemoryRunnerTest {
       runner.runAsync(userId = "u", sessionId = "new", newMessage = userMessage("hi")).toList()
 
     assertThat(runner.sessionService.getSession(SessionKey(runner.appName, "u", "new"))).isNotNull()
+  }
+
+  @Test
+  fun runAsync_getSessionConfig_modelSeesOnlyTheSelectedEvents(): Unit = runBlocking {
+    val requests = mutableListOf<LlmRequest>()
+    val sessionService = ConfigRecordingSessionService()
+    val runner = InMemoryRunner(agent = recordingAgent(requests), sessionService = sessionService)
+    val session = sessionService.createSession(SessionKey(runner.appName, "u", "s"))
+    for (text in listOf("one", "two", "three")) {
+      val unused =
+        sessionService.appendEvent(session, Event(author = Role.USER, content = userMessage(text)))
+    }
+    val config = GetSessionConfig(numRecentEvents = 1)
+
+    val unused =
+      runner
+        .runAsync(
+          userId = "u",
+          sessionId = "s",
+          newMessage = userMessage("four"),
+          runConfig = RunConfig(getSessionConfig = config),
+        )
+        .toList()
+
+    assertThat(sessionService.configs).containsExactly(config)
+    assertThat(requests.single().contents.flatMap { it.parts }.map { it.text })
+      .containsExactly("three", "four")
+      .inOrder()
+    // The config narrows only what the run reads; the session still stores every event.
+    val stored = sessionService.delegate.getSession(session.key)!!.events
+    assertThat(stored.map { it.content?.parts?.single()?.text })
+      .containsExactly("one", "two", "three", "four", "hi")
+      .inOrder()
+  }
+
+  @Test
+  fun runAsync_noGetSessionConfig_passesNoConfig(): Unit = runBlocking {
+    val sessionService = ConfigRecordingSessionService()
+    val runner =
+      InMemoryRunner(agent = recordingAgent(mutableListOf()), sessionService = sessionService)
+
+    val unused =
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userMessage("hi")).toList()
+
+    assertThat(sessionService.configs).isEqualTo(listOf<GetSessionConfig?>(null))
+  }
+}
+
+/** Forwards to [delegate] and records the config each [getSession] call passes. */
+private class ConfigRecordingSessionService(
+  val delegate: SessionService = InMemorySessionService()
+) : SessionService by delegate {
+  val configs = mutableListOf<GetSessionConfig?>()
+
+  override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? {
+    configs += config
+    return delegate.getSession(key, config)
   }
 }
 
