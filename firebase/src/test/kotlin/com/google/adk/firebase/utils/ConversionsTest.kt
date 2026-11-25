@@ -25,6 +25,9 @@ import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart as AdkFunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.HarmBlockMethod
 import com.google.adk.kt.types.HarmBlockThreshold
@@ -116,6 +119,14 @@ class ConversionsTest {
     assertThat(actual.name).isEqualTo(expected.name)
     assertThat(actual.response).isEqualTo(expected.response)
     assertThat(actual.id).isEqualTo(expected.id)
+    assertPartsEquals(expected.parts, actual.parts)
+  }
+
+  private fun assertPartsEquals(expected: List<FirebasePart>, actual: List<FirebasePart>) {
+    assertThat(actual).hasSize(expected.size)
+    expected.zip(actual).forEach { (expectedPart, actualPart) ->
+      assertPartEquals(expectedPart, actualPart)
+    }
   }
 
   @Test
@@ -277,6 +288,167 @@ class ConversionsTest {
 
     // Assert
     assertFunctionResponsePartEquals(expectedFirebasePart, actualFirebasePart)
+  }
+
+  @Test
+  fun toFirebaseFunctionResponse_withParts_sendsInlineDataAndFileData() {
+    val conversions = Conversions()
+    val functionResponse =
+      FunctionResponse(
+        name = "render_chart",
+        response = mapOf("status" to "ok"),
+        id = "call-1",
+        parts =
+          listOf(
+            AdkFunctionResponsePart(
+              inlineData =
+                FunctionResponseBlob(
+                  data = byteArrayOf(1, 2, 3),
+                  mimeType = "image/png",
+                  displayName = "chart.png",
+                )
+            ),
+            AdkFunctionResponsePart(
+              fileData =
+                FunctionResponseFileData(
+                  fileUri = "gs://bucket/report.pdf",
+                  mimeType = "application/pdf",
+                )
+            ),
+          ),
+      )
+    val expected =
+      FunctionResponsePart(
+        name = "render_chart",
+        response =
+          buildJsonObject {
+            val unused = put("status", JsonPrimitive("ok"))
+          },
+        id = "call-1",
+        parts =
+          listOf(
+            InlineDataPart(
+              inlineData = byteArrayOf(1, 2, 3),
+              mimeType = "image/png",
+              displayName = "chart.png",
+            ),
+            FileDataPart(uri = "gs://bucket/report.pdf", mimeType = "application/pdf"),
+          ),
+      )
+
+    val actual = conversions.toFirebaseFunctionResponse(functionResponse)
+
+    assertFunctionResponsePartEquals(expected, actual)
+  }
+
+  // Where the Android log stub throws, this also proves an empty part is not counted as dropped.
+  @Test
+  fun toFirebaseFunctionResponse_emptyMediaPart_sendsNoParts() {
+    val conversions = Conversions()
+
+    val actual =
+      conversions.toFirebaseFunctionResponse(
+        FunctionResponse(name = "render_chart", parts = listOf(AdkFunctionResponsePart()))
+      )
+
+    assertThat(actual.parts).isEmpty()
+  }
+
+  // A thought signature rebuilds the part through `createWithThinking`, which must keep the media.
+  @Test
+  fun convertRequest_functionResponseWithThoughtSignature_keepsParts() {
+    val conversions = Conversions()
+    val functionResponse =
+      FunctionResponse(
+        name = "render_chart",
+        parts =
+          listOf(
+            AdkFunctionResponsePart(
+              fileData =
+                FunctionResponseFileData(
+                  fileUri = "gs://bucket/report.pdf",
+                  mimeType = "application/pdf",
+                )
+            )
+          ),
+      )
+    val request =
+      LlmRequest(
+        contents =
+          listOf(
+            Content(
+              role = Role.USER,
+              parts =
+                listOf(
+                  Part(functionResponse = functionResponse, thoughtSignature = byteArrayOf(9, 8, 7))
+                ),
+            )
+          )
+      )
+
+    val actual =
+      conversions.convertRequest(request) { contents() }.single().parts.single()
+        as FunctionResponsePart
+
+    assertPartsEquals(
+      listOf(FileDataPart(uri = "gs://bucket/report.pdf", mimeType = "application/pdf")),
+      actual.parts,
+    )
+    // "CQgH" is the standard base64 of bytes [9, 8, 7].
+    assertThat(actual.thoughtSignature).isEqualTo("CQgH")
+  }
+
+  // History keeps the response, so throwing on incomplete media would fail every later request.
+  @Test
+  fun toFirebaseMedia_incompleteMedia_dropsIt() {
+    val conversions = Conversions()
+    val media =
+      listOf(
+        AdkFunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png")),
+        AdkFunctionResponsePart(inlineData = FunctionResponseBlob(data = byteArrayOf(1, 2, 3))),
+        AdkFunctionResponsePart(fileData = FunctionResponseFileData(mimeType = "application/pdf")),
+        AdkFunctionResponsePart(
+          fileData = FunctionResponseFileData(fileUri = "gs://bucket/report.pdf")
+        ),
+        AdkFunctionResponsePart(),
+        AdkFunctionResponsePart(
+          fileData =
+            FunctionResponseFileData(fileUri = "gs://bucket/chart.png", mimeType = "image/png")
+        ),
+      )
+
+    val actual = conversions.toFirebaseMedia(media)
+
+    assertPartsEquals(
+      listOf(FileDataPart(uri = "gs://bucket/chart.png", mimeType = "image/png")),
+      actual,
+    )
+  }
+
+  @Test
+  fun toFirebaseMedia_partWithInlineDataAndFileData_returnsBoth() {
+    val conversions = Conversions()
+    val media =
+      listOf(
+        AdkFunctionResponsePart(
+          inlineData = FunctionResponseBlob(data = byteArrayOf(1, 2, 3), mimeType = "image/png"),
+          fileData =
+            FunctionResponseFileData(
+              fileUri = "gs://bucket/report.pdf",
+              mimeType = "application/pdf",
+            ),
+        )
+      )
+
+    val actual = conversions.toFirebaseMedia(media)
+
+    assertPartsEquals(
+      listOf(
+        InlineDataPart(inlineData = byteArrayOf(1, 2, 3), mimeType = "image/png"),
+        FileDataPart(uri = "gs://bucket/report.pdf", mimeType = "application/pdf"),
+      ),
+      actual,
+    )
   }
 
   @Test
@@ -663,6 +835,78 @@ class ConversionsTest {
         Part(
           functionResponse =
             FunctionResponse(name = "testFunction", response = mapOf("result" to 42), id = "testId")
+        )
+      )
+  }
+
+  @Test
+  fun toAdkPart_functionResponseWithParts_returnsInlineDataAndFileData() {
+    val conversions = Conversions()
+    val firebaseFunctionResponse =
+      FunctionResponsePart(
+        name = "render_chart",
+        response =
+          buildJsonObject {
+            val unused = put("status", JsonPrimitive("ok"))
+          },
+        id = "call-1",
+        parts =
+          listOf(
+            InlineDataPart(
+              inlineData = byteArrayOf(1, 2, 3),
+              mimeType = "application/octet-stream",
+              displayName = "data.bin",
+            ),
+            FileDataPart(uri = "gs://bucket/report.pdf", mimeType = "application/pdf"),
+          ),
+      )
+
+    val actualAdkPart = conversions.toAdkPart(firebaseFunctionResponse)
+
+    assertThat(actualAdkPart.functionResponse?.parts)
+      .containsExactly(
+        AdkFunctionResponsePart(
+          inlineData =
+            FunctionResponseBlob(
+              data = byteArrayOf(1, 2, 3),
+              mimeType = "application/octet-stream",
+              displayName = "data.bin",
+            )
+        ),
+        AdkFunctionResponsePart(
+          fileData =
+            FunctionResponseFileData(
+              fileUri = "gs://bucket/report.pdf",
+              mimeType = "application/pdf",
+            )
+        ),
+      )
+      .inOrder()
+  }
+
+  // Firebase decodes an inline image inside a function response into a bitmap, which ADK has no
+  // part for.
+  @Test
+  fun toAdkFunctionResponseMedia_unsupportedPart_dropsIt() {
+    val conversions = Conversions()
+    val parts =
+      listOf(
+        object : FirebasePart {
+          override val isThought: Boolean = false
+        },
+        FileDataPart(uri = "gs://bucket/report.pdf", mimeType = "application/pdf"),
+      )
+
+    val actual = conversions.toAdkFunctionResponseMedia(parts)
+
+    assertThat(actual)
+      .containsExactly(
+        AdkFunctionResponsePart(
+          fileData =
+            FunctionResponseFileData(
+              fileUri = "gs://bucket/report.pdf",
+              mimeType = "application/pdf",
+            )
         )
       )
   }

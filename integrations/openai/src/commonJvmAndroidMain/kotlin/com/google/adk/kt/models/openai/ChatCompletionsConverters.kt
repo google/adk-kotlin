@@ -28,6 +28,7 @@ import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -51,6 +52,8 @@ private val logger = LoggerFactory.getLogger(ChatCompletions::class)
 private val warnedSampling = AtomicBoolean()
 private val warnedTools = AtomicBoolean()
 private val warnedThinking = AtomicBoolean()
+private val warnedToolResponseMedia = AtomicBoolean()
+private val warnedToolResponseFile = AtomicBoolean()
 
 /**
  * Matches OpenAI reasoning ("o-series") model names, which take a `developer` role, not `system`.
@@ -203,8 +206,9 @@ private fun JsonElement.toStrictSchema(): JsonElement =
 
 /**
  * Converts an ADK [Content] to Chat Completions messages. A turn's function responses each become a
- * standalone `tool` message; its text and images fold into one `user` or [systemRole] message, and
- * its text and function calls into one `assistant` message.
+ * `tool` message, which carries only text, so media their tools attached joins the turn's text,
+ * images and audio in one `user` message after them. A [systemRole] turn sends its text, and an
+ * `assistant` turn its text and function calls.
  */
 private fun Content.toChatCompletionsMessages(
   toolCallIds: ToolCallIds,
@@ -221,7 +225,8 @@ private fun Content.toChatCompletionsMessages(
   val textOnly = chatRole != "user"
   // Parts with nothing to send, such as a lone signature or a server-side tool call, add nothing.
   require(textOnly || parts.none { it.isUnsupportedMedia() }) {
-    "Unsupported Part for Chat Completions: a user turn may carry only images as media."
+    "Unsupported Part for Chat Completions: a user turn may carry only images and inline WAV or" +
+      " MP3 audio as media."
   }
   val messages = mutableListOf<ChatMessage>()
   parts
@@ -261,7 +266,8 @@ private fun Part.isUnsupportedMedia(): Boolean =
     functionCall == null &&
     functionResponse == null &&
     (inlineData != null || fileData != null) &&
-    !isImage()
+    !isImage() &&
+    !isAudio()
 
 /** A part's text, or code execution from another model as text, as the Claude backend sends it. */
 private fun Part.chatText(): String? =
@@ -278,27 +284,58 @@ private fun Content.textContent(): JsonPrimitive? =
     ?.let { JsonPrimitive(it.joinToString("\n")) }
 
 /**
- * A user turn's content: a string when it is only text, otherwise a list of text and image parts.
+ * A user turn's content: a string when it is only text, otherwise a list of text, image and audio
+ * parts, with the media its tools attached in place of their function responses.
  */
 private fun Content.userContent(): JsonElement? {
-  val visible = parts.filter { it.thought != true }
-  if (visible.none { it.isImage() }) return textContent()
+  val visible =
+    parts
+      .filter { it.thought != true }
+      .flatMap { part -> part.functionResponse?.mediaParts() ?: listOf(part) }
+  if (visible.none { it.isImage() || it.isAudio() }) return textContent()
   return JsonArray(
     visible.mapNotNull { part ->
-      part.chatText()?.let {
-        JsonObject(mapOf("type" to JsonPrimitive("text"), "text" to JsonPrimitive(it)))
-      }
-        ?: part.imageUrl()?.let { url ->
-          JsonObject(
-            mapOf(
-              "type" to JsonPrimitive("image_url"),
-              "image_url" to JsonObject(mapOf("url" to JsonPrimitive(url))),
-            )
-          )
+      part.chatText()?.let { contentPart("text", JsonPrimitive(it)) }
+        ?: part.imageUrl()?.let {
+          contentPart("image_url", JsonObject(mapOf("url" to JsonPrimitive(it))))
         }
+        ?: part.inputAudio()?.let { contentPart("input_audio", it) }
     }
   )
 }
+
+/** A content part of [type], whose value sits under a key named for the type. */
+private fun contentPart(type: String, value: JsonElement): JsonObject =
+  JsonObject(mapOf("type" to JsonPrimitive(type), type to value))
+
+/**
+ * The inline images and WAV or MP3 audio a tool attached to this response, as parts. Media and
+ * files Chat Completions has no form for are dropped with a warning, and inline data without a MIME
+ * type silently, rather than failing every later request, since they stay in the history.
+ */
+private fun FunctionResponse.mediaParts(): List<Part> =
+  parts.orEmpty().mapNotNull { attached ->
+    val blob = attached.inlineData?.let { Blob(mimeType = it.mimeType, data = it.data) }
+    val part = blob?.let { Part(inlineData = it) }
+    val mediaType = blob?.takeIf { it.data != null }?.mediaType()
+    when {
+      part != null && (part.isImage() || part.isAudio()) -> part
+      mediaType != null -> {
+        warnOnce(warnedToolResponseMedia) {
+          "Chat Completions drops function-response media of type $mediaType; it sends only" +
+            " images and WAV or MP3 audio."
+        }
+        null
+      }
+      attached.fileData?.fileUri != null -> {
+        warnOnce(warnedToolResponseFile) {
+          "Chat Completions drops files attached to function responses; send the data inline."
+        }
+        null
+      }
+      else -> null
+    }
+  }
 
 private fun Part.isImage(): Boolean {
   val blob = inlineData ?: return fileData?.isRemoteImage() == true
@@ -313,8 +350,43 @@ private fun Part.imageUrl(): String? {
   return "data:$mimeType;base64,${Base64.getEncoder().encodeToString(data)}"
 }
 
-private fun Blob.imageMimeType(): String? =
-  mimeType?.substringBefore(';')?.trim()?.lowercase()?.takeIf { it.startsWith("image/") }
+private fun Part.isAudio(): Boolean =
+  inlineData?.let { it.data != null && it.audioFormat() != null } == true
+
+/** Inline audio as an `input_audio` value, or null for any other part. */
+private fun Part.inputAudio(): JsonObject? {
+  val blob = inlineData ?: return null
+  val format = blob.audioFormat() ?: return null
+  val data = blob.data ?: return null
+  return JsonObject(
+    mapOf(
+      "data" to JsonPrimitive(Base64.getEncoder().encodeToString(data)),
+      "format" to JsonPrimitive(format),
+    )
+  )
+}
+
+/** The MIME type without parameters, in lower case. */
+private fun Blob.mediaType(): String? =
+  mimeType?.substringBefore(';')?.trim()?.lowercase()?.ifEmpty { null }
+
+private fun Blob.imageMimeType(): String? = mediaType()?.takeIf { it.startsWith("image/") }
+
+/**
+ * The `input_audio` format of an audio MIME type, such as `mp3` for `audio/mpeg`, or null for a
+ * format other than the WAV and MP3 that `input_audio` takes.
+ */
+private fun Blob.audioFormat(): String? {
+  val subtype = mediaType()?.takeIf { it.startsWith("audio/") }?.substringAfter('/') ?: return null
+  return when (subtype.removePrefix("x-")) {
+    "mpeg",
+    "mp3" -> "mp3"
+    "wav",
+    "wave",
+    "vnd.wave" -> "wav"
+    else -> null
+  }
+}
 
 /**
  * An image file a server can fetch: http(s) with an image or no mime type, as Python sends it, or

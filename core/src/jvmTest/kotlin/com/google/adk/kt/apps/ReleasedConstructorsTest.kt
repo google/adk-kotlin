@@ -50,6 +50,7 @@ import com.google.adk.kt.types.ContextWindowCompressionConfig
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.GoogleMaps
 import com.google.adk.kt.types.GoogleSearch
 import com.google.adk.kt.types.GroundingMetadata
@@ -172,23 +173,44 @@ class ReleasedConstructorsTest {
   }
 
   @Test
-  fun functionResponse_releasedFullConstructor_stillLinksAndLeavesSchedulingUnset() {
-    // Arrange: the released `FunctionResponse(name, response, id)`, before `scheduling` was added.
+  fun functionResponse_releasedFullConstructor_stillLinksAndLeavesNewFieldsUnset() {
+    // Arrange: released 3-arg (pre-1.7.0) and 4-arg (1.7.0) constructors, before parts.
     val response = mapOf("result" to "ok")
 
     // Act
-    val functionResponse =
+    val threeArg =
       FunctionResponse::class
         .java
         .getConstructor(String::class.java, Map::class.java, String::class.java)
         .newInstance("getWeather", response, "call-1")
+    val fourArg =
+      FunctionResponse::class
+        .java
+        .getConstructor(
+          String::class.java,
+          Map::class.java,
+          String::class.java,
+          FunctionResponseScheduling::class.java,
+        )
+        .newInstance("getWeather", response, "call-1", FunctionResponseScheduling.SILENT)
 
     // Assert
     assertEquals(
       FunctionResponse(name = "getWeather", response = response, id = "call-1"),
-      functionResponse,
+      threeArg,
     )
-    assertNull(functionResponse.scheduling)
+    assertNull(threeArg.scheduling)
+    assertNull(threeArg.parts)
+    assertEquals(
+      FunctionResponse(
+        name = "getWeather",
+        response = response,
+        id = "call-1",
+        scheduling = FunctionResponseScheduling.SILENT,
+      ),
+      fourArg,
+    )
+    assertNull(fourArg.parts)
   }
 
   @Test

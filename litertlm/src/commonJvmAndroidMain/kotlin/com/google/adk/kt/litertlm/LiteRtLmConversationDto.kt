@@ -16,10 +16,12 @@
 
 package com.google.adk.kt.litertlm
 
+import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.types.Content as AdkContent
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part as AdkPart
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type as AdkSchemaType
@@ -31,6 +33,13 @@ import com.google.ai.edge.litertlm.OpenApiTool
 import com.google.ai.edge.litertlm.Role as LiteRtLmRole
 import com.google.ai.edge.litertlm.ToolCall as LiteRtLmToolCall
 import com.google.ai.edge.litertlm.tool
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+private val logger = LoggerFactory.getLogger(LiteRtLmModel::class)
+
+// History is converted again on every request, so dropped tool media is reported once per process.
+private val warnedToolResponseMedia = AtomicBoolean()
 
 /**
  * Value-typed representation of the inputs a LiteRT-LM conversation is created from: it both keys
@@ -53,11 +62,27 @@ internal data class LiteRtLmMessageDto(
   val toolCalls: List<LiteRtLmToolCall>,
 )
 
+/**
+ * The media kinds an engine takes. Media a tool attached that the engine can't take is dropped,
+ * since it stays in the history and would fail every later turn.
+ */
+internal data class MediaSupport(val images: Boolean = true, val audio: Boolean = true) {
+  fun accepts(content: LiteRtLmContent): Boolean =
+    when (content) {
+      is LiteRtLmContent.ImageBytes -> images
+      is LiteRtLmContent.AudioBytes -> audio
+      else -> false
+    }
+}
+
 /** Translates this request's [history] and config into the cache-keyable DTO. */
-internal fun LlmRequest.toConversationDto(history: List<AdkContent>): LiteRtLmConversationDto =
+internal fun LlmRequest.toConversationDto(
+  history: List<AdkContent>,
+  media: MediaSupport,
+): LiteRtLmConversationDto =
   LiteRtLmConversationDto(
     systemInstruction = config.systemInstruction?.parts?.mapNotNull { mapPartToContent(it) },
-    initialMessages = history.map { it.toLiteRtLmMessageDto() },
+    initialMessages = history.flatMap { it.toLiteRtLmMessageDtos(media) },
     toolDescriptions =
       config.tools
         ?.flatMap { it.functionDeclarations.orEmpty() }
@@ -83,22 +108,52 @@ internal fun LiteRtLmConversationDto.toConversationConfig(): ConversationConfig 
     enableResponseFormat = false,
   )
 
-/** Maps an ADK content directly to a LiteRT-LM message, for the current (last) turn to send. */
-internal fun AdkContent.toLiteRtLmMessage(): LiteRtLmMessage =
-  toLiteRtLmMessageDto().toLiteRtLmMessage()
+/**
+ * Splits this request into the key of the conversation to send its last turn on and the message to
+ * send. LiteRT-LM replies to every message it is sent, so when that turn maps to a tool message and
+ * then a user message, the tool message joins the history instead and a new conversation is built.
+ */
+internal fun LlmRequest.toConversationTurn(
+  media: MediaSupport
+): Pair<LiteRtLmConversationDto, LiteRtLmMessage> {
+  val lastTurn = requireNotNull(contents.lastOrNull()) { "Empty request contents" }
+  val messages = lastTurn.toLiteRtLmMessageDtos(media)
+  val history = toConversationDto(contents.dropLast(1), media)
+  return Pair(
+    history.copy(initialMessages = history.initialMessages + messages.dropLast(1)),
+    messages.last().toLiteRtLmMessage(),
+  )
+}
+
+/**
+ * Maps an ADK content to LiteRT-LM messages. Function responses become a tool message, which model
+ * templates render as tool responses only, so the turn's other parts and the media its tools
+ * attached follow in a user message.
+ */
+private fun AdkContent.toLiteRtLmMessageDtos(media: MediaSupport): List<LiteRtLmMessageDto> {
+  val toolResponses = parts.mapNotNull { part ->
+    part.functionResponse?.let { LiteRtLmContent.ToolResponse(it.name, it.response) }
+  }
+  if (toolResponses.isEmpty()) return listOf(toLiteRtLmMessageDto())
+  val toolMessage = LiteRtLmMessageDto(LiteRtLmRole.TOOL, toolResponses, emptyList())
+  val followUp = parts.flatMap { part ->
+    part.functionResponse?.mediaContents(media) ?: listOfNotNull(mapPartToContent(part))
+  }
+  return if (followUp.isEmpty()) {
+    listOf(toolMessage)
+  } else {
+    listOf(toolMessage, LiteRtLmMessageDto(LiteRtLmRole.USER, followUp, emptyList()))
+  }
+}
 
 private fun AdkContent.toLiteRtLmMessageDto(): LiteRtLmMessageDto {
   val role =
-    if (parts.any { it.functionResponse != null }) {
-      LiteRtLmRole.TOOL
-    } else {
-      when (role) {
-        "user" -> LiteRtLmRole.USER
-        "model" -> LiteRtLmRole.MODEL
-        "system" -> LiteRtLmRole.SYSTEM
-        "tool" -> LiteRtLmRole.TOOL
-        else -> LiteRtLmRole.USER
-      }
+    when (role) {
+      "user" -> LiteRtLmRole.USER
+      "model" -> LiteRtLmRole.MODEL
+      "system" -> LiteRtLmRole.SYSTEM
+      "tool" -> LiteRtLmRole.TOOL
+      else -> LiteRtLmRole.USER
     }
   val contents = parts.mapNotNull { mapPartToContent(it) }
   // Only a model message carries tool calls; the runtime ignores them on other roles.
@@ -128,19 +183,10 @@ private fun mapPartToContent(part: AdkPart): LiteRtLmContent? {
   val text = part.text
   val inlineData = part.inlineData
   val fileData = part.fileData
-  val functionResponse = part.functionResponse
 
   return when {
     text != null -> LiteRtLmContent.Text(text)
-    inlineData != null -> {
-      val mimeType = inlineData.mimeType.orEmpty().lowercase()
-      val data = inlineData.data ?: byteArrayOf()
-      when {
-        mimeType.startsWith("image/") -> LiteRtLmContent.ImageBytes(data)
-        mimeType.startsWith("audio/") -> LiteRtLmContent.AudioBytes(data)
-        else -> null
-      }
-    }
+    inlineData != null -> mapInlineDataToContent(inlineData.mimeType, inlineData.data)
     fileData != null -> {
       val mimeType = fileData.mimeType.orEmpty().lowercase()
       val path = fileData.fileUri.orEmpty()
@@ -150,12 +196,41 @@ private fun mapPartToContent(part: AdkPart): LiteRtLmContent? {
         else -> null
       }
     }
-    functionResponse != null -> {
-      LiteRtLmContent.ToolResponse(functionResponse.name, functionResponse.response)
-    }
-    else -> null // functionCall is handled separately
+    else -> null // functionCall and functionResponse are handled separately
   }
 }
+
+private fun mapInlineDataToContent(mimeType: String?, data: ByteArray?): LiteRtLmContent? {
+  val normalizedMimeType = mimeType.orEmpty().lowercase(Locale.ROOT)
+  val bytes = data ?: byteArrayOf()
+  return when {
+    normalizedMimeType.startsWith("image/") -> LiteRtLmContent.ImageBytes(bytes)
+    normalizedMimeType.startsWith("audio/") -> LiteRtLmContent.AudioBytes(bytes)
+    else -> null
+  }
+}
+
+/**
+ * The inline images and audio a tool attached to this response that the engine takes. Files and
+ * other media are dropped with a one-time warning, since a file URI need not be a path it can read.
+ */
+private fun FunctionResponse.mediaContents(media: MediaSupport): List<LiteRtLmContent> =
+  parts.orEmpty().mapNotNull { attached ->
+    val blob = attached.inlineData?.takeIf { it.data != null }
+    // An attachment without data has nothing to send.
+    if (blob == null && attached.fileData == null) return@mapNotNull null
+    val content = blob?.let { mapInlineDataToContent(it.mimeType, it.data) }?.takeIf(media::accepts)
+    if (
+      (content == null || attached.fileData != null) &&
+        warnedToolResponseMedia.compareAndSet(false, true)
+    ) {
+      logger.warn {
+        "LiteRT-LM drops function-response files and media the engine cannot take; it sends" +
+          " inline images and audio only."
+      }
+    }
+    content
+  }
 
 // --- Tool adapters ---
 

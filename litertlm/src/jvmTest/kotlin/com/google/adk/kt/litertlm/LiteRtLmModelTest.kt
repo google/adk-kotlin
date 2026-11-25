@@ -29,13 +29,21 @@ import com.google.adk.kt.types.Content as AdkContent
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall as AdkFunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part as AdkPart
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.Type
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content as LiteRtLmContent
 import com.google.ai.edge.litertlm.Contents as LiteRtLmContents
 import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message as LiteRtLmMessage
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.Role as LiteRtLmRole
@@ -62,6 +70,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.mock
@@ -71,6 +80,17 @@ import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
 class LiteRtLmModelTest {
+
+  private val chartQuestion =
+    AdkContent(role = "user", parts = listOf(AdkPart(text = "Chart my sales")))
+
+  private val chartCall =
+    AdkContent(
+      role = "model",
+      parts = listOf(AdkPart(functionCall = AdkFunctionCall(name = "render_chart", args = mapOf()))),
+    )
+
+  private val chartToolResponse = LiteRtLmContent.ToolResponse("render_chart", mapOf("ok" to true))
 
   @Test
   fun generateContent_streamFalse_returnsResponse() = runTest {
@@ -1642,6 +1662,279 @@ class LiteRtLmModelTest {
   }
 
   @Test
+  fun generateContent_functionResponseWithImage_sendsImageInUserMessageAfterToolMessage() =
+    runTest {
+      val mockEngine = mock<LiteRtLmEngine>()
+      val mockConversation = mock<LiteRtLmConversation>()
+      whenever(mockEngine.isInitialized()).thenReturn(true)
+      whenever(mockEngine.createConversation(any())).thenReturn(mockConversation)
+      whenever(mockConversation.sendMessage(any<LiteRtLmMessage>()))
+        .thenReturn(LiteRtLmMessage.model(LiteRtLmContents.of("A bar chart")))
+      val image = byteArrayOf(1, 2, 3)
+
+      val model = LiteRtLmModel.create(mockEngine)
+      val request =
+        LlmRequest(contents = listOf(chartQuestion, chartCall, chartResponse(pngPart(image))))
+      model.generateContent(request, stream = false).toList()
+
+      // LiteRT-LM replies to every message it is sent, so the tool message joins the history.
+      val configCaptor = argumentCaptor<ConversationConfig>()
+      verify(mockEngine).createConversation(configCaptor.capture())
+      val toolMessage = configCaptor.firstValue.initialMessages.last()
+      assertEquals(LiteRtLmRole.TOOL, toolMessage.role)
+      assertEquals(listOf(chartToolResponse), toolMessage.contents.contents)
+      val messageCaptor = argumentCaptor<LiteRtLmMessage>()
+      verify(mockConversation).sendMessage(messageCaptor.capture())
+      assertEquals(LiteRtLmRole.USER, messageCaptor.firstValue.role)
+      assertEquals(
+        listOf(LiteRtLmContent.ImageBytes(image)),
+        messageCaptor.firstValue.contents.contents,
+      )
+
+      model.close()
+    }
+
+  @Test
+  fun generateContent_functionResponseWithImageInHistory_followsToolMessageInUserMessage() =
+    runTest {
+      val mockEngine = mock<LiteRtLmEngine>()
+      val mockConversation = mock<LiteRtLmConversation>()
+      whenever(mockEngine.isInitialized()).thenReturn(true)
+      whenever(mockEngine.createConversation(any())).thenReturn(mockConversation)
+      whenever(mockConversation.sendMessage(any<LiteRtLmMessage>()))
+        .thenReturn(LiteRtLmMessage.model(LiteRtLmContents.of("You're welcome")))
+      val image = byteArrayOf(1, 2, 3)
+
+      val model = LiteRtLmModel.create(mockEngine)
+      val request =
+        LlmRequest(
+          contents =
+            listOf(
+              chartQuestion,
+              chartCall,
+              chartResponse(pngPart(image)),
+              AdkContent(role = "model", parts = listOf(AdkPart(text = "A bar chart"))),
+              AdkContent(role = "user", parts = listOf(AdkPart(text = "Thanks"))),
+            )
+        )
+      model.generateContent(request, stream = false).toList()
+
+      val configCaptor = argumentCaptor<ConversationConfig>()
+      verify(mockEngine).createConversation(configCaptor.capture())
+      val history = configCaptor.firstValue.initialMessages
+      assertEquals(
+        listOf(
+          LiteRtLmRole.USER,
+          LiteRtLmRole.MODEL,
+          LiteRtLmRole.TOOL,
+          LiteRtLmRole.USER,
+          LiteRtLmRole.MODEL,
+        ),
+        history.map { it.role },
+      )
+      assertEquals(listOf(LiteRtLmContent.ImageBytes(image)), history[3].contents.contents)
+
+      model.close()
+    }
+
+  @Test
+  fun generateContent_afterFunctionResponseWithImage_reusesConversationOnCacheHit() = runTest {
+    val mockEngine = mock<LiteRtLmEngine>()
+    val mockConversation = mock<LiteRtLmConversation>()
+    whenever(mockEngine.isInitialized()).thenReturn(true)
+    whenever(mockEngine.createConversation(any())).thenReturn(mockConversation)
+    whenever(mockConversation.sendMessage(any<LiteRtLmMessage>()))
+      .thenReturn(
+        LiteRtLmMessage.model(LiteRtLmContents.of("A bar chart")),
+        LiteRtLmMessage.model(LiteRtLmContents.of("You're welcome")),
+      )
+    // The same ByteArray instance flows through both turns, since ImageBytes compares by identity.
+    val mediaTurn = listOf(chartQuestion, chartCall, chartResponse(pngPart(byteArrayOf(1, 2, 3))))
+
+    val model = LiteRtLmModel.create(mockEngine)
+    model.generateContent(LlmRequest(contents = mediaTurn), stream = false).toList()
+    val nextTurn =
+      mediaTurn +
+        listOf(
+          AdkContent(role = "model", parts = listOf(AdkPart(text = "A bar chart"))),
+          AdkContent(role = "user", parts = listOf(AdkPart(text = "Thanks"))),
+        )
+    model.generateContent(LlmRequest(contents = nextTurn), stream = false).toList()
+
+    verify(mockEngine, times(1)).createConversation(any())
+    val messageCaptor = argumentCaptor<LiteRtLmMessage>()
+    verify(mockConversation, times(2)).sendMessage(messageCaptor.capture())
+    assertEquals(
+      listOf(LiteRtLmRole.USER, LiteRtLmRole.USER),
+      messageCaptor.allValues.map { it.role },
+    )
+
+    model.close()
+  }
+
+  @Test
+  fun generateContent_streamTrue_afterFunctionResponseWithImage_reusesConversationOnCacheHit() =
+    runTest {
+      val mockEngine = mock<LiteRtLmEngine>()
+      val mockConversation = mock<LiteRtLmConversation>()
+      whenever(mockEngine.isInitialized()).thenReturn(true)
+      whenever(mockEngine.createConversation(any())).thenReturn(mockConversation)
+      doAnswer { invocation ->
+          val callback = invocation.getArgument<MessageCallback>(1)
+          callback.onMessage(LiteRtLmMessage.model(LiteRtLmContents.of("A bar chart")))
+          callback.onDone()
+          null
+        }
+        .whenever(mockConversation)
+        .sendMessageAsync(any<LiteRtLmMessage>(), any<MessageCallback>())
+      val mediaTurn = listOf(chartQuestion, chartCall, chartResponse(pngPart(byteArrayOf(1, 2, 3))))
+
+      val model = LiteRtLmModel.create(mockEngine)
+      model.generateContent(LlmRequest(contents = mediaTurn), stream = true).toList()
+      val nextTurn =
+        mediaTurn +
+          listOf(
+            AdkContent(role = "model", parts = listOf(AdkPart(text = "A bar chart"))),
+            AdkContent(role = "user", parts = listOf(AdkPart(text = "Thanks"))),
+          )
+      model.generateContent(LlmRequest(contents = nextTurn), stream = true).toList()
+
+      verify(mockEngine, times(1)).createConversation(any())
+      verify(mockConversation, times(2)).sendMessageAsync(any<LiteRtLmMessage>(), any())
+
+      model.close()
+    }
+
+  @Test
+  fun generateContent_functionResponseMedia_sendsImagesAudioAndTextAndDropsOtherMedia() = runTest {
+    val mockEngine = mock<LiteRtLmEngine>()
+    val mockConversation = mock<LiteRtLmConversation>()
+    whenever(mockEngine.isInitialized()).thenReturn(true)
+    whenever(mockEngine.createConversation(any())).thenReturn(mockConversation)
+    whenever(mockConversation.sendMessage(any<LiteRtLmMessage>()))
+      .thenReturn(LiteRtLmMessage.model(LiteRtLmContents.of("A bar chart")))
+    val image = byteArrayOf(1)
+    val audio = byteArrayOf(2)
+    val photo = byteArrayOf(4)
+    val response =
+      chartResponse(
+        pngPart(image),
+        FunctionResponsePart(
+          inlineData = FunctionResponseBlob(mimeType = "audio/wav", data = audio)
+        ),
+        FunctionResponsePart(
+          fileData = FunctionResponseFileData(mimeType = "image/jpeg", fileUri = "/data/chart.jpg")
+        ),
+        FunctionResponsePart(
+          inlineData = FunctionResponseBlob(mimeType = "application/pdf", data = byteArrayOf(3))
+        ),
+        siblings =
+          listOf(
+            AdkPart(text = "Rendered."),
+            AdkPart(inlineData = Blob(mimeType = "image/jpeg", data = photo)),
+          ),
+      )
+
+    val model = LiteRtLmModel.create(mockEngine)
+    model
+      .generateContent(
+        LlmRequest(contents = listOf(chartQuestion, chartCall, response)),
+        stream = false,
+      )
+      .toList()
+
+    val configCaptor = argumentCaptor<ConversationConfig>()
+    verify(mockEngine).createConversation(configCaptor.capture())
+    assertEquals(
+      listOf(chartToolResponse),
+      configCaptor.firstValue.initialMessages.last().contents.contents,
+    )
+    val messageCaptor = argumentCaptor<LiteRtLmMessage>()
+    verify(mockConversation).sendMessage(messageCaptor.capture())
+    assertEquals(LiteRtLmRole.USER, messageCaptor.firstValue.role)
+    assertEquals(
+      listOf(
+        LiteRtLmContent.ImageBytes(image),
+        LiteRtLmContent.AudioBytes(audio),
+        LiteRtLmContent.Text("Rendered."),
+        LiteRtLmContent.ImageBytes(photo),
+      ),
+      messageCaptor.firstValue.contents.contents,
+    )
+
+    model.close()
+  }
+
+  @Test
+  fun toConversationTurn_mediaTheEngineCannotTake_isDropped() {
+    val audio = byteArrayOf(2)
+    val request =
+      LlmRequest(
+        contents =
+          listOf(
+            chartQuestion,
+            chartCall,
+            chartResponse(
+              pngPart(byteArrayOf(1)),
+              FunctionResponsePart(
+                inlineData = FunctionResponseBlob(mimeType = "audio/wav", data = audio)
+              ),
+              FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "audio/wav")),
+            ),
+          )
+      )
+
+    val (_, message) = request.toConversationTurn(MediaSupport(images = false, audio = true))
+    val (_, toolOnly) = request.toConversationTurn(MediaSupport(images = false, audio = false))
+
+    assertEquals(LiteRtLmRole.USER, message.role)
+    assertEquals(listOf(LiteRtLmContent.AudioBytes(audio)), message.contents.contents)
+    assertEquals(LiteRtLmRole.TOOL, toolOnly.role)
+    assertEquals(listOf(chartToolResponse), toolOnly.contents.contents)
+  }
+
+  @Test
+  fun toConversationTurn_functionResponseWithText_sendsTextAfterToolMessage() {
+    val request =
+      LlmRequest(
+        contents =
+          listOf(
+            chartQuestion,
+            chartCall,
+            chartResponse(siblings = listOf(AdkPart(text = "Rendered."))),
+          )
+      )
+
+    val (conversation, message) = request.toConversationTurn(MediaSupport())
+
+    assertEquals(listOf(chartToolResponse), conversation.initialMessages.last().contents)
+    assertEquals(LiteRtLmRole.USER, message.role)
+    assertEquals(listOf(LiteRtLmContent.Text("Rendered.")), message.contents.contents)
+  }
+
+  @Test
+  fun create_mediaTheEngineTakes_followsItsBackends() {
+    val textOnly = LiteRtLmModel.create(Engine(EngineConfig(modelPath = "model.litertlm")))
+    val withVision =
+      LiteRtLmModel.create(
+        Engine(EngineConfig(modelPath = "model.litertlm", visionBackend = Backend.CPU()))
+      )
+    val withAudio =
+      LiteRtLmModel.create(
+        DefaultLiteRtLmEngine(
+          Engine(EngineConfig(modelPath = "model.litertlm", audioBackend = Backend.CPU()))
+        )
+      )
+
+    assertEquals(MediaSupport(images = false, audio = false), textOnly.media)
+    assertEquals(MediaSupport(images = true, audio = false), withVision.media)
+    assertEquals(MediaSupport(images = false, audio = true), withAudio.media)
+    textOnly.close()
+    withVision.close()
+    withAudio.close()
+  }
+
+  @Test
   fun generateContent_streamTrue_concurrentCallsAreQueued() = runTest {
     val mockEngine = mock<LiteRtLmEngine>()
     val mockConversation = mock<LiteRtLmConversation>()
@@ -2030,4 +2323,27 @@ class LiteRtLmModelTest {
           )
         )
     )
+
+  /** The `render_chart` function response carrying [media], followed by [siblings] in its turn. */
+  private fun chartResponse(
+    vararg media: FunctionResponsePart,
+    siblings: List<AdkPart> = emptyList(),
+  ): AdkContent =
+    AdkContent(
+      role = "user",
+      parts =
+        listOf(
+          AdkPart(
+            functionResponse =
+              FunctionResponse(
+                name = "render_chart",
+                response = mapOf("ok" to true),
+                parts = media.toList(),
+              )
+          )
+        ) + siblings,
+    )
+
+  private fun pngPart(bytes: ByteArray): FunctionResponsePart =
+    FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png", data = bytes))
 }

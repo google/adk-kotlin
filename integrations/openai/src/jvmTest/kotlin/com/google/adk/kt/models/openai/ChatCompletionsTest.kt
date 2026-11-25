@@ -27,6 +27,9 @@ import com.google.adk.kt.types.FunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.HttpOptions
 import com.google.adk.kt.types.Part
@@ -38,6 +41,7 @@ import com.google.adk.kt.types.ToolConfig
 import com.google.adk.kt.types.ToolResponse
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.seconds
@@ -250,7 +254,11 @@ class ChatCompletionsTest {
   fun toChatCompletionRequest_throwsOnUnsupportedPart() {
     val parts =
       listOf(
-        Part(inlineData = Blob(mimeType = "audio/wav", data = byteArrayOf(1))),
+        Part(inlineData = Blob(mimeType = "application/pdf", data = byteArrayOf(1))),
+        // `input_audio` takes only WAV and MP3.
+        Part(inlineData = Blob(mimeType = "audio/ogg", data = byteArrayOf(1))),
+        // Audio is sent only inline.
+        Part(fileData = FileData(fileUri = "https://example.com/a.mp3", mimeType = "audio/mpeg")),
         // Only a `gs://` file typed as an image is sent as one.
         Part(fileData = FileData(fileUri = "gs://bucket/report")),
       )
@@ -322,6 +330,118 @@ class ChatCompletionsTest {
       .isEqualTo("https://example.com/cat.jpg")
     assertThat(parts[3].jsonObject["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content)
       .isEqualTo("gs://bucket/dog.png")
+  }
+
+  @Test
+  fun toChatCompletionRequest_sendsUserAudioAsInputAudio() {
+    fun audio(mimeType: String) =
+      Part(inlineData = Blob(mimeType = mimeType, data = byteArrayOf(1)))
+    val content =
+      Content(
+        role = Role.USER,
+        parts = listOf("audio/mpeg", "audio/x-wav", "audio/vnd.wave", "audio/MP3").map(::audio),
+      )
+
+    val messages = runCatching { content.toMessages() }
+
+    assertThat(messages.exceptionOrNull()).isNull()
+    val parts = messages.getOrThrow().single().content!!.jsonArray
+
+    assertThat(
+        parts.map { it.jsonObject["input_audio"]!!.jsonObject["format"]!!.jsonPrimitive.content }
+      )
+      .containsExactly("mp3", "wav", "wav", "mp3")
+      .inOrder()
+    assertThat(parts[0].jsonObject["input_audio"]!!.jsonObject["data"]!!.jsonPrimitive.content)
+      .isEqualTo("AQ==")
+  }
+
+  @Test
+  fun toChatCompletionRequest_sendsToolMediaInAUserMessageAfterTheToolMessage() {
+    val content =
+      toolTurn(
+        FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3)),
+        FunctionResponseBlob(mimeType = "audio/wav", data = byteArrayOf(1)),
+      )
+
+    val messages = content.toMessages()
+
+    assertThat(messages.map { it.role }).containsExactly("tool", "user").inOrder()
+    assertThat(messages[0].contentText()).isEqualTo("drawn")
+    val parts = messages[1].content!!.jsonArray
+    assertThat(parts[0].jsonObject["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content)
+      .isEqualTo("data:image/png;base64,AQID")
+    assertThat(parts[1].jsonObject["input_audio"]!!.jsonObject["format"]!!.jsonPrimitive.content)
+      .isEqualTo("wav")
+  }
+
+  @Test
+  fun toChatCompletionRequest_sendsToolMediaAndTheTurnsTextInOneUserMessage() {
+    val toolTurn = toolTurn(FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1)))
+    val content = toolTurn.copy(parts = toolTurn.parts + Part(text = "Describe it."))
+
+    val parts = content.followUpParts()
+
+    assertThat(parts.map { it.jsonObject["type"]!!.jsonPrimitive.content })
+      .containsExactly("image_url", "text")
+      .inOrder()
+  }
+
+  @Test
+  fun toChatCompletionRequest_dropsToolMediaItCannotSend() {
+    val content =
+      toolTurn(
+        FunctionResponseBlob(mimeType = "application/pdf", data = byteArrayOf(1)),
+        FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1)),
+      )
+
+    val parts = content.followUpParts()
+
+    assertThat(parts.single().jsonObject["type"]!!.jsonPrimitive.content).isEqualTo("image_url")
+  }
+
+  @Test
+  fun toChatCompletionRequest_sendsNoUserMessageWhenEveryToolAttachmentIsDropped() {
+    val content =
+      toolTurn(FunctionResponseBlob(mimeType = "application/pdf", data = byteArrayOf(1)))
+
+    val messages = content.toMessages()
+
+    assertThat(messages.single().role).isEqualTo("tool")
+  }
+
+  @Test
+  fun toChatCompletionRequest_dropsToolAudioOtherThanWavAndMp3() {
+    val content =
+      toolTurn(
+        FunctionResponseBlob(mimeType = "audio/ogg", data = byteArrayOf(1)),
+        FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1)),
+      )
+
+    val parts = content.followUpParts()
+
+    assertThat(parts.single().jsonObject["type"]!!.jsonPrimitive.content).isEqualTo("image_url")
+  }
+
+  @Test
+  fun toChatCompletionRequest_dropsToolFiles() {
+    val file =
+      FunctionResponseFileData(fileUri = "https://example.com/cat.png", mimeType = "image/png")
+    val image =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1))
+      )
+    val response =
+      FunctionResponse(
+        name = "f",
+        id = "call_1",
+        parts = listOf(FunctionResponsePart(fileData = file), image),
+      )
+    val content = Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+
+    val parts = content.followUpParts()
+
+    assertThat(parts.single().jsonObject["type"]!!.jsonPrimitive.content).isEqualTo("image_url")
   }
 
   @Test
@@ -1164,6 +1284,29 @@ class ChatCompletionsTest {
   /** The messages one content becomes, converted the way a request converts its history. */
   private fun Content.toMessages(): List<ChatMessage> =
     LlmRequest(contents = listOf(this)).toChatCompletionRequest("gpt-4o").messages
+
+  /** The parts of the user message after this turn's tool message, asserting there is one. */
+  private fun Content.followUpParts(): JsonArray {
+    val messages = toMessages()
+    assertThat(messages.map { it.role }).containsExactly("tool", "user").inOrder()
+    val content = messages[1].content
+    assertWithMessage("follow-up content is a list of parts")
+      .that(content)
+      .isInstanceOf(JsonArray::class.java)
+    return content!!.jsonArray
+  }
+
+  /** A user turn with one function response carrying [media]. */
+  private fun toolTurn(vararg media: FunctionResponseBlob): Content {
+    val response =
+      FunctionResponse(
+        name = "f",
+        response = mapOf("result" to "drawn"),
+        id = "call_1",
+        parts = media.map { FunctionResponsePart(inlineData = it) },
+      )
+    return Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+  }
 
   private fun userRequest(text: String): LlmRequest =
     LlmRequest(contents = listOf(Content(role = Role.USER, parts = listOf(Part(text = text)))))

@@ -19,6 +19,7 @@ package com.google.adk.kt.litertlm
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message as LiteRtLmMessage
 import com.google.ai.edge.litertlm.MessageCallback
 
@@ -46,6 +47,9 @@ interface LiteRtLmConversation : AutoCloseable {
 
 /** Default implementation of [LiteRtLmEngine] delegating to the native [Engine]. */
 class DefaultLiteRtLmEngine(private val delegate: Engine) : LiteRtLmEngine {
+  internal val engineConfig: EngineConfig
+    get() = delegate.engineConfig
+
   override fun isInitialized(): Boolean = delegate.isInitialized()
 
   override fun initialize() = delegate.initialize()

@@ -73,7 +73,7 @@ internal data class StreamOptions(@SerialName("include_usage") val includeUsage:
 
 /**
  * A chat message. Also models a streaming `delta`, where `role` may be absent and `content` and
- * `toolCalls` arrive in fragments. `content` is a string, or a list of text and image parts.
+ * `toolCalls` arrive in fragments. `content` is a string, or a list of text, image and audio parts.
  */
 @Serializable
 internal data class ChatMessage(

@@ -20,11 +20,16 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.toTracePayload
+import com.google.adk.kt.models.withInlineDataSummarized
 import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.FinishReason
+import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
@@ -43,6 +48,14 @@ import kotlin.test.assertTrue
  * on JVM and Android, which is what this suite guards.
  */
 class TracePayloadSerializationTest {
+
+  private val inlineBlob =
+    FunctionResponseBlob(mimeType = "image/png", displayName = "c.png", data = byteArrayOf(1))
+  private val fileDataPng =
+    FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://b/c.png")
+  private val inlineChart = FunctionResponsePart(inlineData = inlineBlob)
+  private val fileChart = FunctionResponsePart(fileData = fileDataPng)
+  private val bothChart = FunctionResponsePart(inlineData = inlineBlob, fileData = fileDataPng)
 
   @Test
   fun llmResponse_summarizesInlineData_andLeavesOutThoughtSignature() {
@@ -113,6 +126,44 @@ class TracePayloadSerializationTest {
   }
 
   @Test
+  fun llmRequest_functionResponseMedia_leavesOutInlineBytesAndKeepsFileUris() {
+    val request =
+      LlmRequest(
+        contents =
+          listOf(userMessage(Part(functionResponse = renderedChart(inlineChart, bothChart))))
+      )
+
+    assertEquals(
+      "{\"config\":{},\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionResponse\":" +
+        "{\"name\":\"render_chart\",\"response\":{},\"parts\":[" +
+        "{\"inlineData\":{\"mimeType\":\"image/png\",\"displayName\":\"c.png\"}}," +
+        "{\"inlineData\":{\"mimeType\":\"image/png\",\"displayName\":\"c.png\"}," +
+        "\"fileData\":{\"mimeType\":\"image/png\",\"fileUri\":\"gs://b/c.png\"}}]}}]}]}",
+      request.toTracePayload().toString(),
+    )
+  }
+
+  @Test
+  fun liveHistory_functionResponseMedia_leavesOutInlineBytes() {
+    val history = userMessage(Part(functionResponse = renderedChart(inlineChart, fileChart)))
+
+    assertEquals(
+      userMessage(
+        Part(
+          functionResponse =
+            renderedChart(
+              FunctionResponsePart(
+                inlineData = FunctionResponseBlob(mimeType = "image/png", displayName = "c.png")
+              ),
+              fileChart,
+            )
+        )
+      ),
+      history.withInlineDataSummarized(),
+    )
+  }
+
+  @Test
   fun llmRequest_thoughtSignature_isLeftOut() {
     val request =
       LlmRequest(
@@ -144,4 +195,7 @@ class TracePayloadSerializationTest {
       anyToJsonElement(response).toString(),
     )
   }
+
+  private fun renderedChart(vararg parts: FunctionResponsePart) =
+    FunctionResponse(name = "render_chart", parts = parts.toList())
 }
