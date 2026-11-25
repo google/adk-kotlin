@@ -24,6 +24,7 @@ import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.BeforeRunCallback
 import com.google.adk.kt.callbacks.BeforeToolCallback
+import com.google.adk.kt.callbacks.OnAgentErrorCallback
 import com.google.adk.kt.callbacks.OnEventCallback
 import com.google.adk.kt.callbacks.OnModelErrorCallback
 import com.google.adk.kt.callbacks.OnRunErrorCallback
@@ -76,6 +77,9 @@ class PluginManager(
   }
   internal val afterAgentCallbacks: List<AfterAgentCallback> = plugins.map { plugin ->
     AfterAgentCallback { ctx -> plugin.afterAgent(ctx) }
+  }
+  internal val onAgentErrorCallbacks: List<OnAgentErrorCallback> = plugins.map { plugin ->
+    OnAgentErrorCallback { ctx, error -> plugin.onAgentError(ctx, error) }
   }
   internal val beforeModelCallbacks: List<BeforeModelCallback> = plugins.map { plugin ->
     BeforeModelCallback { ctx, req -> plugin.beforeModel(ctx, req) }

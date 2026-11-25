@@ -25,10 +25,13 @@ import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.runAfterAgentCallbacksPipeline
 import com.google.adk.kt.callbacks.runBeforeAgentCallbacksPipeline
+import com.google.adk.kt.callbacks.runOnAgentErrorCallbacksPipeline
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.ids.Uuid
+import com.google.adk.kt.runners.isCopyOf
 import com.google.adk.kt.telemetry.TelemetryAttributes
+import com.google.adk.kt.telemetry.isFailure
 import com.google.adk.kt.telemetry.trace
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Role
@@ -120,8 +123,8 @@ abstract class BaseAgent(
     runWithAgentCallbacks(parentContext) { runAsyncImpl(it) }
 
   /**
-   * Runs [work] between this agent's before- and after-agent callbacks under an `invoke_agent`
-   * trace, ending early wherever the invocation ends.
+   * Runs [runAgentStages] under an `invoke_agent` trace and reports this agent's own failures, not
+   * its caller's, to the plugins' `onAgentError`.
    */
   private fun runWithAgentCallbacks(
     parentContext: InvocationContext,
@@ -133,23 +136,27 @@ abstract class BaseAgent(
         // (e.g. `ParallelAgent`). Mirrors Python ADK 1.x `BaseAgent._create_invocation_context`.
         val context = parentContext.forAgent(this@BaseAgent)
 
-        // 3. Before Callbacks
-        val beforeEvent = handleBeforeAgentCallback(context)
-        if (beforeEvent != null) {
-          emit(beforeEvent)
-        }
-
-        if (context.isEndOfInvocation) return@flow
-
-        // 4. Core Logic
-        emitAll(work(context))
-
-        if (context.isEndOfInvocation) return@flow
-
-        // 5. After Callbacks
-        val afterEvent = handleAfterAgentCallback(context)
-        if (afterEvent != null) {
-          emit(afterEvent)
+        // Only the emit site knows an exception came from the caller rather than from this agent.
+        var callerStop: Throwable? = null
+        try {
+          runAgentStages(context, work).collect { event ->
+            try {
+              emit(event)
+            } catch (e: Throwable) {
+              callerStop = e
+              throw e
+            }
+          }
+        } catch (e: Throwable) {
+          val stop = callerStop
+          if (isFailure(e) && (stop == null || !e.isCopyOf(stop))) {
+            runOnAgentErrorCallbacksPipeline(
+              context.pluginManager.onAgentErrorCallbacks,
+              context.toCallbackContext(),
+              e,
+            )
+          }
+          throw e
         }
       }
       .trace("invoke_agent $name") {
@@ -159,6 +166,34 @@ abstract class BaseAgent(
         this[TelemetryAttributes.GEN_AI_AGENT_DESCRIPTION] = description
         parentContext.session.key.id?.let { this[TelemetryAttributes.GEN_AI_CONVERSATION_ID] = it }
       }
+
+  /**
+   * Runs this agent's before callbacks, [work], and after callbacks, ending early at invocation
+   * end.
+   */
+  private fun runAgentStages(
+    context: InvocationContext,
+    work: (InvocationContext) -> Flow<Event>,
+  ): Flow<Event> = flow {
+    // 3. Before Callbacks
+    val beforeEvent = handleBeforeAgentCallback(context)
+    if (beforeEvent != null) {
+      emit(beforeEvent)
+    }
+
+    if (context.isEndOfInvocation) return@flow
+
+    // 4. Core Logic
+    emitAll(work(context))
+
+    if (context.isEndOfInvocation) return@flow
+
+    // 5. After Callbacks
+    val afterEvent = handleAfterAgentCallback(context)
+    if (afterEvent != null) {
+      emit(afterEvent)
+    }
+  }
 
   private suspend fun handleBeforeAgentCallback(context: InvocationContext): Event? {
     val callbackContext = context.toCallbackContext()

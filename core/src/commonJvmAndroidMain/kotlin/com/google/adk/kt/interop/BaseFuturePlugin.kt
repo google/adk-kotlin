@@ -33,8 +33,8 @@ import kotlinx.coroutines.future.await
 
 /**
  * Java-friendly base for implementing a [Plugin] -- the cross-cutting interception point. The
- * engine's `Plugin` has 13 `suspend` callbacks plus `close()`, every one with a default body. This
- * base final-overrides all 13 and re-exposes each as a [CompletableFuture]-returning hook whose
+ * engine's `Plugin` has 14 `suspend` callbacks plus `close()`, every one with a default body. This
+ * base final-overrides all 14 and re-exposes each as a [CompletableFuture]-returning hook whose
  * *result* is the outcome; each default hook completes with the value that leaves execution
  * unchanged. Return the future promptly and do any blocking work inside it, not before returning
  * it.
@@ -80,6 +80,10 @@ abstract class BaseFuturePlugin(private val pluginName: String) : Plugin {
 
   final override suspend fun afterAgent(context: CallbackContext): CallbackChoice<Unit, Content> =
     afterAgentAsync(context).await()
+
+  final override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+    onAgentErrorAsync(context, error).await()
+  }
 
   // ---- Model-level -----------------------------------------------------------------------------
 
@@ -179,6 +183,15 @@ abstract class BaseFuturePlugin(private val pluginName: String) : Plugin {
     context: CallbackContext
   ): CompletableFuture<CallbackChoice<Unit, Content>> =
     CompletableFuture.completedFuture(Choices.proceed())
+
+  /**
+   * Observe an agent call that failed with [error]; notification-only, so it cannot change whether
+   * [error] is raised.
+   */
+  protected open fun onAgentErrorAsync(
+    context: CallbackContext,
+    error: Throwable,
+  ): CompletableFuture<Void?> = CompletableFuture.completedFuture(null)
 
   /**
    * Resolve to [Choices.proceed] to rewrite the request and continue (e.g. add a system instruction
