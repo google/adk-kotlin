@@ -20,6 +20,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.RealtimeInput
+import com.google.adk.kt.models.hasFunctionResponse
 import com.google.adk.kt.types.Content
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
@@ -41,11 +42,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * A [LiveRequest] taken off a [LiveRequestQueue], paired with whether the agent queued it as its
  * own tool answer rather than the caller sending it, and whether that answer may be held.
+ *
+ * @property besideAnswers whether [request] is what is left of a caller's content after its answers
+ *   were discarded; the session does not store it, just as it would not beside the answers.
  */
 internal data class QueuedLiveRequest(
   val request: LiveRequest,
   val ownAnswer: Boolean = false,
   val holdable: Boolean = false,
+  val besideAnswers: Boolean = false,
 )
 
 /**
@@ -225,14 +230,15 @@ class LiveRequestQueue : AutoCloseable {
           holdEnds = null
         }
         passed != null -> {
-          // Held answers were queued before the mark, so the discard drops them too.
-          heldAnswers.removeAll { isDiscarded(it.request) }
+          // Held answers are the agent's own, never rebuilt, so the discard only drops them whole.
+          heldAnswers.removeAll { withoutDiscarded(it) == null }
           discards.mutate { it - passed }
         }
         queued == null -> return null
-        isDiscarded(queued.request) -> {}
-        holding && queued.holdable -> heldAnswers += queued
-        else -> return queued
+        else -> {
+          val kept = withoutDiscarded(queued) ?: continue
+          if (holding && kept.holdable) heldAnswers += kept else return kept
+        }
       }
     }
   }
@@ -248,12 +254,29 @@ class LiveRequestQueue : AutoCloseable {
     return if (result == null) releaseMark else result.getOrNull()
   }
 
-  private fun isDiscarded(request: LiveRequest): Boolean {
+  /**
+   * Returns a caller's request without its answers to discarded calls, keeping its other parts and
+   * its state change; null when neither is left or the request itself was discarded. The agent's
+   * own answers, which the live flow tracks by identity, are only dropped whole.
+   */
+  private fun withoutDiscarded(queued: QueuedLiveRequest): QueuedLiveRequest? {
+    val request = queued.request
     val current = discards.load()
-    if (current.any { discard -> discard.requests.any { it === request } }) return true
-    val parts = (request.input as? ContentInput)?.content?.parts ?: return false
+    if (current.isEmpty()) return queued
+    if (current.any { discard -> discard.requests.any { it === request } }) return null
+    val input = request.input as? ContentInput ?: return queued
     val ids = current.flatMapTo(mutableSetOf()) { it.callIds }
-    return request.stateDelta.isEmpty() && parts.all { it.functionResponse?.id in ids }
+    val parts = input.content.parts
+    if (parts.none { it.functionResponse?.id in ids }) return queued
+    val kept = parts.filter { it.functionResponse?.id !in ids }
+    if (kept.isEmpty() && request.stateDelta.isEmpty()) return null
+    if (queued.ownAnswer) return queued
+    if (kept.isEmpty()) return queued.copy(request = request.copy(input = null))
+    val rest = ContentInput(input.content.copy(parts = kept), input.partial)
+    return queued.copy(
+      request = request.copy(input = rest),
+      besideAnswers = !rest.hasFunctionResponse,
+    )
   }
 
   /**
@@ -283,8 +306,9 @@ class LiveRequestQueue : AutoCloseable {
   }
 
   /**
-   * Skips the already queued requests made only of answers to [callIds], so a stopped stream
-   * reaches no connection. Answers sent afterwards are kept, even under a reused call id.
+   * Removes the answers to [callIds] from the caller's already queued requests, skipping one left
+   * with neither parts nor a state change, so a stopped stream reaches no connection; the agent's
+   * own answers are only skipped whole. Answers sent afterwards are kept, even under a reused id.
    */
   internal fun discardAnswersTo(callIds: Collection<String>) {
     if (callIds.isNotEmpty()) skipUntilMark(Discard(callIds.toSet()))
@@ -347,9 +371,10 @@ class LiveRequestQueue : AutoCloseable {
   /**
    * Sends content in turn-by-turn mode.
    *
-   * Throws [IllegalArgumentException] if [content] breaks a [ContentInput] rule. A complete turn is
-   * recorded in the session by the `LlmAgent` live flow; a partial one is not, nor is a function
-   * response unless it answers a long-running call that a workflow node waits on.
+   * Throws [IllegalArgumentException] if [content] breaks a [ContentInput] rule. A complete turn
+   * with no function response is recorded in the session by the `LlmAgent` live flow; a partial one
+   * is not, and one holding a function response records only answers to long-running calls a
+   * workflow node waits on.
    *
    * @param partial Whether this update leaves the model's current turn open.
    */

@@ -47,10 +47,13 @@ interface LiveConnection : AutoCloseable {
   suspend fun sendHistory(history: List<Content>)
 
   /**
-   * Sends user content, which completes the turn and prompts a response unless [partial] is true.
+   * Sends user content: its function responses answer the model's calls, and its other parts, if
+   * any, are one turn, which completes unless [partial] is true.
    *
    * Implementations reject [content] that breaks [ContentInput]'s rules with
-   * [IllegalArgumentException].
+   * [IllegalArgumentException]. An implementation may send the function responses and the other
+   * parts as separate messages, so a retry after a failure between them can send the function
+   * responses again.
    */
   suspend fun sendContent(content: Content, partial: Boolean = false)
 

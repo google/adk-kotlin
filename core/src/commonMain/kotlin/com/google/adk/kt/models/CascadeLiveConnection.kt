@@ -1386,10 +1386,10 @@ private class FinishedInputSpeech(
   /**
    * Ends the user's speech for a typed turn [content] by queuing a marker behind an open partial
    * transcript so that speech is read first. Does nothing when no partial transcript is open, and
-   * ignores tool responses.
+   * ignores content made only of tool responses.
    */
   fun onSent(content: Content) {
-    if (content.parts.firstOrNull()?.functionResponse != null) return
+    if (content.parts.isNotEmpty() && content.parts.all { it.functionResponse != null }) return
     if (openSpeechQueued) inject(typedTurnEnd)
   }
 

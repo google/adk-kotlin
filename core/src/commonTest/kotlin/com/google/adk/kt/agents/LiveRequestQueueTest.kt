@@ -497,6 +497,74 @@ class LiveRequestQueueTest {
   }
 
   @Test
+  fun discardAnswersTo_answerBesideText_keepsTheOtherParts(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val stale = userFunctionResponse("monitor", "c1", mapOf("n" to 1)).parts.single()
+    val kept = userFunctionResponse("approve", "c2", mapOf("ok" to true)).parts.single()
+
+    queue.send(
+      LiveRequest(
+        ContentInput(userMessage(stale, kept, Part(text = "hello"))),
+        stateDelta = mapOf("k" to "v"),
+      )
+    )
+    queue.discardAnswersTo(listOf("c1"))
+    queue.close()
+
+    val received = assertNotNull(queue.receiveQueued())
+    assertEquals(
+      userMessage(kept, Part(text = "hello")),
+      assertIs<ContentInput>(received.request.input).content,
+    )
+    assertEquals(mapOf("k" to "v"), received.request.stateDelta)
+    // A kept answer leaves the rest mixed, so the usual rules for mixed content still apply.
+    assertFalse(received.besideAnswers)
+  }
+
+  @Test
+  fun discardAnswersTo_answerBesideText_marksTheTextAsSentBesideAnswers(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val stale = userFunctionResponse("monitor", "c1", mapOf("n" to 1)).parts.single()
+
+    queue.sendContent(userMessage(stale, Part(text = "hello")))
+    queue.discardAnswersTo(listOf("c1"))
+    queue.close()
+
+    val received = assertNotNull(queue.receiveQueued())
+    assertEquals(userMessage("hello"), assertIs<ContentInput>(received.request.input).content)
+    assertTrue(received.besideAnswers)
+  }
+
+  @Test
+  fun discardAnswersTo_onlyAnswersWithAStateDelta_keepsTheDeltaAlone(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val stale = userFunctionResponse("monitor", "c1", mapOf("n" to 1))
+
+    queue.send(LiveRequest(ContentInput(stale), stateDelta = mapOf("k" to "v")))
+    queue.discardAnswersTo(listOf("c1"))
+    queue.close()
+
+    val received = queue.receiveAll().single()
+    assertNull(received.input)
+    assertEquals(mapOf("k" to "v"), received.stateDelta)
+  }
+
+  @Test
+  fun discardAnswersTo_ownAnswerWithAKeptAnswerToo_isReceivedAsQueued(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val stale = userFunctionResponse("monitor", "c1", mapOf("n" to 1)).parts.single()
+    val kept = userFunctionResponse("approve", "c2", mapOf("ok" to true)).parts.single()
+    val request = LiveRequest(ContentInput(userMessage(stale, kept)))
+
+    assertTrue(queue.enqueue(request, ownAnswer = true))
+    queue.discardAnswersTo(listOf("c1"))
+    queue.close()
+
+    // The live flow tracks its own answers by identity, so one is never rebuilt.
+    assertSame(request, assertNotNull(queue.receiveQueued()).request)
+  }
+
+  @Test
   fun receiveQueued_callersEqualAnswerAndOwnAnswer_carriesEachOrigin() = runBlocking {
     val queue = LiveRequestQueue()
     val answer = userFunctionResponse("approve", "c1", mapOf("ok" to true))
