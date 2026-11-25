@@ -108,6 +108,14 @@ tasks.register<JavaExec>("runLiveAgentDemo") {
   standardInput = System.`in`
 }
 
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveMultiAgent
+tasks.register<JavaExec>("runLiveMultiAgent") {
+  group = "application"
+  description = "Serves live agents with their own voices and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveMultiAgentKt")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
 // e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveParallelToolsAgent
 tasks.register<JavaExec>("runLiveParallelToolsAgent") {
   group = "application"
@@ -121,6 +129,22 @@ tasks.register<JavaExec>("runLiveServer") {
   group = "application"
   description = "Serves a live agent and the bundled dev UI on localhost."
   mainClass.set("com.google.adk.kt.examples.live.LiveServerMainKt")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveSingleAgent
+tasks.register<JavaExec>("runLiveSingleAgent") {
+  group = "application"
+  description = "Serves a live dice agent and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveSingleAgentKt")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples:runLiveStreamingToolEvents
+tasks.register<JavaExec>("runLiveStreamingToolEvents") {
+  group = "application"
+  description = "Serves a live agent with tool messages and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveStreamingToolEventsKt")
   classpath = sourceSets["main"].runtimeClasspath
 }
 
