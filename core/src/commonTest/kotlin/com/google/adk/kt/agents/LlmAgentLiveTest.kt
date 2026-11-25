@@ -395,6 +395,39 @@ class LlmAgentLiveTest {
   }
 
   @Test
+  fun runLive_onAContextTheCallerBuilt_answersTheQueuedTurnAndEndsOnClose(): Unit = runBlocking {
+    val model =
+      DummyLiveModel(
+        listOf(
+          AwaitSent("the user's turn") { it is ContentInput },
+          wholeText("sunny"),
+          turnCompleteStep(),
+        )
+      )
+    val agent = LlmAgent(name = "replier", model = model)
+    val sessionService = InMemorySessionService()
+    val session = sessionService.createSession(SessionKey("app", "u", "s"))
+    val queue = LiveRequestQueue()
+    val context =
+      InvocationContext(session = session, agent = agent, sessionService = sessionService)
+        .withLiveRequestQueue(queue)
+    queue.sendContent(userMessage("what is the weather"))
+
+    // Collecting to the end is the check that closing the queue ends the run.
+    val events = agent.runLive(context).onEach { if (it.turnComplete) queue.close() }.toList()
+
+    assertThat(textOf(events)).contains("sunny")
+    assertThat(clientContents(model).map { it.content.parts.single().text })
+      .containsExactly("what is the weather")
+    model.connections.single().assertAllWaitsMet()
+    // With no runner to store what runLive emits, the run still stores the user's turn itself.
+    val stored = sessionService.getSession(session.key)?.events.orEmpty()
+    val storedUserTexts =
+      stored.filter { it.author == "user" }.mapNotNull { it.content?.parts?.firstOrNull()?.text }
+    assertThat(storedUserTexts).containsExactly("what is the weather")
+  }
+
+  @Test
   fun runLive_withSaveLiveBlob_writesTheTurnsAudioToAnArtifact(): Unit = runBlocking {
     val events = runOneSpokenTurn(RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
 

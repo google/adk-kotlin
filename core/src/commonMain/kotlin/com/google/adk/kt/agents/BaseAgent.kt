@@ -320,8 +320,9 @@ abstract class BaseAgent(
 
   /**
    * Runs this agent over a live (bidirectional streaming) connection, taking the user's input from
-   * the [LiveRequestQueue] on [parentContext]; closing the queue ends the run. Only a context the
-   * runner opens for a live run, or one a live parent agent passes down, carries that queue.
+   * the [LiveRequestQueue] on [parentContext]; closing the queue ends the run. A context the runner
+   * opens for a live run carries that queue, as does one a live parent agent passes down or one
+   * returned by [InvocationContext.withLiveRequestQueue].
    *
    * The agent callbacks run as they do in [runAsync]; the model callbacks run where the agent
    * type's live flow calls them.

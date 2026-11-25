@@ -120,8 +120,11 @@ class LiveRequestQueue : AutoCloseable {
   private val heldAnswers = ArrayDeque<QueuedLiveRequest>()
   private val releasedAnswers = ArrayDeque<QueuedLiveRequest>()
 
-  /** Whether the caller has closed the queue. */
-  internal val isClosed: Boolean
+  /**
+   * Whether the caller has closed this queue, with [close] or a [send] of a [LiveRequest.close]
+   * request. It stays true after a reader has received every request sent before the close.
+   */
+  val isClosed: Boolean
     get() = _closed.isCompleted
 
   /** Completes when the caller closes the queue. */
@@ -369,10 +372,11 @@ class LiveRequestQueue : AutoCloseable {
    * them (up to 1 second more for cancellation).
    */
   override fun close() {
-    // Returns false on a second close.
-    val unused = channel.close()
+    // First, so a reader that reaches the end of the requests already sees isClosed.
     // Idempotent: a second close completes nothing new.
     _closed.complete(Unit)
+    // Returns false on a second close.
+    val unused = channel.close()
   }
 
   internal companion object {
