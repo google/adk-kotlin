@@ -29,6 +29,7 @@ import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.events.EventCompaction
+import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.memory.MemoryService
 import com.google.adk.kt.models.CacheMetadata
 import com.google.adk.kt.models.Gemini
@@ -36,6 +37,7 @@ import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.VertexCredentials
 import com.google.adk.kt.plugins.PluginManager
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.summarizer.EventsCompactionConfig
 import com.google.adk.kt.testing.DummyAgent
@@ -816,6 +818,51 @@ class ReleasedConstructorsTest {
     // Assert
     assertNotNull(tool.urlContext)
     assertNull(tool.codeExecution)
+  }
+
+  @Test
+  fun jvmOverloadsConstructors_areCallableFromJava() {
+    val caller =
+      compileJava(
+        "GeneratedJvmOverloadsCaller",
+        """
+        import com.google.adk.kt.events.ToolConfirmation;
+        import com.google.adk.kt.models.CacheMetadata;
+        import com.google.adk.kt.sessions.Session;
+        import com.google.adk.kt.sessions.SessionKey;
+        import com.google.adk.kt.workflow.NodeInfo;
+
+        public final class GeneratedJvmOverloadsCaller {
+          public static NodeInfo createNodeInfo() {
+            return new NodeInfo("wf@1");
+          }
+
+          public static CacheMetadata createCacheMetadata() {
+            return new CacheMetadata("fp", 2);
+          }
+
+          public static Session createSession() {
+            return new Session(new SessionKey("app", "user", "s1"));
+          }
+
+          public static ToolConfirmation createToolConfirmation() {
+            return new ToolConfirmation(true);
+          }
+        }
+        """,
+      )
+
+    val nodeInfo = caller.getMethod("createNodeInfo").invoke(null) as NodeInfo
+    val cacheMetadata = caller.getMethod("createCacheMetadata").invoke(null) as CacheMetadata
+    val session = caller.getMethod("createSession").invoke(null) as Session
+    val confirmation = caller.getMethod("createToolConfirmation").invoke(null) as ToolConfirmation
+
+    assertEquals(NodeInfo(path = "wf@1"), nodeInfo)
+    assertEquals(CacheMetadata(fingerprint = "fp", contentsCount = 2), cacheMetadata)
+    assertEquals(SessionKey("app", "user", "s1"), session.key)
+    assertTrue(session.state.isEmpty())
+    assertTrue(session.events.isEmpty())
+    assertEquals(ToolConfirmation(confirmed = true), confirmation)
   }
 
   /** Compiles [source] with javac against the test classpath and loads [className]. */

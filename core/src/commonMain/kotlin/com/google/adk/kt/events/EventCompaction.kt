@@ -21,6 +21,8 @@ import com.google.adk.kt.types.Content
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
 
+// BEGIN_GENERATED_CODE: EventCompaction
+// Do not edit, code generation overwrites it.
 /**
  * A record that a continuous range of session [Event]s has been replaced by a single piece of
  * [compactedContent] (typically a model-generated summary).
@@ -51,4 +53,5 @@ data class EventCompaction(
         "($startTimestamp)."
     }
   }
+  // END_GENERATED_CODE: EventCompaction
 }

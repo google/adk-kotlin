@@ -66,4 +66,14 @@ class SessionTest {
 
     assertThat(session.events).isEmpty()
   }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun toBuilder_sharesState() {
+    val session = Session(SessionKey("test-app", "user-456", "session-123"))
+
+    session.toBuilder().build().state["k"] = "v"
+
+    assertThat(session.state["k"]).isEqualTo("v")
+  }
 }

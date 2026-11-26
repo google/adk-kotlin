@@ -17,6 +17,7 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
@@ -26,6 +27,8 @@ import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonNames
 
+// BEGIN_GENERATED_CODE: NodeInfo
+// Do not edit, code generation overwrites it.
 /**
  * Identifies the workflow-node activation that emitted an [com.google.adk.kt.events.Event]; `null`
  * outside a workflow.
@@ -43,11 +46,24 @@ import kotlinx.serialization.json.JsonNames
  *   `content`.
  */
 @Serializable
-data class NodeInfo(
+data class NodeInfo
+@JvmOverloads
+constructor(
   val path: String = "",
   @JsonNames("output_for") val outputFor: List<String>? = null,
   @JsonNames("message_as_output") val messageAsOutput: Boolean = false,
 ) {
+  /**
+   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
+   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
+   * changes whenever a property is added.
+   */
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder =
+    Builder().path(path).outputFor(outputFor).messageAsOutput(messageAsOutput)
+
+  // END_GENERATED_CODE: NodeInfo
+
   /**
    * The emitting node's name: the last segment of [path] without its run ID, such as `a` for
    * `wf@1/a@2`, or null when [path] is empty. Mirrors ADK Python's `NodeInfo.name`, which returns
@@ -75,19 +91,13 @@ data class NodeInfo(
       return segments.getOrNull(segments.size - 2)?.let(::runIdOf)
     }
 
-  /**
-   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
-   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
-   * changes whenever a property is added.
-   */
-  @AdkJavaInteropApi
-  fun toBuilder(): Builder =
-    Builder().path(path).outputFor(outputFor).messageAsOutput(messageAsOutput)
-
+  // BEGIN_GENERATED_CODE: NodeInfo_Builder
+  // Do not edit, code generation overwrites it.
   /**
    * Fluent builder for [NodeInfo], provided primarily for Java callers. Any property left unset
    * falls back to the same default as the constructor.
    */
+  @AdkJavaInteropApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
     private var path: String = ""
@@ -104,10 +114,14 @@ data class NodeInfo(
 
     fun build(): NodeInfo =
       NodeInfo(path = path, outputFor = outputFor, messageAsOutput = messageAsOutput)
+    // END_GENERATED_CODE: NodeInfo_Builder
   }
 
+  // BEGIN_GENERATED_CODE: NodeInfo_Companion
+  // Do not edit, code generation overwrites it.
   companion object {
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+    // END_GENERATED_CODE: NodeInfo_Companion
   }
 }
 

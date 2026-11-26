@@ -36,29 +36,36 @@ import kotlin.jvm.JvmStatic
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.encodeToJsonElement
 
+// BEGIN_GENERATED_CODE: LlmResponse
+// Do not edit, code generation overwrites it.
 /**
  * LLM response class that provides the first candidate response from the model if available.
  * Otherwise, contains the error code and message.
  *
  * @property content The generative content of the response. This should only contain content from
  *   the user or the model, and not any framework or system-generated data.
- * @property usageMetadata The usage metadata of the LlmResponse.
+ * @property usageMetadata Metadata about token usage for the LLM call.
  * @property finishReason The finish reason of the response.
  * @property errorMessage Error message if the response is an error.
- * @property partial Whether this response is an incomplete fragment of a streamed response, such as
- *   a text chunk or an unfinished transcription. Only used in streaming mode.
+ * @property partial Whether this response is an incomplete fragment of a streamed response. Only
+ *   used in streaming mode.
  * @property interrupted Flag indicating that LLM was interrupted when generating the content.
  *   Usually it's due to user interruption during a bidi streaming.
- * @property modelVersion The model version used to generate the response.
- * @property citationMetadata The citation metadata of the response.
+ * @property modelVersion Output only. The model version used to generate the response.
+ * @property citationMetadata Citation metadata for the response. This field is automatically
+ *   populated when citation is enabled.
  * @property groundingMetadata The grounding metadata of the response.
- * @property errorCode Error code if the response is an error. The code varies by model.
+ * @property errorCode Error code if the response is an error. Code varies by model.
  * @property customMetadata Optional key-value pairs labeling the response. The entire map must be
  *   JSON serializable.
- * @property cacheMetadata Context cache metadata for this response, populated when context caching
- *   is enabled. `null` when caching is disabled or no cache information is available.
+ * @property avgLogprobs Average log probability of the generated tokens.
+ * @property logprobsResult Detailed log probabilities for chosen and top candidate tokens.
+ * @property cacheMetadata Context cache metadata if caching was used for this response. Contains
+ *   cache identification, usage tracking, and lifecycle information. This field is automatically
+ *   populated when context caching is enabled.
  * @property turnComplete Whether the model has finished its turn. Live only.
  * @property turnCompleteReason Why the turn ended, when it ended for a reason other than ordinary
  *   completion. Live only.
@@ -67,9 +74,8 @@ import kotlinx.serialization.json.encodeToJsonElement
  *   report it and is done. Live only.
  * @property inputTranscription Transcription of the audio the user sent. Live only.
  * @property outputTranscription Transcription of the audio the model returned. Live only.
- * @property liveSessionId Identifier of the live session this response came from. Live only.
- * @property liveSessionResumptionUpdate A handle for resuming this session on a later connection.
- *   Live only.
+ * @property liveSessionId Identifier of the live session. Live only.
+ * @property liveSessionResumptionUpdate A resumption handle issued by the live server. Live only.
  * @property goAway Warning that the server will stop serving this connection shortly. Live only.
  * @property voiceActivity A server-detected change in whether the user is speaking. Live only.
  */
@@ -78,28 +84,29 @@ data class LlmResponse
 @JvmOverloads
 constructor(
   val content: Content? = null,
-  val usageMetadata: UsageMetadata? = null,
-  val finishReason: FinishReason? = null,
-  val errorMessage: String? = null,
+  @JsonNames("usage_metadata") val usageMetadata: UsageMetadata? = null,
+  @JsonNames("finish_reason") val finishReason: FinishReason? = null,
+  @JsonNames("error_message") val errorMessage: String? = null,
   val partial: Boolean = false,
   val interrupted: Boolean = false,
-  val modelVersion: String? = null,
-  val citationMetadata: CitationMetadata? = null,
-  val groundingMetadata: GroundingMetadata? = null,
-  val errorCode: String? = null,
-  val customMetadata: Map<String, @Contextual Any?>? = null,
-  val avgLogprobs: Double? = null,
-  val logprobsResult: LogprobsResult? = null,
-  val cacheMetadata: CacheMetadata? = null,
-  val turnComplete: Boolean? = null,
-  val turnCompleteReason: TurnCompleteReason? = null,
-  val interactionStatus: InteractionStatus? = null,
-  val inputTranscription: Transcription? = null,
-  val outputTranscription: Transcription? = null,
-  val liveSessionId: String? = null,
+  @JsonNames("model_version") val modelVersion: String? = null,
+  @JsonNames("citation_metadata") val citationMetadata: CitationMetadata? = null,
+  @JsonNames("grounding_metadata") val groundingMetadata: GroundingMetadata? = null,
+  @JsonNames("error_code") val errorCode: String? = null,
+  @JsonNames("custom_metadata") val customMetadata: Map<String, @Contextual Any?>? = null,
+  @JsonNames("avg_logprobs") val avgLogprobs: Double? = null,
+  @JsonNames("logprobs_result") val logprobsResult: LogprobsResult? = null,
+  @JsonNames("cache_metadata") val cacheMetadata: CacheMetadata? = null,
+  @JsonNames("turn_complete") val turnComplete: Boolean? = null,
+  @JsonNames("turn_complete_reason") val turnCompleteReason: TurnCompleteReason? = null,
+  @JsonNames("interaction_status") val interactionStatus: InteractionStatus? = null,
+  @JsonNames("input_transcription") val inputTranscription: Transcription? = null,
+  @JsonNames("output_transcription") val outputTranscription: Transcription? = null,
+  @JsonNames("live_session_id") val liveSessionId: String? = null,
+  @JsonNames("live_session_resumption_update")
   val liveSessionResumptionUpdate: LiveServerSessionResumptionUpdate? = null,
-  val goAway: LiveServerGoAway? = null,
-  val voiceActivity: VoiceActivity? = null,
+  @JsonNames("go_away") val goAway: LiveServerGoAway? = null,
+  @JsonNames("voice_activity") val voiceActivity: VoiceActivity? = null,
 ) {
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -133,6 +140,10 @@ constructor(
       .goAway(goAway)
       .voiceActivity(voiceActivity)
 
+  // END_GENERATED_CODE: LlmResponse
+
+  // BEGIN_GENERATED_CODE: LlmResponse_Builder
+  // Do not edit, code generation overwrites it.
   /**
    * Fluent builder for [LlmResponse], provided primarily for Java callers. Any property left unset
    * falls back to the same default as the constructor.
@@ -264,10 +275,15 @@ constructor(
         goAway = goAway,
         voiceActivity = voiceActivity,
       )
+    // END_GENERATED_CODE: LlmResponse_Builder
   }
 
+  // BEGIN_GENERATED_CODE: LlmResponse_Companion
+  // Do not edit, code generation overwrites it.
   companion object {
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+
+    // END_GENERATED_CODE: LlmResponse_Companion
 
     /**
      * Creates an [LlmResponse] from a [GenerateContentResponse].

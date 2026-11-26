@@ -17,6 +17,8 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.types.BlockedReason
 import com.google.adk.kt.types.Candidate
@@ -40,6 +42,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.serialization.json.JsonObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
@@ -231,5 +234,56 @@ class LlmResponseTest {
 
     assertEquals(response.copy(), response.toBuilder().build())
     assertEquals(response.copy(partial = false), response.toBuilder().partial(false).build())
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun serialization_roundTripsCamelAndSnakeCase() {
+    val response =
+      LlmResponse(
+        content = modelMessage("hi"),
+        usageMetadata = UsageMetadata(totalTokenCount = 3),
+        finishReason = FinishReason.MAX_TOKENS,
+        errorMessage = "truncated",
+        partial = true,
+        interrupted = true,
+        modelVersion = "v1",
+        citationMetadata = CitationMetadata(),
+        groundingMetadata = GroundingMetadata(webSearchQueries = listOf("query")),
+        errorCode = "MAX_TOKENS",
+        customMetadata = mapOf("key" to "value"),
+        avgLogprobs = -0.5,
+        logprobsResult = LogprobsResult(logProbabilitySum = -1.5),
+        cacheMetadata = CacheMetadata(fingerprint = "abc", contentsCount = 2),
+        turnComplete = true,
+        turnCompleteReason = TurnCompleteReason.RESPONSE_REJECTED,
+        interactionStatus = InteractionStatus.IN_PROGRESS,
+        inputTranscription = Transcription(text = "heard", finished = true),
+        outputTranscription = Transcription(text = "said", finished = false),
+        liveSessionId = "session-1",
+        liveSessionResumptionUpdate = LiveServerSessionResumptionUpdate(newHandle = "handle-1"),
+        goAway = LiveServerGoAway(timeLeft = 5.seconds),
+        voiceActivity = VoiceActivity(voiceActivityType = VoiceActivityType.ACTIVITY_START),
+      )
+
+    val camel = adkJson.encodeToJsonElement(LlmResponse.serializer(), response)
+    assertEquals(response, adkJson.decodeFromJsonElement(LlmResponse.serializer(), camel))
+
+    // Rewrite top-level keys to snake_case to exercise every @JsonNames alias on LlmResponse.
+    val camelObj = camel as JsonObject
+    val snake =
+      JsonObject(camelObj.entries.associate { (key, value) -> camelToSnakeCase(key) to value })
+    assertEquals(response, adkJson.decodeFromJsonElement(LlmResponse.serializer(), snake))
+  }
+
+  private fun camelToSnakeCase(name: String): String = buildString {
+    for (char in name) {
+      if (char.isUpperCase()) {
+        append('_')
+        append(char.lowercaseChar())
+      } else {
+        append(char)
+      }
+    }
   }
 }
