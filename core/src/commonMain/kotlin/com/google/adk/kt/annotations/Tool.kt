@@ -51,9 +51,9 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * @property isLongRunning If true, indicates the tool returns a Pending state and resumes later.
  * @property behavior How a live run declares the tool to the model: [Behavior.NON_BLOCKING] lets
  *   the model keep the conversation going while a call is pending, and [Behavior.BLOCKING] makes it
- *   wait for the response. Only live runs use it. A function that returns a Flow is always declared
- *   non-blocking, and one that doesn't still runs to completion before the live run reads the
- *   model's next message.
+ *   wait for the response. Only live runs use it, and they run calls that don't stream in the
+ *   background either way. A function that returns a Flow or Publisher is always declared
+ *   non-blocking.
  * @property responseScheduling Controls when a live model reacts to the tool's responses:
  *   [FunctionResponseScheduling.SILENT] only adds them to the model's context,
  *   [FunctionResponseScheduling.WHEN_IDLE] waits until the model is idle to react, and
