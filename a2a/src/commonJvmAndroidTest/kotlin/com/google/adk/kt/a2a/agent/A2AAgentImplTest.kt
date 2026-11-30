@@ -72,6 +72,7 @@ import org.a2aproject.sdk.spec.AgentCard
 import org.a2aproject.sdk.spec.Artifact
 import org.a2aproject.sdk.spec.DataPart
 import org.a2aproject.sdk.spec.FilePart
+import org.a2aproject.sdk.spec.FileWithBytes
 import org.a2aproject.sdk.spec.FileWithUri
 import org.a2aproject.sdk.spec.Message
 import org.a2aproject.sdk.spec.Part as A2APart
@@ -1711,6 +1712,84 @@ class A2AAgentImplTest {
       assertThat(storedAgentEvents(runner).single().errorCode).isEqualTo("SAFETY")
     }
 
+  @Test
+  fun runAsync_streamedErrorOnlyUpdates_keepStreamedTextInOneEvent() =
+    runBlocking<Unit> {
+      val runner = InMemoryRunner(createTestAgent())
+      val streaming = RunConfig(streamingMode = StreamingMode.SSE)
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(createPartialEvent("Hello ", true, false), agentCard)
+        consumer.accept(createErrorOnlyChunk("SAFETY", lastChunk = false), agentCard)
+        consumer.accept(createErrorOnlyChunk("SPII", lastChunk = false, append = false), agentCard)
+        consumer.accept(createErrorOnlyStatusUpdate("RECITATION"), agentCard)
+        consumer.accept(createPartialEvent("world", true, false), agentCard)
+        consumer.accept(createErrorOnlyChunk("BLOCKLIST", lastChunk = true), agentCard)
+        consumer.accept(createStatusUpdateEvent(TaskState.TASK_STATE_COMPLETED), agentCard)
+      }
+
+      val events =
+        runner
+          .runAsync("user", "s1", newMessage = userMessage("Hi"), runConfig = streaming)
+          .toList()
+
+      assertThat(events.mapNotNull { it.errorCode })
+        .containsExactly("SAFETY", "SPII", "RECITATION", "BLOCKLIST")
+        .inOrder()
+      val stored = storedAgentEvents(runner)
+      assertThat(stored.mapNotNull { it.content?.parts?.singleOrNull()?.text })
+        .containsExactly("Hello world")
+      // The mid-stream chunk is partial, and partial events are not stored.
+      assertThat(stored.mapNotNull { it.errorCode })
+        .containsExactly("RECITATION", "BLOCKLIST")
+        .inOrder()
+    }
+
+  @Test
+  fun runAsync_streamedTextThenErrorOnlyMessage_storesTextBeforeError() =
+    runBlocking<Unit> {
+      val runner = InMemoryRunner(createTestAgent())
+      val streaming = RunConfig(streamingMode = StreamingMode.SSE)
+      val errorOnlyMessage =
+        Message.builder()
+          .role(Message.Role.ROLE_AGENT)
+          .parts(listOf(FilePart(FileWithBytes("text/plain", "bad.txt", "!!!"))))
+          .metadata(mapOf(MetadataKeys.ERROR_CODE to "SAFETY"))
+          .build()
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(createPartialEvent("Hello ", true, false), agentCard)
+        consumer.accept(MessageEvent(errorOnlyMessage), agentCard)
+        consumer.accept(createStatusUpdateEvent(TaskState.TASK_STATE_COMPLETED), agentCard)
+      }
+
+      runner.runAsync("user", "s1", newMessage = userMessage("Hi"), runConfig = streaming).toList()
+
+      val stored = storedAgentEvents(runner)
+      assertThat(stored.first().content?.parts?.singleOrNull()?.text).isEqualTo("Hello ")
+      assertThat(stored.mapNotNull { it.errorCode }).containsExactly("SAFETY")
+    }
+
+  @Test
+  fun runAsync_errorOnlyLastChunkThenNewArtifact_storesTextBeforeError() =
+    runBlocking<Unit> {
+      val runner = InMemoryRunner(createTestAgent())
+      val streaming = RunConfig(streamingMode = StreamingMode.SSE)
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(createPartialEvent("Hello ", true, false), agentCard)
+        consumer.accept(createErrorOnlyChunk("SAFETY", lastChunk = true), agentCard)
+        consumer.accept(createPartialEvent("Bye", false, false), agentCard)
+        consumer.accept(createStatusUpdateEvent(TaskState.TASK_STATE_COMPLETED), agentCard)
+      }
+
+      runner.runAsync("user", "s1", newMessage = userMessage("Hi"), runConfig = streaming).toList()
+
+      val stored = storedAgentEvents(runner)
+      assertThat(stored.mapNotNull { it.content?.parts?.singleOrNull()?.text })
+        .containsExactly("Hello ", "Bye")
+        .inOrder()
+      assertThat(stored.first().content?.parts?.singleOrNull()?.text).isEqualTo("Hello ")
+      assertThat(stored.mapNotNull { it.errorCode }).containsExactly("SAFETY")
+    }
+
   /** Returns the events this agent stored in session s1 of [runner]. */
   private suspend fun storedAgentEvents(runner: InMemoryRunner): List<Event> {
     val session = runner.sessionService.getSession(SessionKey(runner.appName, "user", "s1"))
@@ -1866,6 +1945,33 @@ class A2AAgentImplTest {
     )
   }
 
+  /** An artifact chunk whose only part does not convert, carrying [errorCode]. */
+  private fun createErrorOnlyChunk(
+    errorCode: String,
+    lastChunk: Boolean,
+    append: Boolean = true,
+  ): ClientEvent =
+    createTestEvent(
+      listOf(FilePart(FileWithBytes("text/plain", "bad.txt", "!!!"))),
+      TaskState.TASK_STATE_WORKING,
+      append = append,
+      lastChunk = lastChunk,
+      artifactMetadata = mapOf(MetadataKeys.ERROR_CODE to errorCode),
+    )
+
+  /** A working task's status update whose message's only part does not convert. */
+  private fun createErrorOnlyStatusUpdate(errorCode: String): ClientEvent {
+    val message =
+      Message.builder()
+        .role(Message.Role.ROLE_AGENT)
+        .parts(listOf(FilePart(FileWithBytes("text/plain", "bad.txt", "!!!"))))
+        .metadata(mapOf(MetadataKeys.ERROR_CODE to errorCode))
+        .build()
+    val status = TaskStatus(TaskState.TASK_STATE_WORKING, message, null)
+    val task = Task.builder().id("task-1").contextId("context-1").status(status).build()
+    return TaskUpdateEvent(task, TaskStatusUpdateEvent("task-1", status, "context-1", null))
+  }
+
   private fun createFinalEvent(text: String): ClientEvent {
     return createTestEvent(TextPart(text), TaskState.TASK_STATE_COMPLETED, false, false)
   }
@@ -1882,8 +1988,10 @@ class A2AAgentImplTest {
     state: TaskState,
     append: Boolean,
     lastChunk: Boolean,
+    artifactMetadata: Map<String, Any> = emptyMap(),
   ): ClientEvent {
-    val artifact = Artifact.builder().artifactId("artifact-1").parts(parts).build()
+    val artifact =
+      Artifact.builder().artifactId("artifact-1").parts(parts).metadata(artifactMetadata).build()
     val task =
       Task.builder()
         .id("task-1")

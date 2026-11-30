@@ -219,6 +219,7 @@ internal class A2AAgentImpl(
           shouldBuffer = responseEvent.shouldBuffer(),
           shouldResetBuffer = responseEvent.shouldResetBuffer(),
           isLastChunk = responseEvent.isLastChunk(),
+          isTaskUpdate = responseEvent is TaskUpdateEvent,
         )
       )
     }

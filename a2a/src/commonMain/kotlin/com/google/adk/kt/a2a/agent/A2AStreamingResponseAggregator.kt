@@ -40,7 +40,15 @@ internal class A2AStreamingResponseAggregator(
     shouldBuffer: Boolean,
     shouldResetBuffer: Boolean,
     isLastChunk: Boolean = false,
+    isTaskUpdate: Boolean = false,
   ): List<Event> = buildList {
+    // A task update without content, such as an error code alone, leaves the streamed text alone
+    // unless it ends the artifact.
+    if (isTaskUpdate && adkEvent.content == null && !isCompleted && !isLastChunk) {
+      add(adkEvent)
+      return@buildList
+    }
+
     if (shouldResetBuffer) {
       clearBuffer()
     }

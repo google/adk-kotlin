@@ -203,6 +203,130 @@ class A2AStreamingResponseAggregatorTest {
   }
 
   @Test
+  fun processEvent_eventsWithoutContentKeepBuffer() {
+    val firstChunk =
+      Event(
+        author = agentName,
+        invocationId = invocationId,
+        partial = true,
+        content = modelMessage("Hello "),
+      )
+    val setupResult =
+      aggregator.processEvent(
+        firstChunk,
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+      )
+    assertEquals(listOf(firstChunk), setupResult)
+
+    val errorEvent =
+      Event(author = agentName, invocationId = invocationId, partial = true, errorCode = "SAFETY")
+    val result =
+      aggregator.processEvent(
+        errorEvent,
+        isCompleted = false,
+        shouldBuffer = true,
+        // An error-only chunk that would start a new artifact still leaves the buffer alone.
+        shouldResetBuffer = true,
+        isTaskUpdate = true,
+      )
+    assertEquals(listOf(errorEvent), result)
+
+    val nonPartialErrorEvent =
+      Event(author = agentName, invocationId = invocationId, errorCode = "RECITATION")
+    val nonPartialResult =
+      aggregator.processEvent(
+        nonPartialErrorEvent,
+        isCompleted = false,
+        shouldBuffer = false,
+        shouldResetBuffer = false,
+        isTaskUpdate = true,
+      )
+    assertEquals(listOf(nonPartialErrorEvent), nonPartialResult)
+
+    val lastChunk =
+      Event(
+        author = agentName,
+        invocationId = invocationId,
+        partial = true,
+        content = modelMessage("world"),
+      )
+    val finalResult =
+      aggregator.processEvent(
+        lastChunk,
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+        isLastChunk = true,
+      )
+    assertEquals(2, finalResult.size)
+    assertEquals("Hello world", finalResult[1].content?.parts?.get(0)?.text)
+  }
+
+  @Test
+  fun processEvent_messageWithoutContentFlushesBuffer() {
+    val unused =
+      aggregator.processEvent(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          partial = true,
+          content = modelMessage("Hello "),
+        ),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+      )
+    val errorMessage = Event(author = agentName, invocationId = invocationId, errorCode = "SAFETY")
+
+    val result =
+      aggregator.processEvent(
+        errorMessage,
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+      )
+
+    assertEquals(2, result.size)
+    assertEquals("Hello ", result[0].content?.parts?.get(0)?.text)
+    assertEquals(errorMessage, result[1])
+  }
+
+  @Test
+  fun processEvent_lastChunkWithoutContentFlushesBuffer() {
+    val unused =
+      aggregator.processEvent(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          partial = true,
+          content = modelMessage("Hello "),
+        ),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+        isTaskUpdate = true,
+      )
+    val errorLastChunk =
+      Event(author = agentName, invocationId = invocationId, errorCode = "SAFETY")
+
+    val result =
+      aggregator.processEvent(
+        errorLastChunk,
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+        isLastChunk = true,
+        isTaskUpdate = true,
+      )
+
+    assertEquals(2, result.size)
+    assertEquals("Hello ", result[0].content?.parts?.get(0)?.text)
+    assertEquals(errorLastChunk, result[1])
+  }
+
+  @Test
   fun processEvent_nonPartialFlushesBuffer() {
     val partialEvent =
       Event(
