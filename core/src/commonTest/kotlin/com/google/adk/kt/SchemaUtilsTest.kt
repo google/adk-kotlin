@@ -38,6 +38,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.uuid.ExperimentalUuidApi
@@ -96,6 +97,74 @@ class SchemaUtilsTest {
 
   /** A value no failure message may quote. */
   private val secret = "SENTINEL-4711"
+
+  @Test
+  fun validateMapOnSchema_stringForAnAnyOfSchema_namesItsTypeNotItsValue() {
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("v" to Schema(anyOf = listOf(Schema(type = Type.INTEGER)))),
+      )
+
+    assertValidationNamesTypeNotSecret(schema)
+  }
+
+  @Test
+  fun validateMapOnSchema_stringForAnArray_namesItsTypeNotItsValue() {
+    val schema = Schema(type = Type.OBJECT, properties = mapOf("v" to Schema(type = Type.ARRAY)))
+
+    assertValidationNamesTypeNotSecret(schema)
+  }
+
+  @Test
+  fun validateMapOnSchema_stringForAnInteger_namesItsTypeNotItsValue() {
+    val schema = Schema(type = Type.OBJECT, properties = mapOf("v" to Schema(type = Type.INTEGER)))
+
+    assertValidationNamesTypeNotSecret(schema)
+  }
+
+  @Test
+  fun validateMapOnSchema_stringForAnObject_namesItsTypeNotItsValue() {
+    val schema = Schema(type = Type.OBJECT, properties = mapOf("v" to Schema(type = Type.OBJECT)))
+
+    assertValidationNamesTypeNotSecret(schema)
+  }
+
+  @Test
+  fun validateMapOnSchema_nullForNonNullableString_namesNullType() {
+    val schema = Schema(type = Type.OBJECT, properties = mapOf("v" to Schema(type = Type.STRING)))
+
+    assertValidationNamesTypeNotSecret(schema, value = null, expectedType = "null")
+  }
+
+  @Test
+  fun validateMapOnSchema_anonymousObjectForString_namesUnnamedTypeNotValue() {
+    val schema = Schema(type = Type.OBJECT, properties = mapOf("v" to Schema(type = Type.STRING)))
+    val unnamed =
+      object {
+        override fun toString(): String = secret
+      }
+
+    assertValidationNamesTypeNotSecret(schema, value = unnamed, expectedType = "an unnamed type")
+  }
+
+  private fun assertValidationNamesTypeNotSecret(
+    schema: Schema,
+    value: Any? = secret,
+    expectedType: String = "String",
+  ) {
+    val error =
+      assertNotNull(
+        SchemaUtils.validateMapOnSchema(mapOf("v" to value), schema, "Input").exceptionOrNull()
+      )
+    val causeMessage = assertNotNull(error.cause?.message)
+    assertContains(causeMessage, expectedType)
+    val messages = generateSequence(error) { it.cause }.mapNotNull { it.message }.toList()
+    assertTrue(
+      messages.none { secret in it },
+      "Expected failure messages not to echo the raw value",
+    )
+  }
 
   @Test
   fun validateMapOnSchema_validInput_returnsSuccess() {

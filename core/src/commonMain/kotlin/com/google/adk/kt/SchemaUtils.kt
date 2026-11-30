@@ -85,6 +85,13 @@ object SchemaUtils {
     )
 
   /**
+   * Names [value]'s type for a message that must not show the value itself, such as an error about
+   * user data.
+   */
+  private fun typeName(value: Any?): String =
+    if (value == null) "null" else (value::class.simpleName ?: "an unnamed type")
+
+  /**
    * Matches a value against a schema type.
    *
    * @param value The value to match.
@@ -130,7 +137,9 @@ object SchemaUtils {
       }
       if (!matched) {
         return Result.failure(
-          IllegalArgumentException("$argsName value does not match any allowed schema: $value")
+          IllegalArgumentException(
+            "$argsName value does not match any allowed schema: ${typeName(value)}"
+          )
         )
       }
     }
@@ -146,7 +155,9 @@ object SchemaUtils {
         Type.NUMBER -> value is Number
         Type.ARRAY -> {
           if (value !is Collection<*>) {
-            return Result.failure(IllegalArgumentException("$argsName value is not a list: $value"))
+            return Result.failure(
+              IllegalArgumentException("$argsName value is not a list: ${typeName(value)}")
+            )
           }
           val itemSchema = schema.items ?: return Result.success(Unit)
           for (item in value) {
@@ -163,7 +174,9 @@ object SchemaUtils {
         }
         Type.OBJECT -> {
           if (value !is Map<*, *>) {
-            return Result.failure(IllegalArgumentException("$argsName value is not a map: $value"))
+            return Result.failure(
+              IllegalArgumentException("$argsName value is not a map: ${typeName(value)}")
+            )
           }
           @Suppress("UNCHECKED_CAST")
           return validateMapOnSchema(value as Map<String, Any?>, schema, argsName, budget).map {}
@@ -177,7 +190,11 @@ object SchemaUtils {
     return if (matches) {
       Result.success(Unit)
     } else {
-      Result.failure(IllegalArgumentException("$argsName value $value does not match type $type"))
+      Result.failure(
+        IllegalArgumentException(
+          "$argsName value of type ${typeName(value)} does not match type $type"
+        )
+      )
     }
   }
 
@@ -373,7 +390,8 @@ object SchemaUtils {
       val failure = matchType(data, schema, "Value", UnionBudget()).exceptionOrNull()
       if (failure == null)
         return Result.success(normalizeBySchema(data, schema, fillDefaults = true))
-      // A type mismatch message quotes the value; only running out of budget does not.
+      // A nested map failure can name an undeclared key, which is data; only budget exhaustion is
+      // shown.
       detail = (failure as? SchemaTooComplexException)?.message
     }
     val suffix = detail?.let { ": $it" } ?: "."
