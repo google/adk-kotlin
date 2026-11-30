@@ -18,6 +18,7 @@
 
 package com.google.adk.kt.interop
 
+import com.fasterxml.jackson.core.JsonGenerator
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.core.type.TypeReference
@@ -28,10 +29,12 @@ import com.fasterxml.jackson.databind.DeserializationContext
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JavaType
 import com.fasterxml.jackson.databind.JsonDeserializer
+import com.fasterxml.jackson.databind.JsonMappingException
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.KeyDeserializer
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.SerializationFeature
+import com.fasterxml.jackson.databind.SerializerProvider
 import com.fasterxml.jackson.databind.annotation.JsonSerialize
 import com.fasterxml.jackson.databind.cfg.CoercionAction
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape
@@ -52,12 +55,17 @@ import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.databind.ser.impl.UnknownSerializer
 import com.fasterxml.jackson.databind.ser.impl.UnsupportedTypeSerializer
 import com.fasterxml.jackson.databind.ser.std.BeanSerializerBase
+import com.fasterxml.jackson.databind.ser.std.StdSerializer
 import com.fasterxml.jackson.databind.type.LogicalType
 import com.fasterxml.jackson.databind.util.TokenBuffer
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
+import com.google.adk.kt.auth.AuthConfig
+import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.fitsInto
 import com.google.adk.kt.ids.Uuid
@@ -557,6 +565,51 @@ private fun javaType(type: Class<*>): JavaType =
 
 private fun javaType(type: TypeReference<*>): JavaType = MAPPER.typeFactory.constructType(type)
 
+/** The codec a Java input port of [type] uses, to read state key [key] as Java ports do. */
+internal fun <T> javaStateReader(type: Class<*>, key: String): PortCodec<T> =
+  portCodec(javaType(type), "state key '$key'", KOTLIN_CODEC_TYPES, ::requireReadable)
+
+/** Like [javaStateReader], for a generic type such as `List<String>`. */
+internal fun <T> javaStateReader(type: TypeReference<*>, key: String): PortCodec<T> =
+  portCodec(javaType(type), "state key '$key'", KOTLIN_CODEC_TYPES, ::requireReadable)
+
+/**
+ * Returns the JSON form of [value], named [what], as a Java output port of its class writes it,
+ * except that a typed credential inside it fails, since the form would carry or drop its secrets.
+ */
+internal fun encodeJavaStateValue(value: Any, what: String): Any? {
+  val javaType = javaType(value.javaClass)
+  KOTLIN_CODEC_TYPES[javaType.rawClass]?.let {
+    return ValueCodec<Any?>(it).encodeWithoutSecrets(value, what)
+  }
+  requireWritable(javaType, what)
+  return JacksonCodec<Any?>(javaType, STATE_MAPPER).encode(value, what)
+}
+
+/** The class Jackson reads for [type], such as `List` for `List<String>`. */
+internal fun javaRawClass(type: TypeReference<*>): KClass<*> = javaType(type).rawClass.kotlin
+
+/** [MAPPER] that fails to write a typed credential, for state values. */
+@OptIn(ExperimentalAuthApi::class)
+private val STATE_MAPPER: ObjectMapper =
+  MAPPER.copy()
+    .registerModule(
+      SimpleModule()
+        .addSerializer(AuthCredential::class.java, CredentialRejector)
+        .addSerializer(AuthConfig::class.java, CredentialRejector)
+        .addSerializer(Secret::class.java, CredentialRejector)
+        .addKeySerializer(AuthCredential::class.java, CredentialRejector)
+        .addKeySerializer(AuthConfig::class.java, CredentialRejector)
+        .addKeySerializer(Secret::class.java, CredentialRejector)
+    )
+
+/** Fails to write a typed credential, naming no part of it. */
+private object CredentialRejector : StdSerializer<Any>(Any::class.java) {
+  override fun serialize(value: Any, gen: JsonGenerator, provider: SerializerProvider) {
+    throw JsonMappingException.from(gen, "A typed credential has no JSON form here.")
+  }
+}
+
 private fun <T> portCodec(
   type: JavaType,
   what: String,
@@ -702,7 +755,10 @@ private fun reason(lookup: Result<*>): String =
   lookup.exceptionOrNull()?.message?.lineSequence()?.firstOrNull()?.let { " ($it)" }.orEmpty()
 
 /** Reads a Java port's values into [type] and writes them as JSON with Jackson. */
-private class JacksonCodec<T>(private val type: JavaType) : PortCodec<T> {
+private class JacksonCodec<T>(
+  private val type: JavaType,
+  private val writer: ObjectMapper = MAPPER,
+) : PortCodec<T> {
   override val classifier: KClass<*> = type.rawClass.kotlin
 
   // Only a Jackson reference type (`AtomicReference`) takes a top-level null; coerce passes any.
@@ -755,7 +811,7 @@ private class JacksonCodec<T>(private val type: JavaType) : PortCodec<T> {
     }
     val tree: JsonNode =
       try {
-        MAPPER.valueToTree(value)
+        writer.valueToTree(value)
       } catch (e: IllegalArgumentException) {
         // Jackson's message can quote the value, so no cause.
         throw IllegalArgumentException("$what has no JSON form as ${type.toCanonical()}.")

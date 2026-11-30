@@ -31,7 +31,9 @@ interface SessionService {
    *
    * @param key The composite identifier of the session. If [SessionKey.id] is null, the service
    *   generates a unique session id and the returned [Session] will reflect it.
-   * @param state An optional map representing the initial state of the session.
+   * @param state An optional map representing the initial state of the session. Its values should
+   *   be JSON values, a String, Boolean, number, or a List or Map of them, which persistent
+   *   services save.
    * @return The newly created [Session] instance.
    * @throws SessionException with [SessionException.SESSION_ALREADY_EXISTS] if a session already
    *   exists under [SessionKey.id] for this app and user. An existing session is never overwritten.
@@ -109,6 +111,8 @@ interface SessionService {
     // `temp:` goes to the live session only; drop it from the event before applying the rest.
     session.state.applyTempDelta(event.actions.stateDelta)
     event.actions.removeTempKeys()
+    // Warns once per type about a stored value a persistent service cannot save; `temp:` is gone.
+    NonJsonStateWarning.warnOnNonJsonValues(event.actions.stateDelta.values)
     session.state.applyDelta(event.actions.stateDelta)
 
     session.events.add(event)

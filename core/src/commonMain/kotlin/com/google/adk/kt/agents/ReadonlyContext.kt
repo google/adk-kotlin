@@ -36,7 +36,10 @@ interface ReadonlyContext {
   /** The name of the agent that is being invoked. */
   val agentName: String
 
-  /** The state of the session. */
+  /**
+   * The state of the session. A value reloaded from a persistent session service is in its JSON
+   * form: maps, lists, strings, booleans, `Long` and `Double`.
+   */
   val state: Map<String, Any>
 
   /** The user ID of the user that initiated the session. */

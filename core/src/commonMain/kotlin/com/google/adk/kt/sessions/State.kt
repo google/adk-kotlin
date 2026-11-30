@@ -56,7 +56,10 @@ class State(
 
   override operator fun get(key: String): Any? = lock.read { state[key] }
 
-  /** Sets the value for the given key. */
+  /**
+   * Sets the value for the given key. Persistent session services save JSON values: a String,
+   * Boolean, number, or a List or Map of them.
+   */
   operator fun set(key: String, value: Any): Any? = lock.write {
     val oldValue = state.put(key, value)
     delta[key] = value

@@ -278,7 +278,8 @@ open class Context(
    * The delta-aware state of the current session: committed session state merged with pending
    * [actions] `stateDelta` writes, with removed keys filtered out.
    *
-   * This map is read-only; modify state through [updateState].
+   * This map is read-only; modify state through [updateState]. A value reloaded from a persistent
+   * session service is in its JSON form, so read typed values with [getState].
    */
   final override val state: Map<String, Any>
     get() = buildMap {
@@ -289,10 +290,12 @@ open class Context(
 
   /**
    * Records a state change in [actions] `stateDelta` (copy-on-write) so it appears in [state] and
-   * flushes on the next event. [State.TEMP_PREFIX] keys are never stored. Under a node's state
-   * schema, a key without a colon must be declared and its value must fit and have a JSON form with
-   * finite numbers, unless the value is [State.REMOVED]; the checked value is stored in the JSON
-   * form a reloaded session reads back, and a typed credential stays typed.
+   * flushes on the next event. [State.TEMP_PREFIX] keys are never stored, and other values should
+   * be JSON values, a String, Boolean, number, or a List or Map of them, which persistent session
+   * services save; store another type with [setState]. Under a node's state schema, a key without a
+   * colon must be declared and its value must fit and have a JSON form with finite numbers, unless
+   * the value is [State.REMOVED]; the checked value is stored in the JSON form a reloaded session
+   * reads back, and a typed credential stays typed.
    *
    * @throws IllegalArgumentException under a state schema, if [key] is not declared, or [value]
    *   does not fit, has no JSON form or holds a non-finite number.
@@ -409,6 +412,36 @@ open class Context(
   @Suppress("KotlinReflectNeeded")
   inline fun <reified T : Any> setOutput(value: T) {
     setEncodedOutput(value, typeOf<T>())
+  }
+
+  /**
+   * Returns the state value under [key] read as a [T], or `null` if there is none. It reads what
+   * [setState] stored and plain values such as maps, converting as a workflow node input does, so
+   * it returns the same [T] live and after a persistent session service reloads the session.
+   *
+   * @throws IllegalArgumentException if the value does not convert to [T], or [T] has no
+   *   serializer.
+   */
+  @ExperimentalWorkflowApi
+  // typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
+  @Suppress("KotlinReflectNeeded")
+  inline fun <reified T> getState(key: String): T? =
+    decodeStateValue(state[key], key, typeOf<T>()) as T?
+
+  /**
+   * Stores [value] under [key] in the JSON form of [T]'s serializer, so [getState] reads it back as
+   * a [T], live and after a persistent session service reloads the session. A typed credential is
+   * stored as it is, so output that redacts secrets still hides it; one with secrets may not sit
+   * inside another value.
+   *
+   * @throws IllegalArgumentException if [T] has no serializer, [value] has no JSON form or holds a
+   *   credential with secrets inside it, or as [updateState] does under a state schema.
+   */
+  @ExperimentalWorkflowApi
+  // typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
+  @Suppress("KotlinReflectNeeded")
+  inline fun <reified T : Any> setState(key: String, value: T) {
+    updateState(key, encodeStateValue(value, key, typeOf<T>()))
   }
 
   @ExperimentalWorkflowApi

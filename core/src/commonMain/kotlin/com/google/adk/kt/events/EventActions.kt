@@ -36,7 +36,9 @@ import kotlinx.serialization.json.JsonNames
  *
  * @property skipSummarization If true, it won't call the model to summarize the function response.
  *   Only used for a function response event.
- * @property stateDelta Indicates that the event is updating the state with the given delta.
+ * @property stateDelta Indicates that the event is updating the state with the given delta. Values
+ *   outside `temp:` keys should be JSON values, a String, Boolean, number, or a List or Map of
+ *   them, which persistent session services save.
  * @property artifactDelta Indicates that the event is updating an artifact. The key is the
  *   filename, and the value is the version.
  * @property transferToAgent If set, the event transfers to the specified agent.

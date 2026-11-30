@@ -448,6 +448,21 @@ class WorkflowSchemaTest {
   }
 
   @Test
+  fun stateSchema_checksASetStateWrite() {
+    fun writing(key: String) =
+      Workflow(
+        name = "wf",
+        edges = listOf(Edge(Start, TypedStateNode("n") { it.setState(key, 3) })),
+        stateSchema = countSchema,
+      )
+
+    assertEquals(3L, runWorkflow(writing("count")).written("count"))
+    assertRejects("validation error: state key 'other' is not declared") {
+      runWorkflow(writing("other"))
+    }
+  }
+
+  @Test
   fun stateSchema_rejectsAValueWithNoJsonForm() {
     // Arrange: a property with no type accepts any value, but a session can only store JSON.
     fun writing(value: Any) =
@@ -613,6 +628,15 @@ private class SchemaStateWriter(
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
     writes.forEach { (key, value) -> context.updateState(key, value) }
     writes.keys.forEach { live[it] = context.state[it] }
+    emit("done")
+  }
+}
+
+/** Writes state through [write], then outputs "done". */
+private class TypedStateNode(override val name: String, private val write: (Context) -> Unit) :
+  Node {
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    write(context)
     emit("done")
   }
 }
