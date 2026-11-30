@@ -62,6 +62,11 @@ sealed interface McpTransportConfig {
       }
     }
 
+    // Header values can hold credentials, such as an Authorization token, so only names show.
+    override fun toString(): String =
+      "StreamableHttp(url=$url, headers=${headers.keys}, connectTimeout=$connectTimeout, " +
+        "requestTimeout=$requestTimeout, allowInsecureHttp=$allowInsecureHttp)"
+
     /** Returns [connectTimeout] in whole milliseconds. Java cannot read [connectTimeout]. */
     fun connectTimeoutMillis(): Long = connectTimeout.inWholeMilliseconds
 

@@ -51,7 +51,12 @@ sealed class McpConnectionParameters {
     val headers: Map<String, String> = emptyMap(),
     val timeout: Duration = Duration.ofSeconds(5),
     val sseReadTimeout: Duration = Duration.ofMinutes(5),
-  ) : McpConnectionParameters()
+  ) : McpConnectionParameters() {
+    // Header values can hold credentials, such as an Authorization token, so only names show.
+    override fun toString(): String =
+      "Sse(url=$url, sseEndpoint=$sseEndpoint, headers=${headers.keys}, timeout=$timeout, " +
+        "sseReadTimeout=$sseReadTimeout)"
+  }
 
   /**
    * Parameters for establishing a MCP Streamable HTTP connection.
@@ -68,6 +73,11 @@ sealed class McpConnectionParameters {
     val timeout: Duration = Duration.ofSeconds(5),
     val readTimeout: Duration = Duration.ofMinutes(5),
   ) : McpConnectionParameters() {
+
+    // Header values can hold credentials, such as an Authorization token, so only names show.
+    override fun toString(): String =
+      "StreamableHttp(url=$url, headers=${headers.keys}, timeout=$timeout, " +
+        "readTimeout=$readTimeout)"
 
     /**
      * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
