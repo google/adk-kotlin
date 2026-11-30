@@ -258,6 +258,44 @@ class LiveRunTest {
   }
 
   @Test
+  fun startDelivery_ofAPartialEvent_leavesNoClaim(): Unit = runBlocking {
+    val liveRun = testInvocationContext().openLiveRun(LiveRequestQueue())
+    val partial = Event(author = "planner", partial = true)
+
+    liveRun.startDelivery(partial)
+
+    // Neither side ever claims a partial, so a claim on it would only stay behind.
+    assertNotNull(liveRun.claim(partial)).complete(Unit)
+    assertNotNull(liveRun.claim(partial)).complete(Unit)
+  }
+
+  @Test
+  fun endDelivery_clearsTakenClaim(): Unit = runBlocking {
+    val liveRun = testInvocationContext().openLiveRun(LiveRequestQueue())
+    val event = Event(author = "planner")
+    liveRun.startDelivery(event)
+    val unused = assertNotNull(liveRun.claim(event))
+
+    liveRun.endDelivery(event)
+
+    assertNotNull(liveRun.claim(event)).complete(Unit)
+  }
+
+  @Test
+  fun claim_waitsUntilFirstClaimCompletesThenReturnsNull() = runBlocking {
+    val liveRun = testInvocationContext().openLiveRun(LiveRequestQueue())
+    val event = Event(author = "planner")
+    liveRun.startDelivery(event)
+    val firstStored = assertNotNull(liveRun.claim(event))
+
+    val second = async(start = CoroutineStart.UNDISPATCHED) { liveRun.claim(event) }
+
+    assertThat(second.isCompleted).isFalse()
+    firstStored.complete(Unit)
+    assertThat(second.await()).isNull()
+  }
+
+  @Test
   fun takeLiveModelMediaMark_takesEachMarkOnceAndKeepsTheNodesOthers() {
     val liveRun = testInvocationContext().openLiveRun(LiveRequestQueue())
     val audio = Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(8))

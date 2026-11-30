@@ -58,11 +58,14 @@ import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.Toolset
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.GenerateContentConfig
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.workflow.NodeInfo
 import com.google.adk.kt.workflow.NodeInterruptedException
+import com.google.adk.kt.workflow.ResumeScan
 import com.google.adk.kt.workflow.WorkflowConfigurationException
 import com.google.adk.kt.workflow.isValidNodeName
 import com.google.adk.kt.workflow.unsupportedLiveTaskDelegation
@@ -541,19 +544,25 @@ class LlmAgent(
         // Recordings first, so the finishing response stays last and carries the output write.
         if (liveRun != null) emitRecordings(context, agentContext, liveRun, round)
         round.finishOutput?.let { context.updateState(checkNotNull(outputKey), it) }
-        for (event in round.heldEvents) emitAuthored(context, event)
-        if (liveRun != null) emitFinalAnswers(context, liveRun)
+        if (liveRun != null) {
+          emitHeldEvents(context, liveRun, round)
+          emitFinalAnswers(context, liveRun)
+        }
       } catch (e: NodeInterruptedException) {
+        round.paused = true
         // A paused tool ends the round with its connection closed; the round's recordings and held
         // events go out first, so the caller gets them and the pause keeps the call that opened it.
-        if (liveRun != null) emitRecordings(context, agentContext, liveRun, round)
-        for (event in round.heldEvents) emitAuthored(context, event)
+        if (liveRun != null) {
+          emitRecordings(context, agentContext, liveRun, round)
+          emitHeldEvents(context, liveRun, round)
+        }
         throw e
       } finally {
         // A round that failed, or whose caller stopped collecting, emits nothing more.
         if (liveRun != null) {
           val appendsBefore = liveRun.appendCount
           if (!round.recordingsOut) storeAbandonedRecordings(context, agentContext, liveRun, round)
+          storeAbandonedHeldEvents(context, agentContext, liveRun, round)
           val unused = liveRun.takeSentAnswers(context.nodePath)
           recordDeferredFinalAnswers(context, liveRun)
           liveRun.forgetLiveModelMediaMarks(context.nodePath)
@@ -604,9 +613,13 @@ class LlmAgent(
      */
     var handedOff = false
 
+    /** Whether a tool in this round paused the run with [NodeInterruptedException]. */
+    var paused = false
+
     /**
      * A live round's events held until its connection closes, so input the caller sends on seeing
-     * them reaches the next live reader.
+     * them reaches the next live reader. An event leaves it only once emitted, so a round that ends
+     * early stores just the rest, never one the runner chose not to store.
      */
     val heldEvents = mutableListOf<Event>()
 
@@ -633,6 +646,36 @@ class LlmAgent(
     event: Event,
   ) {
     if (round.live) round.heldEvents += event else emitAuthored(context, event)
+  }
+
+  /**
+   * Emits the events [round] held, each leaving it only once its emit returns, so those a stop cut
+   * off stay for [storeAbandonedHeldEvents].
+   */
+  private suspend fun FlowCollector<Any?>.emitHeldEvents(
+    context: Context,
+    liveRun: LiveRun,
+    round: DelegationRound,
+  ) {
+    while (round.heldEvents.isNotEmpty()) {
+      emitDelivered(context, liveRun, round.heldEvents.first())
+      round.heldEvents.removeAt(0)
+    }
+  }
+
+  /**
+   * Emits [event], which a round that ends early stores itself, as a [liveRun] delivery, so that
+   * store and the runner never both store it, nor that store one the runner dropped.
+   */
+  private suspend fun FlowCollector<Any?>.emitDelivered(
+    context: Context,
+    liveRun: LiveRun,
+    event: Event,
+  ) {
+    liveRun.startDelivery(event)
+    emitAuthored(context, event)
+    // Only once the emit returns: one a cancel cut short stays for the round's store to claim.
+    liveRun.endDelivery(event)
   }
 
   /**
@@ -699,8 +742,7 @@ class LlmAgent(
     round: DelegationRound,
   ) {
     for (event in saveUnsavedRecordings(context, agentContext, liveRun, round)) {
-      emitAuthored(context, event)
-      // Only once the emit returns, so one a cancel cut short is left to the abandoned store.
+      emitDelivered(context, liveRun, event)
       round.recordingsHandedOn += event.id
     }
     round.recordingsOut = true
@@ -783,26 +825,14 @@ class LlmAgent(
               round,
               "an abandoned live node round",
             )
-        val runMetadata = agentContext.runConfig?.customMetadata.orEmpty()
-        // The node runner's context, closest to the runner's, without this agent's mode override.
-        val pluginContext = context.invocationContext
         for (event in recordings) {
-          if (event.id in stored || event.id in round.recordingsHandedOn) continue
-          // Scoped, tagged and passed through the plugins as the node runner and runner would.
-          val scoped =
-            event.copy(
-              isolationScope = event.isolationScope ?: context.isolationScope,
-              nodeInfo = (event.nodeInfo ?: NodeInfo()).copy(path = context.nodePath),
-              customMetadata = (runMetadata + event.customMetadata.orEmpty()).ifEmpty { null },
-            )
-          val callbacks = pluginContext.pluginManager.onEventCallbacks
-          val processed = runOnEventCallbacksPipeline(callbacks, pluginContext, scoped)
-          // Merged again, as the runner does, in case a plugin dropped the run's metadata.
-          liveRun.append(
-            processed.copy(
-              customMetadata = (runMetadata + processed.customMetadata.orEmpty()).ifEmpty { null }
-            )
-          )
+          val claim = liveRun.claim(event) ?: continue
+          try {
+            if (event.id in stored || event.id in round.recordingsHandedOn) continue
+            appendAbandoned(context, agentContext, liveRun, event)
+          } finally {
+            claim.complete(Unit)
+          }
         }
       } catch (e: CancellationException) {
         throw e
@@ -810,6 +840,151 @@ class LlmAgent(
         logger.warn { "Storing an abandoned live round's audio failed (${e::class.simpleName})." }
       }
     }
+  }
+
+  /**
+   * Stores the events a live [round] held but never delivered, since it emits nothing more, so the
+   * session keeps its tool calls and answers and a task's finish with its output write. Each is
+   * stored as the runner would store it, skipping any the runner already had, and unanswered
+   * non-delegation calls get error answers unless the round or a child paused. Non-cancellation
+   * storage failures are logged and skipped per event so one failing append neither drops the
+   * remaining held events nor masks the failure or cancellation that ended the round.
+   */
+  private suspend fun storeAbandonedHeldEvents(
+    context: Context,
+    agentContext: InvocationContext,
+    liveRun: LiveRun,
+    round: DelegationRound,
+  ) {
+    if (round.heldEvents.isEmpty() && round.eagerResponsesDue.isEmpty()) return
+    withContext(NonCancellable) {
+      for (held in round.heldEvents) {
+        // The runner may already have stored or dropped the event a stop cut short.
+        if (held.partial) continue
+        try {
+          val claim = liveRun.claim(held) ?: continue
+          try {
+            // Without a live model's inline media, as the runner stores a node's event.
+            val event =
+              if (liveRun.takeLiveModelMediaMark(held)) held.storedFromLiveModel() else held
+            if (event != null) {
+              appendAbandoned(context, agentContext, liveRun, withFinishOutputWrite(round, event))
+            }
+          } finally {
+            claim.complete(Unit)
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          logger.warn { "Storing a held live event failed (${e::class.simpleName})." }
+        }
+      }
+      if (!round.paused && round.eagerResponsesDue.isNotEmpty()) {
+        try {
+          val events = ResumeScan.invocationEvents(agentContext)
+          if (
+            !ResumeScan.hasUnansweredChildInterrupt(
+              events,
+              context.nodePath,
+              agentContext.invocationId,
+              context.isolationScope,
+            )
+          ) {
+            val answered =
+              events.flatMapTo(mutableSetOf()) { e -> e.functionResponses().mapNotNull { it.id } }
+            val ownEvents = events.filter {
+              it.author == name &&
+                it.branch == agentContext.branch &&
+                it.isolationScope == context.isolationScope
+            }
+            val due = round.eagerResponsesDue - answered - setOfNotNull(round.deferredTransfer?.id)
+            val unanswered = ownEvents.flatMap { it.functionCalls() }.filter { it.id in due }
+            if (unanswered.isNotEmpty()) {
+              appendAbandoned(
+                context,
+                agentContext,
+                liveRun,
+                cancelledEagerResponsesEvent(agentContext, unanswered),
+              )
+            }
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          logger.warn {
+            "Storing error answers for cancelled live tool calls failed (${e::class.simpleName})."
+          }
+        }
+      }
+    }
+  }
+
+  /** Builds the response event answering [calls] whose delegating round ended before they did. */
+  private fun cancelledEagerResponsesEvent(
+    agentContext: InvocationContext,
+    calls: List<FunctionCall>,
+  ): Event =
+    Event(
+      invocationId = agentContext.invocationId,
+      author = name,
+      branch = agentContext.branch,
+      content =
+        Content(
+          role = Role.USER,
+          parts =
+            calls.map { call ->
+              val msg = "Invoking `${call.name}()` did not finish before its live round ended."
+              Part(
+                functionResponse =
+                  FunctionResponse(id = call.id, name = call.name, response = mapOf("error" to msg))
+              )
+            },
+        ),
+    )
+
+  /** Returns [event] carrying the output write of [round]'s finish when it is that finish. */
+  private fun withFinishOutputWrite(round: DelegationRound, event: Event): Event {
+    val output = round.finishOutput?.takeIf { event.output != null } ?: return event
+    val delta = (event.actions.stateDelta + (checkNotNull(outputKey) to output)).toMutableMap()
+    return event.copy(actions = event.actions.copy(stateDelta = delta))
+  }
+
+  /**
+   * Appends [event], which a round that emits nothing more could not deliver, straight to
+   * [liveRun]: scoped, tagged and passed through the plugins as the node runner and runner would.
+   */
+  private suspend fun appendAbandoned(
+    context: Context,
+    agentContext: InvocationContext,
+    liveRun: LiveRun,
+    event: Event,
+  ) {
+    val runMetadata = agentContext.runConfig?.customMetadata.orEmpty()
+    val nodeInfo = event.nodeInfo ?: NodeInfo()
+    val outputFor =
+      if (event.output != null) context.requireNodeState().outputFor else nodeInfo.outputFor
+    val delta = context.checkedStateDelta(event.actions.stateDelta)
+    val scoped =
+      event.copy(
+        // Checked once, as the node runner checks a delivered output.
+        output = event.output?.let(::validateOutput),
+        actions =
+          if (delta === event.actions.stateDelta) event.actions
+          else event.actions.copy(stateDelta = delta),
+        isolationScope = event.isolationScope ?: context.isolationScope,
+        nodeInfo = nodeInfo.copy(path = context.nodePath, outputFor = outputFor),
+        customMetadata = (runMetadata + event.customMetadata.orEmpty()).ifEmpty { null },
+      )
+    // The node runner's context, closest to the runner's, without this agent's mode override.
+    val pluginContext = context.invocationContext
+    val callbacks = pluginContext.pluginManager.onEventCallbacks
+    val processed = runOnEventCallbacksPipeline(callbacks, pluginContext, scoped)
+    // Merged again, as the runner does, in case a plugin dropped the run's metadata.
+    liveRun.append(
+      processed.copy(
+        customMetadata = (runMetadata + processed.customMetadata.orEmpty()).ifEmpty { null }
+      )
+    )
   }
 
   /** Flushes what a round's end stored straight to [liveRun], logging rather than throwing. */

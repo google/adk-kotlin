@@ -20,6 +20,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -31,6 +32,7 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmSynthetic
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -50,6 +52,22 @@ internal fun Event.withoutInlineMedia(): Event {
   val parts = content.parts.filterNot { it.isInlineMedia() }
   return copy(content = if (parts.isEmpty()) null else content.copy(parts = parts))
 }
+
+/**
+ * What a live run stores of a node's event from a live model: the event as-is when it has no inline
+ * media, without its media when its actions, tool calls or answers, or deferred handoff matter to
+ * history and resumes, and null otherwise.
+ */
+@JvmSynthetic
+internal fun Event.storedFromLiveModel(): Event? =
+  when {
+    !hasInlineMedia() -> this
+    actions != EventActions() ||
+      functionCalls().isNotEmpty() ||
+      functionResponses().isNotEmpty() ||
+      customMetadata?.containsKey(DEFERRED_HANDOFF_KEY) == true -> withoutInlineMedia()
+    else -> null
+  }
 
 private fun Part.isInlineMedia(): Boolean {
   val mimeType = inlineData?.mimeType ?: return false
@@ -198,6 +216,56 @@ internal class LiveRun(
       val rest = ids - event.id
       val next = if (rest.isEmpty()) marked - key else marked + (key to rest)
       if (liveModelMedia.compareAndSet(marked, next)) return true
+    }
+  }
+
+  /**
+   * How far storing a delivered live-node event got: unclaimed, or taken with the signal that its
+   * append ended.
+   */
+  private sealed interface Claim {
+    data object Pending : Claim
+
+    class Taken(val stored: CompletableDeferred<Unit> = CompletableDeferred()) : Claim
+  }
+
+  /** The claims on the events live node rounds are delivering to the runner, by id. */
+  private val claims = AtomicReference(emptyMap<String, Claim>())
+
+  /**
+   * Starts delivering [event] from a live node's round that stores it itself if it ends early, so
+   * whichever side calls [claim] first stores it. A partial event, which neither stores, is not
+   * tracked.
+   */
+  fun startDelivery(event: Event) {
+    if (event.partial) return
+    claims.mutate { it + (event.id to Claim.Pending) }
+  }
+
+  /** Ends the delivery of [event] once the runner has had it. */
+  fun endDelivery(event: Event) {
+    if (event.partial) return
+    claims.mutate { it - event.id }
+  }
+
+  /**
+   * Claims [event] to store, returning the signal to complete once its append ends, or waits for
+   * the other side's append to end and returns null so later events follow it. An event the round
+   * claims may pass the plugins a second time, as the runner may already have run them.
+   */
+  suspend fun claim(event: Event): CompletableDeferred<Unit>? {
+    val taken = Claim.Taken()
+    while (true) {
+      val current = claims.load()
+      val state = current[event.id] ?: return taken.stored
+      val next = if (state == Claim.Pending) current + (event.id to taken) else current - event.id
+      if (!claims.compareAndSet(current, next)) continue
+      if (state is Claim.Taken) {
+        withTimeoutOrNull(LIVE_SESSION_TIMEOUT) { state.stored.await() }
+          ?: error("A live event claim did not finish in $LIVE_SESSION_TIMEOUT.")
+        return null
+      }
+      return taken.stored
     }
   }
 

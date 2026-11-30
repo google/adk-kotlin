@@ -130,6 +130,34 @@ internal object ResumeScan {
       .orEmpty()
 
   /**
+   * Whether a child node under [nodePath] in [isolationScope] left an unanswered interrupt in
+   * [events] from [invocationId].
+   */
+  fun hasUnansweredChildInterrupt(
+    events: List<Event>,
+    nodePath: String,
+    invocationId: String,
+    isolationScope: String?,
+  ): Boolean {
+    if (nodePath.isEmpty()) return false
+    val prefix = BranchPath.childNodePath(nodePath, "")
+    val invocationEvents = events.filter { it.invocationId == invocationId && !it.partial }
+    val answered =
+      invocationEvents.flatMapTo(mutableSetOf()) { e -> e.functionResponses().mapNotNull { it.id } }
+    return invocationEvents.any { event ->
+      if (event.isolationScope != isolationScope) return@any false
+      if (event.nodeInfo?.path?.startsWith(prefix) != true) return@any false
+      val raised =
+        event.longRunningToolIds +
+          event
+            .functionCalls()
+            .filter { it.name == RequestInput.FUNCTION_CALL_NAME }
+            .mapNotNull { it.id }
+      (raised - answered).isNotEmpty()
+    }
+  }
+
+  /**
    * Folds non-partial [events] from [invocationId] into per-node state in one forward pass. A user
    * event can only answer an interrupt; any other event reports progress of the node that wrote it.
    */

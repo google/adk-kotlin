@@ -45,6 +45,7 @@ import com.google.adk.kt.plugins.Plugin
 import com.google.adk.kt.processors.STREAM_FINAL_ANSWER_KEY
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.testing.DummyModel
@@ -73,6 +74,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -90,6 +93,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A live-only model whose connections each answer their inputs with the turns of their own script,
@@ -296,12 +300,123 @@ private suspend fun runLiveWorkflow(
 }
 
 /**
- * A node that starts [task] with runNode on its own input, the task's output standing as its own.
+ * A node that starts [task] with runNode on its own input, the task's output standing as its own,
+ * timing out after [timeout] when set.
  */
-private fun started(task: LlmAgent): Node =
-  node<Any?, Any?>("start_${task.name}", rerunOnResume = true) { context, input ->
+private fun started(task: LlmAgent, timeout: Duration? = null): Node =
+  node<Any?, Any?>(
+    "start_${task.name}",
+    rerunOnResume = true,
+    config = NodeConfig(timeout = timeout),
+  ) { context, input ->
     context.runNode(task, nodeInput = input, useAsOutput = true)
   }
+
+/**
+ * A plugin that keeps the runner waiting on the first event [holds] picks until another event
+ * reaches the plugins, which is the round storing what it still held after its node was cancelled.
+ */
+private class HoldingPlugin(private val holds: (Event) -> Boolean) : Plugin {
+  override val name = "holding"
+  private val holding = CompletableDeferred<Unit>()
+  private val released = CompletableDeferred<Unit>()
+
+  /** Whether another event ended the wait, so the round stored while the runner still waited. */
+  var releasedByTheRound = false
+    private set
+
+  override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+    if (holds(event) && holding.complete(Unit)) {
+      releasedByTheRound = withTimeoutOrNull(10.seconds) { released.await() } != null
+    } else if (holding.isCompleted) {
+      released.complete(Unit)
+    }
+    return event
+  }
+}
+
+/** A model message that calls `lookup` and delegates `booker` in one step, after [prefix]. */
+private fun lookupAndBookStep(vararg prefix: Part) =
+  Content(
+    role = Role.MODEL,
+    parts =
+      prefix.toList() +
+        Part(functionCall = FunctionCall("lookup", emptyMap())) +
+        Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+  )
+
+/** A chat agent on [turns] that runs `lookup` ([onLookup]) and delegates to a `booker` task. */
+private fun plannerCallingLookupAndBooker(
+  turns: List<List<Content>> = listOf(listOf(lookupAndBookStep())),
+  completesTurns: Boolean = true,
+  log: MutableList<String> = mutableListOf(),
+  onLookup: suspend () -> Any = { mapOf("weather" to "sunny") },
+): LlmAgent {
+  val task = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log = log)
+  return LlmAgent(
+    name = "planner",
+    model = LiveNodeModel("planner", turns, log = log, completesTurns = completesTurns),
+    subAgents = listOf(booker(task)),
+    tools = listOf(DummyTool("lookup") { _, _ -> onLookup() }),
+    mode = AgentMode.CHAT,
+  )
+}
+
+/**
+ * Runs [root] with [opening] and `saveLiveBlob = true`, cancelling it via a sibling failure once
+ * its round-end audio save starts, and returns the stored session events.
+ */
+private suspend fun runCancelledDuringRoundEndSave(
+  root: Node,
+  opening: String,
+  answerSpeechOf: String? = null,
+): List<Event> {
+  val saving = CompletableDeferred<Unit>()
+  val slowStore = SaveHookArtifactService {
+    saving.complete(Unit)
+    delay(500)
+  }
+  val failing =
+    node<Any?, Any?>("failing") { _, _ ->
+      saving.await()
+      error("sibling failed")
+    }
+  val sessions = InMemorySessionService()
+  val queue = LiveRequestQueue().apply { sendContent(userMessage(opening)) }
+  val unused =
+    assertFailsWith<IllegalStateException> {
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, root), Edge(Start, failing))),
+        queue,
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        sessionService = sessions,
+        artifactService = slowStore,
+      ) { event ->
+        if (event.author == answerSpeechOf && event.hasAudio()) {
+          queue.sendContent(userMessage("go on"))
+        }
+      }
+    }
+  return checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+}
+
+/** A live `writer` task that speaks, then finishes before its turn completes. */
+private fun writerFinishingAfterSpeech(outputSchema: Schema? = null, timeout: Duration? = null) =
+  started(
+    LlmAgent(
+      name = "writer",
+      model =
+        LiveNodeModel(
+          "writer",
+          listOf(listOf(audio(), finishTask("result" to "memo"))),
+          completesTurns = false,
+        ),
+      mode = AgentMode.TASK,
+      outputSchema = outputSchema,
+      outputKey = "draft",
+    ),
+    timeout = timeout,
+  )
 
 /**
  * Runs the chat [chat] builds on its sub-agents, which hands off to `support` beside delegating to
@@ -1159,6 +1274,95 @@ class WorkflowLiveTest {
     val recording = stored.recordings().single()
     assertEquals("writer", recording.author)
     assertNotNull(recording.isolationScope)
+  }
+
+  @Test
+  fun taskNode_cancelledWhileItsRoundEndSaves_storesItsFinishTaskAnswer(): Unit = runBlocking {
+    val stored = runCancelledDuringRoundEndSave(writerFinishingAfterSpeech(), "write", "writer")
+
+    // Assert: the stored finish_task call keeps its answer, so no call is left unanswered, and the
+    // answer keeps the task's output, the nodes it is output for, and its `draft` write.
+    assertEquals(listOf("call finish_task", "answer finish_task"), stored.functionSteps("writer"))
+    val finish = stored.single { it.functionResponses().any { r -> r.name == "finish_task" } }
+    assertEquals(mapOf("result" to "memo"), finish.output)
+    assertEquals(
+      listOf("wf@1/start_writer@1/writer@1", "wf@1/start_writer@1", "wf@1"),
+      finish.nodeInfo?.outputFor,
+    )
+    assertEquals(mapOf("result" to "memo"), finish.actions.stateDelta["draft"])
+  }
+
+  @Test
+  fun taskNode_cancelledWhileItsRoundEndSaves_storesItsOutputWithTheSchemaDefaults(): Unit =
+    runBlocking {
+      val schema =
+        Schema(
+          type = Type.OBJECT,
+          properties =
+            mapOf(
+              "result" to Schema(type = Type.STRING),
+              "tone" to Schema(type = Type.STRING, default = "plain"),
+            ),
+          required = listOf("result"),
+        )
+      val stored =
+        runCancelledDuringRoundEndSave(writerFinishingAfterSpeech(schema), "write", "writer")
+
+      // Assert: the stored output has the default filled, while the output key keeps raw args.
+      val finish = stored.single { it.functionResponses().any { r -> r.name == "finish_task" } }
+      assertEquals(mapOf("result" to "memo", "tone" to "plain"), finish.output)
+      assertEquals(mapOf("result" to "memo"), finish.actions.stateDelta["draft"])
+    }
+
+  @Test
+  fun taskNode_startedByRunNode_finishingWithAnUncheckedDefault_handsItOn() = runBlocking {
+    // Arrange: the output schema's `count` defaults to a non-integer, which a default may be.
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties =
+          mapOf(
+            "result" to Schema(type = Type.STRING),
+            "count" to Schema(type = Type.INTEGER, default = "none"),
+          ),
+      )
+    val model = LiveNodeModel("writer", listOf(listOf(finishTask("result" to "memo"))))
+    val writer =
+      LlmAgent(name = "writer", model = model, mode = AgentMode.TASK, outputSchema = schema)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    // Act
+    val events = runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(writer)))), queue)
+
+    // Assert: the default is filled once and left unchecked, as for any node's output.
+    assertEquals(mapOf("result" to "memo", "count" to "none"), events.firstNotNullOf { it.output })
+  }
+
+  @Test
+  fun taskNode_timingOutWhileAPluginHoldsItsRecording_storesTheRecordingOnce(): Unit = runBlocking {
+    val writer = writerFinishingAfterSpeech(timeout = 500.milliseconds)
+    val plugin = HoldingPlugin { it.content?.parts?.any { p -> p.fileData != null } == true }
+    val sessions = InMemorySessionService()
+    val queue = LiveRequestQueue().apply { sendContent(userMessage("write")) }
+
+    val unused =
+      assertFailsWith<NodeTimeoutException> {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, writer))),
+          queue,
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          sessionService = sessions,
+          plugins = listOf(plugin),
+        ) { event ->
+          if (event.author == "writer" && event.hasAudio()) queue.sendContent(userMessage("go on"))
+        }
+      }
+
+    // Assert: the recording the runner still held is stored once.
+    assertTrue(plugin.releasedByTheRound)
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    assertEquals(1, stored.recordings().size)
   }
 
   @Test
@@ -2721,13 +2925,18 @@ class WorkflowLiveTest {
         tools = listOf(DummyTool("lookup", onRun = { _, _ -> mapOf("weather" to "sunny") })),
         mode = AgentMode.CHAT,
       )
+    val sessions = InMemorySessionService()
     val queue = LiveRequestQueue()
     queue.sendContent(userMessage("book"))
 
     // Act: the caller answers the task's question, then hangs up once the chat replies.
     var chatClosedWhenDelegationSeen: Boolean? = null
     val events =
-      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, planner))), queue) { event ->
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, planner))),
+        queue,
+        sessionService = sessions,
+      ) { event ->
         if (event.functionCalls().any { it.name == "booker" }) {
           chatClosedWhenDelegationSeen = chatModel.connections[0].closed
         }
@@ -2752,6 +2961,315 @@ class WorkflowLiveTest {
     // A plain tool answers at once, so the delegating step is held until the chat's connection
     // ends.
     assertEquals(true, chatClosedWhenDelegationSeen)
+    // Delivered once the round ends, each held event is stored once.
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    assertEquals(
+      listOf("call lookup", "call booker", "answer lookup"),
+      stored.functionSteps("planner"),
+    )
+  }
+
+  @Test
+  fun chatNode_callerStopsAtItsHeldDelegatingStep_storesItOnceWithTheToolsAnswer() = runBlocking {
+    val planner = plannerCallingLookupAndBooker()
+    val sessions = InMemorySessionService()
+    val runner =
+      InMemoryRunner(
+        app = App(appName = "app", rootNode = Workflow("wf", listOf(Edge(Start, planner)))),
+        sessionService = sessions,
+      )
+    val queue = LiveRequestQueue().apply { sendContent(userMessage("book")) }
+
+    // Act: the caller stops at the delegating step, delivered before the tool's answer.
+    val unused =
+      withTimeout(30.seconds) {
+        runner.runLive("user", "live", queue).first { event ->
+          event.functionCalls().any { it.name == "booker" }
+        }
+      }
+
+    // Assert: the step the runner already stored is not stored again, and the answer is kept.
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    assertEquals(
+      listOf("call lookup", "call booker", "answer lookup"),
+      stored.functionSteps("planner"),
+    )
+  }
+
+  @Test
+  fun chatNode_timingOutWhileAPluginHoldsItsHeldStep_storesTheStepOnce(): Unit = runBlocking {
+    val planner = plannerCallingLookupAndBooker()
+    val plugin = HoldingPlugin { event -> event.functionCalls().any { it.name == "booker" } }
+    val sessions = InMemorySessionService()
+    val queue = LiveRequestQueue().apply { sendContent(userMessage("book")) }
+
+    val unused =
+      assertFailsWith<NodeTimeoutException> {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, started(planner, timeout = 500.milliseconds)))),
+          queue,
+          sessionService = sessions,
+          plugins = listOf(plugin),
+        )
+      }
+
+    // Assert: the step is stored once, before the tool's answer.
+    assertTrue(plugin.releasedByTheRound)
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    assertEquals(
+      listOf("call lookup", "call booker", "answer lookup"),
+      stored.functionSteps("planner"),
+    )
+  }
+
+  @Test
+  fun chatNode_timingOutWhileTheRunnerAppendsItsHeldStep_storesTheStepBeforeTheAnswer(): Unit =
+    runBlocking {
+      // Arrange: hold the runner's append of the delegating step until a later append lands.
+      val planner = plannerCallingLookupAndBooker()
+      val delegate = InMemorySessionService()
+      val holdingStep = CompletableDeferred<Unit>()
+      val laterAppended = CompletableDeferred<Unit>()
+      val sessions =
+        object : SessionService by delegate {
+          override suspend fun appendEvent(session: Session, event: Event): Event {
+            if (event.functionCalls().any { it.name == "booker" } && holdingStep.complete(Unit)) {
+              val unused = withTimeoutOrNull(1500.milliseconds) { laterAppended.await() }
+            }
+            return delegate.appendEvent(session, event).also {
+              if (holdingStep.isCompleted && event.functionCalls().none { it.name == "booker" }) {
+                laterAppended.complete(Unit)
+              }
+            }
+          }
+        }
+      val queue = LiveRequestQueue().apply { sendContent(userMessage("book")) }
+      var runnerEmittedStep = false
+
+      val unused =
+        assertFailsWith<NodeTimeoutException> {
+          runLiveWorkflow(
+            Workflow("wf", listOf(Edge(Start, started(planner, timeout = 500.milliseconds)))),
+            queue,
+            sessionService = sessions,
+          ) { event ->
+            if (event.functionCalls().any { it.name == "booker" }) runnerEmittedStep = true
+          }
+        }
+
+      // Assert: the runner's append finishes before the round appends the tool's answer.
+      assertTrue(runnerEmittedStep)
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(
+        listOf("call lookup", "call booker", "answer lookup"),
+        stored.functionSteps("planner"),
+      )
+    }
+
+  @Test
+  fun chatNode_cancelledMidToolBesideATask_leavesNextTurnBasedRequestBalanced(): Unit =
+    runBlocking {
+      // Arrange: one live chat turn calls a slow tool and delegates, and a sibling fails mid-tool.
+      val lookupStarted = CompletableDeferred<Unit>()
+      val mixedTurn =
+        modelMessage(
+          Part(functionCall = FunctionCall("lookup", emptyMap(), id = "1")),
+          Part(functionCall = FunctionCall("booker", mapOf("request" to "book"), id = "c2")),
+        )
+      val livePlanner =
+        plannerCallingLookupAndBooker(listOf(listOf(mixedTurn))) {
+          lookupStarted.complete(Unit)
+          awaitCancellation()
+        }
+      val failing =
+        node<Any?, Any?>("failing") { _, _ ->
+          lookupStarted.await()
+          error("sibling failed")
+        }
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("book"))
+      val unused =
+        assertFailsWith<IllegalStateException> {
+          runLiveWorkflow(
+            Workflow("wf", listOf(Edge(Start, livePlanner), Edge(Start, failing))),
+            queue,
+            sessionService = sessions,
+          )
+        }
+      val run1Steps =
+        checkNotNull(sessions.getSession(SessionKey("app", "user", "live")))
+          .events
+          .functionSteps("planner")
+
+      // Act: run a turn-based turn on the same session and capture the chat's first request.
+      val turnRequests = mutableListOf<LlmRequest>()
+      val turnBooker =
+        LlmAgent(
+          name = "booker",
+          description = "Books trips.",
+          model =
+            DummyModel("booker") {
+              flowOf(LlmResponse(content = finishTask("result" to "booked")))
+            },
+          mode = AgentMode.TASK,
+        )
+      val turnPlanner =
+        LlmAgent(
+          name = "planner",
+          model =
+            DummyModel("planner") { request ->
+              turnRequests += request
+              flowOf(LlmResponse(content = modelMessage("Booked.")))
+            },
+          subAgents = listOf(turnBooker),
+          tools = listOf(DummyTool("lookup", onRun = { _, _ -> mapOf("weather" to "sunny") })),
+          mode = AgentMode.CHAT,
+        )
+      val runner =
+        InMemoryRunner(
+          app = App(appName = "app", rootNode = Workflow("wf", listOf(Edge(Start, turnPlanner)))),
+          sessionService = sessions,
+        )
+      val unusedTurn =
+        withTimeout(30.seconds) {
+          runner.runAsync("user", "live", newMessage = userMessage("status?")).toList()
+        }
+
+      // Assert: every function call in the chat's first request has a matching response by id.
+      val parts = turnRequests.first().contents.flatMap { it.parts }
+      val callIds = parts.mapNotNull { it.functionCall?.id }
+      val responseIds = parts.mapNotNull { it.functionResponse?.id }.toSet()
+      assertContains(callIds, "c2")
+      assertEquals(emptyList(), callIds.filterNot { it in responseIds }, "run1 stored $run1Steps")
+    }
+
+  @Test
+  fun chatNode_cancelledWhileItsRoundEndSaves_storesItsHeldStepWithoutTheAudio(): Unit =
+    runBlocking {
+      val speech = Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(8)))
+      val planner =
+        plannerCallingLookupAndBooker(
+          listOf(listOf(lookupAndBookStep(speech))),
+          completesTurns = false,
+        )
+
+      val stored = runCancelledDuringRoundEndSave(planner, "book")
+
+      // Assert: the step keeps its calls without the live model's audio, before the tool's answer.
+      assertEquals(
+        listOf("call lookup", "call booker", "answer lookup"),
+        stored.functionSteps("planner"),
+      )
+      assertEquals(emptyList(), stored.filter { it.hasAudio() }.map { it.author })
+    }
+
+  @Test
+  fun chatNode_abandonedHeldEventStoreFailsOnFirstEvent_storesTheRestAndKeepsOriginalFailure():
+    Unit = runBlocking {
+    // Arrange: a sibling fails while the round's end saves audio, and storing the first held event
+    // throws; the second held event must still be stored without masking the sibling's failure.
+    val speech = Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(8)))
+    val planner =
+      plannerCallingLookupAndBooker(
+        listOf(listOf(lookupAndBookStep(speech))),
+        completesTurns = false,
+      )
+    val saving = CompletableDeferred<Unit>()
+    val slowStore = SaveHookArtifactService {
+      saving.complete(Unit)
+      delay(500)
+    }
+    val failing =
+      node<Any?, Any?>("failing") { _, _ ->
+        saving.await()
+        error("sibling failed")
+      }
+    val delegate = InMemorySessionService()
+    var failedFirstEvent = false
+    val sessions =
+      object : SessionService by delegate {
+        override suspend fun appendEvent(session: Session, event: Event): Event {
+          if (event.functionCalls().any { it.name == "booker" }) {
+            failedFirstEvent = true
+            throw IllegalArgumentException("storage failed")
+          }
+          return delegate.appendEvent(session, event)
+        }
+      }
+    val queue = LiveRequestQueue().apply { sendContent(userMessage("book")) }
+
+    val failure =
+      assertFailsWith<IllegalStateException> {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, planner), Edge(Start, failing))),
+          queue,
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          sessionService = sessions,
+          artifactService = slowStore,
+        )
+      }
+
+    assertTrue(failedFirstEvent)
+    assertEquals("sibling failed", failure.message)
+    val stored = checkNotNull(delegate.getSession(SessionKey("app", "user", "live"))).events
+    assertEquals(listOf("answer lookup"), stored.functionSteps("planner"))
+  }
+
+  @Test
+  fun chatNode_callerStopsAtTheRecordingBeforeItsTask_storesTheStepForTheNextRun() = runBlocking {
+    val log = mutableListOf<String>()
+    val planner =
+      plannerCallingLookupAndBooker(
+        listOf(listOf(audio(), lookupAndBookStep()), listOf(modelMessage("Booked."))),
+        completesTurns = false,
+        log = log,
+      )
+    val workflow = Workflow("wf", listOf(Edge(Start, planner)))
+    val sessions = InMemorySessionService()
+    val runner =
+      InMemoryRunner(
+        app = App(appName = "app", rootNode = workflow),
+        sessionService = sessions,
+        artifactService = InMemoryArtifactService(),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book"))
+
+    // Act: answering the speech brings the calls; the caller stops at the chat's recording, which
+    // the round emits once its connection closes, before the task starts.
+    val unused =
+      withTimeout(30.seconds) {
+        runner
+          .runLive("user", "live", queue, RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
+          .onEach { event ->
+            if (event.author == "planner" && event.hasAudio()) {
+              queue.sendContent(userMessage("go on"))
+            }
+          }
+          .first { event ->
+            event.author == "planner" && event.content?.parts?.any { it.fileData != null } == true
+          }
+      }
+
+    // Assert: the session keeps the turn's calls and the tool's answer.
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    assertEquals(
+      listOf("call lookup", "call booker", "answer lookup"),
+      stored.functionSteps("planner"),
+    )
+
+    // Act: the user calls back.
+    log.clear()
+    val secondQueue = LiveRequestQueue()
+    secondQueue.sendContent(userMessage("hello?"))
+    val unusedEvents =
+      runLiveWorkflow(workflow, secondQueue, sessionService = sessions) { event ->
+        if (event.contentText() == "Booked.") secondQueue.close()
+      }
+
+    // Assert: the next run starts the delegated task before the chat talks again.
+    assertEquals(listOf("booker connect", "booker close", "planner connect", "planner close"), log)
   }
 
   @Test
@@ -2773,23 +3291,35 @@ class WorkflowLiveTest {
         Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
         Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
       )
-    val chatModel = LiveNodeModel("planner", listOf(listOf(turn)), log)
+    val chatModel = LiveNodeModel("planner", listOf(listOf(turn), listOf(turn)), log)
+    val workflow =
+      Workflow("wf", listOf(Edge(Start, planner(chatModel, booker(taskModel), helper))))
     val sessions = InMemorySessionService()
     val queue = LiveRequestQueue()
     queue.sendContent(userMessage("check and book"))
 
-    val unused =
-      runLiveWorkflow(
-        Workflow("wf", listOf(Edge(Start, planner(chatModel, booker(taskModel), helper)))),
-        queue,
-        sessionService = sessions,
-      )
+    val events = runLiveWorkflow(workflow, queue, sessionService = sessions)
 
-    // Assert: the chat's call is stored beside the helper's pause, and the task waits for resume.
+    // Assert: the chat's call is emitted and stored beside the helper's pause; the task waits.
+    assertEquals(listOf("call helper", "call booker"), events.functionSteps("planner"))
     val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
     assertEquals(listOf("call helper", "call booker"), stored.functionSteps("planner"))
     assertEquals(listOf("call approve"), stored.functionSteps("helper"))
     assertEquals(listOf("planner connect", "planner close"), log)
+
+    // Stopping at helper's pausing call still leaves helper unanswered for resume.
+    val stoppedRunner =
+      InMemoryRunner(app = App("app", rootNode = workflow), sessionService = sessions)
+    val stopQueue = LiveRequestQueue().apply { sendContent(userMessage("check and book")) }
+    val unused =
+      withTimeout(30.seconds) {
+        stoppedRunner.runLive("user", "stopped", stopQueue).first {
+          it.functionCalls().any { call -> call.name == "approve" }
+        }
+      }
+    val stoppedStored =
+      checkNotNull(sessions.getSession(SessionKey("app", "user", "stopped"))).events
+    assertEquals(listOf("call helper", "call booker"), stoppedStored.functionSteps("planner"))
   }
 
   @Test
