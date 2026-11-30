@@ -73,6 +73,16 @@ internal class RecoveredNode {
   /** Whether the user replied to one of those tasks after the node's last direct event. */
   var replyToNestedTaskSinceLastEvent: Boolean = false
 
+  /** The node's place among its siblings, counting its descendants' interrupts and delegations. */
+  val place = ReplayPlace()
+
+  /** The node's place among its siblings, counting only its own events. */
+  val directPlace = ReplayPlace()
+
+  /** The index of [place] in the replay order, or null if the node holds no place. */
+  val sequenceIndex: Int?
+    get() = place.index
+
   /** Interrupt IDs raised by this node that have not yet been answered. */
   val unresolved: Set<String>
     get() = interruptIds - resolvedResponses.keys
@@ -84,6 +94,70 @@ internal class RecoveredNode {
     resolvedResponses[interruptId] = answer
   }
 }
+
+/**
+ * Where a node sits in a replay order, as ADK Python's `_scan_sequence` places it: at its first
+ * result or its latest interrupt. An error without a result drops a place that is not a result.
+ */
+internal class ReplayPlace {
+  var index: Int? = null
+    private set
+
+  /** Whether a result, not an interrupt, placed the node. */
+  var completed = false
+    private set
+
+  /** Whether an interrupt, not a result, placed the node, so a rerun gives the place up. */
+  val isPending: Boolean
+    get() = index != null && !completed
+
+  /** Interrupts the node raised that no response has closed yet. */
+  val openInterrupts: MutableSet<String> = mutableSetOf()
+
+  /**
+   * Records a terminal event that raised [interrupts], carries a result if [hasResult], or is an
+   * [error], taking [nextIndex] when the node moves to the end of the order.
+   */
+  fun record(interrupts: Set<String>, hasResult: Boolean, error: Boolean, nextIndex: () -> Int) {
+    if (interrupts.isNotEmpty()) {
+      completed = false
+      openInterrupts += interrupts
+    }
+    if (error && !hasResult && interrupts.isEmpty()) {
+      if (!completed) index = null
+      return
+    }
+    // A completed node ignores re-emitted echoes.
+    if (completed) return
+    index = nextIndex()
+    if (interrupts.isEmpty() && hasResult) completed = true
+  }
+
+  /**
+   * Closes [interruptId]; an error response that closes the last open one drops the place unless
+   * the error came from a node and the place is a result.
+   */
+  fun close(interruptId: String, byError: Boolean, fromNode: Boolean) {
+    if (!openInterrupts.remove(interruptId) || !byError || openInterrupts.isNotEmpty()) return
+    if (!fromNode || !completed) {
+      completed = false
+      index = null
+    }
+  }
+}
+
+/** The node's place counting descendants, or with [direct] counting only its own events. */
+internal fun RecoveredNode.place(direct: Boolean): ReplayPlace = if (direct) directPlace else place
+
+/** Returns the keys of [recovered] that hold a place, in order; with [direct], own events only. */
+internal fun replayOrder(
+  recovered: Map<String, RecoveredNode>,
+  direct: Boolean = false,
+): List<String> =
+  recovered.entries
+    .filter { it.value.place(direct).index != null }
+    .sortedBy { it.value.place(direct).index }
+    .map { it.key }
 
 /**
  * Replay decision and recovered data for a previously visited node. [interrupts] are the node's
@@ -201,10 +275,20 @@ internal object ResumeScan {
 
     private val childPrefix = BranchPath.childNodePath(basePath, "")
 
+    /** The next [ReplayPlace.index] to hand out. */
+    private var nextSequenceIndex = 0
+
+    /** The place each open interrupt belongs to, counting descendants, and counting own events. */
+    private val placeOwner = mutableMapOf<String, ReplayPlace>()
+    private val directPlaceOwner = mutableMapOf<String, ReplayPlace>()
+
     /** Attributes [event] to its owner and records what it says about that node. */
     fun recordNodeEvent(event: Event) {
       event.functionCalls().mapNotNullTo(callIds) { it.id }
       val eventPath = event.nodeInfo?.path.orEmpty()
+      // An error's function responses close interrupts, wherever the error came from.
+      if (event.errorCode != null)
+        closePlaces(event, byError = true, fromNode = eventPath.isNotEmpty())
       val key = ownerKey(eventPath) ?: return
       val ownerPath = if (groupByDirectChild) BranchPath.childNodePath(basePath, key) else key
       // False when `ownerPath` (a sub-workflow or a node calling `Context.runNode`) ran a nested
@@ -215,6 +299,7 @@ internal object ResumeScan {
       // Order matters: the finish check reads the error state and the interrupts raised here.
       recordOutcome(event, isDirect, ownerPath, node)
       val raisedAny = recordRaisedInterrupts(event, node, isDirect)
+      recordSequence(event, isDirect, ownerPath, node)
       if (!isDirect) {
         event.isolationScope?.let(node.nestedScopes::add)
       } else {
@@ -234,6 +319,8 @@ internal object ResumeScan {
      * recorded call, is a new user message for the nodes seen so far in the event's scope.
      */
     fun recordUserEvent(event: Event) {
+      // An answer closes interrupts but never moves a node in the replay order.
+      closePlaces(event, byError = false, fromNode = false)
       recordAnswers(event)
       val parts = event.content?.parts.orEmpty()
       val onlyAnswers = parts.isNotEmpty() && parts.all { it.functionResponse?.id in callIds }
@@ -303,14 +390,8 @@ internal object ResumeScan {
       ownerPath: String,
       node: RecoveredNode,
     ) {
-      val fromContent =
-        event.nodeInfo?.messageAsOutput == true && event.output == null && event.content != null
-      val eventOutput =
-        when {
-          fromContent -> event.content
-          event.nodeInfo?.messageAsOutput == true -> event.output?.let(::asMessage)
-          else -> event.output
-        }
+      val fromContent = event.outputFromContent
+      val eventOutput = event.nodeOutput
       val isDelegated =
         eventOutput != null && event.nodeInfo?.outputFor?.contains(ownerPath) == true
       if (!isDirect && !isDelegated) return
@@ -329,15 +410,54 @@ internal object ResumeScan {
         node.branch = event.branch
       }
       // A result or later non-error event clears an error; an error drops the attempt's result.
-      val hasResult =
-        eventOutput != null || event.actions.route != null || event.actions.transferToAgent != null
-      if (hasResult || event.errorCode == null) {
+      if (event.hasResult() || event.errorCode == null) {
         node.errorCode = null
       } else {
         node.output = null
         node.route = null
         node.transferToAgent = null
         node.errorCode = event.errorCode
+      }
+    }
+
+    /**
+     * Places [node] on a terminal event (an output, route, error, or interrupt; a transfer alone is
+     * not one): a descendant's interrupt or delegated output counts for [RecoveredNode.place] only.
+     */
+    private fun recordSequence(
+      event: Event,
+      isDirect: Boolean,
+      ownerPath: String,
+      node: RecoveredNode,
+    ) {
+      val interrupts = event.interruptIds()
+      val terminal =
+        event.hasTerminalOutcome() || event.errorCode != null || interrupts.isNotEmpty()
+      if (!terminal) return
+      val delegated = event.nodeInfo?.outputFor?.contains(ownerPath) == true
+      val hasResult = event.hasResult()
+      val error = event.errorCode != null
+      if (isDirect || delegated || interrupts.isNotEmpty()) {
+        node.place.record(interrupts, hasResult, error) { nextSequenceIndex++ }
+        for (id in interrupts) placeOwner[id] = node.place
+      }
+      if (isDirect) {
+        node.directPlace.record(interrupts, hasResult, error) { nextSequenceIndex++ }
+        for (id in interrupts) directPlaceOwner[id] = node.directPlace
+      }
+    }
+
+    /** Closes the interrupts [event]'s function responses answer, by ID or by branch run ID. */
+    private fun closePlaces(event: Event, byError: Boolean, fromNode: Boolean) {
+      for (owners in listOf(placeOwner, directPlaceOwner)) {
+        for (response in event.functionResponses()) {
+          val id = response.id ?: continue
+          val ids =
+            if (id in owners) listOf(id)
+            else if (byError) emptyList()
+            else owners.keys.filter { it in BranchPath.runIds(event.branch) }
+          for (closed in ids) owners.remove(closed)?.close(closed, byError, fromNode)
+        }
       }
     }
 
@@ -352,7 +472,7 @@ internal object ResumeScan {
       isDirect: Boolean,
     ): Boolean {
       val requests = event.functionCalls().filter { it.name == RequestInput.FUNCTION_CALL_NAME }
-      val raised = event.longRunningToolIds + requests.mapNotNull { it.id }
+      val raised = event.interruptIds()
       for (id in raised) {
         node.interruptIds.add(id)
         node.resolvedResponses.remove(id)
@@ -538,6 +658,30 @@ private fun asMessage(value: Any): Any {
 }
 
 private val MESSAGE_KEYS = setOf("role", "parts")
+
+/** Whether this event's node output is a message read from its content, not its output field. */
+private val Event.outputFromContent: Boolean
+  get() = nodeInfo?.messageAsOutput == true && output == null && content != null
+
+/** The node output carried by this event, if any; a stored message output reads as a message. */
+private val Event.nodeOutput: Any?
+  get() =
+    when {
+      outputFromContent -> content
+      nodeInfo?.messageAsOutput == true -> output?.let(::asMessage)
+      else -> output
+    }
+
+/** Whether this event carries a terminal outcome (output or route). */
+private fun Event.hasTerminalOutcome(): Boolean = nodeOutput != null || actions.route != null
+
+/** Whether this event carries a node's output, route, or transfer. */
+private fun Event.hasResult(): Boolean = hasTerminalOutcome() || actions.transferToAgent != null
+
+/** The interrupts this event raises: long-running tool calls and `adk_request_input` calls. */
+private fun Event.interruptIds(): Set<String> =
+  longRunningToolIds +
+    functionCalls().filter { it.name == RequestInput.FUNCTION_CALL_NAME }.mapNotNull { it.id }
 
 /** Decodes a response [Schema] from an interrupt event's `response_schema` argument. */
 private fun readSchema(value: Any?): Schema? =

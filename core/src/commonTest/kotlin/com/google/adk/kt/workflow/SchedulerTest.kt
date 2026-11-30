@@ -23,9 +23,12 @@ import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.testing.testInvocationContext
+import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlin.test.Test
@@ -35,10 +38,13 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** A fan-in node that waits for every predecessor and emits their aggregated input. */
 private class JoinAll(override val name: String) : Node {
@@ -630,4 +636,96 @@ class SchedulerTest {
       join.seen,
     )
   }
+
+  @Test
+  fun run_replayBehindANodeThatNeverRunsUnderMaxConcurrency_surfacesReplayDivergence(): Unit =
+    runBlocking {
+      // Arrange: history records `a@1` ahead of `b@1`, while the graph only schedules `b`.
+      val workflow =
+        Workflow(name = "wf", edges = listOf(Edge(Start, Emitter("b", "B"))), maxConcurrency = 1)
+      val invocationContext = testInvocationContext(branch = "root")
+      invocationContext.session.events +=
+        listOf(
+          Event(
+            author = "wf",
+            invocationId = invocationContext.invocationId,
+            output = "A",
+            nodeInfo = NodeInfo(path = "wf@1/a@1"),
+          ),
+          Event(
+            author = "wf",
+            invocationId = invocationContext.invocationId,
+            output = "B",
+            nodeInfo = NodeInfo(path = "wf@1/b@1"),
+          ),
+        )
+      val root =
+        Context(invocationContext = invocationContext, node = workflow, eventSink = { _, _ -> })
+      root.eventAuthor = workflow.name
+
+      // Act
+      val error =
+        withTimeout(1.seconds) {
+          assertFailsWith<WorkflowInvariantException> {
+            Scheduler(workflow, workflow.graph!!, root, replayTimeout = 50.milliseconds)
+              .run(nodeInput = null)
+          }
+        }
+
+      // Assert: `b` replays without a slot, waits for `a@1`, which never runs, and times out.
+      assertContains(error.message!!, "b@1")
+    }
+
+  @Test
+  fun run_heldTransferThatNothingCanReleaseUnderMaxConcurrency_surfacesReplayDivergence(): Unit =
+    runBlocking {
+      // Arrange: `a` asked, was answered, handed off to `sub`, which asked after `b@1` paused; the
+      // graph now has no `b`, and the resume answers `sub`.
+      val workflow =
+        Workflow(name = "wf", edges = listOf(Edge(Start, Emitter("a", "A"))), maxConcurrency = 1)
+      val invocationContext = testInvocationContext(branch = "root")
+      val invocationId = invocationContext.invocationId
+      fun nodeEvent(
+        path: String,
+        actions: EventActions = EventActions(),
+        interrupt: String? = null,
+      ) =
+        Event(
+          author = "wf",
+          invocationId = invocationId,
+          actions = actions,
+          longRunningToolIds = setOfNotNull(interrupt),
+          nodeInfo = NodeInfo(path = path),
+        )
+      fun userAnswer(id: String) =
+        Event(
+          author = Role.USER,
+          invocationId = invocationId,
+          content = userFunctionResponse("approve", id, mapOf("ok" to true)),
+        )
+      invocationContext.session.events +=
+        listOf(
+          nodeEvent("wf@1/a@1", interrupt = "call_a"),
+          nodeEvent("wf@1/b@1", interrupt = "call_b"),
+          userAnswer("call_a"),
+          nodeEvent("wf@1/a@1", actions = EventActions(transferToAgent = "sub")),
+          nodeEvent("wf@1/a@1/sub@1", interrupt = "call_sub"),
+          userAnswer("call_sub"),
+        )
+      val root =
+        Context(invocationContext = invocationContext, node = workflow, eventSink = { _, _ -> })
+      root.eventAuthor = workflow.name
+
+      // Act
+      val error =
+        withTimeout(1.seconds) {
+          assertFailsWith<WorkflowInvariantException> {
+            Scheduler(workflow, workflow.graph!!, root, replayTimeout = 50.milliseconds)
+              .run(nodeInput = null)
+          }
+        }
+
+      // Assert: with nothing running to release the held transfer, it starts and times out.
+      assertContains(error.message!!, "a@1")
+    }
 }

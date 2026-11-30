@@ -229,6 +229,8 @@ private constructor(private val context: Context, private val coroutineContext: 
    * @throws IllegalStateException if called outside a running Java body, or for any reason listed
    *   on [Context.runNode]
    * @throws IllegalArgumentException for any reason listed on [Context.runNode]
+   * @throws com.google.adk.kt.workflow.NodeExecutionException named `WorkflowInvariantException`
+   *   if, on resume, [node] waits over 15 seconds for nodes or children recorded ahead of it
    * @throws CancellationException if the calling node is cancelled or the waiting thread is
    *   interrupted. Interrupting the thread cancels this call's run of [node], waits for it to stop,
    *   and leaves the thread's interrupt flag set. If the thread was already interrupted before the

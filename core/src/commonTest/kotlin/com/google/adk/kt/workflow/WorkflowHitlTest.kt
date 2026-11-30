@@ -36,6 +36,7 @@ import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.plugins.Plugin
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.InMemorySessionService
@@ -62,11 +63,14 @@ import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -85,6 +89,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.serialization.SerialName
@@ -923,6 +928,200 @@ private class EmitThenFailOnceThenWriteState(override val name: String, private 
   }
 }
 
+/**
+ * On its first run, outputs, signals [outputSent], and fails once [failWhen] completes; on later
+ * runs, outputs after a short delay.
+ */
+private class OutputsThenFailsOnce(
+  override val name: String,
+  private val outputSent: CompletableDeferred<Unit>,
+  private val failWhen: CompletableDeferred<Unit>,
+) : Node {
+  private var runs = 0
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    runs += 1
+    if (runs == 1) {
+      emit("first")
+      outputSent.complete(Unit)
+      failWhen.await()
+      throw TestNodeException("fails after its output")
+    }
+    delay(100.milliseconds)
+    emit("second")
+  }
+}
+
+/**
+ * An agent node that asks for input under `ask_<name>` on its first run, and once answered runs
+ * [onAnswer] and outputs [value].
+ */
+private class AskingAgentNode(
+  name: String,
+  private val value: String,
+  private val onAnswer: suspend () -> Unit = {},
+) : BaseAgent(name = name) {
+  override val rerunOnResume: Boolean = true
+
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    if (context.resumeInputs.isEmpty()) {
+      emit(RequestInput(interruptId = "ask_$name"))
+    } else {
+      onAnswer()
+      emit(value)
+    }
+  }
+}
+
+/** An agent node that outputs [value] and hands off to [target] in one event. */
+private class OutputsAndHandsOff(
+  name: String,
+  private val value: String,
+  private val target: String,
+  subAgents: List<BaseAgent> = emptyList(),
+) : BaseAgent(name = name, subAgents = subAgents) {
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    emit(Event(output = value, actions = EventActions(transferToAgent = target)))
+  }
+}
+
+/**
+ * An agent node whose output is [child]'s, run through `runNode`, that then hands off to [target].
+ */
+private class DelegatesThenHandsOff(
+  name: String,
+  private val child: Node,
+  private val target: String,
+) : BaseAgent(name = name) {
+  override val rerunOnResume: Boolean = true
+
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    val unused = context.runNode(child, useAsOutput = true)
+    emit(Event(actions = EventActions(transferToAgent = target)))
+  }
+}
+
+/** Asks for input under [interruptId] once [after] completes; its answer becomes its output. */
+private class AsksAfter(
+  override val name: String,
+  private val interruptId: String,
+  private val after: CompletableDeferred<Unit>,
+) : Node {
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    after.await()
+    emit(RequestInput(interruptId = interruptId, message = "?"))
+  }
+}
+
+/** A chat agent that hands off to [target] on its first turn. */
+private fun handsOff(
+  name: String,
+  target: String,
+  subAgents: List<BaseAgent> = emptyList(),
+): LlmAgent =
+  LlmAgent(
+    name = name,
+    model =
+      DummyModel.createSequential(
+        "m",
+        listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to target))),
+      ),
+    subAgents = subAgents,
+    mode = AgentMode.CHAT,
+  )
+
+/** A chat agent that waits on a long-running `approve` call, then hands off to [target]. */
+private fun approveThenTransfer(name: String, target: BaseAgent): LlmAgent =
+  LlmAgent(
+    name = name,
+    model =
+      DummyModel.createSequential(
+        "m",
+        listOf(
+          modelFunctionCallResponse("approve"),
+          modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to target.name)),
+        ),
+      ),
+    subAgents = listOf(target),
+    tools = listOf(DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+    mode = AgentMode.CHAT,
+  )
+
+/** Counts concurrent callers inside [occupy] and holds them until [waitFor] overlap. */
+private class ConcurrencyGauge(private val waitFor: Int = 2) {
+  private var running = 0
+  private val reached = CompletableDeferred<Unit>()
+
+  var peak = 0
+    private set
+
+  suspend fun occupy() {
+    running += 1
+    peak = maxOf(peak, running)
+    if (running >= waitFor) reached.complete(Unit)
+    try {
+      reached.await()
+    } finally {
+      running -= 1
+    }
+  }
+}
+
+/** An agent node that runs [onRun] and outputs [value]. */
+private class OutputAgentNode(
+  name: String,
+  private val value: String,
+  private val onRun: () -> Unit = {},
+) : BaseAgent(name = name) {
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    onRun()
+    emit(value)
+  }
+}
+
+/** An agent node that runs [child] through [Context.runNode] and outputs what it returns. */
+private class DispatchingAgentNode(name: String, private val child: Node) : BaseAgent(name = name) {
+  override val rerunOnResume: Boolean = true
+
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    emit(context.runNode(child, runId = "c"))
+  }
+}
+
+/** Calls [onOutput] with the node path of each event that carries an output. */
+private class OutputListener(private val onOutput: (String) -> Unit) : Plugin {
+  override val name = "output_listener"
+
+  override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+    if (event.output != null) event.nodeInfo?.path?.let(onOutput)
+    return event
+  }
+}
+
+/** Calls [onCall] with each function call ID of an event, just before the session stores it. */
+private class CallListener(private val onCall: (String) -> Unit) : Plugin {
+  override val name = "call_listener"
+
+  override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+    event.functionCalls().forEach { call -> call.id?.let(onCall) }
+    return event
+  }
+}
+
+/** One user message carrying all of [answers]. */
+private fun answers(vararg answers: Content): Content =
+  Content(role = Role.USER, parts = answers.flatMap { it.parts })
+
 /** Keeps each non-partial event as its JSON form, as a persistent session store does. */
 private class JsonSessionService(
   private val inner: InMemorySessionService = InMemorySessionService()
@@ -938,17 +1137,22 @@ private class JsonSessionService(
   }
 }
 
-/** A runner over an app rooted on [root], driven a turn at a time; the app is [resumable]. */
+/**
+ * A runner over an app rooted on [root] with [plugins] and [sessionService], driven a turn at a
+ * time; the app is [resumable].
+ */
 private class WorkflowSession(
   root: Node,
   resumable: Boolean = true,
   sessionService: SessionService = InMemorySessionService(),
+  plugins: List<Plugin> = emptyList(),
 ) {
   private val runner =
     InMemoryRunner(
       App(
         appName = "wf_test",
         rootNode = root,
+        plugins = plugins,
         resumabilityConfig = ResumabilityConfig(isResumable = resumable),
       ),
       sessionService = sessionService,
@@ -964,9 +1168,17 @@ private class WorkflowSession(
     }
   }
 
-  fun turn(message: Content): List<Event> = runBlocking {
-    runner.runAsync(userId = userId, sessionId = sessionId, newMessage = message).toList()
-  }
+  /** Drives a turn and returns its events, failing if it takes longer than [timeout]. */
+  fun turn(
+    message: Content,
+    timeout: Duration = Duration.INFINITE,
+    context: CoroutineContext = EmptyCoroutineContext,
+  ): List<Event> =
+    runBlocking(context) {
+      withTimeout(timeout) {
+        runner.runAsync(userId = userId, sessionId = sessionId, newMessage = message).toList()
+      }
+    }
 
   /** Drives a turn expected to fail, returning the events sent before the failure and the error. */
   fun failingTurn(message: Content): Pair<List<Event>, Throwable> = runBlocking {
@@ -1003,6 +1215,15 @@ private fun parentContext() =
     node = StubNode("root"),
     eventSink = { _, _ -> },
     nodePath = "",
+  )
+
+/** A node's output event as it sits in the session, recorded under [path]. */
+private fun outputEvent(path: String, output: Any?, invocationId: String = "inv") =
+  Event(
+    author = "wf",
+    invocationId = invocationId,
+    output = output,
+    nodeInfo = NodeInfo(path = path),
   )
 
 /** The user's function-response event as it sits in the session. */
@@ -2676,6 +2897,1660 @@ class WorkflowHitlTest {
   }
 
   @Test
+  fun resume_unansweredTransferUnderAConcurrencyLimit_isAPlainReplayThatIsNotHeld() {
+    // Arrange: two nodes at a time; `l` asks, then `a`'s handoff target `sub` asks.
+    val lAsked = CompletableDeferred<Unit>()
+    val sub =
+      object : BaseAgent(name = "sub") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          lAsked.await()
+          emit(RequestInput(interruptId = "ask_sub"))
+        }
+      }
+    val a = handsOff("a", "sub", subAgents = listOf(sub))
+    val l =
+      node<Any?, String>("l", rerunOnResume = true) { ctx, _ ->
+        if ("ask_l" !in ctx.resumeInputs) requestInput(interruptId = "ask_l", message = "?")
+        "l_done"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(name = "wf", edges = listOf(Edge(Start, a), Edge(Start, l)), maxConcurrency = 2),
+        plugins = listOf(CallListener { if (it == "ask_l") lAsked.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+
+    // Act: answer only `l`.
+    val events = session.turn(answer("ask_l", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: `ask_sub` is still open, so `a` starts at once behind `l@1` instead of being held.
+    val firstCheckpoint = events.first { it.author == "wf" && it.actions.agentState != null }
+    val nodes =
+      assertIs<TypedData.MapValue>(
+        assertIs<TypedData.MapValue>(firstCheckpoint.actions.agentState).fields[NodeState.NODES_KEY]
+      )
+    val a1 = assertIs<TypedData.MapValue>(nodes.fields["a"])
+    assertEquals(TypedData.IntValue(NodeStatus.RUNNING.code), a1.fields[NodeState.STATUS_KEY])
+    assertTrue("l_done" in events.mapNotNull { it.output })
+  }
+
+  @Test
+  fun resume_askingLoopBesideAChainUnderAConcurrencyLimit_completesWithoutExceedingTheLimit() {
+    for (limit in listOf(null, 1, 2)) {
+      // Arrange: `ask` asks twice in a loop, beside the chain `other0 -> other1 -> other2`.
+      var running = 0
+      var peak = 0
+      suspend fun <T> tracked(value: T): T {
+        running += 1
+        peak = maxOf(peak, running)
+        try {
+          delay(10.milliseconds)
+          return value
+        } finally {
+          running -= 1
+        }
+      }
+      val start = node<Any?, Int>("start") { _, _ -> tracked(0) }
+      val ask =
+        node<Int, Int>("ask", rerunOnResume = true) { ctx, round ->
+          if ("ask-$round" !in ctx.resumeInputs) {
+            requestInput(interruptId = "ask-$round", message = "approve?")
+          }
+          round
+        }
+      val answered = node<Int, Int>("answered") { _, round -> tracked(round) }
+      val again =
+        object : Node {
+          override val name = "again"
+
+          override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+            val next = tracked((nodeInput as Number).toInt() + 1)
+            emit(Event(output = next, actions = EventActions(route = listOf(Route.Flag(next < 2)))))
+          }
+        }
+      val chain = List(3) { i -> node<Any?, Any?>("other$i") { _, input -> tracked(input) } }
+      val join = JoinNode("join")
+      val session =
+        WorkflowSession(
+          Workflow(
+            name = "wf",
+            edges =
+              listOf(
+                Edge(Start, start),
+                Edge(Start, chain[0]),
+                Edge(start, ask),
+                Edge(ask, answered),
+                Edge(answered, again),
+                Edge(again, ask, Route.Flag(true)),
+                Edge(again, join, Route.Flag(false)),
+                Edge(chain[0], chain[1]),
+                Edge(chain[1], chain[2]),
+                Edge(chain[2], join),
+              ),
+            maxConcurrency = limit,
+          )
+        )
+
+      // Act: answer every input request until none is left.
+      val answeredIds = mutableListOf<String>()
+      var pending =
+        session.turn(userMessage("go")).flatMap { it.functionCalls() }.mapNotNull { it.id }
+      var turns = 0
+      while (pending.isNotEmpty()) {
+        check(++turns <= 3) { "limit $limit still asks $pending after $turns turns" }
+        answeredIds += pending
+        val answers = answers(*pending.map { answer(it, mapOf("ok" to true)) }.toTypedArray())
+        pending =
+          session
+            .turn(answers, timeout = 5.seconds)
+            .flatMap { it.functionCalls() }
+            .mapNotNull { it.id }
+      }
+
+      // Assert: no replay holds a slot, so the loop finishes within the limit.
+      assertEquals(listOf("ask-0", "ask-1"), answeredIds, "limit $limit")
+      if (limit != null) assertTrue(peak <= limit, "limit $limit peak $peak")
+      if (limit == 1) assertEquals(1, peak)
+    }
+  }
+
+  @Test
+  fun resume_waitingTaskAgentPlacedBehindARerunningSibling_letsTheSiblingFinish() {
+    // Arrange: `node_a` feeds `node_b`, which asks; task agent `worker` asks after `node_b` did.
+    val bAsked = CompletableDeferred<Unit>()
+    val nodeA = node<Any?, String>("node_a") { _, _ -> "a_done" }
+    val nodeB =
+      node<Any?, String>("node_b", rerunOnResume = true) { ctx, _ ->
+        if ("int_b" !in ctx.resumeInputs) requestInput(interruptId = "int_b", message = "?")
+        "b_done:${ctx.resumeInputs["int_b"]}"
+      }
+    val worker =
+      LlmAgent(
+        name = "worker",
+        model =
+          DummyModel("m") { _ ->
+            flow {
+              bAsked.await()
+              emit(modelFunctionCallResponse("approve", emptyMap()))
+            }
+          },
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+        mode = AgentMode.TASK,
+      )
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, nodeA), Edge(Start, worker), Edge(nodeA, nodeB)),
+        ),
+        plugins = listOf(CallListener { if (it == "int_b") bAsked.complete(Unit) }),
+      )
+    val first = session.turn(userMessage("go"), timeout = 5.seconds)
+    val workerCalls =
+      first.filter { it.author == "worker" }.flatMap { it.longRunningToolIds }.toSet()
+
+    // Act: answer only `node_b`, so `worker` still waits on its own call.
+    val events = session.turn(answer("int_b", mapOf("result" to "approved")), timeout = 5.seconds)
+
+    // Assert: `worker` replays behind `node_b@1` rather than stopping `node_b` from running.
+    assertTrue("b_done:approved" in events.mapNotNull { it.output })
+    val last = events.last { it.author == "wf" && it.actions.agentState != null }
+    val nodes =
+      assertIs<TypedData.MapValue>(
+        assertIs<TypedData.MapValue>(last.actions.agentState).fields[NodeState.NODES_KEY]
+      )
+    assertTrue(workerCalls.isNotEmpty())
+    assertTrue(nodes.fields.containsKey("worker"))
+  }
+
+  @Test
+  fun resume_waitingReplayBesideALaterReplay_lastCheckpointRecordsTheReplayCompleted() {
+    // Arrange: `x` asks, then `a` asks, then `b` finishes. On resume all three replay in that
+    // order,
+    // and `a` is still waiting when `b` finishes.
+    val xAsked = CompletableDeferred<Unit>()
+    val aAsked = CompletableDeferred<Unit>()
+    val x = Ask("x", RequestInput(interruptId = "ask_x", message = "?"))
+    val a =
+      node<Any?, String>("a") { _, _ ->
+        xAsked.await()
+        requestInput(interruptId = "ask_a", message = "?")
+      }
+    val b =
+      node<Any?, String>("b") { _, _ ->
+        aAsked.await()
+        "b_done"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(name = "wf", edges = listOf(Edge(Start, b), Edge(Start, a), Edge(Start, x))),
+        plugins =
+          listOf(
+            CallListener {
+              if (it == "ask_x") xAsked.complete(Unit)
+              if (it == "ask_a") aAsked.complete(Unit)
+            }
+          ),
+      )
+    session.advance(userMessage("go"))
+
+    // Act: answer only `x`, so `a` replays still waiting.
+    val events = session.turn(answer("ask_x", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: the turn's last checkpoint has `b` completed, not still running.
+    val last = events.last { it.author == "wf" && it.actions.agentState != null }
+    val nodes =
+      assertIs<TypedData.MapValue>(
+        assertIs<TypedData.MapValue>(last.actions.agentState).fields[NodeState.NODES_KEY]
+      )
+    assertEquals(
+      TypedData.IntValue(NodeStatus.COMPLETED.code),
+      assertIs<TypedData.MapValue>(nodes.fields["b"]).fields[NodeState.STATUS_KEY],
+    )
+    assertEquals(
+      TypedData.IntValue(NodeStatus.WAITING.code),
+      assertIs<TypedData.MapValue>(nodes.fields["a"]).fields[NodeState.STATUS_KEY],
+    )
+  }
+
+  @Test
+  fun resume_dispatchedChildThatOutputBeforeItsOwnChildAsked_holdsALaterSiblingUntilItsRerunEnds() {
+    // Arrange: `p` runs `a` and `b` at once; `a` outputs, `b` outputs, then `a`'s child asks.
+    var resumed = false
+    val aOutput = CompletableDeferred<Unit>()
+    val bRecorded = CompletableDeferred<Unit>()
+    val inner = Ask("inner", RequestInput(interruptId = "ask_inner", message = "?"))
+    val a =
+      object : Node {
+        override val name = "a"
+        override val rerunOnResume = true
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          emit("a_out")
+          aOutput.complete(Unit)
+          if (!resumed) bRecorded.await()
+          val unused = context.runNode(inner)
+        }
+      }
+    val b =
+      node<Any?, String>("b") { _, _ ->
+        aOutput.await()
+        "b_out"
+      }
+    val p =
+      node<Any?, List<String>>("p", rerunOnResume = true) { ctx, _ ->
+        val order = mutableListOf<String>()
+        coroutineScope {
+          listOf(
+              async {
+                val unused = ctx.runNode(a, runId = "a")
+                order += "a"
+              },
+              async {
+                val unused = ctx.runNode(b, runId = "b")
+                order += "b"
+              },
+            )
+            .awaitAll()
+        }
+        order
+      }
+    val session =
+      WorkflowSession(
+        Workflow(name = "wf", edges = listOf(Edge(Start, p))),
+        plugins = listOf(OutputListener { if (it == "wf@1/p@1/b@b") bRecorded.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+    resumed = true
+
+    // Act
+    val events = session.turn(answer("ask_inner", mapOf("result" to "x")), timeout = 5.seconds)
+
+    // Assert: only `a`'s own events place it among `p`'s children, so `b` waits for `a`'s rerun.
+    assertEquals(
+      listOf<Any?>(listOf("a", "b")),
+      events.filter { it.nodeInfo?.path == "wf@1/p@1" }.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun resume_predecessorsOfANonJoinNode_replayInTheOrderTheyFirstFinished() {
+    // Arrange: `pay_bob` finishes first, so approve@1 asks about Bob and approve@2 about Alice.
+    val bobAsked = CompletableDeferred<Unit>()
+    val paid = mutableListOf<String>()
+    val payAlice =
+      node<Any?, String>("pay_alice") { _, _ ->
+        bobAsked.await()
+        "alice"
+      }
+    val payBob = node<Any?, String>("pay_bob") { _, _ -> "bob" }
+    val approve =
+      node<String, String>(
+        "approve",
+        requireConfirmation = { _, _ ->
+          bobAsked.complete(Unit)
+          true
+        },
+      ) { _, payee ->
+        paid += payee
+        "paid $payee"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, payAlice),
+              Edge(Start, payBob),
+              Edge(payAlice, approve),
+              Edge(payBob, approve),
+            ),
+        )
+      )
+    fun payee(events: List<Event>): Any? =
+      (events.flatMap { it.functionCalls() }.single().args[RequestInput.PAYLOAD_KEY] as Map<*, *>)[
+        "args"]
+    val firstAsk = session.turn(userMessage("go"))
+
+    // Act: reject Bob's payment, then approve the next request.
+    val secondAsk =
+      session.turn(answer("wf_tool_confirmation:wf@1/approve@1", mapOf("confirmed" to false)))
+    session.advance(answer("wf_tool_confirmation:wf@1/approve@2", mapOf("confirmed" to true)))
+
+    // Assert: the replay keeps approve@1 on Bob, so only Alice is paid.
+    assertEquals("bob", payee(firstAsk))
+    assertEquals("alice", payee(secondAsk))
+    assertEquals(listOf("alice"), paid)
+  }
+
+  @Test
+  fun resume_replayedPathsOfDifferentLengths_reachANonJoinNodeInTheRecordedOrder() {
+    // Arrange: Bob's path has an extra step, which a replay must also wait for.
+    val bobAsked = CompletableDeferred<Unit>()
+    val paid = mutableListOf<String>()
+    val payAlice =
+      node<Any?, String>("pay_alice") { _, _ ->
+        bobAsked.await()
+        "alice"
+      }
+    val payBob = node<Any?, String>("pay_bob") { _, _ -> "bob" }
+    val checkBob = node<String, String>("check_bob") { _, payee -> payee }
+    val approve =
+      node<String, String>(
+        "approve",
+        requireConfirmation = { _, _ ->
+          bobAsked.complete(Unit)
+          true
+        },
+      ) { _, payee ->
+        paid += payee
+        "paid $payee"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, payAlice),
+              Edge(Start, payBob),
+              Edge(payBob, checkBob),
+              Edge(payAlice, approve),
+              Edge(checkBob, approve),
+            ),
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act: reject Bob's payment, then approve the next request.
+    session.advance(answer("wf_tool_confirmation:wf@1/approve@1", mapOf("confirmed" to false)))
+    session.advance(answer("wf_tool_confirmation:wf@1/approve@2", mapOf("confirmed" to true)))
+
+    // Assert
+    assertEquals(listOf("alice"), paid)
+  }
+
+  @Test
+  fun resume_concurrentDynamicChildren_replayInTheOrderTheyFirstFinished() {
+    // Arrange: `source_b` finishes first, and `parent` asks for input with the first result.
+    val bFinished = CompletableDeferred<Unit>()
+    val executed = mutableListOf<String>()
+    val winners = mutableListOf<Any?>()
+    val sourceA =
+      node<Any?, String>("source_a") { _, _ ->
+        bFinished.await()
+        executed += "source_a"
+        "result_a"
+      }
+    val sourceB =
+      node<Any?, String>("source_b") { _, _ ->
+        executed += "source_b"
+        "result_b"
+      }
+    val hitl =
+      node<Any?, String>("hitl", rerunOnResume = true) { ctx, input ->
+        if ("req_h" !in ctx.resumeInputs) requestInput(interruptId = "req_h", message = "input h")
+        "h_$input"
+      }
+    val parent =
+      node<Any?, Any?>("parent", rerunOnResume = true) { ctx, _ ->
+        val completedOrder = mutableListOf<Any?>()
+        coroutineScope {
+          val a = async {
+            val result = ctx.runNode(sourceA, runId = "a")
+            completedOrder += result
+          }
+          val b = async {
+            val result = ctx.runNode(sourceB, runId = "b")
+            completedOrder += result
+            bFinished.complete(Unit)
+          }
+          awaitAll(a, b)
+        }
+        winners += completedOrder.first()
+        ctx.runNode(hitl, nodeInput = completedOrder.first(), runId = "h")
+      }
+    val session = WorkflowSession(Workflow(name = "wf", edges = listOf(Edge(Start, parent))))
+    session.advance(userMessage("go"))
+    check(executed == listOf("source_b", "source_a")) { "source_b must finish first" }
+    executed.clear()
+    winners.clear()
+
+    // Act
+    session.advance(answer("req_h", mapOf("text" to "response_h")))
+
+    // Assert: both sources replay, `source_b` first, so the winner is still its result.
+    assertEquals(emptyList<String>(), executed)
+    assertEquals(listOf<Any?>("result_b"), winners)
+  }
+
+  @Test
+  fun resume_dispatchedChildRerunAheadOfAnAnsweredReplay_doesNotHoldItBack() {
+    // Arrange: `asker` and `ask_b` both ask; one message answers `asker` first.
+    val bReturned = CompletableDeferred<Unit>()
+    val asker =
+      node<Any?, String>("asker", rerunOnResume = true) { ctx, _ ->
+        if ("ask_a" !in ctx.resumeInputs) requestInput(interruptId = "ask_a", message = "?")
+        // The rerun finishes only after `ask_b` replays.
+        bReturned.await()
+        "asker_out"
+      }
+    val askB = Ask("ask_b", RequestInput(interruptId = "ask_b", message = "?"))
+    val parent =
+      node<Any?, List<Any?>>("parent", rerunOnResume = true) { ctx, _ ->
+        var interrupted: NodeInterruptedException? = null
+        coroutineScope {
+          val a = async {
+            try {
+              ctx.runNode(asker, runId = "a")
+            } catch (e: NodeInterruptedException) {
+              interrupted = e
+              null
+            }
+          }
+          val b = async {
+            try {
+              val result = ctx.runNode(askB, runId = "b")
+              bReturned.complete(Unit)
+              result
+            } catch (e: NodeInterruptedException) {
+              interrupted = e
+              null
+            }
+          }
+          val results = listOf(b.await(), a.await())
+          interrupted?.let { throw it }
+          results
+        }
+      }
+    val session = WorkflowSession(Workflow(name = "wf", edges = listOf(Edge(Start, parent))))
+    session.advance(userMessage("go"))
+
+    // Act
+    val events =
+      session.turn(
+        answers(answer("ask_a", mapOf("result" to "a")), answer("ask_b", mapOf("result" to "b"))),
+        timeout = 5.seconds,
+      )
+
+    // Assert: `ask_b` replays while `asker` runs again, instead of waiting behind it.
+    assertEquals(
+      listOf<Any?>(listOf("b", "asker_out")),
+      events.filter { it.nodeInfo?.path == "wf@1/parent@1" }.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun resume_handoffFromADispatchedAgent_letsTheNextChildReplayWithoutWaiting() {
+    // Arrange: `n` runs `first`, which hands off to `second`, then `other`, then asks via `hitl`.
+    val first = handsOff("first", "second")
+    val second = OutputAgentNode("second", "second_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(first, second))
+    val other = node<Any?, String>("other") { _, _ -> "other_out" }
+    val hitl =
+      node<Any?, String>("hitl", rerunOnResume = true) { ctx, _ ->
+        if ("ask_n" !in ctx.resumeInputs) requestInput(interruptId = "ask_n", message = "?")
+        "answered"
+      }
+    val n =
+      node<Any?, List<Any?>>("n", rerunOnResume = true) { ctx, _ ->
+        listOf(ctx.runNode(first), ctx.runNode(other), ctx.runNode(hitl))
+      }
+    val session = WorkflowSession(Workflow(name = "wf", edges = listOf(Edge(Start, n))))
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_n", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: each hop of the handoff releases its own place, so `other` replays at once.
+    assertEquals(
+      listOf<Any?>(listOf("second_out", "other_out", "answered")),
+      events.filter { it.nodeInfo?.path == "wf@1/n@1" }.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun resume_replayThatOutputAndHandedOffToASiblingUnderAConcurrencyLimit_doesNotDeadlock() {
+    // Arrange: one node at a time; `a` outputs and hands off to its sibling `b` in one event, then
+    // `w` asks, and once answered holds the only slot until `a` replays.
+    val aReplayed = CompletableDeferred<Unit>()
+    var resumed = false
+    val a = OutputsAndHandsOff("a", "a_out", "b")
+    val b = OutputAgentNode("b", "b_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(a, b))
+    val w =
+      node<Any?, String>("w", rerunOnResume = true) { ctx, _ ->
+        if ("ask_w" !in ctx.resumeInputs) requestInput(interruptId = "ask_w", message = "?")
+        aReplayed.await()
+        "w_done"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, w), Edge(a, join), Edge(w, join)),
+          maxConcurrency = 1,
+        ),
+        plugins =
+          listOf(OutputListener { if (resumed && it == "wf@1/b@1") aReplayed.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+    resumed = true
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: `a` replays without a slot and gives up its place before `b`'s hop waits.
+    assertEquals(
+      mapOf("a" to "b_out", "w" to "w_done"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_agentDelegatingItsOutputThenHandingOffToASiblingUnderAConcurrencyLimit_doesNotDeadlock() {
+    // Arrange: one node at a time; `a`'s output comes from its `runNode` child, then `a` hands off
+    // to its sibling `b`.
+    val a = DelegatesThenHandsOff("a", node<Any?, String>("child") { _, _ -> "child_out" }, "b")
+    val b = OutputAgentNode("b", "b_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(a, b))
+    val w = Ask("w", RequestInput(interruptId = "ask_w", message = "?"))
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, w), Edge(a, join), Edge(w, join)),
+          maxConcurrency = 1,
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("result" to "w_out")), timeout = 5.seconds)
+
+    // Assert: `a`'s replay starts, as its own place does not block its hop to `b`.
+    assertEquals(
+      mapOf("a" to "b_out", "w" to "w_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_singleTurnSubAgentHandingBackToItsParentUnderAConcurrencyLimit_doesNotDeadlock() {
+    // Arrange: one node at a time; single-turn `router` hands off to its sub-agent `helper`, which
+    // outputs and hands back.
+    val helper =
+      object : BaseAgent(name = "helper") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          emit("helper_out")
+          emit(Event(actions = EventActions(transferToAgent = "router")))
+        }
+      }
+    val router =
+      LlmAgent(
+        name = "router",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(
+              modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "helper")),
+              LlmResponse(content = modelMessage("router_again")),
+            ),
+          ),
+        subAgents = listOf(helper),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val w = Ask("w", RequestInput(interruptId = "ask_w", message = "?"))
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, router), Edge(Start, w), Edge(router, join), Edge(w, join)),
+          maxConcurrency = 1,
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("result" to "w_out")), timeout = 5.seconds)
+
+    // Assert: `router@1` gives up its place before `router@2` runs on the workflow's context.
+    assertEquals(
+      mapOf("router" to "router_again", "w" to "w_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_singleTurnHandoffToASiblingWithAStricterSchemaUnderAConcurrencyLimit_replaysTheReply() {
+    // Arrange: single-turn `router`, which has no output schema, hands off to its sibling
+    // `billing`, whose schema the plain reply does not match; `asker` asks about `router`'s output.
+    val billing =
+      LlmAgent(
+        name = "billing",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(LlmResponse(content = modelMessage("from billing"))),
+          ),
+        mode = AgentMode.CHAT,
+        outputSchema =
+          Schema(type = Type.OBJECT, properties = mapOf("a" to Schema(type = Type.STRING))),
+      )
+    val router =
+      LlmAgent(
+        name = "router",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "billing"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val unusedRoot = DummyAgent(subAgents = listOf(router, billing))
+    val asker =
+      node<Any?, String>("asker", rerunOnResume = true) { ctx, input ->
+        if ("ask_a" !in ctx.resumeInputs) requestInput(interruptId = "ask_a", message = "?")
+        "answered:$input"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, router), Edge(router, asker)),
+          maxConcurrency = 1,
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_a", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: the hold check reads `billing`'s reply as `router`'s, which has no schema to fail.
+    assertEquals(
+      listOf<Any?>("answered:from billing"),
+      events.filter { it.nodeInfo?.path == "wf@1/asker@1" }.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun resume_rerunWaitingOnAnEarlierReplayUnderAConcurrencyLimit_doesNotDeadlock() {
+    // Arrange: one node at a time; `a` and `b` ask, and one message answers `b` ahead of `a`.
+    val aReplayed = CompletableDeferred<Unit>()
+    var resumed = false
+    val a = Ask("a", RequestInput(interruptId = "ask_a", message = "?"))
+    val b =
+      node<Any?, String>("b", rerunOnResume = true) { ctx, _ ->
+        if ("ask_b" !in ctx.resumeInputs) requestInput(interruptId = "ask_b", message = "?")
+        // The rerun holds the only slot until `a` replays.
+        aReplayed.await()
+        "B"
+      }
+    val join = JoinNode("j")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, b), Edge(a, join), Edge(b, join)),
+          maxConcurrency = 1,
+        ),
+        plugins =
+          listOf(OutputListener { if (resumed && it == "wf@1/a@1") aReplayed.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+    resumed = true
+
+    // Act
+    val events =
+      session.turn(
+        answers(answer("ask_b", mapOf("ok" to true)), answer("ask_a", mapOf("result" to "A"))),
+        timeout = 5.seconds,
+      )
+
+    // Assert
+    assertEquals(
+      mapOf("a" to "A", "b" to "B"),
+      events.single { it.nodeInfo?.path == "wf@1/j@1" }.output,
+    )
+  }
+
+  @Test
+  fun retry_nodeThatFailedAfterItsOutput_holdsBackReplaysThatFinishedAfterIt() {
+    // Arrange: on the first attempt `x` outputs, `y` finishes, and `x` fails once `z` starts.
+    val xOutputSent = CompletableDeferred<Unit>()
+    val zStarted = CompletableDeferred<Unit>()
+    val x = OutputsThenFailsOnce("x", xOutputSent, failWhen = zStarted)
+    val y =
+      node<Any?, String>("y") { _, _ ->
+        xOutputSent.await()
+        "y"
+      }
+    val z =
+      node<Any?, String>("z") { _, _ ->
+        zStarted.complete(Unit)
+        "z"
+      }
+    val join = JoinNode("j")
+    val sub =
+      Workflow(
+        name = "sub",
+        edges = listOf(Edge(Start, x), Edge(Start, y), Edge(y, z), Edge(x, join), Edge(z, join)),
+        config =
+          NodeConfig(
+            retryConfig = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+          ),
+      )
+    val session = WorkflowSession(Workflow(name = "wf", edges = listOf(Edge(Start, sub))))
+
+    // Act
+    val events = session.turn(userMessage("go"))
+
+    // Assert: on the retry, `y` replays only after `x`'s rerun completes.
+    val xRerun = events.indexOfFirst {
+      it.nodeInfo?.path == "wf@1/sub@1/x@1" && it.output == "second"
+    }
+    assertTrue(
+      xRerun in
+        0 until events.indexOfLast { it.nodeInfo?.path == "wf@1/sub@1/y@1" && it.output == "y" }
+    )
+    assertEquals(
+      mapOf("x" to "second", "z" to "z"),
+      events.single { it.nodeInfo?.path == "wf@1/sub@1/j@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_resolvedTransfersUnderAConcurrencyLimit_neitherDeadlockNorOverrunTheLimit() {
+    // Arrange: one node at a time; `a1` and `a2` hand off to sub-agents that ask; `b` feeds `c`.
+    var running = 0
+    var peak = 0
+    suspend fun occupy() {
+      running += 1
+      peak = maxOf(peak, running)
+      delay(50.milliseconds)
+      running -= 1
+    }
+    val a1 = approveThenTransfer("a1", AskingAgentNode("sub1", "sub1_done", onAnswer = ::occupy))
+    val a2 = approveThenTransfer("a2", AskingAgentNode("sub2", "sub2_done", onAnswer = ::occupy))
+    val b =
+      node<Any?, String>("b", rerunOnResume = true) { ctx, _ ->
+        if ("ask_b" !in ctx.resumeInputs) requestInput(interruptId = "ask_b", message = "?")
+        occupy()
+        "b_done"
+      }
+    val c =
+      node<Any?, String>("c") { _, _ ->
+        occupy()
+        "c_done"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, a1),
+              Edge(Start, a2),
+              Edge(Start, b),
+              Edge(b, c),
+              Edge(a1, join),
+              Edge(a2, join),
+              Edge(c, join),
+            ),
+          maxConcurrency = 1,
+        )
+      )
+    val first = session.turn(userMessage("go"))
+    fun approval(author: String) =
+      answer(
+        checkNotNull(
+          first.filter { it.author == author }.flatMap { it.functionCalls() }.single().id
+        ),
+        mapOf("ok" to true),
+        name = "approve",
+      )
+    session.advance(approval("a1"))
+    session.advance(approval("a2"))
+
+    // Act: answer `b` and both sub-agents in one message.
+    val events =
+      session.turn(
+        answers(
+          answer("ask_b", mapOf("ok" to true)),
+          answer("ask_sub1", mapOf("ok" to true)),
+          answer("ask_sub2", mapOf("ok" to true)),
+        ),
+        timeout = 5.seconds,
+      )
+
+    // Assert: each resolved transfer waits for its turn, then holds the slot while its target runs.
+    assertEquals(
+      mapOf("a1" to "sub1_done", "a2" to "sub2_done", "c" to "c_done"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+    assertEquals(1, peak)
+  }
+
+  @Test
+  fun resume_slowRerunAfterItsAnswer_doesNotHoldBackTheReplayOfALaterSibling() {
+    inBothResumabilityModes { resumable ->
+      // Arrange: `job` and `r` ask; one message answers `job` first, placing it ahead of `r`.
+      val calls = mutableListOf<String>()
+      val rReplayed = CompletableDeferred<Unit>()
+      val job =
+        node<Any?, String>("job", rerunOnResume = true) { ctx, _ ->
+          if ("approve" !in ctx.resumeInputs) {
+            requestInput(interruptId = "approve", message = "approve?")
+          }
+          // The rerun waits for `after_r`, which starts only after `r` replays.
+          rReplayed.await()
+          calls += "job"
+          "job_done"
+        }
+      val r = Ask("r", RequestInput(interruptId = "ask_r", message = "?"))
+      val afterR =
+        node<Any?, String>("after_r") { _, input ->
+          calls += "after_r"
+          rReplayed.complete(Unit)
+          "after $input"
+        }
+      val join = JoinNode("join")
+      val session =
+        WorkflowSession(
+          Workflow(
+            name = "wf",
+            edges =
+              listOf(
+                Edge(Start, job),
+                Edge(Start, r),
+                Edge(r, afterR),
+                Edge(job, join),
+                Edge(afterR, join),
+              ),
+          ),
+          resumable = resumable,
+        )
+      session.advance(userMessage("go"))
+
+      // Act
+      val events =
+        session.turn(
+          answers(
+            answer("approve", mapOf("ok" to true)),
+            answer("ask_r", mapOf("result" to "r_out")),
+          ),
+          timeout = 5.seconds,
+        )
+
+      // Assert: `job` gives up its pause place on start, so `r` replays and `after_r` unblocks it.
+      assertEquals(listOf("after_r", "job"), calls)
+      assertEquals(
+        mapOf("job" to "job_done", "after_r" to "after r_out"),
+        events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+      )
+    }
+  }
+
+  @Test
+  fun resume_parallelRequestsAnsweredInOneMessage_doNotDeadlock() {
+    inBothResumabilityModes { resumable ->
+      // Arrange: `confirm` and `approve` ask on parallel branches beside a three-step chain.
+      fun passthrough(name: String) = node<Any?, Any?>(name) { _, input -> input }
+      fun pause(name: String) =
+        node<Any?, Any?>(name, rerunOnResume = true) { ctx, input ->
+          if (name !in ctx.resumeInputs) requestInput(interruptId = name, message = "$name?")
+          input
+        }
+      val fork = passthrough("fork")
+      val prepare = passthrough("prepare")
+      val approve = pause("approve")
+      val confirm = pause("confirm")
+      val step0 = passthrough("step0")
+      val step1 = passthrough("step1")
+      val step2 = passthrough("step2")
+      val join = JoinNode("join")
+      val session =
+        WorkflowSession(
+          Workflow(
+            name = "wf",
+            edges =
+              listOf(
+                Edge(Start, fork),
+                Edge(fork, step0),
+                Edge(fork, prepare),
+                Edge(fork, confirm),
+                Edge(step0, step1),
+                Edge(step1, step2),
+                Edge(step2, join),
+                Edge(prepare, approve),
+                Edge(approve, join),
+                Edge(confirm, join),
+              ),
+          ),
+          resumable = resumable,
+        )
+      val first = session.turn(userMessage("go"))
+      val asked = first.flatMap { it.functionCalls() }.mapNotNull { it.id }.toSet()
+      check(asked == setOf("approve", "confirm")) { "expected approve and confirm, got $asked" }
+
+      // Act
+      val events =
+        session.turn(
+          answers(answer("confirm", mapOf("ok" to true)), answer("approve", mapOf("ok" to true))),
+          timeout = 5.seconds,
+        )
+
+      // Assert: nothing asks again, and the join gets all three branches.
+      assertEquals(emptyList<FunctionCall>(), events.flatMap { it.functionCalls() })
+      val joined = events.single { it.nodeInfo?.path == "wf@1/join@1" }.output as Map<*, *>
+      assertEquals(setOf("step2", "approve", "confirm"), joined.keys)
+    }
+  }
+
+  @Test
+  fun resume_parallelNestedWorkflowsOneOfThemAnswered_doNotDeadlock() {
+    inBothResumabilityModes { resumable ->
+      // Arrange: `checks` finishes and feeds `report`, while `review` pauses on `gate`.
+      fun passthrough(name: String) = node<Any?, Any?>(name) { _, input -> input }
+      val gate =
+        node<Any?, Any?>("gate", rerunOnResume = true) { ctx, input ->
+          if ("gate" !in ctx.resumeInputs) requestInput(interruptId = "gate", message = "gate?")
+          input
+        }
+      val lint = passthrough("lint")
+      val test = passthrough("test")
+      val checks = Workflow(name = "checks", edges = listOf(Edge(Start, lint), Edge(lint, test)))
+      val record = passthrough("record")
+      val review = Workflow(name = "review", edges = listOf(Edge(Start, gate), Edge(gate, record)))
+      val fork = passthrough("fork")
+      val report = passthrough("report")
+      val join = JoinNode("join")
+      val session =
+        WorkflowSession(
+          Workflow(
+            name = "wf",
+            edges =
+              listOf(
+                Edge(Start, fork),
+                Edge(fork, checks),
+                Edge(fork, review),
+                Edge(checks, report),
+                Edge(report, join),
+                Edge(review, join),
+              ),
+          ),
+          resumable = resumable,
+        )
+      val first = session.turn(userMessage("go"))
+      val asked = first.flatMap { it.functionCalls() }.mapNotNull { it.id }
+      check(asked == listOf("gate")) { "expected gate, got $asked" }
+
+      // Act
+      val events = session.turn(answer("gate", mapOf("ok" to true)), timeout = 5.seconds)
+
+      // Assert: nothing asks again, and the join gets both branches.
+      assertEquals(emptyList<FunctionCall>(), events.flatMap { it.functionCalls() })
+      val joined = events.single { it.nodeInfo?.path == "wf@1/join@1" }.output as Map<*, *>
+      assertEquals(setOf("report", "review"), joined.keys)
+    }
+  }
+
+  @Test
+  fun resume_transferTargetRunningAgainAfterItsAnswer_doesNotHoldBackALaterReplay() {
+    // Arrange: `a` hands off to `sub`, which asks before `r`; one message answers `sub` first.
+    val subAsked = CompletableDeferred<Unit>()
+    val rReplayed = CompletableDeferred<Unit>()
+    val sub = AskingAgentNode("sub", "sub_done", onAnswer = { rReplayed.await() })
+    val a = handsOff("a", "sub", subAgents = listOf(sub))
+    val r = AsksAfter("r", "ask_r", subAsked)
+    val afterR =
+      node<Any?, String>("after_r") { _, input ->
+        rReplayed.complete(Unit)
+        "after $input"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, a),
+              Edge(Start, r),
+              Edge(r, afterR),
+              Edge(a, join),
+              Edge(afterR, join),
+            ),
+        ),
+        plugins = listOf(CallListener { if (it == "ask_sub") subAsked.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events =
+      session.turn(
+        answers(
+          answer("ask_sub", mapOf("ok" to true)),
+          answer("ask_r", mapOf("result" to "r_out")),
+        ),
+        timeout = 5.seconds,
+      )
+
+    // Assert: `a`'s transfer replay releases its place before running `sub`, so `r` replays first.
+    assertEquals(
+      mapOf("a" to "sub_done", "after_r" to "after r_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_nestedWorkflowThatOutputThenPaused_doesNotHoldBackALaterReplayForItsRerun() {
+    // Arrange: in `sub`, terminal `draft` outputs, then `approve` asks; `other` finishes after.
+    val draftRecorded = CompletableDeferred<Unit>()
+    val approveAsked = CompletableDeferred<Unit>()
+    val reviewed = CompletableDeferred<Unit>()
+    val draft = node<Any?, String>("draft") { _, _ -> "draft_out" }
+    val approve =
+      node<Any?, Unit>("approve", rerunOnResume = true) { ctx, _ ->
+        if ("approve" !in ctx.resumeInputs) {
+          draftRecorded.await()
+          requestInput(interruptId = "approve", message = "ok?")
+        }
+        // The rerun waits for `review`, which starts only after `other` replays.
+        reviewed.await()
+      }
+    val sub = Workflow(name = "sub", edges = listOf(Edge(Start, draft), Edge(Start, approve)))
+    val other =
+      node<Any?, String>("other") { _, _ ->
+        approveAsked.await()
+        "other_out"
+      }
+    val review =
+      node<Any?, String>("review", rerunOnResume = true) { ctx, input ->
+        if ("review" !in ctx.resumeInputs) requestInput(interruptId = "review", message = "ok?")
+        reviewed.complete(Unit)
+        "reviewed $input"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, sub),
+              Edge(Start, other),
+              Edge(other, review),
+              Edge(sub, join),
+              Edge(review, join),
+            ),
+        ),
+        plugins =
+          listOf(
+            OutputListener { if (it == "wf@1/sub@1/draft@1") draftRecorded.complete(Unit) },
+            CallListener { if (it == "approve") approveAsked.complete(Unit) },
+          ),
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events =
+      session.turn(
+        answers(answer("approve", mapOf("ok" to true)), answer("review", mapOf("ok" to true))),
+        timeout = 5.seconds,
+      )
+
+    // Assert: `sub` gave up the place where it output, so `other` replays during its rerun.
+    assertEquals(
+      mapOf("sub" to "draft_out", "review" to "reviewed other_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_transferReplayUnderAConcurrencyLimit_runsItsTargetWithoutASlot() {
+    // Arrange: one node at a time; `billing`, the sibling `triage` hands off to, asks; `b` asks.
+    val gauge = ConcurrencyGauge()
+    val triage = handsOff("triage", "billing")
+    val billing = AskingAgentNode("billing", "billing_done", onAnswer = gauge::occupy)
+    val unusedRoot = DummyAgent(subAgents = listOf(triage, billing))
+    val b =
+      node<Any?, String>("b", rerunOnResume = true) { ctx, _ ->
+        if ("ask_b" !in ctx.resumeInputs) requestInput(interruptId = "ask_b", message = "?")
+        gauge.occupy()
+        "b_done"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, triage), Edge(Start, b), Edge(triage, join), Edge(b, join)),
+          maxConcurrency = 1,
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events =
+      session.turn(
+        answers(answer("ask_billing", mapOf("ok" to true)), answer("ask_b", mapOf("ok" to true))),
+        timeout = 5.seconds,
+      )
+
+    // Assert: `billing` runs again under `triage`'s replay beside `b`, which holds the only slot.
+    assertEquals(
+      mapOf("triage" to "billing_done", "b" to "b_done"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+    assertEquals(2, gauge.peak)
+  }
+
+  @Test
+  fun resume_transferTargetRunningAgainBesideAReplay_reachesANonJoinSuccessorAfterIt() {
+    // Arrange: `a` hands off to `sub`, which asks, and `r` asks; one message answers `sub` first.
+    val received = mutableListOf<Any?>()
+    val sub = AskingAgentNode("sub", "sub_done")
+    val a = handsOff("a", "sub", subAgents = listOf(sub))
+    val r = Ask("r", RequestInput(interruptId = "ask_r", message = "?"))
+    val s =
+      node<Any?, String>("s") { _, input ->
+        received += input
+        "s $input"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, r), Edge(a, s), Edge(r, s)),
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    session.advance(
+      answers(answer("ask_sub", mapOf("ok" to true)), answer("ask_r", mapOf("result" to "r_out")))
+    )
+
+    // Assert: `sub`'s new output reaches `s` after `r`'s replayed answer.
+    assertEquals(listOf<Any?>("r_out", "sub_done"), received)
+  }
+
+  @Test
+  fun resume_handoffToASiblingThatIsAlsoAGraphNode_doesNotHoldBackLaterReplays() {
+    // Arrange: `triage` hands off to `billing`, a later graph node, before `report` finishes.
+    val billingRecorded = CompletableDeferred<Unit>()
+    val triage = handsOff("triage", "billing")
+    val billing = OutputAgentNode("billing", "billing_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(triage, billing))
+    val report =
+      node<Any?, String>("report") { _, _ ->
+        billingRecorded.await()
+        "report_out"
+      }
+    val hitl =
+      node<Any?, String>("hitl", rerunOnResume = true) { ctx, input ->
+        if ("ask_h" !in ctx.resumeInputs) requestInput(interruptId = "ask_h", message = "?")
+        "hitl $input"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, triage),
+              Edge(Start, report),
+              Edge(report, hitl),
+              Edge(triage, join),
+              Edge(hitl, join),
+              Edge(join, billing),
+            ),
+        ),
+        plugins =
+          listOf(OutputListener { if (it == "wf@1/billing@1") billingRecorded.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_h", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: the handoff's replay releases `billing@1`, so `report` replays without waiting.
+    assertEquals(
+      mapOf("triage" to "billing_out", "hitl" to "hitl report_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_twoHopHandoffThroughASiblingThatIsAlsoAGraphNode_doesNotHoldBackLaterReplays() {
+    // Arrange: `triage` hands off to `mid`, which hands off to `end`; a later graph node is `mid`.
+    val endRecorded = CompletableDeferred<Unit>()
+    val triage = handsOff("triage", "mid")
+    val end = OutputAgentNode("end", "end_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(triage, handsOff("mid", "end"), end))
+    val mid = node<Any?, String>("mid") { _, _ -> "mid_out" }
+    val report =
+      node<Any?, String>("report") { _, _ ->
+        endRecorded.await()
+        "report_out"
+      }
+    val hitl =
+      node<Any?, String>("hitl", rerunOnResume = true) { ctx, input ->
+        if ("ask_h" !in ctx.resumeInputs) requestInput(interruptId = "ask_h", message = "?")
+        "hitl $input"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, triage),
+              Edge(Start, report),
+              Edge(report, hitl),
+              Edge(triage, join),
+              Edge(hitl, join),
+              Edge(join, mid),
+            ),
+        ),
+        plugins = listOf(OutputListener { if (it == "wf@1/end@1") endRecorded.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_h", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: each hop of the handoff replays in turn, so `report` replays without waiting.
+    assertEquals(
+      mapOf("triage" to "end_out", "hitl" to "hitl report_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun retry_childDispatchedFromTheWorkflowContext_waitsForAGraphNodeRecordedAheadOfIt() {
+    // Arrange: `x` outputs, `helper` runs `child` on the workflow's context, then `x` fails once.
+    val xOutputSent = CompletableDeferred<Unit>()
+    val childDone = CompletableDeferred<Unit>()
+    val x = OutputsThenFailsOnce("x", xOutputSent, failWhen = childDone)
+    val child = node<Any?, String>("child") { _, _ -> "child_done" }
+    var helperRuns = 0
+    val helper =
+      node<Any?, Any?>("helper") { ctx, _ ->
+        helperRuns += 1
+        xOutputSent.await()
+        val result = checkNotNull(ctx.parent).runNode(child, runId = "c")
+        if (helperRuns == 1) {
+          childDone.complete(Unit)
+          awaitCancellation()
+        }
+        result
+      }
+    val join = JoinNode("j")
+    val sub =
+      Workflow(
+        name = "sub",
+        edges = listOf(Edge(Start, x), Edge(Start, helper), Edge(x, join), Edge(helper, join)),
+        config =
+          NodeConfig(
+            retryConfig = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+          ),
+      )
+    val session = WorkflowSession(Workflow(name = "wf", edges = listOf(Edge(Start, sub))))
+
+    // Act
+    val events = session.turn(userMessage("go"))
+
+    // Assert: `child` replays only after `x`'s rerun, which finished ahead of it on the first try.
+    val xRerun = events.indexOfFirst {
+      it.nodeInfo?.path == "wf@1/sub@1/x@1" && it.output == "second"
+    }
+    val helperOutput = events.indexOfFirst {
+      it.nodeInfo?.path == "wf@1/sub@1/helper@1" && it.output == "child_done"
+    }
+    assertTrue(xRerun in 0 until helperOutput, "x rerun at $xRerun, helper output at $helperOutput")
+    assertEquals(
+      mapOf("x" to "second", "helper" to "child_done"),
+      events.single { it.nodeInfo?.path == "wf@1/sub@1/j@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_agentThatOutputAndHandedOffToASibling_doesNotWaitForItsOwnPlace() {
+    // Arrange: `a` outputs and hands off to its sibling `b` in one event; `w` asks beside it.
+    val a = OutputsAndHandsOff("a", "a_out", "b")
+    val b = OutputAgentNode("b", "b_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(a, b))
+    val w = Ask("w", RequestInput(interruptId = "ask_w", message = "?"))
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, w), Edge(a, join), Edge(w, join)),
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("result" to "w_out")), timeout = 5.seconds)
+
+    // Assert: `a`'s place is its own finish, which `b`'s replayed hop must not wait behind.
+    assertEquals(
+      mapOf("a" to "b_out", "w" to "w_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_agentDelegatingItsOutputToAChildThenHandingOffToASibling_doesNotWaitForItsOwnPlace() {
+    // Arrange: `a`'s output comes from its `runNode` child, then `a` hands off to its sibling `b`.
+    val a = DelegatesThenHandsOff("a", node<Any?, String>("child") { _, _ -> "child_out" }, "b")
+    val b = OutputAgentNode("b", "b_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(a, b))
+    val w = Ask("w", RequestInput(interruptId = "ask_w", message = "?"))
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, w), Edge(a, join), Edge(w, join)),
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("result" to "w_out")), timeout = 5.seconds)
+
+    // Assert: `a` gives up its place before `b`'s hop waits for its turn.
+    assertEquals(
+      mapOf("a" to "b_out", "w" to "w_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_agentThatOutputThenHandedOffAlongATwoHopSiblingChain_doesNotWaitForItsOwnPlace() {
+    // Arrange: `a` outputs and hands off to its sibling `b`, which hands off to its sibling `c`.
+    val a = OutputsAndHandsOff("a", "a_out", "b")
+    val c = OutputAgentNode("c", "c_out")
+    val unusedRoot = DummyAgent(subAgents = listOf(a, handsOff("b", "c"), c))
+    val w = Ask("w", RequestInput(interruptId = "ask_w", message = "?"))
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, a), Edge(Start, w), Edge(a, join), Edge(w, join)),
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("result" to "w_out")), timeout = 5.seconds)
+
+    // Assert: `a` gives up its place before the first hop, and `b` before `c`'s.
+    assertEquals(
+      mapOf("a" to "c_out", "w" to "w_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_singleTurnSubAgentHandingBackToItsParent_doesNotWaitForTheParentsPlace() {
+    // Arrange: single-turn `router` hands off to its sub-agent `helper`, which outputs and hands
+    // back.
+    val helper =
+      object : BaseAgent(name = "helper") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          emit("helper_out")
+          emit(Event(actions = EventActions(transferToAgent = "router")))
+        }
+      }
+    val router =
+      LlmAgent(
+        name = "router",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(
+              modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "helper")),
+              LlmResponse(content = modelMessage("router_again")),
+            ),
+          ),
+        subAgents = listOf(helper),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val w = Ask("w", RequestInput(interruptId = "ask_w", message = "?"))
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, router), Edge(Start, w), Edge(router, join), Edge(w, join)),
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_w", mapOf("result" to "w_out")), timeout = 5.seconds)
+
+    // Assert: `router@1` gives up its place before `router@2` runs on the workflow's context.
+    assertEquals(
+      mapOf("router" to "router_again", "w" to "w_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_singleTurnHandoffToASiblingWithAStricterSchema_replaysTheReply() {
+    // Arrange: single-turn `router`, which has no output schema, hands off to its sibling
+    // `billing`, whose schema the plain reply does not match; `asker` asks about `router`'s output.
+    val billing =
+      LlmAgent(
+        name = "billing",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(LlmResponse(content = modelMessage("from billing"))),
+          ),
+        mode = AgentMode.CHAT,
+        outputSchema =
+          Schema(type = Type.OBJECT, properties = mapOf("a" to Schema(type = Type.STRING))),
+      )
+    val router =
+      LlmAgent(
+        name = "router",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "billing"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val unusedRoot = DummyAgent(subAgents = listOf(router, billing))
+    val asker =
+      node<Any?, String>("asker", rerunOnResume = true) { ctx, input ->
+        if ("ask_a" !in ctx.resumeInputs) requestInput(interruptId = "ask_a", message = "?")
+        "answered:$input"
+      }
+    val session =
+      WorkflowSession(
+        Workflow(name = "wf", edges = listOf(Edge(Start, router), Edge(router, asker)))
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events = session.turn(answer("ask_a", mapOf("ok" to true)), timeout = 5.seconds)
+
+    // Assert: `billing`'s reply replays as `router`'s, which has no schema to fail.
+    assertEquals(
+      listOf<Any?>("answered:from billing"),
+      events.filter { it.nodeInfo?.path == "wf@1/asker@1" }.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun resume_workflowContextChildThatPausedThroughItsChild_givesUpItsPlaceWhenItRunsAgain() {
+    // Arrange: `triage` hands off to its sibling `desk`, whose child `clerk` asks before `r`.
+    val clerkAsked = CompletableDeferred<Unit>()
+    val rReplayed = CompletableDeferred<Unit>()
+    val clerk =
+      node<Any?, String>("clerk", rerunOnResume = true) { ctx, _ ->
+        if ("ask_clerk" !in ctx.resumeInputs) requestInput(interruptId = "ask_clerk", message = "?")
+        // The rerun waits for `after_r`, which starts only after `r` replays.
+        rReplayed.await()
+        "clerk_done"
+      }
+    val triage = handsOff("triage", "desk")
+    val desk = DispatchingAgentNode("desk", clerk)
+    val unusedRoot = DummyAgent(subAgents = listOf(triage, desk))
+    val r = AsksAfter("r", "ask_r", clerkAsked)
+    val afterR =
+      node<Any?, String>("after_r") { _, input ->
+        rReplayed.complete(Unit)
+        "after $input"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, triage),
+              Edge(Start, r),
+              Edge(r, afterR),
+              Edge(triage, join),
+              Edge(afterR, join),
+            ),
+        ),
+        plugins = listOf(CallListener { if (it == "ask_clerk") clerkAsked.complete(Unit) }),
+      )
+    session.advance(userMessage("go"))
+
+    // Act
+    val events =
+      session.turn(
+        answers(
+          answer("ask_clerk", mapOf("ok" to true)),
+          answer("ask_r", mapOf("result" to "r_out")),
+        ),
+        timeout = 5.seconds,
+      )
+
+    // Assert: `desk` runs again without holding back `r`'s replay.
+    assertEquals(
+      mapOf("triage" to "clerk_done", "after_r" to "after r_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun resume_replayUnderAConcurrencyLimit_waitsWithoutASlotUntilASiblingRerunReleasesItsPlace() {
+    // Arrange: one node at a time; sibling `billing` (behind `triage`) and `r` both ask.
+    val rReplayed = CompletableDeferred<Unit>()
+    val triage = handsOff("triage", "billing")
+    val billing = AskingAgentNode("billing", "billing_done", onAnswer = { rReplayed.await() })
+    val unusedRoot = DummyAgent(subAgents = listOf(triage, billing))
+    val r = Ask("r", RequestInput(interruptId = "ask_r", message = "?"))
+    val afterR =
+      node<Any?, String>("after_r") { _, input ->
+        rReplayed.complete(Unit)
+        "after $input"
+      }
+    val join = JoinNode("join")
+    val session =
+      WorkflowSession(
+        Workflow(
+          name = "wf",
+          edges =
+            listOf(
+              Edge(Start, triage),
+              Edge(Start, r),
+              Edge(r, afterR),
+              Edge(triage, join),
+              Edge(afterR, join),
+            ),
+          maxConcurrency = 1,
+        )
+      )
+    session.advance(userMessage("go"))
+
+    // Act: answer `billing` first, so `r` waits until `billing`'s rerun releases its place.
+    val events =
+      session.turn(
+        answers(
+          answer("ask_billing", mapOf("ok" to true)),
+          answer("ask_r", mapOf("result" to "r_out")),
+        ),
+        timeout = 5.seconds,
+      )
+
+    // Assert: `r` waits without a slot, so `billing` reruns, and `after_r` unblocks it.
+    assertEquals(
+      mapOf("triage" to "billing_done", "after_r" to "after r_out"),
+      events.single { it.nodeInfo?.path == "wf@1/join@1" }.output,
+    )
+  }
+
+  @Test
+  fun retry_dispatcherThatSkipsAReplayedChildOnItsRetry_stillReleasesTheNextOne() {
+    // Arrange: on the resume, `parent`'s first attempt replays `a` and fails; its retry skips `a`.
+    var failAfterA = false
+    val a = node<Any?, String>("a") { _, _ -> "result_a" }
+    val b = node<Any?, String>("b") { _, _ -> "result_b" }
+    val hitl =
+      node<Any?, String>("hitl", rerunOnResume = true) { ctx, _ ->
+        if ("req_h" !in ctx.resumeInputs) requestInput(interruptId = "req_h", message = "?")
+        "done"
+      }
+    val parent =
+      node<Any?, String>(
+        "parent",
+        rerunOnResume = true,
+        config =
+          NodeConfig(
+            retryConfig = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+          ),
+      ) { ctx, _ ->
+        if (ctx.attemptCount == 1) {
+          val unused = ctx.runNode(a, runId = "a")
+          if (failAfterA) throw TestNodeException("fails after replaying a")
+        }
+        val second = ctx.runNode(b, runId = "b") as String
+        val unused = ctx.runNode(hitl, runId = "h")
+        second
+      }
+    val session = WorkflowSession(Workflow(name = "wf", edges = listOf(Edge(Start, parent))))
+    session.advance(userMessage("go"))
+    failAfterA = true
+
+    // Act
+    val events = session.turn(answer("req_h", mapOf("ok" to true)))
+
+    // Assert: `b` replays without waiting for `a`, which the first attempt already replayed.
+    assertEquals(
+      listOf<Any?>("result_b"),
+      events.filter { it.nodeInfo?.path == "wf@1/parent@1" }.mapNotNull { it.output },
+    )
+  }
+
+  @Test
   fun retry_retriedNode_replaysItsNamedChildAndRerunsAnAnonymousOne() {
     // Arrange: the dispatcher's first attempt runs both children, then fails.
     val named = RunCountingEmitter("named", "named_out")
@@ -3546,6 +5421,706 @@ class WorkflowHitlTest {
     assertNull(recovered.output)
     assertEquals("RuntimeError", recovered.errorCode)
     assertFalse(recovered.finishedAfterResume)
+  }
+
+  @Test
+  fun replayOrder_childrenThatFinished_followTheOrderOfTheirEvents() {
+    // Arrange
+    val events = listOf(outputEvent("wf@1/child1@1", "out1"), outputEvent("wf@1/child2@1", "out2"))
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert
+    assertEquals(listOf("child1@1", "child2@1"), order)
+  }
+
+  @Test
+  fun replayOrder_eventsOfAnEarlierInvocation_takeNoPlace() {
+    // Arrange: an earlier invocation finished; the current one paused on `beta`.
+    val events =
+      listOf(
+        outputEvent("wf@1/finish@1", "prior_out", invocationId = "inv-1"),
+        outputEvent("wf@1/alpha@1", "alpha_out", invocationId = "inv-2"),
+        requestEvent("wf@1/beta@1", "clarify", invocationId = "inv-2"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv-2"))
+
+    // Assert
+    assertEquals(listOf("alpha@1", "beta@1"), order)
+  }
+
+  @Test
+  fun replayOrder_reemittedOutputOfAFinishedNode_keepsItsFirstPlace() {
+    // Arrange: `hitl` finished, then `revise`, then a replay re-emitted `hitl`'s output.
+    val events =
+      listOf(
+        outputEvent("wf@1/hitl@1", "rejected_1").copy(actions = EventActions(route = listOf(no()))),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          nodeInfo = NodeInfo(path = "wf@1/revise@1"),
+          actions = EventActions(route = listOf(no())),
+        ),
+        outputEvent("wf@1/hitl@1", "rejected_1"),
+      )
+
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Act + Assert
+    assertEquals(listOf("hitl@1", "revise@1"), replayOrder(recovered))
+    assertEquals(listOf("hitl@1", "revise@1"), replayOrder(recovered, direct = true))
+  }
+
+  @Test
+  fun place_isPendingOnlyForANodePlacedByItsInterrupt() {
+    // Arrange: `ask` paused, then `done` and `after` finished.
+    val events =
+      listOf(
+        requestEvent("wf@1/ask@1", "fc-1"),
+        outputEvent("wf@1/done@1", "done"),
+        outputEvent("wf@1/after@1", "after"),
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertEquals(listOf("ask@1", "done@1", "after@1"), replayOrder(recovered))
+    assertTrue(recovered.getValue("ask@1").place.isPending)
+    assertFalse(recovered.getValue("done@1").place.isPending)
+  }
+
+  @Test
+  fun place_pendingIsClearedByAResultAndRestoredByALaterInterrupt() {
+    // Arrange: `a` and `b` paused and were answered, then `b` finished; `c` output, then paused.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        requestEvent("wf@1/b@1", "ask_b"),
+        outputEvent("wf@1/c@1", "early"),
+        requestEvent("wf@1/c@1", "ask_c"),
+        answerEvent("ask_a", mapOf("result" to "A")),
+        answerEvent("ask_b", mapOf("result" to "B")),
+        outputEvent("wf@1/b@1", "b_out"),
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert: an answer keeps `a` at a pause, and `c` gives up the place where it output.
+    assertTrue(recovered.getValue("a@1").place.isPending)
+    assertFalse(recovered.getValue("b@1").place.isPending)
+    assertTrue(recovered.getValue("c@1").place.isPending)
+  }
+
+  @Test
+  fun replayOrder_answer_doesNotMoveANode() {
+    // Arrange: `a` paused, `b` finished, then the user answered `a`.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        outputEvent("wf@1/b@1", "b_out"),
+        answerEvent("ask_a", mapOf("result" to "A")),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert
+    assertEquals(listOf("a@1", "b@1"), order)
+  }
+
+  @Test
+  fun replayOrder_transferWithoutAResult_takesNoPlace() {
+    // Arrange: `a` only hands off; `b` outputs.
+    val events =
+      listOf(
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          actions = EventActions(transferToAgent = "c"),
+          nodeInfo = NodeInfo(path = "wf@1/a@1"),
+        ),
+        outputEvent("wf@1/b@1", "b_out"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert
+    assertEquals(listOf("b@1"), order)
+  }
+
+  @Test
+  fun replayOrder_transferAfterAnAnsweredPause_keepsThePausePlace() {
+    // Arrange: `a` paused and was answered, `b` output, then `a` handed off.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        answerEvent("ask_a", mapOf("result" to "A")),
+        outputEvent("wf@1/b@1", "b_out"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          actions = EventActions(transferToAgent = "c"),
+          nodeInfo = NodeInfo(path = "wf@1/a@1"),
+        ),
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertEquals(listOf("a@1", "b@1"), replayOrder(recovered))
+    assertTrue(recovered.getValue("a@1").place.isPending)
+  }
+
+  @Test
+  fun place_resultWhileAnInterruptIsOpen_completesTheNode() {
+    // Arrange: `a` paused, then output while its interrupt was still open.
+    val events = listOf(requestEvent("wf@1/a@1", "ask_a"), outputEvent("wf@1/a@1", "a_out"))
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertFalse(recovered.getValue("a@1").place.isPending)
+    assertEquals(listOf("a@1"), replayOrder(recovered))
+  }
+
+  @Test
+  fun replayOrder_errorResponseClosingTheLastInterrupt_dropsAnUnfinishedPlace() {
+    // Arrange: `a` paused, `b` output, then an error answered `a`'s interrupt.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        outputEvent("wf@1/b@1", "b_out"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("ask_a", mapOf("error" to "boom")),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert
+    assertEquals(listOf("b@1"), order)
+  }
+
+  @Test
+  fun replayOrder_errorFromANodeClosingTheLastInterruptOfAFinishedNode_keepsItsPlace() {
+    // Arrange: `a` paused and output with its interrupt still open; `b` output; then an error
+    // from node `x` answered `a`'s interrupt.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        outputEvent("wf@1/a@1", "a_out"),
+        outputEvent("wf@1/b@1", "b_out"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("ask_a", mapOf("error" to "boom")),
+          nodeInfo = NodeInfo(path = "wf@1/x@1"),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: a node's error drops only a place that is not a result, and takes none itself.
+    assertEquals(listOf("a@1", "b@1"), order)
+  }
+
+  @Test
+  fun replayOrder_errorResponseToAnAnsweredInterrupt_keepsThePlace() {
+    // Arrange: `a` paused and the user answered it; a later error repeats that response.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        answerEvent("ask_a", mapOf("result" to "A")),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("ask_a", mapOf("error" to "boom")),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: the answer already closed the interrupt, so the error has nothing left to close.
+    assertEquals(listOf("a@1"), order)
+  }
+
+  @Test
+  fun replayOrder_errorFromANodeAfterPartialOutput_dropsItsPausePlace() {
+    // Arrange: `node_a` output, asked, then its own error answered the ask; `sibling` output.
+    val events =
+      listOf(
+        outputEvent("wf@1/node_a@1", "partial work"),
+        requestEvent("wf@1/node_a@1", "int-a"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("int-a", mapOf("error" to "boom")),
+          nodeInfo = NodeInfo(path = "wf@1/node_a@1"),
+        ),
+        outputEvent("wf@1/sibling@1", "sibling_out"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: the ask un-completed `node_a`, and the error closed its last interrupt.
+    assertEquals(listOf<String>("sibling@1"), order)
+  }
+
+  @Test
+  fun replayOrder_errorAnsweringOneOfTwoOpenInterrupts_keepsThePlace() {
+    // Arrange: two children of `worker` asked, then an error answered only the first.
+    val events =
+      listOf(
+        requestEvent("wf@1/worker@1/sub_0@1", "sub-0"),
+        requestEvent("wf@1/worker@1/sub_1@1", "sub-1"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("sub-0", mapOf("error" to "boom")),
+          nodeInfo = NodeInfo(path = "wf@1/worker@1/sub_0@1"),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: `worker` still waits on `sub-1`.
+    assertEquals(listOf<String>("worker@1"), order)
+  }
+
+  @Test
+  fun replayOrder_errorsAnsweringEveryOpenInterrupt_dropThePlace() {
+    // Arrange: two children of `worker` asked, then an error answered each.
+    val events =
+      listOf(
+        requestEvent("wf@1/worker@1/sub_0@1", "sub-0"),
+        requestEvent("wf@1/worker@1/sub_1@1", "sub-1"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("sub-0", mapOf("error" to "boom")),
+          nodeInfo = NodeInfo(path = "wf@1/worker@1/sub_0@1"),
+        ),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("sub-1", mapOf("error" to "boom")),
+          nodeInfo = NodeInfo(path = "wf@1/worker@1/sub_1@1"),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: the last error closed `worker`'s last interrupt.
+    assertEquals(listOf<String>(), order)
+  }
+
+  @Test
+  fun replayOrder_pathlessAbortSeal_dropsAPausedNodeOnly() {
+    // Arrange: `asker` output and asked, `sibling` and a nested `peer` output, then an abort
+    // answered the ask.
+    val events =
+      listOf(
+        outputEvent("wf@1/asker@1", "partial"),
+        requestEvent("wf@1/asker@1", "int-1"),
+        outputEvent("wf@1/sibling@1", "sibling_out"),
+        outputEvent("wf@1/other_branch@1/peer@1", "peer_out"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("int-1", mapOf("error" to "boom")),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: the abort drops `asker`; `peer`'s output does not place `other_branch`.
+    assertEquals(listOf<String>("sibling@1"), order)
+  }
+
+  @Test
+  fun replayOrder_pathlessErrorClosingTheLastInterruptOfAFinishedNode_dropsItsPlace() {
+    // Arrange: `a` asked and output with the ask still open; `b` output; then a pathless error
+    // answered it.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        outputEvent("wf@1/a@1", "a_out"),
+        outputEvent("wf@1/b@1", "b_out"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("ask_a", mapOf("error" to "boom")),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: an error from no node drops even a place that is a result.
+    assertEquals(listOf<String>("b@1"), order)
+  }
+
+  @Test
+  fun replayOrder_answerOnASubBranch_closesTheInterruptTheBranchNames() {
+    // Arrange: `a` asked; the user answered on `a`'s sub-branch for `ask_a`; an error repeats
+    // `ask_a`.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        answerEvent("resp-1", mapOf("result" to "A"), branch = "wf@1.a@ask_a"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("ask_a", mapOf("error" to "boom")),
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: the answer closed `ask_a` by its branch, so the error has nothing left to close.
+    assertEquals(listOf<String>("a@1"), order)
+  }
+
+  @Test
+  fun replayOrder_errorOnASubBranch_closesOnlyTheInterruptItAnswers() {
+    // Arrange: `a` asked; an error on `a`'s sub-branch for `ask_a` answered another call.
+    val events =
+      listOf(
+        requestEvent("wf@1/a@1", "ask_a"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "TOOL_ERROR",
+          content = answer("resp-1", mapOf("error" to "boom")),
+          branch = "wf@1.a@ask_a",
+        ),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: unlike an answer, an error closes interrupts only by ID.
+    assertEquals(listOf<String>("a@1"), order)
+  }
+
+  @Test
+  fun replayOrder_compositeChild_takesItsPlaceAtItsDelegatedCompletion() {
+    // Arrange: an inner child of `composite` output, `sibling` output, an inner child delegated
+    // `composite`'s output, then it was echoed.
+    val events =
+      listOf(
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          output = "out_1",
+          nodeInfo =
+            NodeInfo(
+              path = "wf@1/composite@1/inner_1@1",
+              outputFor = listOf("wf@1/composite@1/inner_1@1"),
+            ),
+        ),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          output = "sibling_out",
+          nodeInfo = NodeInfo(path = "wf@1/sibling@1", outputFor = listOf("wf@1/sibling@1")),
+        ),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          output = "composite_out",
+          nodeInfo =
+            NodeInfo(
+              path = "wf@1/composite@1/inner_2@1",
+              outputFor = listOf("wf@1/composite@1/inner_2@1", "wf@1/composite@1"),
+            ),
+        ),
+        outputEvent("wf@1/composite@1", "composite_out"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: only the delegated output places `composite`; the echo is ignored.
+    assertEquals(listOf<String>("sibling@1", "composite@1"), order)
+  }
+
+  @Test
+  fun replayOrder_compositeChild_takesItsPlaceAtItsDirectCompletion() {
+    // Arrange: an inner child of `composite` output, `sibling` output, then `composite` output
+    // twice.
+    val events =
+      listOf(
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          output = "out_1",
+          nodeInfo =
+            NodeInfo(
+              path = "wf@1/composite@1/inner_1@1",
+              outputFor = listOf("wf@1/composite@1/inner_1@1"),
+            ),
+        ),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          output = "sibling_out",
+          nodeInfo = NodeInfo(path = "wf@1/sibling@1", outputFor = listOf("wf@1/sibling@1")),
+        ),
+        outputEvent("wf@1/composite@1", "composite_out"),
+        outputEvent("wf@1/composite@1", "composite_out"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: `composite`'s own output places it.
+    assertEquals(listOf<String>("sibling@1", "composite@1"), order)
+  }
+
+  @Test
+  fun replayOrder_retriedChild_takesItsPlaceWhereItSucceeded() {
+    // Arrange: `flaky` failed, `steady` output, then `flaky` output.
+    val events =
+      listOf(
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "ValueError",
+          nodeInfo = NodeInfo(path = "wf@1/flaky@1"),
+        ),
+        outputEvent("wf@1/steady@1", "steady_out"),
+        outputEvent("wf@1/flaky@1", "flaky_out"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert: the failure took no place, so `flaky` sits where it succeeded.
+    assertEquals(listOf<String>("steady@1", "flaky@1"), order)
+  }
+
+  @Test
+  fun replaySequence_ofOnlyEarlierInvocationEvents_isEmptyAndDoesNotWait(): Unit = runBlocking {
+    // Arrange: only an earlier invocation finished `finish`.
+    val events = listOf(outputEvent("wf@1/finish@1", "prior_out", invocationId = "inv-1"))
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv-2")
+    val sequence = ReplaySequence.of(recovered, direct = false)
+
+    // Assert
+    assertEquals(emptyList(), replayOrder(recovered))
+    assertFalse(sequence.waitsForTurn("anything@1"))
+    withTimeout(1.seconds) { sequence.awaitTurn("anything@1") }
+  }
+
+  @Test
+  fun replayOrder_directOrder_ignoresADescendantsInterrupt() {
+    // Arrange: child `a` output directly, `b` output, then `a`'s own child paused.
+    val events =
+      listOf(
+        outputEvent("wf@1/p@1/a@1", "a_out"),
+        outputEvent("wf@1/p@1/b@1", "b_out"),
+        requestEvent("wf@1/p@1/a@1/inner@1", "ask_inner"),
+      )
+    val recovered = ResumeScan.scan(events, "wf@1/p@1", "inv")
+
+    // Act + Assert: counting descendants, `a` moved to its child's pause; directly, it finished.
+    assertEquals(listOf("b@1", "a@1"), replayOrder(recovered))
+    assertEquals(listOf("a@1", "b@1"), replayOrder(recovered, direct = true))
+  }
+
+  @Test
+  fun replaySequence_ofAScan_releasesAKeyAnInterruptPlacedOnlyOnARerun() {
+    // Arrange: `a` paused, then `b` output.
+    val events = listOf(requestEvent("wf@1/a@1", "ask_a"), outputEvent("wf@1/b@1", "b_out"))
+    val sequence = ReplaySequence.of(ResumeScan.scan(events, "wf@1", "inv"), direct = false)
+
+    // Act
+    sequence.releasePending("b@1")
+    val waitsAfterB = sequence.waitsForTurn("b@1")
+    sequence.releasePending("a@1")
+
+    // Assert: a result placed `b@1`, so only `a@1`'s rerun lets `b@1` go.
+    assertTrue(waitsAfterB)
+    assertFalse(sequence.waitsForTurn("b@1"))
+  }
+
+  @Test
+  fun replayOrder_failure_dropsOnlyAnUnfinishedNode() {
+    // Arrange: `x` finished and then failed; `z` paused, then failed without finishing.
+    val events =
+      listOf(
+        requestEvent("wf@1/z@1", "ask_z"),
+        outputEvent("wf@1/x@1", "x_out"),
+        outputEvent("wf@1/y@1", "y_out"),
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "E",
+          nodeInfo = NodeInfo("wf@1/x@1"),
+        ),
+        Event(author = "wf", invocationId = "inv", errorCode = "E", nodeInfo = NodeInfo("wf@1/z@1")),
+      )
+
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Act + Assert
+    assertEquals(listOf("x@1", "y@1"), replayOrder(recovered))
+    assertEquals(listOf("x@1", "y@1"), replayOrder(recovered, direct = true))
+  }
+
+  @Test
+  fun replayOrder_outputDelegatedByADescendant_placesTheChildItIsDelegatedTo() {
+    // Arrange: `sub`'s child delegates its output to `sub`, after `other` finished.
+    val events =
+      listOf(
+        outputEvent("wf@1/other@1", "other_out"),
+        outputEvent("wf@1/sub@1/leaf@1", "leaf_out")
+          .copy(nodeInfo = NodeInfo(path = "wf@1/sub@1/leaf@1", outputFor = listOf("wf@1/sub@1"))),
+      )
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Act + Assert: the order of children a node dispatches counts only their own events.
+    assertEquals(listOf("other@1", "sub@1"), replayOrder(recovered))
+    assertEquals(listOf("other@1"), replayOrder(recovered, direct = true))
+  }
+
+  @Test
+  fun replayOrder_reemittedOutputOfAMessageOutputNode_keepsItsFirstPlace() {
+    // Arrange: `agent` answered with a message, `step` finished, then a replay re-emitted it.
+    val events =
+      listOf(
+        Event(
+          author = "agent",
+          invocationId = "inv",
+          content = Content(role = Role.MODEL, parts = listOf(Part(text = "done_a"))),
+          nodeInfo = NodeInfo(path = "wf@1/agent@1", messageAsOutput = true),
+        ),
+        outputEvent("wf@1/step@1", "done_step"),
+        outputEvent("wf@1/agent@1", "done_a"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert
+    assertEquals(listOf("agent@1", "step@1"), order)
+  }
+
+  @Test
+  fun replayOrder_outputKeptInsideAChild_doesNotPlaceIt() {
+    // Arrange: a node in `composite` finished without delegating its output, then `sibling`.
+    val events =
+      listOf(
+        outputEvent("wf@1/composite@1/inner@1", "inner_out")
+          .copy(
+            nodeInfo =
+              NodeInfo(
+                path = "wf@1/composite@1/inner@1",
+                outputFor = listOf("wf@1/composite@1/inner@1"),
+              )
+          ),
+        outputEvent("wf@1/sibling@1", "sibling_out"),
+      )
+
+    // Act
+    val order = replayOrder(ResumeScan.scan(events, "wf@1", "inv"))
+
+    // Assert
+    assertEquals(listOf("sibling@1"), order)
+  }
+
+  @Test
+  fun replayOrder_longRunningCallOfADescendant_placesTheChildWhereItPaused() {
+    // Arrange: a node inside `composite` paused on a long-running call, then `sibling` finished.
+    val events =
+      listOf(
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          longRunningToolIds = setOf("int-1"),
+          nodeInfo = NodeInfo(path = "wf@1/composite@1/inner_hitl@1"),
+        ),
+        outputEvent("wf@1/sibling@1", "sibling_out"),
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertEquals(setOf("int-1"), recovered.getValue("composite@1").interruptIds)
+    assertEquals(listOf("composite@1", "sibling@1"), replayOrder(recovered))
+  }
+
+  @Test
+  fun replayOrder_inputRequestOfADescendant_placesTheChildWhereItPaused() {
+    // Arrange: a node inside `composite` asked for input, then `sibling` finished.
+    val events =
+      listOf(
+        requestEvent("wf@1/composite@1/inner_hitl@1", "req-1"),
+        outputEvent("wf@1/sibling@1", "sibling_out"),
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertEquals(setOf("req-1"), recovered.getValue("composite@1").interruptIds)
+    assertEquals(listOf("composite@1", "sibling@1"), replayOrder(recovered))
+  }
+
+  @Test
+  fun replayOrder_errorEventThatHandsOff_keepsItsPlace() {
+    // Arrange: `router` hands off on an event with an error code, then `steady` finished.
+    val events =
+      listOf(
+        Event(
+          author = "wf",
+          invocationId = "inv",
+          errorCode = "MAX_TOKENS",
+          actions = EventActions(transferToAgent = "agent_b"),
+          nodeInfo = NodeInfo(path = "wf@1/router@1"),
+        ),
+        outputEvent("wf@1/steady@1", "steady_out"),
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertNull(recovered.getValue("router@1").errorCode)
+    assertEquals("agent_b", recovered.getValue("router@1").transferToAgent)
+    assertEquals(listOf("router@1", "steady@1"), replayOrder(recovered))
   }
 
   @Test

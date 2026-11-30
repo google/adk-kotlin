@@ -26,6 +26,7 @@ import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.types.Content
+import kotlin.time.Duration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -38,6 +39,7 @@ internal class Scheduler(
   private val workflow: Workflow,
   private val graph: Graph,
   private val context: Context,
+  replayTimeout: Duration = ReplaySequence.DEFAULT_TIMEOUT,
 ) {
   private val nodeStates = mutableMapOf<String, NodeState>()
   private val nodeOutputs = mutableMapOf<String, Any?>()
@@ -58,8 +60,21 @@ internal class Scheduler(
       context.invocationContext.invocationId,
     )
 
+  /**
+   * Releases replayed nodes in the order they first finished or paused, so their successors start
+   * in that order. Children run on this workflow's own context, such as an agent a node hands off
+   * to, share it.
+   */
+  private val replaySequence =
+    ReplaySequence.of(recovered, direct = false, timeout = replayTimeout).also {
+      context.requireNodeState().childRuns.setReplaySequence(it)
+    }
+
   /** Nodes replayed from history in the current activation. */
   private val replayed = mutableSetOf<String>()
+
+  /** Replays the last checkpoint recorded as running, so a later one records them finished. */
+  private var checkpointedRunningReplays = emptySet<String>()
 
   /** Nodes whose latest output was replayed, so no event in this turn carried it in `outputFor`. */
   private val replayedOutputs = mutableSetOf<String>()
@@ -100,7 +115,11 @@ internal class Scheduler(
     suspend fun drive() {
       while (true) {
         scheduleReady()
-        if (running.isEmpty()) break
+        if (running.isEmpty()) {
+          // As in Python ADK, the turn's last checkpoint does not leave a finished replay running.
+          if ((checkpointedRunningReplays - replayed).isNotEmpty()) emitCheckpoint()
+          break
+        }
 
         // Take the next completion plus any siblings that finished in the same window, and act on
         // a failure in that batch before scheduling again -- otherwise a node that succeeded beside
@@ -130,34 +149,28 @@ internal class Scheduler(
     }
 
     /**
-     * Suspends for the next node to finish, then also takes any siblings already finished, dropping
-     * all of them from [running]. Returning the batch lets [drive] see a failure before it
-     * schedules the successors of a node that succeeded in the same window.
+     * Suspends for the next node to finish, then takes every node already finished, dropping them
+     * from [running]. Returning the batch lets [drive] see a failure before it schedules the
+     * successors of a node that succeeded in the same window.
      */
     private suspend fun awaitCompletedBatch(): List<Pair<String, Context>> {
-      val batch = mutableListOf(awaitNextFinished())
-      for (name in running.filterValues { it.isCompleted }.keys.toList()) {
-        val task = running.remove(name) ?: continue
-        batch.add(name to task.await())
-      }
-      return batch
+      select<Unit> { for (task in running.values) task.onAwait {} }
+      val finished = running.filterValues { it.isCompleted }.keys.toList()
+      val batch = finished.map { name -> name to checkNotNull(running.remove(name)).await() }
+      // As in Python ADK, nodes that finished together go in their recorded order, new runs last.
+      return batch.sortedBy { (name, _) -> recordedIndex(name) }
     }
 
-    /**
-     * Awaits the next node to finish, drops it from [running], and returns its name and context.
-     */
-    private suspend fun awaitNextFinished(): Pair<String, Context> {
-      // `select` is biased to registration order, and `running` preserves the order the nodes were
-      // scheduled in, so two nodes finishing together are handled in a stable order.
-      val finished =
-        select<Pair<String, Context>> { for ((name, task) in running) task.onAwait { name to it } }
-      running.keys.remove(finished.first)
-      return finished
+    /** The place in the replay order of [name]'s current run, or [Int.MAX_VALUE] if it has none. */
+    private fun recordedIndex(name: String): Int {
+      val runId = nodeStates[name]?.runId ?: return Int.MAX_VALUE
+      return recovered[BranchPath.segment(name, runId)]?.sequenceIndex ?: Int.MAX_VALUE
     }
 
     private suspend fun scheduleReady() {
       // As in Python ADK, no other node starts while a task node waits on the user.
       if (hasWaitingTaskNode()) return
+      val held = mutableListOf<String>()
       for (nodeName in triggerQueue.queuedNodeNames) {
         if (nodeName in running) continue
         val state = nodeStates[nodeName]
@@ -168,12 +181,21 @@ internal class Scheduler(
           if (state.status == NodeStatus.RUNNING) continue
           if (state.status == NodeStatus.WAITING && state.interrupts.isNotEmpty()) continue
         }
-        if (workflow.maxConcurrency != null && running.size >= workflow.maxConcurrency) break
+        if (isHeldTransfer(nodeName)) {
+          held.add(nodeName)
+          continue
+        }
+        if (atConcurrencyLimit()) break
 
         val trigger = triggerQueue.poll(nodeName) ?: continue
         // A run, or a replay that completes a transfer, marks a new step; a plain replay does not.
         if (start(nodeName, trigger)) emitCheckpoint()
       }
+      // With nothing running, nothing can release a held transfer, so the order reports it.
+      val first = held.firstOrNull() ?: return
+      if (running.isNotEmpty()) return
+      val trigger = triggerQueue.poll(first) ?: return
+      if (start(first, trigger)) emitCheckpoint()
     }
 
     // Confined to the scheduling coroutine: state mutations and queue access happen sequentially on
@@ -195,7 +217,7 @@ internal class Scheduler(
           cancelledMidRun = context.isCancelledMidRun(childKey),
         )
       // Follows an agent node's transfer_to_agent too.
-      fun dispatch(firstHop: Context?) = scope.async {
+      suspend fun dispatch(firstHop: Context?): Context =
         context.runGraphNode(
           node = node,
           nodeInput = trigger.input,
@@ -208,15 +230,8 @@ internal class Scheduler(
           openInterrupts = interception.interrupts,
           firstHop = firstHop,
         )
-      }
       if (recoveredNode != null && !interception.shouldRun) {
-        val completesTransfer =
-          interception.transferToAgent != null &&
-            recoveredNode.interruptIds.isNotEmpty() &&
-            recoveredNode.unresolved.isEmpty()
-        // A recorded transfer hands off again: a paused target resumes, a finished one gives its
-        // output back, and a plain node fails.
-        val followsTransfer = interception.transferToAgent != null
+        val completesTransfer = completesTransfer(interception, recoveredNode)
         if (!completesTransfer) replayed.add(nodeName)
         val scheduled =
           scheduledInvocationContext(
@@ -228,14 +243,56 @@ internal class Scheduler(
           )
         val replayContext =
           ResumeScan.replayContext(context, scheduled, node, runId, useAsOutput, interception)
-        running[nodeName] =
-          if (followsTransfer) dispatch(firstHop = replayContext) else scope.async { replayContext }
+        running[nodeName] = scope.async {
+          replaySequence.awaitTurn(childKey)
+          if (interception.transferToAgent == null) {
+            replaySequence.advance(childKey)
+            return@async replayContext
+          }
+          // A recorded transfer hands off again: a paused target resumes, a finished one gives its
+          // output back, and a plain node fails.
+          dispatch(firstHop = replayContext)
+        }
         return completesTransfer
       }
-      running[nodeName] = dispatch(firstHop = null)
+      // A rerun produces its result live, so a place its interrupt took lets later replays go.
+      replaySequence.releasePending(childKey)
+      running[nodeName] = scope.async { dispatch(firstHop = null) }
       return true
     }
+
+    /** Whether the replays and live nodes running now fill [Workflow.maxConcurrency]. */
+    private fun atConcurrencyLimit(): Boolean {
+      val limit = workflow.maxConcurrency ?: return false
+      // A replay may wait for its turn behind a node that has yet to start, so it takes no slot.
+      return running.keys.count { it !in replayed } >= limit
+    }
+
+    /**
+     * Whether, under [Workflow.maxConcurrency], [nodeName] would replay a transfer whose interrupts
+     * were all answered before its turn in the replay order came.
+     */
+    private fun isHeldTransfer(nodeName: String): Boolean {
+      if (workflow.maxConcurrency == null) return false
+      val runId = context.requireNodeState().peekChildRunId(nodeName)
+      val childKey = BranchPath.segment(nodeName, runId)
+      if (!replaySequence.waitsForTurn(childKey)) return false
+      val recoveredNode = recovered[childKey] ?: return false
+      val interception =
+        ResumeScan.intercept(
+          graph.node(nodeName),
+          recoveredNode,
+          cancelledMidRun = context.isCancelledMidRun(childKey),
+        )
+      return completesTransfer(interception, recoveredNode)
+    }
   }
+
+  /** Whether a replayed node's recorded transfer follows interrupts that were all answered. */
+  private fun completesTransfer(interception: Interception, recoveredNode: RecoveredNode): Boolean =
+    interception.transferToAgent != null &&
+      recoveredNode.interruptIds.isNotEmpty() &&
+      recoveredNode.unresolved.isEmpty()
 
   private suspend fun handleCompletion(batch: List<Pair<String, Context>>) {
     for ((name, ctx) in batch) handleCompletion(name, ctx)
@@ -276,6 +333,10 @@ internal class Scheduler(
   /** Records where every node stands, so a later turn can see how far this one got. */
   private suspend fun emitCheckpoint() {
     if (!isResumable) return
+    checkpointedRunningReplays =
+      nodeStates
+        .filter { (name, state) -> name in replayed && state.status == NodeStatus.RUNNING }
+        .keys
     val snapshot = nodeStates.mapValues { (_, state) -> state.toCheckpoint() as TypedData }
     emit(
       EventActions(
