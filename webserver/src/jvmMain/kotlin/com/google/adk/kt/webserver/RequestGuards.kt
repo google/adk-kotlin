@@ -79,8 +79,9 @@ private class AdkRouteSelector : RouteSelector() {
 }
 
 /**
- * Registers [build] under a transparent child [Route] guarded by [localClientGuardPlugin] and
- * [originCheckPlugin], so embedder-defined routes on the same application are unaffected.
+ * Registers [build] under a transparent child [Route] guarded by [localClientGuardPlugin],
+ * [originCheckPlugin], and JSON credential redaction, so embedder-defined routes on the same
+ * application are unaffected.
  */
 internal fun Route.guardedAdkRoutes(
   allowRemoteRequests: Boolean,
@@ -93,6 +94,7 @@ internal fun Route.guardedAdkRoutes(
     createChild(AdkRouteSelector()).apply {
       install(localClientGuardPlugin(allowRemoteRequests))
       install(originCheckPlugin(originConfig))
+      install(jsonResponseRedactionPlugin)
       build()
     } as RoutingNode
   application.insertPhaseAfter(ApplicationCallPipeline.Call, ADK_OPTIONS_PHASE)

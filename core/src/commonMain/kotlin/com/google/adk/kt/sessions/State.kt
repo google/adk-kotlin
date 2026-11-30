@@ -209,3 +209,11 @@ internal sealed interface SharedStateScope {
       setOf(User(appName, userId), App(appName))
   }
 }
+
+/** The scope prefixes a session state key can start with. */
+private val STATE_SCOPE_PREFIXES: List<String> =
+  listOf(State.APP_PREFIX, State.USER_PREFIX, State.TEMP_PREFIX)
+
+/** Returns this state key without its scope prefix; session state keys have one at most. */
+internal fun String.withoutStateScope(): String =
+  STATE_SCOPE_PREFIXES.firstOrNull { startsWith(it) }?.let { removePrefix(it) } ?: this

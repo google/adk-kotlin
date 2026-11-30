@@ -22,6 +22,8 @@ import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.auth.AuthScheme
+import com.google.adk.kt.auth.OAUTH_CREDENTIAL_KEY_PREFIX
+import com.google.adk.kt.auth.OAUTH_STATE_KEY_PREFIX
 import com.google.adk.kt.auth.RequestCredentialArgs
 import com.google.adk.kt.auth.isNullOrEmpty
 import com.google.adk.kt.auth.signInConfig
@@ -47,10 +49,10 @@ internal fun signInRequestEvent(authConfig: AuthConfig, interruptId: String): Ev
   val stateDelta = mutableMapOf<String, Any>()
   if (generatedCredential != null) {
     if (!generatedCredential.state.isNullOrEmpty()) {
-      stateDelta["adk_oauth_state:$interruptId"] = generatedCredential.state
+      stateDelta["$OAUTH_STATE_KEY_PREFIX$interruptId"] = generatedCredential.state
     }
     if (!generatedCredential.codeVerifier.isNullOrEmpty()) {
-      stateDelta["adk_oauth_credential:$interruptId"] =
+      stateDelta["$OAUTH_CREDENTIAL_KEY_PREFIX$interruptId"] =
         AuthCredential.OAuth2(
           variant = generatedCredential.variant,
           codeVerifier = generatedCredential.codeVerifier,

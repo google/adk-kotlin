@@ -18,6 +18,7 @@ package com.google.adk.kt.memory
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.auth.withoutSecrets
 import com.google.adk.kt.clients.closingHttpClientOnFailure
 import com.google.adk.kt.clients.validateSegment
 import com.google.adk.kt.events.Event
@@ -473,7 +474,9 @@ class VertexAiMemoryBankService internal constructor(private val client: VertexA
      * thoughtSignature". `videoMetadata` is kept: it is a long-standing `Content.Part` field.
      */
     private fun encodeContentToWire(content: Content): JsonElement =
-      adkJson.encodeToJsonElement(content.copy(parts = content.parts.map(::sanitizePartForWire)))
+      adkJson
+        .encodeToJsonElement(content.copy(parts = content.parts.map(::sanitizePartForWire)))
+        .withoutSecrets()
 
     /** Reduces a [Part] to the fields the aiplatform Content proto accepts. */
     private fun sanitizePartForWire(part: Part): Part =

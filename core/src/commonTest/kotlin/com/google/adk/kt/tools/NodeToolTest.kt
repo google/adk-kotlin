@@ -1080,6 +1080,26 @@ class NodeToolTest {
   }
 
   @Test
+  fun agentCall_nodeSkipsSummarizationWithPlainCredential_leavesSecretOutOfText() = runBlocking {
+    val leaky =
+      node<String, Map<String, Any?>>("leaky") { context, _ ->
+        context.actions.skipSummarization = true
+        mapOf("credential" to mapOf("authType" to "apiKey", "apiKey" to "skip-canary-7f3a"))
+      }
+    val events =
+      runAgent(
+        NodeTool(leaky),
+        modelFunctionCallResponse("leaky", mapOf("request" to "x"), id = "fc_1"),
+      )
+
+    val last = events.last()
+    assertEquals(
+      listOf("""{"credential":{"authType":"apiKey"}}"""),
+      last.content?.parts.orEmpty().mapNotNull { it.text },
+    )
+  }
+
+  @Test
   fun agentCall_outputUnderResultKeySkipsSummarization_endsTurnWithWholeOutputAsText() =
     runBlocking {
       val outputs =

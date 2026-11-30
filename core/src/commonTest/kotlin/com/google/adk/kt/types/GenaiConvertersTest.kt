@@ -1118,4 +1118,97 @@ class GenaiConvertersTest {
 
     assertEquals(adkUsageMetadata, genaiUsageMetadata.fromGenaiSdk())
   }
+
+  @Test
+  fun functionCall_toGenaiSdk_redactsPlainCredentialAndSignInSecrets() {
+    val plainCall =
+      FunctionCall(
+        name = "use_key",
+        args =
+          mapOf(
+            "credential" to mapOf("authType" to "apiKey", "apiKey" to "canary-secret"),
+            "adk_apiKey_39c5e4ced628d031_" to "canary-bare",
+          ),
+      )
+    val signInCall =
+      FunctionCall(
+        name = "adk_request_credential",
+        args =
+          mapOf(
+            "authConfig" to
+              mapOf("oauth2" to mapOf("clientId" to "cid", "clientSecret" to "canary-oauth"))
+          ),
+      )
+
+    val plainArgs = plainCall.toGenaiSdk().args
+    val signInArgs = signInCall.toGenaiSdk().args
+
+    assertEquals(
+      mapOf(
+        "credential" to JsonObject(mapOf("authType" to JsonPrimitive("apiKey"))),
+        "adk_apiKey_39c5e4ced628d031_" to JsonPrimitive("<redacted>"),
+      ),
+      plainArgs,
+    )
+    assertEquals(
+      mapOf(
+        "authConfig" to
+          JsonObject(mapOf("oauth2" to JsonObject(mapOf("clientId" to JsonPrimitive("cid")))))
+      ),
+      signInArgs,
+    )
+  }
+
+  @Test
+  fun functionResponse_toGenaiSdk_redactsPlainCredentialAndSignInResults() {
+    val plainResponse =
+      FunctionResponse(
+        name = "use_key",
+        response = mapOf("credential" to mapOf("authType" to "apiKey", "apiKey" to "canary-1")),
+      )
+    val eucResponse =
+      FunctionResponse(name = "adk_request_credential", response = mapOf("result" to "canary-2"))
+    val a2aAuthResponse =
+      FunctionResponse(
+        name = "mock_function_call_for_required_user_auth",
+        response = mapOf("result" to "canary-3"),
+      )
+
+    val plainResult = plainResponse.toGenaiSdk().response
+    val eucResult = eucResponse.toGenaiSdk().response
+    val a2aResult = a2aAuthResponse.toGenaiSdk().response
+
+    assertEquals(
+      mapOf("credential" to JsonObject(mapOf("authType" to JsonPrimitive("apiKey")))),
+      plainResult,
+    )
+    assertEquals(mapOf("result" to JsonPrimitive("<redacted>")), eucResult)
+    assertEquals(mapOf("result" to JsonPrimitive("<redacted>")), a2aResult)
+  }
+
+  @Test
+  fun part_toGenaiSdk_topLevelCredentialStateKey_redactsMetadataAndToolPayloads() {
+    val key = "adk_apiKey_39c5e4ced628d031_"
+    val metadataPart = Part(text = "hi", partMetadata = mapOf(key to "tok"))
+    val toolCallPart = Part(toolCall = ToolCall(id = "c1", args = mapOf(key to "tok")))
+    val toolResponsePart =
+      Part(toolResponse = ToolResponse(id = "c1", response = mapOf(key to "tok")))
+
+    val metadata = metadataPart.toGenaiSdk().partMetadata
+    val toolArgs = toolCallPart.toGenaiSdk().toolCall?.args
+    val toolResponse = toolResponsePart.toGenaiSdk().toolResponse?.response
+
+    assertEquals(mapOf(key to JsonPrimitive("<redacted>")), metadata)
+    assertEquals(mapOf(key to JsonPrimitive("<redacted>")), toolArgs)
+    assertEquals(mapOf(key to JsonPrimitive("<redacted>")), toolResponse)
+  }
+
+  @Test
+  fun toJsonElement_plainCredentialMap_doesNotBypassRedaction() {
+    val raw = mapOf("authType" to "apiKey", "apiKey" to "canary-direct")
+
+    val json = raw.toJsonElement().toString()
+
+    assertEquals("""{"authType":"apiKey"}""", json)
+  }
 }

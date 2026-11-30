@@ -21,6 +21,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
 
 class TelemetryConfigTest {
 
@@ -84,5 +85,13 @@ class TelemetryConfigTest {
   fun capturedJson_payloadThrows_returnsErrorPlaceholder() {
     TelemetryConfig.captureMessageContent = true
     assertEquals(SERIALIZATION_ERROR_JSON, capturedJson { throw RuntimeException("boom") })
+  }
+
+  @Test
+  fun capturedJson_plainCredential_isWrittenWithoutItsSecret() {
+    TelemetryConfig.captureMessageContent = true
+    val payload = Json.parseToJsonElement("""{"c": {"authType": "apiKey", "apiKey": "canary"}}""")
+
+    assertEquals("""{"c":{"authType":"apiKey"}}""", capturedJson { payload })
   }
 }

@@ -20,8 +20,8 @@ import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.auth.CredentialRedaction
 import com.google.adk.kt.plugins.Plugin
-import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.GetSessionConfig
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionNotFoundException
@@ -134,7 +134,7 @@ internal fun Route.runRoutes(
           runConfig,
         )
         // An event that cannot be encoded is reported rather than ending the stream in silence.
-        .map { event -> adkJson.encodeToString(event) }
+        .map { event -> CredentialRedaction.encodeForOutput(event) }
         // Upstream only, so a failed write below is not reported as a failed run.
         .catch { failure ->
           // The status line left with the headers, so the caller hears about this in the stream.
@@ -148,7 +148,7 @@ internal fun Route.runRoutes(
               logger.warn("Run failed after the stream opened: {}", type)
               SseError("$type: ${failure.message.orEmpty()}")
             }
-          writeStringUtf8("data: ${adkJson.encodeToString(error)}\n\n")
+          writeStringUtf8("data: ${CredentialRedaction.encodeForOutput(error)}\n\n")
           flush()
         }
         .collect { data ->

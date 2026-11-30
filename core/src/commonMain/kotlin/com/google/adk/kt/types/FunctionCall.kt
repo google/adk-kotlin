@@ -100,6 +100,16 @@ data class FunctionCall(
     /** Function name for requesting end-user credentials. */
     internal const val REQUEST_EUC_FUNCTION_CALL_NAME = "adk_request_credential"
 
+    /** Mock function name A2A creates for a remote task waiting in `auth-required` state. */
+    @FrameworkInternalApi
+    const val MOCK_FUNCTION_CALL_FOR_REQUIRED_USER_AUTH =
+      "mock_function_call_for_required_user_auth"
+
+    /** Function call names whose arguments or responses carry end-user credentials. */
+    @FrameworkInternalApi
+    val CREDENTIAL_CALL_NAMES: Set<String> =
+      setOf(REQUEST_EUC_FUNCTION_CALL_NAME, MOCK_FUNCTION_CALL_FOR_REQUIRED_USER_AUTH)
+
     /**
      * Function names the ADK generates itself to drive human-in-the-loop flows, as opposed to ones
      * a tool declares. A client may not claim to have produced them.
