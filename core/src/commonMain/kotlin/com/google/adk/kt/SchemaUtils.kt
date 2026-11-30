@@ -501,7 +501,8 @@ object SchemaUtils {
   /** A JSON number literal, which has no plus sign, extra leading zero, whitespace or suffix. */
   internal val JSON_NUMBER = Regex("""-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?""")
 
-  private fun isStrictJson(element: JsonElement): Boolean =
+  /** Whether [element] is strict JSON, with no non-finite number or unquoted literal. */
+  internal fun isStrictJson(element: JsonElement): Boolean =
     when (element) {
       is JsonObject -> element.values.all { isStrictJson(it) }
       is JsonArray -> element.all { isStrictJson(it) }

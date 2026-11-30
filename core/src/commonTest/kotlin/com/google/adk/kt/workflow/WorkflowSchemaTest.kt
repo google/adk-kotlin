@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
+@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
 
 package com.google.adk.kt.workflow
 
@@ -22,10 +22,17 @@ import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
+import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.auth.AuthConfig
+import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.AuthScheme
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.modelMessage
@@ -38,6 +45,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
@@ -338,7 +346,7 @@ class WorkflowSchemaTest {
     val whole = runWorkflow(writing("count", 100.0))
 
     // Assert
-    assertEquals(mapOf("count" to 1), box.written("box"))
+    assertEquals(mapOf("count" to 1L), box.written("box"))
     assertEquals(3L, quoted.written("count"))
     assertEquals(100L, whole.written("count"))
     assertEquals(State.REMOVED, removed.written("count"))
@@ -369,8 +377,8 @@ class WorkflowSchemaTest {
     // Act
     val events = runWorkflow(workflow)
 
-    // Assert: as in Python, a state write is checked but stored as written.
-    assertEquals(mapOf("name" to "x", "value" to 1), events.written("record"))
+    // Assert: as in Python, a state write is checked without filling in defaults.
+    assertEquals(mapOf("name" to "x", "value" to 1L), events.written("record"))
   }
 
   @Test
@@ -390,7 +398,7 @@ class WorkflowSchemaTest {
     val merged = runWorkflow(delta("2", merge = true))
 
     // Assert
-    assertEquals(1, events.first { "count" in it.actions.stateDelta }.actions.stateDelta["count"])
+    assertEquals(1L, events.first { "count" in it.actions.stateDelta }.actions.stateDelta["count"])
     assertEquals(3L, emitted.first { "count" in it.actions.stateDelta }.actions.stateDelta["count"])
     assertEquals(2L, merged.first { "count" in it.actions.stateDelta }.actions.stateDelta["count"])
     assertRejects(
@@ -404,6 +412,143 @@ class WorkflowSchemaTest {
       runWorkflow(delta(secret, merge = true))
     }
   }
+
+  @Test
+  fun stateSchema_storesTheCheckedValueAsAReloadedSessionReadsIt() {
+    // Arrange
+    val stateSchema =
+      Schema(
+        type = Type.OBJECT,
+        properties =
+          mapOf(
+            "count" to Schema(type = Type.INTEGER),
+            "ids" to Schema(type = Type.ARRAY, items = Schema(type = Type.INTEGER)),
+          ),
+      )
+    val live = mutableMapOf<String, Any?>()
+    val writer = SchemaStateWriter("n", mapOf("count" to 3, "ids" to mutableListOf(1, 2)), live)
+    val workflow =
+      Workflow(name = "wf", edges = listOf(Edge(Start, writer)), stateSchema = stateSchema)
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: a JSON-backed session reads an integer back as a Long.
+    val written = session.events.first { "count" in it.actions.stateDelta }
+    val reloaded =
+      adkJson.decodeFromString(
+        Event.serializer(),
+        adkJson.encodeToString(Event.serializer(), written),
+      )
+    val expected: Map<String, Any?> = mapOf("count" to 3L, "ids" to listOf(1L, 2L))
+    assertEquals(expected, reloaded.actions.stateDelta.filterKeys { it in expected })
+    assertEquals(expected, written.actions.stateDelta.filterKeys { it in expected })
+    assertEquals(expected, live)
+    assertEquals(expected, expected.keys.associateWith { session.state[it] })
+  }
+
+  @Test
+  fun stateSchema_rejectsAValueWithNoJsonForm() {
+    // Arrange: a property with no type accepts any value, but a session can only store JSON.
+    fun writing(value: Any) =
+      Workflow(
+        name = "wf",
+        edges = listOf(Edge(Start, SchemaStateNode("n", "any", value))),
+        stateSchema = Schema(type = Type.OBJECT, properties = mapOf("any" to Schema())),
+      )
+
+    // Act
+    val events = runWorkflow(writing(mapOf("x" to 1.5)))
+
+    // Assert
+    assertEquals(mapOf("x" to 1.5), events.written("any"))
+    assertRejects(
+      "validation error: state key 'any' holds a value of type Opaque, which has no JSON form."
+    ) {
+      runWorkflow(writing(Opaque(secret)))
+    }
+    assertRejects("validation error: state key 'any' holds a value that is not strict JSON") {
+      runWorkflow(writing(Double.NaN))
+    }
+    assertRejects("validation error: state key 'any' holds a value that is not strict JSON") {
+      runWorkflow(writing(mapOf("x" to Double.POSITIVE_INFINITY)))
+    }
+  }
+
+  @Test
+  @OptIn(ExperimentalAuthApi::class)
+  fun stateSchema_keepsATypedCredentialTyped_soEventJsonStillRedactsIt() {
+    // Arrange
+    val credential = AuthCredential.ApiKey(Secret(secret))
+    val bareSecret = Secret(secret)
+    val config =
+      AuthConfig(
+        authScheme = AuthScheme.ApiKey(name = "key", location = AuthScheme.ApiKey.Location.QUERY),
+        rawAuthCredential = credential,
+      )
+    val writes =
+      mapOf(
+        "auth" to mapOf("key" to credential, "count" to 1),
+        "secret" to bareSecret,
+        "config" to config,
+        "keys" to listOf(credential),
+      )
+    val live = mutableMapOf<String, Any?>()
+    val workflow =
+      Workflow(
+        name = "wf",
+        edges = listOf(Edge(Start, SchemaStateWriter("n", writes, live))),
+        stateSchema =
+          Schema(type = Type.OBJECT, properties = writes.keys.associateWith { Schema() }),
+      )
+
+    // Act
+    val written = runWorkflow(workflow).first { "auth" in it.actions.stateDelta }
+
+    // Assert: each typed value stays the same instance, and adkJson, which the web server writes
+    // events with, leaves the secret out.
+    for (state in listOf<Map<String, Any?>>(written.actions.stateDelta, live)) {
+      assertEquals(mapOf("key" to credential, "count" to 1L), state["auth"])
+      assertSame(credential, (state["auth"] as Map<*, *>)["key"])
+      assertSame(bareSecret, state["secret"])
+      assertSame(config, state["config"])
+      assertSame(credential, (state["keys"] as List<*>).single())
+    }
+    assertFalse(secret in adkJson.encodeToString(Event.serializer(), written))
+  }
+
+  @Test
+  fun stateSchema_storesADeltaDetachedFromTheCallersList() {
+    // Arrange
+    fun delta(ids: MutableList<Long>, merge: Boolean) =
+      Workflow(
+        name = "wf",
+        edges = listOf(Edge(Start, SchemaDeltaNode("n", "ids", ids, merge))),
+        stateSchema =
+          Schema(
+            type = Type.OBJECT,
+            properties =
+              mapOf("ids" to Schema(type = Type.ARRAY, items = Schema(type = Type.INTEGER))),
+          ),
+      )
+    val emittedIds = mutableListOf(1L, 2L)
+    val mergedIds = mutableListOf(1L, 2L)
+
+    // Act
+    val emitted = runWorkflow(delta(emittedIds, merge = false))
+    val merged = runWorkflow(delta(mergedIds, merge = true))
+    emittedIds += 3L
+    mergedIds += 3L
+
+    // Assert
+    assertEquals(listOf(1L, 2L), emitted.written("ids"))
+    assertEquals(listOf(1L, 2L), merged.written("ids"))
+  }
+}
+
+/** A value with no JSON form, whose text no failure message may quote. */
+private class Opaque(private val text: String) {
+  override fun toString(): String = text
 }
 
 /** Returns the value the first event writing [key] puts in its state delta. */
@@ -456,6 +601,19 @@ private class SchemaDeltaNode(
     } else {
       emit(Event(author = name, actions = actions))
     }
+  }
+}
+
+/** Writes each of [writes], then records in [live] what [Context.state] holds for each key. */
+private class SchemaStateWriter(
+  override val name: String,
+  private val writes: Map<String, Any>,
+  private val live: MutableMap<String, Any?>,
+) : Node {
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    writes.forEach { (key, value) -> context.updateState(key, value) }
+    writes.keys.forEach { live[it] = context.state[it] }
+    emit("done")
   }
 }
 

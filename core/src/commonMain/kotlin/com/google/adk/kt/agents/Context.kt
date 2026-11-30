@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.ExperimentalLiveApi
@@ -24,6 +25,7 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.auth.signInConfig
 import com.google.adk.kt.auth.storedCredential
 import com.google.adk.kt.collections.concurrentMutableMapOf
@@ -32,6 +34,8 @@ import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.memory.MemoryEntry
 import com.google.adk.kt.memory.MemoryService
+import com.google.adk.kt.serialization.anyToJsonElement
+import com.google.adk.kt.serialization.jsonElementToAny
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.telemetry.TelemetryContextElement
@@ -285,8 +289,12 @@ open class Context(
   /**
    * Records a state change in [actions] `stateDelta` (copy-on-write) so it appears in [state] and
    * flushes on the next event. [State.TEMP_PREFIX] keys are never stored. Under a node's state
-   * schema, a key without a colon must be declared and its value must fit, unless the value is
-   * [State.REMOVED]; the checked value is stored.
+   * schema, a key without a colon must be declared and its value must fit and have a JSON form with
+   * finite numbers, unless the value is [State.REMOVED]; the checked value is stored in the JSON
+   * form a reloaded session reads back, and a typed credential stays typed.
+   *
+   * @throws IllegalArgumentException under a state schema, if [key] is not declared, or [value]
+   *   does not fit, has no JSON form or holds a non-finite number.
    */
   fun updateState(key: String, value: Any) {
     val stored = effectiveStateSchema?.let { validateStateEntry(it, key, value) } ?: value
@@ -295,7 +303,8 @@ open class Context(
 
   /**
    * Checks every entry of [delta] against the state schema in force here, if there is one. Returns
-   * [delta] itself when no value changes, otherwise a new map of the checked values.
+   * [delta] itself when every checked value is the same object, otherwise a new map of the checked
+   * values, so a value the schema checks never shares a list or map with the caller.
    */
   internal fun checkedStateDelta(delta: MutableMap<String, Any>): MutableMap<String, Any> {
     val schema = effectiveStateSchema ?: return delta
@@ -303,13 +312,14 @@ open class Context(
       delta.mapValuesTo(concurrentMutableMapOf()) { (key, value) ->
         validateStateEntry(schema, key, value)
       }
-    return if (checked == delta) delta else checked
+    return if (checked.all { (key, value) -> value === delta[key] }) delta else checked
   }
 
   /**
-   * Checks one state write against [schema] and returns the value to store. Any key containing a
-   * colon passes unchecked, as in ADK Python, since ADK keeps its own `<owner>:<key>` state beside
-   * the `app:`, `user:` and `temp:` scopes. So does the removal sentinel, which stands for absence.
+   * Checks one state write against [schema] and returns the value to store, in [storedForm]. Any
+   * key containing a colon passes unchecked, as in ADK Python, since ADK keeps its own
+   * `<owner>:<key>` state beside the `app:`, `user:` and `temp:` scopes. So does the removal
+   * sentinel, which stands for absence.
    */
   private fun validateStateEntry(schema: Schema, key: String, value: Any): Any {
     if (':' in key || value === State.REMOVED) return value
@@ -320,8 +330,38 @@ open class Context(
     val checked =
       ValueCoercer.coerceValue(value, propertySchema, "state key '$key'", fillDefaults = false)
         .getOrThrow()
-    return requireNotNull(checked) { "validation error: state key '$key' is null." }
+    return requireNotNull(storedForm(key, checked)) {
+      "validation error: state key '$key' is null."
+    }
   }
+
+  /**
+   * Returns [value] in the JSON form a reloaded session reads back, except that a typed credential
+   * stays typed, so that redacting output such as `adkJson` still hides its secrets.
+   */
+  @OptIn(ExperimentalAuthApi::class, FrameworkInternalApi::class)
+  private fun storedForm(key: String, value: Any?): Any? =
+    when (value) {
+      is AuthCredential,
+      is AuthConfig,
+      is Secret -> value
+      is Map<*, *> -> value.entries.associate { (k, v) -> k.toString() to storedForm(key, v) }
+      is List<*> -> value.map { storedForm(key, it) }
+      else -> {
+        val element =
+          anyToJsonElement(value) { unsupported ->
+            val type = unsupported::class.simpleName?.let { "type $it" } ?: "an unnamed type"
+            throw IllegalArgumentException(
+              "validation error: state key '$key' holds a value of $type, which has no JSON form."
+            )
+          }
+        require(SchemaUtils.isStrictJson(element)) {
+          "validation error: state key '$key' holds a value that is not strict JSON, such as a " +
+            "non-finite number."
+        }
+        jsonElementToAny(element)
+      }
+    }
 
   /**
    * The state schema in force here: this node's own [Node.stateSchema], or the nearest ancestor's.
@@ -339,8 +379,12 @@ open class Context(
 
   /**
    * Merges the given event actions into the current event actions, replacing [actions] with the
-   * merged result, after checking their state delta against the state schema in force here. Any
-   * reference to [actions] taken before the merge will not receive subsequent writes.
+   * merged result, after checking their state delta against the state schema in force here, as
+   * [updateState] does. Any reference to [actions] taken before the merge will not receive
+   * subsequent writes.
+   *
+   * @throws IllegalArgumentException under a state schema, if a state delta key is not declared, or
+   *   its value does not fit, has no JSON form or holds a non-finite number.
    */
   fun mergeEventActions(actions: EventActions) {
     val checked = actions.copy(stateDelta = checkedStateDelta(actions.stateDelta))
