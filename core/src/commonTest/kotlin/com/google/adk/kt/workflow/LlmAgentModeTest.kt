@@ -241,6 +241,26 @@ private val LABEL_SCHEMA =
     required = listOf("label", "score"),
   )
 
+/**
+ * An object whose single `anyOf` branch picks `kind` and needs `a`, leaving `note` to the parent.
+ */
+private val KIND_A_SCHEMA =
+  Schema(
+    type = Type.OBJECT,
+    properties = listOf("kind", "a", "note").associateWith { Schema(type = Type.STRING) },
+    anyOf =
+      listOf(
+        Schema(
+          properties =
+            mapOf(
+              "kind" to Schema(type = Type.STRING, enum = listOf("A")),
+              "a" to Schema(type = Type.STRING),
+            ),
+          required = listOf("kind", "a"),
+        )
+      ),
+  )
+
 class LlmAgentModeTest {
 
   @Test
@@ -337,6 +357,65 @@ class LlmAgentModeTest {
 
     // Assert: `finish_task` carries the schema instead.
     assertEquals(listOf("finish_task"), model.declaredToolNames())
+  }
+
+  @Test
+  fun setModelResponse_keyItsAnyOfBranchOmits_endsWithTheAnswer() = runBlocking {
+    // Arrange
+    val answer = mapOf("kind" to "A", "a" to "x", "note" to "hi")
+    val model = ModeScriptedModel(call("set_model_response", answer), name = "gemini-2.0-flash")
+    val agent =
+      LlmAgent(
+        name = "pick",
+        model = model,
+        tools = listOf(DummyTool("lookup", declares = true)),
+        outputSchema = KIND_A_SCHEMA,
+      )
+    val capture = ModeCaptureNode()
+
+    // Act
+    val unused = runWorkflow("go", Edge(Start, agent), Edge(agent, capture))
+
+    // Assert
+    assertEquals(1, model.requests.size)
+    assertEquals(answer, capture.received)
+  }
+
+  @Test
+  fun setModelResponse_valueOutsideTheEnum_returnsValidationErrorAndModelRetries() = runBlocking {
+    // Arrange: a Gemini 2.x agent with tools answers via `set_model_response`, first with MAYBE.
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("answer" to Schema(type = Type.STRING, enum = listOf("YES", "NO"))),
+        required = listOf("answer"),
+      )
+    val model =
+      ModeScriptedModel(
+        call("set_model_response", mapOf("answer" to "MAYBE")),
+        call("set_model_response", mapOf("answer" to "YES")),
+        name = "gemini-2.0-flash",
+      )
+    val agent =
+      LlmAgent(
+        name = "confirm",
+        model = model,
+        tools = listOf(DummyTool("lookup", declares = true)),
+        outputSchema = schema,
+      )
+    val capture = ModeCaptureNode()
+
+    // Act
+    val events = runWorkflow("confirm", Edge(Start, agent), Edge(agent, capture))
+
+    // Assert: the error names the rule but not the value, and the node ends with the retry.
+    val rejection =
+      events.flatMap { it.functionResponses() }.first { it.name == "set_model_response" }
+    val error = rejection.response["error"] as String
+    assertContains(error, "not one of the schema's enum values")
+    assertFalse("MAYBE" in error)
+    assertEquals(2, model.requests.size)
+    assertEquals(mapOf("answer" to "YES"), capture.received)
   }
 
   @Test
@@ -1295,6 +1374,33 @@ class LlmAgentModeTest {
     assertContains(firstAnswer.response["error"] as String, "not one of the schema's enum values")
     assertEquals(2, model.requests.size)
     assertEquals(mapOf("answer" to "NO"), capture.received)
+  }
+
+  @Test
+  fun finishTask_keyItsAnyOfBranchOmits_savesTheAnswer() = runBlocking {
+    // Arrange
+    val answer = mapOf("kind" to "A", "a" to "x", "note" to "hi")
+    val worker =
+      taskAgent(
+        "worker",
+        ModeScriptedModel(call("finish_task", answer)),
+        outputSchema = KIND_A_SCHEMA,
+        outputKey = "answer",
+      )
+    val root =
+      coordinator(
+        ModeScriptedModel(call("worker", mapOf("request" to "pick")), text("all done")),
+        listOf(worker),
+      )
+    val runner = runnerFor(root)
+
+    // Act
+    val events = runner.send("go").contentful()
+
+    // Assert
+    assertEquals(answer, events.single { it.output != null }.output)
+    val state = checkNotNull(runner.sessionService.getSession(SessionKey("app", "u", "s"))).state
+    assertEquals(answer, state["answer"])
   }
 
   @Test

@@ -266,7 +266,13 @@ class SchemaUtilsTest {
         type = Type.OBJECT,
         properties = mapOf("a" to Schema(type = Type.STRING)),
         anyOf =
-          listOf(Schema(type = Type.OBJECT, properties = mapOf("b" to Schema(type = Type.INTEGER)))),
+          listOf(
+            Schema(
+              type = Type.OBJECT,
+              properties = mapOf("b" to Schema(type = Type.INTEGER)),
+              required = listOf("b"),
+            )
+          ),
       )
 
     val result = SchemaUtils.validateMapOnSchema(mapOf("a" to "x"), schema, "Input")
@@ -318,6 +324,132 @@ class SchemaUtilsTest {
     assertTrue(SchemaUtils.validateMapOnSchema(mapOf("b" to "y"), schema, "Input").isSuccess)
     // Neither alternative is satisfied, so the map is still rejected.
     assertTrue(SchemaUtils.validateMapOnSchema(emptyMap(), schema, "Input").isFailure)
+  }
+
+  @Test
+  fun validateMapOnSchema_anyOfMemberOmittingAParentKey_returnsSuccess() {
+    val args = mapOf("kind" to "A", "a" to "x", "note" to "hi")
+
+    val result = SchemaUtils.validateMapOnSchema(args, KIND_A_OR_B, "Output")
+
+    assertTrue(result.isSuccess)
+  }
+
+  @Test
+  fun validateMapOnSchema_keyNoSchemaInTheUnionDeclares_returnsFailure() {
+    val args = mapOf("kind" to "A", "a" to "x", "extra" to "hi")
+
+    val result = SchemaUtils.validateMapOnSchema(args, KIND_A_OR_B, "Output")
+
+    assertTrue(result.isFailure)
+  }
+
+  @Test
+  fun validateMapOnSchema_keyOnlyTheMatchingMemberDeclares_isCheckedAgainstTheMember() {
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("kind" to Schema(type = Type.STRING)),
+        anyOf = listOf(kindMember("A", "a"), kindMember("B", "b")),
+      )
+
+    fun validate(args: Map<String, Any?>) = SchemaUtils.validateMapOnSchema(args, schema, "Output")
+
+    assertTrue(validate(mapOf("kind" to "A", "a" to "x")).isSuccess)
+    assertTrue(validate(mapOf("kind" to "A", "a" to 1)).isFailure)
+    // A key that only another member declares does not belong to this one.
+    assertTrue(validate(mapOf("kind" to "A", "a" to "x", "b" to "y")).isFailure)
+  }
+
+  @Test
+  fun validateMapOnSchema_openMemberBeforeOneDeclaringTheKey_returnsSuccess() {
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("a" to Schema(type = Type.STRING)),
+        anyOf =
+          listOf(
+            Schema(required = listOf("a")),
+            Schema(properties = mapOf("b" to Schema(type = Type.STRING))),
+          ),
+      )
+
+    val result = SchemaUtils.validateMapOnSchema(mapOf("a" to "x", "b" to "y"), schema, "Output")
+
+    assertTrue(result.isSuccess)
+  }
+
+  @Test
+  fun validateMapOnSchema_keyANestedMemberDeclares_returnsSuccessInEitherOrder() {
+    val open = Schema(required = listOf("a"))
+    val leaf = Schema(properties = mapOf("b" to Schema(type = Type.STRING)))
+
+    for (members in listOf(listOf(open, leaf), listOf(leaf, open))) {
+      val schema =
+        Schema(
+          type = Type.OBJECT,
+          properties = mapOf("a" to Schema(type = Type.STRING)),
+          anyOf = listOf(Schema(anyOf = members)),
+        )
+
+      val result = SchemaUtils.validateMapOnSchema(mapOf("a" to "x", "b" to "y"), schema, "Output")
+
+      assertTrue(result.isSuccess, "members: $members")
+    }
+  }
+
+  @Test
+  fun validateMapOnSchema_unionWithoutKeyChecks_stopsAtTheFirstMatch() {
+    // Nothing here declares keys, so the open first member settles it; the second never runs.
+    var tooComplex =
+      Schema(properties = mapOf("z" to Schema(type = Type.STRING)), required = listOf("z"))
+    repeat(24) { tooComplex = Schema(anyOf = listOf(tooComplex, tooComplex)) }
+    val schema =
+      Schema(type = Type.OBJECT, anyOf = listOf(Schema(required = listOf("a")), tooComplex))
+
+    val result = SchemaUtils.validateMapOnSchema(mapOf("a" to "x"), schema, "Output")
+
+    assertTrue(result.isSuccess, "got: ${result.exceptionOrNull()?.message}")
+  }
+
+  @Test
+  fun validateMapOnSchema_closedSchemaWithoutProperties_takesNoKey() {
+    val schema = Schema(additionalProperties = false)
+
+    assertTrue(SchemaUtils.validateMapOnSchema(mapOf("a" to "x"), schema, "Output").isFailure)
+    assertTrue(SchemaUtils.validateMapOnSchema(emptyMap(), schema, "Output").isSuccess)
+  }
+
+  @Test
+  fun validateMapOnSchema_closedMemberOmittingAParentKey_returnsFailure() {
+    val member =
+      Schema(properties = mapOf("kind" to Schema(type = Type.STRING)), additionalProperties = false)
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = listOf("kind", "note").associateWith { Schema(type = Type.STRING) },
+        anyOf = listOf(member),
+      )
+
+    val result =
+      SchemaUtils.validateMapOnSchema(mapOf("kind" to "A", "note" to "hi"), schema, "Output")
+
+    assertTrue(result.isFailure)
+  }
+
+  @Test
+  fun validateMapOnSchema_closedParentWithAKeyOnlyAMemberDeclares_returnsFailure() {
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("kind" to Schema(type = Type.STRING)),
+        additionalProperties = false,
+        anyOf = listOf(kindMember("A", "a")),
+      )
+
+    val result = SchemaUtils.validateMapOnSchema(mapOf("kind" to "A", "a" to "x"), schema, "Output")
+
+    assertTrue(result.isFailure)
   }
 
   @Test
@@ -1643,6 +1775,29 @@ class SchemaUtilsTest {
   }
 
   @Test
+  fun parseModelOutput_anyOfMemberOmittingAParentKey_parsesTheObject() {
+    val output = SchemaUtils.parseModelOutput(KIND_A_OR_B, """{"kind":"A","a":"x","note":"hi"}""")
+
+    assertEquals(mapOf("kind" to "A", "a" to "x", "note" to "hi"), output)
+  }
+
+  @Test
+  fun validateValue_badValueForAKeyOnlyAMemberDeclares_doesNotCallTheKeyUndeclared() {
+    val schema =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("kind" to Schema(type = Type.STRING)),
+        anyOf = listOf(kindMember("A", "a")),
+      )
+
+    val failure =
+      SchemaUtils.validateValue(mapOf("kind" to "A", "a" to 1), schema).exceptionOrNull()
+
+    assertTrue(failure != null)
+    assertFalse(failure.message.orEmpty().contains("does not declare"), "got: ${failure.message}")
+  }
+
+  @Test
   fun parseModelOutput_fencedJson_parsesTheObject() {
     val schema =
       Schema(type = Type.OBJECT, properties = mapOf("name" to Schema(type = Type.STRING)))
@@ -2075,3 +2230,22 @@ class SchemaUtilsTest {
     assertEquals(types.associateWith { Type.OBJECT to false }, shapes)
   }
 }
+
+/** An object whose `kind` picks the `anyOf` member; each member lists only some of its keys. */
+private val KIND_A_OR_B =
+  Schema(
+    type = Type.OBJECT,
+    properties = listOf("kind", "a", "b", "note").associateWith { Schema(type = Type.STRING) },
+    anyOf = listOf(kindMember("A", "a"), kindMember("B", "b")),
+  )
+
+/** An `anyOf` member that takes [kind] and requires it with [key]. */
+private fun kindMember(kind: String, key: String) =
+  Schema(
+    properties =
+      mapOf(
+        "kind" to Schema(type = Type.STRING, enum = listOf(kind)),
+        key to Schema(type = Type.STRING),
+      ),
+    required = listOf("kind", key),
+  )

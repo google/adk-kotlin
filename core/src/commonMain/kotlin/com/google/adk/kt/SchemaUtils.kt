@@ -73,7 +73,10 @@ object SchemaUtils {
    */
   internal class SchemaTooComplexException(message: String) : IllegalArgumentException(message)
 
-  private fun tooComplex(argsName: String): Result<Unit> =
+  /** A key the schema does not declare, kept apart because its message names the key. */
+  private class UndeclaredKeyException(message: String) : IllegalArgumentException(message)
+
+  private fun <T> tooComplex(argsName: String): Result<T> =
     Result.failure(
       SchemaTooComplexException(
         "$argsName schema is too complex to validate: it tried more than $MAX_UNION_CHECKS union " +
@@ -163,7 +166,7 @@ object SchemaUtils {
             return Result.failure(IllegalArgumentException("$argsName value is not a map: $value"))
           }
           @Suppress("UNCHECKED_CAST")
-          return validateMapOnSchema(value as Map<String, Any?>, schema, argsName, budget)
+          return validateMapOnSchema(value as Map<String, Any?>, schema, argsName, budget).map {}
         }
         Type.NULL -> value == null
         // No declared type is no constraint, the same as an absent one. Rejecting here would fail
@@ -205,14 +208,23 @@ object SchemaUtils {
    *   [IllegalArgumentException] describing the first validation error otherwise.
    */
   fun validateMapOnSchema(args: Map<String, Any?>, schema: Schema, argsName: String): Result<Unit> =
-    validateMapOnSchema(args, schema, argsName, UnionBudget())
+    validateMapOnSchema(args, schema, argsName, UnionBudget()).map {}
 
+  /**
+   * Returns whether every key was checked against declared keys. A key counts as declared if
+   * [schema] declares it, an enclosing schema does ([inherited]), or the `anyOf` member that
+   * matched checked it, so a member need not repeat its parent's keys; with `additionalProperties =
+   * false` a schema takes only its own keys, as [ValueCoercer] reads it. [enclosingChecksKeys] says
+   * whether an enclosing schema rejects a key that no member checked.
+   */
   private fun validateMapOnSchema(
     args: Map<String, Any?>,
     schema: Schema,
     argsName: String,
     budget: UnionBudget,
-  ): Result<Unit> {
+    inherited: Set<String> = emptySet(),
+    enclosingChecksKeys: Boolean = false,
+  ): Result<Boolean> {
     // What is being validated is a map, so a schema declaring some other type describes it in no
     // way at all. Nothing further down reads `type`: the key check is what used to turn a
     // non-object schema away, and it only runs for a schema that names properties. Rejecting here
@@ -225,11 +237,19 @@ object SchemaUtils {
         )
       )
     }
+    val open = schema.additionalProperties != false
+    // A closed schema without properties takes no key, as ValueCoercer reads it.
+    val properties = schema.properties ?: if (open) null else emptyMap()
+    // Whether an open schema here or above needs a matched member to cover a key it lacks.
+    val checksKeys = open && (enclosingChecksKeys || properties != null)
+    var memberCheckedKeys = false
     // Every alternative is a schema in its own right and the map has to satisfy one of them. That
     // is ANDed with whatever else this schema declares, the way `matchType` reads a union for a
     // value -- a schema does not stop meaning what it says because it also carries an `anyOf`.
     val anyOf = schema.anyOf
     if (anyOf != null) {
+      val declared = inherited + properties?.keys.orEmpty()
+      val keyLeftOver = checksKeys && args.keys.any { it !in declared }
       var matched = false
       for (member in anyOf) {
         if (!budget.spend()) return tooComplex(argsName)
@@ -237,10 +257,13 @@ object SchemaUtils {
         // here skips building a failure only to discard it -- this loop runs up to the budget's
         // thousand alternatives, and each rejection allocates a message describing the schema.
         if (!member.canDescribeAMap()) continue
-        val memberResult = validateMapOnSchema(args, member, argsName, budget)
+        val memberResult = validateMapOnSchema(args, member, argsName, budget, declared, checksKeys)
         if (memberResult.isSuccess) {
           matched = true
-          break
+          memberCheckedKeys = memberResult.getOrThrow()
+          // A member that checked no keys may leave one that a later member declares.
+          if (memberCheckedKeys || !keyLeftOver) break
+          continue
         }
         // As in `matchType`: a member that exhausted the budget did not fail to match, and saying
         // so is only possible if the reason is carried out of the loop rather than dropped.
@@ -253,18 +276,19 @@ object SchemaUtils {
         )
       }
     }
-    // Only a schema that names properties can say a key does not belong. A schema that names none
-    // -- a union, a member of one, or an object left open on purpose -- is describing something
-    // other than the key set, and reading its absent property map as "no key is allowed" would
-    // reject every argument. An empty map is not the same statement: that one does say no key is
-    // allowed, and is still enforced.
-    val properties = schema.properties
+    // Only a schema that names properties, or a closed one, can say a key does not belong. An open
+    // schema that names none -- a union, a member of one, or an object left open on purpose -- is
+    // describing something other than the key set, and reading its absent property map as "no key
+    // is allowed" would reject every argument. An empty map is not the same statement: that one
+    // does say no key is allowed, and is still enforced.
     if (properties != null) {
       for ((key, value) in args) {
         // Check if the argument is in the schema.
         if (!properties.containsKey(key)) {
+          // An enclosing schema or the matched member checks a key it declares.
+          if (open && (key in inherited || memberCheckedKeys)) continue
           return Result.failure(
-            IllegalArgumentException(
+            UndeclaredKeyException(
               "$argsName arg: $key doesn't exist in ${argsName.lowercase()} schema: ${schema.summary()}"
             )
           )
@@ -289,7 +313,7 @@ object SchemaUtils {
         )
       }
     }
-    return Result.success(Unit)
+    return Result.success(properties != null || memberCheckedKeys)
   }
 
   /**
@@ -341,14 +365,10 @@ object SchemaUtils {
       val args = data.entries.associate { (k, v) -> k.toString() to v }
       val failure = validateMapOnSchema(args, schema, "Value").exceptionOrNull()
       if (failure == null) return Result.success(args.normalizedBySchema(schema))
-      val properties = schema.properties
       // An undeclared key is data, so it goes unnamed; other messages name only the schema's parts.
       detail =
-        if (properties != null && args.keys.any { it !in properties }) {
-          "it has a key the schema does not declare"
-        } else {
-          failure.message
-        }
+        if (failure is UndeclaredKeyException) "it has a key the schema does not declare"
+        else failure.message
     } else {
       val failure = matchType(data, schema, "Value", UnionBudget()).exceptionOrNull()
       if (failure == null)
