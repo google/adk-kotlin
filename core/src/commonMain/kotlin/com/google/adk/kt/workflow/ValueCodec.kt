@@ -126,13 +126,33 @@ internal class ValueCodec<T>(val kType: KType) : PortCodec<T> {
    */
   override fun encode(value: Any?, what: String): Any? {
     if (value == null) return null
-    val typed =
-      try {
-        coerce(value, what)
-      } catch (e: NodeInputValidationException) {
-        // A value of another type is a bad output, not a bad node input.
-        throw IllegalArgumentException(e.message, e)
-      }
+    return jsonElementToAny(encodeTyped(typedForOutput(value, what), what, outputJson))
+  }
+
+  /**
+   * Like [encode], but throws [IllegalArgumentException] when [value] holds a typed credential with
+   * secrets inside it, since its JSON form would carry them as plain text that output redacting
+   * secrets no longer hides.
+   */
+  fun encodeWithoutSecrets(value: Any?, what: String): Any? {
+    if (value == null) return null
+    val typed = typedForOutput(value, what)
+    val element = encodeTyped(typed, what, outputJson)
+    require(element == encodeTyped(typed, what, redactingOutputJson)) {
+      "$what holds a credential inside another value. Store each credential under its own key."
+    }
+    return jsonElementToAny(element)
+  }
+
+  private fun typedForOutput(value: Any, what: String): T =
+    try {
+      coerce(value, what)
+    } catch (e: NodeInputValidationException) {
+      // A value of another type is a bad output, not a bad node input.
+      throw IllegalArgumentException(e.message, e)
+    }
+
+  private fun encodeTyped(typed: T, what: String, json: Json): JsonElement {
     val serializer =
       jsonSerializer
         ?: throw IllegalArgumentException(
@@ -140,13 +160,13 @@ internal class ValueCodec<T>(val kType: KType) : PortCodec<T> {
         )
     val element =
       try {
-        outputJson.encodeToJsonElement(serializer, typed)
+        json.encodeToJsonElement(serializer, typed)
       } catch (e: IllegalArgumentException) {
         // Also catches SerializationException; its message can quote the value, so no cause.
         throw IllegalArgumentException("$what has no JSON form as $kType.")
       }
     if (element is JsonNull) throw IllegalArgumentException("$what encodes to null as $kType.")
-    return jsonElementToAny(element)
+    return element
   }
 
   @Suppress("UNCHECKED_CAST")
@@ -297,6 +317,14 @@ private fun readLiterals(element: JsonElement, descriptor: SerialDescriptor): Js
 @OptIn(ExperimentalAuthApi::class, SecretAccess::class)
 private val outputJson: Json =
   Json(adkSecretRevealingJson) {
+    explicitNulls = true
+    encodeDefaults = true
+  }
+
+/** [outputJson] that leaves credential secrets out, as [adkJson] does. */
+@OptIn(FrameworkInternalApi::class)
+private val redactingOutputJson: Json =
+  Json(adkJson) {
     explicitNulls = true
     encodeDefaults = true
   }

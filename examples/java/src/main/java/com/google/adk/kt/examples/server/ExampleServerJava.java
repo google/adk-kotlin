@@ -42,6 +42,7 @@ import com.google.adk.kt.examples.workflow.RetryWorkflowJava;
 import com.google.adk.kt.examples.workflow.RouteWorkflowJava;
 import com.google.adk.kt.examples.workflow.SequenceWorkflowJava;
 import com.google.adk.kt.examples.workflow.StateWorkflowJava;
+import com.google.adk.kt.examples.workflow.TypedStateWorkflowJava;
 import com.google.adk.kt.examples.workflow.UseAsOutputWorkflowJava;
 import com.google.adk.kt.models.Gemini;
 import com.google.adk.kt.models.Model;
@@ -57,8 +58,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Serves several example agents and the ports of adk-python's workflow samples over HTTP, so the
- * Development UI can drive them.
+ * Serves several example agents and the workflow samples, mostly ports of adk-python's, over HTTP,
+ * so the Development UI can drive them.
  *
  * <p>The endpoints have no authentication, so this binds loopback and is meant for a local run.
  * Pass {@code --port} to change the port, {@code --dev} to also serve the Development UI (an {@link
@@ -117,9 +118,7 @@ public final class ExampleServerJava {
     return App.builder().appName(agent.getName()).rootAgent(agent).build();
   }
 
-  /**
-   * The workflow ports as apps named after adk-python's sample directories, using {@code model}.
-   */
+  /** The workflow samples as apps on {@code model}, each port named after its adk-python sample. */
   private static List<App> workflowApps(Model model) {
     return List.of(
         workflowApp("agent_in_workflow", AgentInWorkflowJava.create(model)),
@@ -141,6 +140,7 @@ public final class ExampleServerJava {
         workflowApp("route", RouteWorkflowJava.create(model)),
         workflowApp("sequence", SequenceWorkflowJava.create(model)),
         workflowApp("state", StateWorkflowJava.create()),
+        workflowApp("typed_state", TypedStateWorkflowJava.create()),
         workflowApp("use_as_output", UseAsOutputWorkflowJava.create(model)));
   }
 

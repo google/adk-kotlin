@@ -170,6 +170,10 @@ class InMemorySessionService : SessionService {
    */
   private fun routeInitialState(key: SessionKey, state: Map<String, Any>?): Map<String, Any> {
     val scoped = splitInitialStateByScope(state.orEmpty().filterValues { it !== State.REMOVED })
+    // A persistent service fails on such a value, so warn where this one would accept it silently.
+    NonJsonStateWarning.warnOnNonJsonValues(
+      scoped.appState.values + scoped.userState.values + scoped.sessionState.values
+    )
     for ((name, value) in scoped.appState) {
       appState.getOrPut(key.appName) { mutableMapOf() }[name] = value
     }

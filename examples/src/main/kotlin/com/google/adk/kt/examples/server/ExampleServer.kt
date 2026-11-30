@@ -51,6 +51,7 @@ import com.google.adk.kt.examples.workflow.RetryWorkflow
 import com.google.adk.kt.examples.workflow.RouteWorkflow
 import com.google.adk.kt.examples.workflow.SequenceWorkflow
 import com.google.adk.kt.examples.workflow.StateWorkflow
+import com.google.adk.kt.examples.workflow.TypedStateWorkflow
 import com.google.adk.kt.examples.workflow.UseAsOutputWorkflow
 import com.google.adk.kt.models.Gemini
 import com.google.adk.kt.models.Model
@@ -62,8 +63,8 @@ import com.google.adk.kt.webserver.dev.AdkDevServer
 import com.google.adk.kt.webserver.loaders.InMemoryAppLoader
 
 /**
- * Serves five of the example agents and the ports of adk-python's workflow samples over HTTP, so
- * the Development UI can drive them.
+ * Serves five of the example agents and the workflow samples, mostly ports of adk-python's, over
+ * HTTP, so the Development UI can drive them.
  *
  * The endpoints have no authentication, so this binds loopback and is meant for a local run;
  * reaching it from anywhere else needs an authenticating layer in front.
@@ -132,7 +133,7 @@ private const val MODEL_NAME = "gemini-3.8-flash"
 /** Serves [agent] as an app named after it. */
 private fun appOf(agent: BaseAgent): App = App(appName = agent.name, rootAgent = agent)
 
-/** The workflow ports as apps named after adk-python's sample directories, using [model]. */
+/** The workflow samples as apps on [model], each port named after its adk-python sample. */
 @OptIn(ExperimentalWorkflowApi::class)
 private fun workflowApps(model: Model): Array<App> =
   arrayOf(
@@ -155,5 +156,6 @@ private fun workflowApps(model: Model): Array<App> =
     App(appName = "route", rootNode = RouteWorkflow.create(model)),
     App(appName = "sequence", rootNode = SequenceWorkflow.create(model)),
     App(appName = "state", rootNode = StateWorkflow.create()),
+    App(appName = "typed_state", rootNode = TypedStateWorkflow.create()),
     App(appName = "use_as_output", rootNode = UseAsOutputWorkflow.create(model)),
   )
