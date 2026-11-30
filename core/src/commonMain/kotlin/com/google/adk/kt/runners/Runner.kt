@@ -104,7 +104,9 @@ interface Runner : AutoCloseable {
    * Runs the root agent or node, such as a workflow, live and returns a cold [Flow] of the run's
    * [Event]s, delivering a live agent's inline audio, video, and image data to the caller without
    * storing it in the session. An agent talks over a live (bidirectional streaming) connection
-   * until the caller closes [liveRequestQueue] or the model ends the session, with no
+   * until the caller closes [liveRequestQueue] or the model ends the session (waiting up to
+   * [com.google.adk.kt.agents.LiveRunConfig.toolFinishTimeout] for running background tool calls,
+   * 10 seconds by default or zero to skip, plus up to 1 second to stop the rest), with no
    * [RunConfig.maxLlmCalls] limit; a node starts with no input and runs until it ends. The returned
    * flow fails with [UnsupportedOperationException] for a task agent inside a node root that
    * delegates to task sub-agents (before anything connects when the root's graph holds it,

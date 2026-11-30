@@ -165,6 +165,40 @@ internal class LiveRun(
     }
   }
 
+  /** The answer event ids a live node's fresh connection sent in its history. */
+  private val sentHistoryAnswerEvents = AtomicReference(emptyMap<String, Set<String>>())
+
+  /** Records that the live node at [nodePath] sent history holding answer [eventIds]. */
+  fun recordSentHistoryAnswerEvents(nodePath: String, eventIds: Set<String>) {
+    sentHistoryAnswerEvents.mutate { it + (nodePath to it[nodePath].orEmpty() + eventIds) }
+  }
+
+  /** Takes the answer event ids [recordSentHistoryAnswerEvents] recorded for [nodePath]. */
+  fun takeSentHistoryAnswerEvents(nodePath: String): Set<String> {
+    while (true) {
+      val sent = sentHistoryAnswerEvents.load()
+      val taken = sent[nodePath] ?: return emptySet()
+      if (sentHistoryAnswerEvents.compareAndSet(sent, sent - nodePath)) return taken
+    }
+  }
+
+  /** Nodes whose live caller input ended the model's current turn; see [recordTurnBoundary]. */
+  private val turnBoundaries = AtomicReference(emptySet<String>())
+
+  /** Records that caller input ended the model turn at [nodePath]. */
+  fun recordTurnBoundary(nodePath: String) {
+    turnBoundaries.mutate { it + nodePath }
+  }
+
+  /** Whether [recordTurnBoundary] marked a turn end for [nodePath] since the last check. */
+  fun takeTurnBoundary(nodePath: String): Boolean {
+    while (true) {
+      val marked = turnBoundaries.load()
+      if (nodePath !in marked) return false
+      if (turnBoundaries.compareAndSet(marked, marked - nodePath)) return true
+    }
+  }
+
   /**
    * Leaves [saves], which a turn of the live node at [nodePath] left running when its round ended
    * it, for that round to wait for, emit and cancel.
@@ -268,6 +302,12 @@ internal class LiveRun(
       return taken.stored
     }
   }
+
+  /**
+   * The ids of the answer events the last built request's history holds, narrated or not. A call id
+   * can be answered more than once, so the answers are told apart by their events.
+   */
+  @Volatile var historyAnswerIds: Set<String> = emptySet()
 
   /**
    * The calls the live tools ran in the background, which the history keeps unanswered since their

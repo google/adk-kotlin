@@ -73,6 +73,9 @@ internal class ContentsProcessor : LlmRequestProcessor {
         singleTurnNode && !agent.includeContentsExplicit -> IncludeContents.NONE
         else -> agent.includeContents
       }
+    // Live runs track kept answer events by id, which narration can hide from the contents.
+    val liveRun = context.liveRun
+    val answerIds = mutableSetOf<String>()
     val history =
       HistoryRewriterProcessor()
         .rewrite(
@@ -85,8 +88,10 @@ internal class ContentsProcessor : LlmRequestProcessor {
           isolationScope = frameworkData.isolationScope,
           userContent = frameworkData.isolationScope?.let { taskOpeningMessage(context) },
           handoffInputId = currentCoroutineContext()[HandoffInput]?.eventId,
-          keptCallIds = context.liveRun?.historyKeptCallIds.orEmpty(),
+          answerIds = answerIds,
+          keptCallIds = liveRun?.historyKeptCallIds.orEmpty(),
         )
+    liveRun?.historyAnswerIds = answerIds
 
     val newContents =
       if (request.contents.isNotEmpty()) {

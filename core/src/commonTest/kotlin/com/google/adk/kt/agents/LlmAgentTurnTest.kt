@@ -76,6 +76,7 @@ import com.google.adk.kt.testing.nonBlockingTool
 import com.google.adk.kt.testing.outputTranscription
 import com.google.adk.kt.testing.simplifyEvents
 import com.google.adk.kt.testing.storedBytes
+import com.google.adk.kt.testing.storedEvents
 import com.google.adk.kt.testing.testApiKeyConfig
 import com.google.adk.kt.testing.transferToAgentCallPart
 import com.google.adk.kt.testing.turnComplete
@@ -92,6 +93,7 @@ import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.GroundingMetadata
@@ -106,6 +108,7 @@ import com.google.adk.kt.types.TurnCompleteReason
 import com.google.adk.kt.types.UsageMetadata
 import com.google.adk.kt.types.VoiceActivity
 import com.google.adk.kt.types.VoiceActivityType
+import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import com.google.genai.kotlin.GenAiApiException
@@ -114,8 +117,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -129,6 +134,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
@@ -345,6 +351,331 @@ class LlmAgentTurnTest {
           .filter { it.response == stoppedAnswer("monitor") }
       assertEquals(listOf("c2"), stopped.map { it.id })
     }
+
+  @Test
+  fun runLive_freshRestartWithAStoredBackgroundAnswerQueued_dropsTheQueuedAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true)
+
+      assertThat(restart.heard).isEmpty()
+      assertThat(restart.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithAStoredAnswerToACallWithoutAnId_dropsTheQueuedAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val restart =
+        freshRestartWithAQueuedAnswer(stored = true, callId = null, liveSessionId = null)
+
+      assertThat(restart.heard).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithAnUnstoredBackgroundAnswerQueued_stillSendsIt() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = false)
+
+      assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithQueuedAnswerMissingFromHistory_keepsItsCallInHistory() {
+    runBlocking(BackgroundToolCalls) {
+      val restart =
+        freshRestartWithAQueuedAnswer(stored = true, liveSessionId = null, storeAnswer = false)
+
+      assertThat(restart.history.mapNotNull { it.functionCall?.name }).containsExactly("slow")
+      assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartAfterBackgroundAnswerWriteFails_dropsStoredAndReplaysUnstored() {
+    runBlocking(BackgroundToolCalls) {
+      val stored = freshRestartWithAQueuedAnswer(stored = true, failOnAnswerWrite = true)
+      assertThat(stored.heard).isEmpty()
+      assertThat(stored.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+
+      val unstored =
+        freshRestartWithAQueuedAnswer(
+          stored = true,
+          liveSessionId = null,
+          storeAnswer = false,
+          failOnAnswerWrite = true,
+        )
+      assertThat(unstored.history.mapNotNull { it.functionCall?.name }).containsExactly("slow")
+      assertThat(unstored.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartAfterInTurnAnswerWriteCancels_doesNotResendIt() {
+    runBlocking {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, failOnAnswerWrite = true)
+
+      assertThat(restart.heard).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWhoseHistoryLacksAStoredBackgroundAnswer_stillSendsItOnce() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, currentTurnOnly = true)
+
+      assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithABackgroundStreamQueued_dropsOnlyItsStoredPendingAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, streams = true)
+
+      assertThat(restart.heard).containsExactly(mapOf("result" to "300"))
+    }
+  }
+
+  @Test
+  fun runLive_storedBackgroundAnswerDuringTheDrain_reachesTheFreshSessionOnlyInItsHistory() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, drains = true)
+
+      assertThat(restart.heard).isEmpty()
+      assertThat(restart.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+    }
+  }
+
+  @Test
+  fun runLive_secondFreshRestartWhoseHistoryDropsTheNarratedAnswer_stillSendsTheQueuedOne() {
+    runBlocking(BackgroundToolCalls) {
+      secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = false)
+    }
+  }
+
+  @Test
+  fun runLive_secondFreshRestartKeepingAnEarlierAnswerToTheSameCallId_stillSendsTheQueuedOne() {
+    runBlocking(BackgroundToolCalls) {
+      secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = true)
+    }
+  }
+
+  /**
+   * Restarts fresh twice while `slow`'s answer is queued; the third session's history drops its
+   * narration. With [reusesCallId], an earlier call answered under the same id stays in it.
+   */
+  private suspend fun secondFreshRestartDroppingTheNarratedAnswer(reusesCallId: Boolean) {
+    // Arrange: `slow`'s queued answer is narrated before `fast`'s last answer, which drops it.
+    val oldAnswered = CompletableDeferred<Unit>()
+    val writing = CompletableDeferred<Unit>()
+    val slowReleased = CompletableDeferred<Unit>()
+    val slowAnswered = CompletableDeferred<Unit>()
+    val fastAnswered = CompletableDeferred<Unit>()
+    val nextSent = CompletableDeferred<Unit>()
+    val first =
+      ScriptedConn("c0") {
+        if (reusesCallId) {
+          emit(modelFunctionCallResponse("old", id = "c1"))
+          oldAnswered.await()
+        }
+        emit(modelFunctionCallResponse("slow", id = "c1").copy(liveSessionId = "live-1"))
+        emit(goAway())
+      }
+    val second =
+      ScriptedConn("c1") {
+        writing.await()
+        emit(modelFunctionCallResponse("fast", id = "c2"))
+        fastAnswered.await()
+        emit(goAway())
+      }
+    second.onSendRealtime = {
+      writing.complete(Unit)
+      awaitCancellation()
+    }
+    val heard = mutableListOf<Map<String, Any?>>()
+    val third =
+      ScriptedConn("c2") {
+        nextSent.await()
+        emit(turnComplete())
+        it.closed.await()
+      }
+    third.onSendContent = { content ->
+      content.parts.mapNotNullTo(heard) {
+        it.functionResponse?.takeIf { r -> r.name == "slow" }?.response
+      }
+      if (content.parts.any { it.text == "next" }) nextSent.complete(Unit)
+    }
+    val queue = LiveRequestQueue()
+    val audio = RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = ByteArray(640)))
+    val model =
+      RecordingLiveModel(first, second, third) { connects ->
+        if (connects == 2) queue.sendRealtime(audio)
+        if (connects == 3) queue.sendContent(userMessage("next"))
+      }
+    val slow =
+      nonBlockingTool("slow") {
+        slowReleased.await()
+        "late"
+      }
+    // Streaming tools answer in the turn, so its response triggers the latest-response rewrite.
+    val fast =
+      @OptIn(FrameworkInternalApi::class)
+      object : BaseTool("fast", "A tool.") {
+        override val isStreaming = true
+
+        override fun declaration() = null
+
+        override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+          slowReleased.complete(Unit)
+          slowAnswered.await()
+          return "quick"
+        }
+      }
+    val old = DummyTool("old") { _, _ -> "earlier" }
+    val agent = LlmAgent(name = "agent", model = model, tools = listOf(old, slow, fast))
+
+    val unused =
+      InMemoryRunner(agent = agent)
+        .runLive("u", "s", queue)
+        .onEach { event ->
+          val answered = event.functionResponses().map { it.name }
+          if ("old" in answered) oldAnswered.complete(Unit)
+          if ("slow" in answered) slowAnswered.complete(Unit)
+          if ("fast" in answered) fastAnswered.complete(Unit)
+          if (event.turnComplete) queue.close()
+        }
+        .toList()
+
+    // Assert: the third session's history lacks the answer, so it hears the queued copy once.
+    val history = model.connectedRequests[2].contents.flatMap { it.parts }
+    assertThat(history.mapNotNull { it.text }.joinToString()).doesNotContain("late")
+    assertThat(heard).containsExactly(mapOf("result" to "late"))
+  }
+
+  /** What a restarted connection heard as answers to `slow`, and the history it opened with. */
+  private data class RestartResult(val heard: List<Map<String, Any?>>, val history: List<Part>)
+
+  /**
+   * Restarts a fresh session on a go-away while a background answer to `slow`, called as [callId]
+   * in live session [liveSessionId], is still queued. [stored] runs through a runner, whose session
+   * stores the answer; otherwise nothing stores it. [streams] makes the call return a Flow whose
+   * first value the go-away waits for, [currentTurnOnly] keeps only the turn the user's next words
+   * start, [drains] answers during a go-away's drain instead of behind a stuck write, and
+   * [storeAnswer] controls whether the session stores `slow`'s answer event, and
+   * [failOnAnswerWrite] stalls/cancels the first connection while writing `slow`'s answer.
+   */
+  private suspend fun freshRestartWithAQueuedAnswer(
+    stored: Boolean,
+    callId: String? = "c1",
+    liveSessionId: String? = "live-1",
+    streams: Boolean = false,
+    currentTurnOnly: Boolean = false,
+    drains: Boolean = false,
+    storeAnswer: Boolean = true,
+    failOnAnswerWrite: Boolean = false,
+  ): RestartResult {
+    val writing = CompletableDeferred<Unit>()
+    val draining = CompletableDeferred<Unit>()
+    val answerSeen = CompletableDeferred<Unit>()
+    val valueQueued = CompletableDeferred<Unit>()
+    val nextSent = CompletableDeferred<Unit>()
+    // A stuck write, or a drain's stopped sender, keeps the answer unsent for the restart.
+    val first =
+      ScriptedConn("c0") {
+        if (!drains && !failOnAnswerWrite) writing.await()
+        emit(modelFunctionCallResponse("slow", id = callId).copy(liveSessionId = liveSessionId))
+        if (drains) {
+          emit(LlmResponse(content = modelMessage("checking")))
+          emit(goAway(timeLeft = 5.seconds))
+          draining.complete(Unit)
+        }
+        answerSeen.await()
+        if (failOnAnswerWrite) writing.await()
+        if (streams) valueQueued.await()
+        if (currentTurnOnly) emit(inputTranscription("And tomorrow?", finished = true))
+        emit(if (drains) turnComplete() else goAway())
+      }
+    first.onSendRealtime = {
+      writing.complete(Unit)
+      awaitCancellation()
+    }
+    if (failOnAnswerWrite) {
+      first.onSendContent = {
+        writing.complete(Unit)
+        awaitCancellation()
+      }
+    }
+    val heard = mutableListOf<Map<String, Any?>>()
+    val second =
+      ScriptedConn("c1") {
+        nextSent.await()
+        emit(turnComplete())
+        it.closed.await()
+      }
+    second.onSendContent = { content ->
+      content.parts.mapNotNullTo(heard) {
+        it.functionResponse?.takeIf { r -> r.name == "slow" }?.response
+      }
+      if (content.parts.any { it.text == "next" }) nextSent.complete(Unit)
+    }
+    val queue = LiveRequestQueue()
+    // Queued behind anything left over, so the restarted connection writes those first.
+    val model =
+      RecordingLiveModel(first, second) { connects ->
+        if (connects == 2) queue.sendContent(userMessage("next"))
+      }
+    val slow =
+      nonBlockingTool("slow") {
+        if (drains) draining.await()
+        if (!streams) return@nonBlockingTool "done"
+        flow {
+          emit("300")
+          // The value is queued once emit returns.
+          valueQueued.complete(Unit)
+          awaitCancellation()
+        }
+      }
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model = model,
+        tools = listOf(slow),
+        includeContents = if (currentTurnOnly) LlmAgent.IncludeContents.NONE else null,
+      )
+    if (!drains && !failOnAnswerWrite) {
+      queue.sendRealtime(
+        RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = ByteArray(640)))
+      )
+    }
+    val events =
+      if (stored) {
+        val inner = InMemorySessionService()
+        val sessions =
+          if (storeAnswer) inner
+          else
+            object : SessionService by inner {
+              override suspend fun appendEvent(session: Session, event: Event): Event =
+                if (event.functionResponses().any { it.name == "slow" }) event
+                else inner.appendEvent(session, event)
+            }
+        InMemoryRunner(agent = agent, sessionService = sessions).runLive("u", "s", queue)
+      } else {
+        agent.runLive(liveContextFor(agent, queue))
+      }
+
+    val unused =
+      events
+        .onEach { event ->
+          if (event.functionResponses().any { it.name == "slow" }) answerSeen.complete(Unit)
+          // Only the restarted session's turn ends the run; a drain's turn ends before it.
+          if (event.turnComplete && nextSent.isCompleted) queue.close()
+        }
+        .toList()
+
+    return RestartResult(heard, model.connectedRequests[1].contents.flatMap { it.parts })
+  }
 
   @Test
   fun runLive_freshRestartWhileABackgroundCallRuns_keepsTheCallForItsAnswer() {
@@ -817,8 +1148,9 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  // runTest: virtual time skips the ten seconds the run's end waits for the call.
   fun runLive_nextRunAfterANonBlockingCallWasStopped_replaysTheCallAsStopped(): Unit =
-    runBlocking(BackgroundToolCalls) {
+    runTest(BackgroundToolCalls) {
       var cancelled = false
       val tool =
         nonBlockingTool("lookup") {
@@ -5023,6 +5355,1683 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun runLive_backgroundTaskCompletedWhileATransferIsHeld_endsTheRunWithoutTheTransfer(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The background answer lands while a callback's transfer waits for the speech to pass.
+      val queue = LiveRequestQueue()
+      val heldTransferSet = CompletableDeferred<Unit>()
+      val answerWritten = CompletableDeferred<Unit>()
+      val taskCompleted =
+        nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+          heldTransferSet.await()
+          "done"
+        }
+      val conn =
+        ScriptedConn("parent") {
+          emit(modelFunctionCallResponse(TASK_COMPLETED_TOOL_NAME, id = "tc1"))
+          emit(inputTranscription("hi", finished = false))
+          emit(LlmResponse(content = modelMessage("ok"), outputTranscription = Transcription("ok")))
+          heldTransferSet.complete(Unit)
+          // The speech passes only after the answer, so a transfer that still went would follow it.
+          answerWritten.await()
+          emit(LlmResponse(inputTranscription = Transcription("hi", finished = true)))
+          emit(turnComplete())
+          it.closed.await()
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse?.name == TASK_COMPLETED_TOOL_NAME }) {
+          answerWritten.complete(Unit)
+        }
+      }
+
+      val (events, connects) =
+        runTransferringParent(queue, conn, listOf(slowScreening()), listOf(taskCompleted))
+
+      assertEquals(1 to 0, connects)
+      assertTrue(events.none { it.actions.transferToAgent != null })
+    }
+
+  @Test
+  fun runLive_receiveDropAfterABackgroundTaskCompleted_storesOneAnswerPerCall(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The drop lands while the caller handles the task_completed answer, so the handover stops
+      // and drains after it; the last call would answer while the caller handles a drained one.
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val firstDrained = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) { "done" },
+          nonBlockingTool("first") {
+            taskCompletedSeen.await()
+            "a"
+          },
+          nonBlockingTool("second") {
+            firstDrained.await()
+            "b"
+          },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          taskCompletedSeen.await()
+          throw connectionDrop()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            val names = event.functionResponses().map { it.name }
+            if (TASK_COMPLETED_TOOL_NAME in names) taskCompletedSeen.complete(Unit)
+            if ("first" in names) firstDrained.complete(Unit)
+            if (names.isNotEmpty()) delay(100)
+          }
+          .toList()
+
+      // The handover ends the run despite the drop, and no call is answered twice.
+      val stored = runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))?.events
+      val answers = stored.orEmpty().flatMap { it.functionResponses() }.groupingBy { it.id }
+      assertEquals(
+        mapOf(TASK_COMPLETED_TOOL_NAME to 1, "first" to 1, "second" to 1),
+        answers.eachCount(),
+      )
+    }
+
+  private fun toolCallsResponse(tools: List<BaseTool>): LlmResponse =
+    LlmResponse(
+      content =
+        Content(Role.MODEL, tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) })
+    )
+
+  private fun routerWithChild(
+    conn: ScriptedConn,
+    tools: List<BaseTool>,
+    childSent: MutableList<Content>? = null,
+  ): Pair<LlmAgent, RecordingLiveModel> {
+    val childConn =
+      ScriptedConn("child") {
+        emit(LlmResponse(content = modelMessage("sunny"), turnComplete = true))
+      }
+    if (childSent != null) childConn.onSendContent = { childSent += it }
+    val childModel = RecordingLiveModel(childConn)
+    val child = LlmAgent(name = "child", description = "The transfer target.", model = childModel)
+    val router =
+      LlmAgent(
+        name = "router",
+        model = RecordingLiveModel(conn),
+        subAgents = listOf(child),
+        tools = tools,
+      )
+    return router to childModel
+  }
+
+  @Test
+  fun runLive_cleanCloseWithBufferedBackgroundTransfer_handsOverAfterThePause() {
+    runTest(BackgroundToolCalls) {
+      // The server closes while the caller holds the first answer; the others are buffered.
+      val firstSeen = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool("second") {
+            firstSeen.await()
+            "b"
+          },
+          nonBlockingTool("route", transferTo = "child") {
+            firstSeen.await()
+            "routed"
+          },
+        )
+      val conn =
+        ScriptedConn("router") {
+          emit(toolCallsResponse(tools))
+          firstSeen.await()
+        }
+      val childSent = mutableListOf<Content>()
+      val (agent, childModel) = routerWithChild(conn, tools, childSent)
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "first" }) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+          }
+          .toList()
+
+      assertEquals(1, childModel.connectCalls)
+      // Each buffered answer reaches the caller once, in order, before the target speaks.
+      assertEquals(
+        listOf("first", "second", "route", "sunny"),
+        events.mapNotNull { e ->
+          e.functionResponses().singleOrNull()?.id ?: e.content?.parts?.singleOrNull()?.text
+        },
+      )
+      // None of them is left queued for the target's connection.
+      assertEquals(emptyList<Content>(), childSent)
+      // One handover pause, with no wait for an answer the closed connection can't take.
+      assertThat(testScheduler.currentTime).isAtLeast(1_000L)
+      assertThat(testScheduler.currentTime).isLessThan(2_000L)
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWithBufferedTaskCompleted_storesACallFinishingInThePause() {
+    runTest(BackgroundToolCalls) {
+      // The task_completed answer is buffered at close, and lookup finishes in the pause after it.
+      val firstSeen = CompletableDeferred<Unit>()
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+            firstSeen.await()
+            "done"
+          },
+          nonBlockingTool("lookup") {
+            taskCompletedSeen.await()
+            delay(500.milliseconds)
+            "found"
+          },
+        )
+      val conn =
+        ScriptedConn("agent") {
+          emit(toolCallsResponse(tools))
+          firstSeen.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            val ids = event.functionResponses().map { it.id }
+            if ("first" in ids) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+            if (TASK_COMPLETED_TOOL_NAME in ids) taskCompletedSeen.complete(Unit)
+          }
+          .toList()
+
+      assertEquals(
+        listOf(
+          "first" to mapOf("result" to "a"),
+          TASK_COMPLETED_TOOL_NAME to mapOf("result" to "done"),
+          "lookup" to mapOf("result" to "found"),
+        ),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWithBufferedStreamMessage_streamsOnThroughTheTaskCompletedPause() {
+    runTest(BackgroundToolCalls) {
+      // A stream message and task_completed answer are buffered at close, in that order.
+      val tickerStarted = CompletableDeferred<Unit>()
+      val firstSeen = CompletableDeferred<Unit>()
+      val tickIn = CompletableDeferred<Unit>()
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val ticker =
+        DummyTool(name = "ticker") { _, _ ->
+          flow<Any> {
+            tickerStarted.complete(Unit)
+            firstSeen.await()
+            tickIn.complete(Unit)
+            emit(Event(content = Content(Role.USER, listOf(Part(text = "tick 1")))))
+            taskCompletedSeen.await()
+            emit(Event(content = Content(Role.USER, listOf(Part(text = "tick 2")))))
+            awaitCancellation()
+          }
+        }
+      val tools =
+        listOf(
+          nonBlockingTool("first") {
+            tickerStarted.await()
+            "a"
+          },
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+            tickIn.await()
+            "done"
+          },
+          ticker,
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          firstSeen.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            val ids = event.functionResponses().map { it.id }
+            if ("first" in ids) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+            if (TASK_COMPLETED_TOOL_NAME in ids) taskCompletedSeen.complete(Unit)
+          }
+          .toList()
+
+      // The stream's second message comes during the pause, as at the end of a turn.
+      assertEquals(
+        listOf("tick 1", "tick 2"),
+        events.mapNotNull { e -> e.content?.parts?.singleOrNull()?.text?.takeIf { "tick" in it } },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWithHandleAndBufferedStreamMessage_keepsStreamingOnResume() = runTest {
+    val aSeen = CompletableDeferred<Unit>()
+    val queue = LiveRequestQueue()
+    val tools =
+      listOf(
+        DummyTool("a") { _, _ ->
+          flow<Any> {
+            emit(Event(content = userMessage("a1")))
+            awaitCancellation()
+          }
+        },
+        DummyTool("b") { _, _ ->
+          flow<Any> {
+            aSeen.await()
+            emit(Event(content = userMessage("b1")))
+            emit(Event(content = userMessage("b2")))
+            awaitCancellation()
+          }
+        },
+      )
+    val first =
+      ScriptedConn("c0") {
+        emit(handleUpdate("h-1"))
+        emit(toolCallsResponse(tools))
+        aSeen.await()
+      }
+    val second = ScriptedConn("c1") { withTimeoutOrNull(10.seconds) { it.closed.await() } }
+    val model = RecordingLiveModel(first, second)
+    val ticks = mutableListOf<String>()
+    InMemoryRunner(agent = LlmAgent(name = "agent", model = model, tools = tools))
+      .runLive("u", "s", queue)
+      .onEach { e ->
+        val text = e.content?.parts?.singleOrNull()?.text ?: return@onEach
+        if (text in setOf("a1", "b1", "b2")) ticks += text
+        if (text == "a1") {
+          aSeen.complete(Unit)
+          delay(100)
+        }
+        if (text == "b2") queue.close()
+      }
+      .toList()
+    assertEquals(2, model.connectCalls)
+    assertEquals(listOf("a1", "b1", "b2"), ticks)
+  }
+
+  @Test
+  fun runLive_cleanCloseWithHandleAndBufferedBackgroundAnswer_sendsAnswerOnResume() {
+    runTest(BackgroundToolCalls) {
+      val firstSeen = CompletableDeferred<Unit>()
+      val secondSent = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool("second") {
+            firstSeen.await()
+            "b"
+          },
+        )
+      val first =
+        ScriptedConn("c0") {
+          emit(handleUpdate("h-1"))
+          emit(toolCallsResponse(tools))
+          firstSeen.await()
+        }
+      val sentIds = mutableListOf<String>()
+      val second =
+        ScriptedConn("c1") {
+          withTimeoutOrNull(5.seconds) { secondSent.await() }
+          emit(turnComplete())
+        }
+      second.onSendContent = { c ->
+        val ids = c.parts.mapNotNull { it.functionResponse?.id }
+        sentIds += ids
+        if ("second" in ids) secondSent.complete(Unit)
+      }
+      val queue = LiveRequestQueue()
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(first, second), tools = tools)
+      InMemoryRunner(agent = agent)
+        .runLive("u", "s", queue)
+        .onEach { e ->
+          if (e.functionResponses().any { it.id == "first" }) {
+            firstSeen.complete(Unit)
+            delay(100)
+          }
+          if (e.turnComplete) queue.close()
+        }
+        .toList()
+      assertTrue("second" in sentIds, "sent=$sentIds")
+    }
+  }
+
+  @Test
+  fun runLive_dropWithBufferedBackgroundTransfer_failsInsteadOfHandingOver() {
+    runTest(BackgroundToolCalls) {
+      val firstSeen = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool("route", transferTo = "child") {
+            firstSeen.await()
+            "routed"
+          },
+        )
+      val conn =
+        ScriptedConn("router") {
+          emit(toolCallsResponse(tools))
+          firstSeen.await()
+          throw connectionDrop()
+        }
+      val (agent, childModel) = routerWithChild(conn, tools)
+      assertFailsWith<GenAiApiException> {
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { e ->
+            if (e.functionResponses().any { it.id == "first" }) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+          }
+          .toList()
+      }
+      assertEquals(0, childModel.connectCalls)
+    }
+  }
+
+  @Test
+  fun runLive_taskCompletedAnswerAsTheServerCloses_pausesAndKeepsItFromTheNextStep() {
+    runTest(BackgroundToolCalls) {
+      // Writes fail once the server closes, and the reading stops at the handover, not the close.
+      val firstSeen = CompletableDeferred<Unit>()
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      var serverClosed = false
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+            firstSeen.await()
+            "done"
+          },
+          nonBlockingTool("lookup") {
+            taskCompletedSeen.await()
+            delay(500.milliseconds)
+            "found"
+          },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          firstSeen.await()
+          serverClosed = true
+          awaitCancellation()
+        }
+      conn.onSendContent = { if (serverClosed) throw IllegalStateException("closed") }
+      val nextConn =
+        ScriptedConn("next") {
+          emit(LlmResponse(content = modelMessage("next"), turnComplete = true))
+        }
+      val nextSent = mutableListOf<Content>()
+      nextConn.onSendContent = { nextSent += it }
+      val sequence =
+        SequentialAgent(
+          name = "sequence",
+          subAgents =
+            listOf(
+              LlmAgent(
+                name = "step1",
+                description = "A sequential step.",
+                model = RecordingLiveModel(conn),
+                tools = tools,
+              ),
+              LlmAgent(
+                name = "step2",
+                description = "A sequential step.",
+                model = RecordingLiveModel(nextConn),
+              ),
+            ),
+        )
+      val runner = InMemoryRunner(agent = sequence)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            val ids = event.functionResponses().map { it.id }
+            if ("first" in ids) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+            if (TASK_COMPLETED_TOOL_NAME in ids) taskCompletedSeen.complete(Unit)
+          }
+          .toList()
+
+      // The failed write skips only the wait for the answer's write, not the pause.
+      assertEquals(
+        listOf(
+          "first" to mapOf("result" to "a"),
+          TASK_COMPLETED_TOOL_NAME to mapOf("result" to "done"),
+          "lookup" to mapOf("result" to "found"),
+        ),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      // The answer the closed connection never took doesn't reach the next step either.
+      assertEquals(emptyList<Content>(), nextSent)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferAsTheConnectionClosesCleanly_dropsItsUnwrittenAnswer() {
+    runTest(BackgroundToolCalls) {
+      // The caller holds the transfer's answer as the server closes, and no write gets through.
+      val firstSeen = CompletableDeferred<Unit>()
+      val routeSeen = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool("route", transferTo = "child") {
+            firstSeen.await()
+            "routed"
+          },
+        )
+      val conn =
+        ScriptedConn("router") {
+          emit(toolCallsResponse(tools))
+          routeSeen.await()
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse != null }) awaitCancellation()
+      }
+      val childSent = mutableListOf<Content>()
+      val (agent, childModel) = routerWithChild(conn, tools, childSent)
+
+      val unused =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            val ids = event.functionResponses().map { it.id }
+            if ("first" in ids) firstSeen.complete(Unit)
+            if ("route" in ids) {
+              routeSeen.complete(Unit)
+              delay(100)
+            }
+          }
+          .toList()
+
+      assertEquals(1, childModel.connectCalls)
+      // The closed connection never took the transfer's answer, and the target doesn't get it.
+      assertEquals(emptyList<Content>(), childSent)
+      // One handover pause, with no wait for a write the closed connection never takes.
+      assertThat(testScheduler.currentTime).isAtLeast(1_000L)
+      assertThat(testScheduler.currentTime).isLessThan(2_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferAnsweringAsTheReadingEnds_stillPausesAndDropsItsAnswer() {
+    runTest(BackgroundToolCalls) {
+      // Both finish at 100 ms, so the answer lands just after the reading has found the close.
+      val tools =
+        listOf(
+          nonBlockingTool("route", transferTo = "child") {
+            delay(100.milliseconds)
+            yield()
+            "routed"
+          }
+        )
+      val conn =
+        ScriptedConn("router") {
+          // A handle would resume the session, so only the late answer's handover ends it.
+          emit(handleUpdate("h-1"))
+          emit(toolCallsResponse(tools))
+          delay(100.milliseconds)
+        }
+      val childSent = mutableListOf<Content>()
+      val (agent, childModel) = routerWithChild(conn, tools, childSent)
+
+      val unused = InMemoryRunner(agent = agent).runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertEquals(1, childModel.connectCalls)
+      // As for a buffered answer at close: one pause, and nothing left for the target.
+      assertEquals(emptyList<Content>(), childSent)
+      assertThat(testScheduler.currentTime).isAtLeast(1_100L)
+      assertThat(testScheduler.currentTime).isLessThan(2_000L)
+    }
+  }
+
+  /**
+   * A transfer target that, once connected, gets "hello child" and then the queue's close, and
+   * records in [sent] the texts and answer ids written to it, so a stale answer would show.
+   */
+  private fun helloChild(
+    queue: LiveRequestQueue,
+    sent: MutableList<String>,
+  ): Pair<LlmAgent, RecordingLiveModel> {
+    val conn = ScriptedConn("child") { it.closed.await() }
+    conn.onSendContent = { content ->
+      sent += content.parts.mapNotNull { it.text ?: it.functionResponse?.id }
+    }
+    val model =
+      RecordingLiveModel(
+        conn,
+        onConnect = {
+          queue.sendContent(userMessage("hello child"))
+          queue.close()
+        },
+      )
+    return LlmAgent(name = "child", description = "The transfer target.", model = model) to model
+  }
+
+  @Test
+  fun runLive_backgroundTransferAtAGoAwayWithoutADrain_handsOverWithoutWaitingForTheWrite(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      // The go-away comes while the caller holds the transfer's answer, whose write never returns.
+      val queue = LiveRequestQueue()
+      val routeSeen = CompletableDeferred<Unit>()
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          emit(goAway())
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse != null }) awaitCancellation()
+      }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val started = TimeSource.Monotonic.markNow()
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) {
+              routeSeen.complete(Unit)
+              delay(100)
+            }
+          }
+          .toList()
+      val elapsedMs = started.elapsedNow().inWholeMilliseconds
+
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("r1"), events.flatMap { it.functionResponses() }.map { it.id })
+      // The retiring connection never took the answer, and the target doesn't get it either.
+      assertEquals(listOf("hello child"), childSent)
+      // One handover pause, with no 5 s wait for a write the retiring connection never takes.
+      assertThat(elapsedMs).isAtLeast(1_000L)
+      assertThat(elapsedMs).isLessThan(4_000L)
+    }
+
+  @Test
+  fun runLive_hangUpInTheHandoverPauseAfterAGoAway_endsTheRunWithoutTheHandover(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      // The caller hangs up once it has the transfer's answer, after the go-away ended the reading.
+      val queue = LiveRequestQueue()
+      val routeSeen = CompletableDeferred<Unit>()
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          emit(goAway())
+        }
+      val (child, childModel) = helloChild(queue, mutableListOf())
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) {
+              routeSeen.complete(Unit)
+              delay(100)
+              launch {
+                delay(300)
+                queue.close()
+              }
+            }
+          }
+          .toList()
+
+      assertEquals(listOf("r1"), events.flatMap { it.functionResponses() }.map { it.id })
+      assertEquals(0, childModel.connectCalls)
+    }
+
+  @Test
+  fun runLive_backgroundTransferAtAGoAwayAfterTheCallerClosed_deliversTheQueuedInput(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      // The caller closed with input queued behind a write that never returns, then a go-away.
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("a"))
+      queue.sendContent(userMessage("bye"))
+      queue.close()
+      val routeSeen = CompletableDeferred<Unit>()
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          emit(goAway())
+        }
+      conn.onSendContent = { awaitCancellation() }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val unused =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) routeSeen.complete(Unit)
+          }
+          .toList()
+
+      // The close came before the go-away, so the target still runs and gets the queued input.
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("bye"), childSent)
+    }
+
+  @Test
+  fun runLive_modelTransferWhoseAnswerWriteFails_handsOverWithoutWaitingForTheWrite(): Unit =
+    runBlocking {
+      // The connection is closed, so the write of the transfer's answer fails.
+      val queue = LiveRequestQueue()
+      val conn =
+        ScriptedConn("router") {
+          emit(modelTransferToAgentResponse("child", id = "t1"))
+          it.closed.await()
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse != null }) {
+          throw IllegalStateException("closed")
+        }
+      }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+      val started = TimeSource.Monotonic.markNow()
+
+      val events = InMemoryRunner(agent = agent).runLive("u", "s", queue).toList()
+      val elapsedMs = started.elapsedNow().inWholeMilliseconds
+
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("t1"), events.flatMap { it.functionResponses() }.map { it.id })
+      // The closed connection never took the answer, and the target doesn't get it either.
+      assertEquals(listOf("hello child"), childSent)
+      // The failed write ends the wait for it, so only the 1 s pause remains.
+      assertThat(elapsedMs).isAtLeast(1_000L)
+      assertThat(elapsedMs).isLessThan(4_000L)
+    }
+
+  @Test
+  fun runLive_modelTransferQueuedBehindAFailedWrite_keepsItsAnswerFromTheTarget(): Unit =
+    runBlocking {
+      // The audio's write fails first, so the transfer's answer is still queued at the handover.
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(
+        RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = ByteArray(4)))
+      )
+      val conn =
+        ScriptedConn("router") {
+          emit(modelTransferToAgentResponse("child", id = "t1"))
+          it.closed.await()
+        }
+      conn.onSendRealtime = { throw IllegalStateException("closed") }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+      val started = TimeSource.Monotonic.markNow()
+
+      val unused = InMemoryRunner(agent = agent).runLive("u", "s", queue).toList()
+      val elapsedMs = started.elapsedNow().inWholeMilliseconds
+
+      assertEquals(1, childModel.connectCalls)
+      // The target never made the call, so it gets the caller's words but not the answer.
+      assertEquals(listOf("hello child"), childSent)
+      // The failed write ends the wait for the answer's write, so only the 1 s pause remains.
+      assertThat(elapsedMs).isLessThan(4_000L)
+    }
+
+  @Test
+  fun runLive_inputSentAsTheConnectionClosesCleanly_reachesTheTransferTarget() {
+    runTest(BackgroundToolCalls) {
+      // The caller speaks while it holds the transfer's answer, after the server has closed.
+      val routeSeen = CompletableDeferred<Unit>()
+      var serverClosed = false
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val queue = LiveRequestQueue()
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          serverClosed = true
+        }
+      conn.onSendContent = { if (serverClosed) throw IllegalStateException("closed") }
+      val childSent = mutableListOf<String>()
+      val childConn = ScriptedConn("child") { withTimeoutOrNull(10.seconds) { it.closed.await() } }
+      childConn.onSendContent = { content ->
+        childSent += content.parts.mapNotNull { it.text ?: it.functionResponse?.id }
+        queue.close()
+      }
+      val child =
+        LlmAgent(
+          name = "child",
+          description = "The transfer target.",
+          model = RecordingLiveModel(childConn),
+        )
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val unused =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) {
+              routeSeen.complete(Unit)
+              delay(100)
+              queue.sendContent(userMessage("hello child"))
+            }
+          }
+          .toList()
+
+      // The closed connection never took the input, and the target gets it without the answer.
+      assertEquals(listOf("hello child"), childSent)
+    }
+  }
+
+  @Test
+  fun runLive_hangUpInTheCleanCloseHandoverPause_endsTheRunWithoutTheHandover() {
+    runTest(BackgroundToolCalls) {
+      // The transfer answer is buffered at close, and the caller hangs up in the pause after it.
+      val firstSeen = CompletableDeferred<Unit>()
+      val queue = LiveRequestQueue()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool("route", transferTo = "child") {
+            firstSeen.await()
+            "routed"
+          },
+        )
+      val conn =
+        ScriptedConn("router") {
+          emit(toolCallsResponse(tools))
+          firstSeen.await()
+        }
+      val (agent, childModel) = routerWithChild(conn, tools)
+
+      val unused =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            val ids = event.functionResponses().map { it.id }
+            if ("first" in ids) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+            if ("route" in ids) {
+              backgroundScope.launch {
+                delay(300)
+                queue.close()
+              }
+            }
+          }
+          .toList()
+
+      // The run paused for the handover until the hang-up, which then ended it, as in the turn.
+      assertEquals(0, childModel.connectCalls)
+      assertThat(testScheduler.currentTime).isAtLeast(400L)
+      assertThat(testScheduler.currentTime).isLessThan(1_100L)
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWhileABackgroundCallRuns_storesItsAnswerOnceItComes() {
+    runTest(BackgroundToolCalls) {
+      // The server closes as soon as the call starts, and the call answers two seconds later.
+      val started = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          started.complete(Unit)
+          delay(2.seconds)
+          "found"
+        }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          started.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+
+      val events = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      // The caller and the session get the call's own answer, and the run ends once it comes.
+      assertEquals(listOf("c1"), events.flatMap { it.functionResponses() }.map { it.id })
+      assertEquals(
+        listOf("c1" to mapOf("result" to "found")),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(2_000L)
+      assertThat(testScheduler.currentTime).isLessThan(3_000L)
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWithACallRunningPastTenSeconds_storesTheEarlierAnswerAndStopsIt() {
+    runTest(BackgroundToolCalls) {
+      // Both calls run at the close: early answers just inside ten seconds, late never does.
+      val started = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("early") {
+            started.complete(Unit)
+            delay(9_900.milliseconds)
+            "found"
+          },
+          nonBlockingTool("late") { awaitCancellation() },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          started.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      val stopped = "late was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("early" to mapOf("result" to "found"), "late" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      // The call still running is stopped once the ten seconds are up.
+      assertThat(testScheduler.currentTime).isAtLeast(10_000L)
+      assertThat(testScheduler.currentTime).isLessThan(11_000L)
+    }
+  }
+
+  @Test
+  fun runLive_hangUpWhileABackgroundCallRuns_storesItsAnswerOnceItComes() {
+    runTest(BackgroundToolCalls) {
+      // The caller hangs up as soon as it sees the call, which answers half a second later.
+      val queue = LiveRequestQueue()
+      val lookup =
+        nonBlockingTool("lookup") {
+          delay(500.milliseconds)
+          "done"
+        }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+
+      val events =
+        runner
+          .runLive("u", "s", queue)
+          .onEach { event -> if (event.functionCalls().isNotEmpty()) queue.close() }
+          .toList()
+
+      assertEquals(listOf("c1"), events.flatMap { it.functionResponses() }.map { it.id })
+      assertEquals(
+        listOf("c1" to mapOf("result" to "done")),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_hangUpWhileABackgroundTransferRuns_storesItsAnswerWithoutTheTransfer() {
+    runTest(BackgroundToolCalls) {
+      // The caller hangs up on seeing the call, so its transfer lands in the end-of-run wait.
+      val queue = LiveRequestQueue()
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          it.closed.await()
+        }
+      val route =
+        nonBlockingTool("route", transferTo = "child") {
+          delay(500.milliseconds)
+          "routed"
+        }
+      val childModel = RecordingLiveModel(ScriptedConn("child") {})
+      val child = LlmAgent(name = "child", description = "The transfer target.", model = childModel)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = agent)
+
+      val events =
+        runner
+          .runLive("u", "s", queue)
+          .onEach { if (it.functionCalls().isNotEmpty()) queue.close() }
+          .toList()
+
+      assertEquals(0, childModel.connectCalls)
+      val emitted = events.single { it.functionResponses().isNotEmpty() }
+      assertNull(emitted.actions.transferToAgent)
+      val stored = runner.storedEvents().single { it.functionResponses().isNotEmpty() }
+      assertEquals(mapOf("result" to "routed"), stored.functionResponses().single().response)
+      assertNull(stored.actions.transferToAgent)
+    }
+  }
+
+  @Test
+  fun runLive_hangUpInTheCleanCloseWaitBeforeATransferAnswers_storesBothWithoutTheTransfer() {
+    runTest(BackgroundToolCalls) {
+      // The caller hangs up during the clean-close wait, before route or lookup has answered.
+      val queue = LiveRequestQueue()
+      val started = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("route", transferTo = "child") {
+            started.complete(Unit)
+            delay(500.milliseconds)
+            "routed"
+          },
+          nonBlockingTool("lookup") {
+            delay(1.seconds)
+            "found"
+          },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("router") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          started.await()
+        }
+      val childModel = RecordingLiveModel(ScriptedConn("child") {})
+      val child = LlmAgent(name = "child", description = "The transfer target.", model = childModel)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = tools,
+        )
+      val runner = InMemoryRunner(agent = agent)
+      launch {
+        delay(200.milliseconds)
+        queue.close()
+      }
+
+      val unused = runner.runLive("u", "s", queue).toList()
+
+      assertEquals(0, childModel.connectCalls)
+      val answers = runner.storedEvents().filter { it.functionResponses().isNotEmpty() }
+      assertEquals(
+        listOf("route" to mapOf("result" to "routed"), "lookup" to mapOf("result" to "found")),
+        answers.flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertEquals(listOf(null, null), answers.map { it.actions.transferToAgent })
+    }
+  }
+
+  @Test
+  fun runLive_transferAnswerInTheCleanCloseWait_handsOverWithoutWaitingForTheOtherCall() {
+    runTest(BackgroundToolCalls) {
+      // Both calls run at the close: route transfers after half a second, lookup never answers.
+      val started = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("route", transferTo = "child") {
+            started.complete(Unit)
+            delay(500.milliseconds)
+            "routed"
+          },
+          nonBlockingTool("lookup") { awaitCancellation() },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("router") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          started.await()
+        }
+      val childConn =
+        ScriptedConn("child") {
+          emit(LlmResponse(content = modelMessage("sunny"), turnComplete = true))
+        }
+      val childModel = RecordingLiveModel(childConn)
+      val child = LlmAgent(name = "child", description = "The transfer target.", model = childModel)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = tools,
+        )
+      val runner = InMemoryRunner(agent = agent)
+
+      val events = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      // The answer hands over after the transfer pause, and the call still running is stopped.
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(
+        listOf("route", "sunny"),
+        events.mapNotNull { e ->
+          e.functionResponses().singleOrNull()?.id ?: e.content?.parts?.singleOrNull()?.text
+        },
+      )
+      val stopped = "lookup was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("route" to mapOf("result" to "routed"), "lookup" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(1_500L)
+      assertThat(testScheduler.currentTime).isLessThan(2_500L)
+    }
+  }
+
+  @Test
+  fun runLive_dropWithoutAHandleWhileABackgroundCallRuns_failsWithoutWaitingForIt() {
+    runTest(BackgroundToolCalls) {
+      val started = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          started.complete(Unit)
+          awaitCancellation()
+        }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          started.await()
+          throw connectionDrop()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+
+      assertFailsWith<GenAiApiException> { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+
+      // A failed run stops the call at once, without the wait a normal end has.
+      val stopped = "lookup was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("c1" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+    }
+  }
+
+  /**
+   * A runner whose live agent calls `lookup` in the background, and whose connection drops with no
+   * handle just as the call finishes, before the turn takes its answer.
+   */
+  private fun runnerWithADropRightAfterABackgroundAnswer(): InMemoryRunner {
+    val release = CompletableDeferred<Unit>()
+    val finished = CompletableDeferred<Unit>()
+    val lookup =
+      nonBlockingTool("lookup") {
+        release.await()
+        finished.complete(Unit)
+        "found"
+      }
+    val conn =
+      ScriptedConn("agent") {
+        emit(modelFunctionCallResponse("lookup", id = "c1"))
+        release.complete(Unit)
+        finished.await()
+        throw connectionDrop()
+      }
+    val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+    return InMemoryRunner(agent = agent)
+  }
+
+  @Test
+  fun runLive_dropWithoutAHandleAfterABackgroundCallFinished_deliversItsAnswerThenFails() {
+    runBlocking(BackgroundToolCalls) {
+      val runner = runnerWithADropRightAfterABackgroundAnswer()
+      val answered = mutableListOf<String?>()
+
+      assertFailsWith<GenAiApiException> {
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event -> answered += event.functionResponses().map { it.id } }
+          .toList()
+      }
+
+      // The caller and the session get the call's own answer once, and no "stopped" one.
+      assertEquals(listOf("c1"), answered)
+      assertEquals(
+        listOf("c1" to mapOf("result" to "found")),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_callerStopsAtTheAnswerHandedOverAfterADrop_stillFailsWithTheDrop() {
+    runBlocking(BackgroundToolCalls) {
+      val runner = runnerWithADropRightAfterABackgroundAnswer()
+
+      assertFailsWith<GenAiApiException> {
+        runner.runLive("u", "s", LiveRequestQueue()).first { it.functionResponses().isNotEmpty() }
+      }
+
+      // Stopping at the answer, as a workflow node does at a handover, doesn't hide the failure.
+      assertEquals(
+        listOf("c1" to mapOf("result" to "found")),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_callerThrowsOnTheAnswerHandedOverAfterADrop_stillFailsWithTheDrop() {
+    runBlocking(BackgroundToolCalls) {
+      val runner = runnerWithADropRightAfterABackgroundAnswer()
+
+      assertFailsWith<GenAiApiException> {
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event -> if (event.functionResponses().isNotEmpty()) throw CallerFailure() }
+          .toList()
+      }
+
+      // The session stored the answer before the caller threw on it.
+      assertEquals(
+        listOf("c1" to mapOf("result" to "found")),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_callerThrowsWhileAFinishedAnswerWaits_failsWithItsOwnErrorAlone() {
+    runBlocking(BackgroundToolCalls) {
+      // The caller fails on first's answer once lookup has finished, so lookup's answer waits.
+      val firstSeen = CompletableDeferred<Unit>()
+      val lookupFinished = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "one" },
+          nonBlockingTool("lookup") {
+            firstSeen.await()
+            lookupFinished.complete(Unit)
+            "found"
+          },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          awaitCancellation()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+
+      val error =
+        assertFailsWith<CallerFailure> {
+          runner
+            .runLive("u", "s", LiveRequestQueue())
+            .onEach { event ->
+              if (event.functionResponses().any { it.id == "first" }) {
+                firstSeen.complete(Unit)
+                lookupFinished.await()
+                throw CallerFailure()
+              }
+            }
+            .toList()
+        }
+
+      // No hand-over was tried: an emit to a caller that threw fails with IllegalStateException.
+      assertTrue(error.suppressed.none { it is IllegalStateException })
+      // Nothing more reaches the caller, so the session keeps the call's stop, not its answer.
+      val stopped = "lookup was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("first" to mapOf("result" to "one"), "lookup" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_dropAfterABackgroundTransferFinished_storesItsAnswerWithoutTheTransfer() {
+    runBlocking(BackgroundToolCalls) {
+      // The connection drops right after the transfer call finishes, before the turn takes it.
+      val release = CompletableDeferred<Unit>()
+      val finished = CompletableDeferred<Unit>()
+      val route =
+        nonBlockingTool("route", transferTo = "child") {
+          release.await()
+          finished.complete(Unit)
+          "routed"
+        }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          release.complete(Unit)
+          finished.await()
+          throw connectionDrop()
+        }
+      val childModel = RecordingLiveModel(ScriptedConn("child") {})
+      val child = LlmAgent(name = "child", description = "The transfer target.", model = childModel)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = agent)
+      val events = mutableListOf<Event>()
+
+      assertFailsWith<GenAiApiException> {
+        runner.runLive("u", "s", LiveRequestQueue()).onEach { events += it }.toList()
+      }
+
+      assertEquals(0, childModel.connectCalls)
+      assertNull(events.single { it.functionResponses().isNotEmpty() }.actions.transferToAgent)
+      val stored = runner.storedEvents().single { it.functionResponses().isNotEmpty() }
+      assertEquals(mapOf("result" to "routed"), stored.functionResponses().single().response)
+      assertNull(stored.actions.transferToAgent)
+    }
+  }
+
+  private class CallerFailure : RuntimeException("the caller failed")
+
+  @Test
+  fun runLive_hangUpWhileAStreamRuns_endsWithoutWaitingForIt() = runTest {
+    val queue = LiveRequestQueue()
+    // The stream sends the caller one message, then runs until stopped.
+    val monitor =
+      DummyTool(name = "monitor") { _, _ ->
+        flow {
+          emit(Event(content = Content(Role.MODEL, listOf(Part(text = "tick")))))
+          awaitCancellation()
+        }
+      }
+    val conn =
+      ScriptedConn("agent") {
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        it.closed.await()
+      }
+    val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(monitor))
+
+    val unused =
+      InMemoryRunner(agent = agent)
+        .runLive("u", "s", queue)
+        .onEach { event -> if (event.content?.parts?.singleOrNull()?.text == "tick") queue.close() }
+        .toList()
+
+    // A stream runs until stopped, so the run's end does not wait for it.
+    assertThat(testScheduler.currentTime).isLessThan(1_000L)
+  }
+
+  @Test
+  fun runLive_secondBackgroundTransferBehindTheFirst_isStoredWithoutItsTransfer() {
+    runTest(BackgroundToolCalls) {
+      // Both answer together: the first hands over, and the second waits behind it.
+      val release = CompletableDeferred<Unit>()
+      val tools =
+        listOf("route", "reroute").map { name ->
+          nonBlockingTool(name, transferTo = "child") {
+            release.await()
+            name
+          }
+        }
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("router") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          release.complete(Unit)
+          awaitCancellation()
+        }
+      val childConn =
+        ScriptedConn("child") {
+          emit(LlmResponse(content = modelMessage("sunny"), turnComplete = true))
+        }
+      val childModel = RecordingLiveModel(childConn)
+      val child = LlmAgent(name = "child", description = "The transfer target.", model = childModel)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = tools,
+        )
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      // Only the answer that handed over keeps its transfer, so the run transfers once.
+      assertEquals(1, childModel.connectCalls)
+      val answers = runner.storedEvents().filter { it.functionResponses().isNotEmpty() }
+      assertEquals(
+        listOf("route" to "child", "reroute" to null),
+        answers.map { it.functionResponses().single().id to it.actions.transferToAgent },
+      )
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWhileALongRunningBackgroundCallDefers_endsOnceItReturns() {
+    runTest(BackgroundToolCalls) {
+      // The call returns no answer half a second after the close, as a long-running tool may.
+      val started = CompletableDeferred<Unit>()
+      val lookup =
+        object : BaseTool("lookup", "A tool.", isLongRunning = true) {
+          override val behavior = Behavior.NON_BLOCKING
+
+          override fun declaration() = FunctionDeclaration(name, description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            started.complete(Unit)
+            delay(500.milliseconds)
+            return Unit
+          }
+        }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          started.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      // The run waits for the call and ends when it returns, not after the full ten seconds.
+      assertThat(testScheduler.currentTime).isAtLeast(500L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+      // The call deferred its answer, so nothing is stored for it, not even a stop record.
+      assertThat(runner.storedEvents().flatMap { it.functionResponses() }).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_taskCompletedAnswerInTheCleanCloseWait_endsStepWithoutWaitingForTheOtherCall() {
+    runTest(BackgroundToolCalls) {
+      // Both run at the close: task_completed answers at 500 ms while lookup never answers.
+      val started = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+            started.complete(Unit)
+            delay(500.milliseconds)
+            "done"
+          },
+          nonBlockingTool("lookup") { awaitCancellation() },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("step1") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          started.await()
+        }
+      val nextConn =
+        ScriptedConn("step2") {
+          emit(LlmResponse(content = modelMessage("next"), turnComplete = true))
+        }
+      val nextModel = RecordingLiveModel(nextConn)
+      val sequence =
+        SequentialAgent(
+          name = "sequence",
+          subAgents =
+            listOf(
+              LlmAgent(name = "step1", model = RecordingLiveModel(conn), tools = tools),
+              LlmAgent(name = "step2", model = nextModel),
+            ),
+        )
+      val runner = InMemoryRunner(agent = sequence)
+
+      val events = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertEquals(1, nextModel.connectCalls)
+      assertEquals(
+        listOf(TASK_COMPLETED_TOOL_NAME, "next"),
+        events.mapNotNull { e ->
+          e.functionResponses().singleOrNull()?.id ?: e.content?.parts?.singleOrNull()?.text
+        },
+      )
+      val stopped = "lookup was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf(
+          TASK_COMPLETED_TOOL_NAME to mapOf("result" to "done"),
+          "lookup" to mapOf("status" to stopped),
+        ),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(1_500L)
+      assertThat(testScheduler.currentTime).isLessThan(2_500L)
+    }
+  }
+
+  @Test
+  fun runLive_hangUpWhileABackgroundCallPauses_pausesWithoutWaitingForTheOtherCall() {
+    runTest(BackgroundToolCalls) {
+      val queue = LiveRequestQueue()
+      val tools =
+        listOf(
+          nonBlockingTool("pauser") {
+            delay(300.milliseconds)
+            throw NodeInterruptedException()
+          },
+          nonBlockingTool("watch") { awaitCancellation() },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+
+      assertFailsWith<NodeInterruptedException> {
+        runner
+          .runLive("u", "s", queue)
+          .onEach { if (it.functionCalls().isNotEmpty()) queue.close() }
+          .toList()
+      }
+
+      val stopped = "watch was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("watch" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(300L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_cleanCloseWhileABackgroundCallFails_storesItsErrorAnswer() {
+    runTest(BackgroundToolCalls) {
+      val started = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          started.complete(Unit)
+          delay(500.milliseconds)
+          throw IllegalStateException("boom")
+        }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          started.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+
+      val events = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      val error = mapOf("error" to "Invoking `lookup()` failed with an internal error.")
+      assertEquals(listOf("c1"), events.flatMap { it.functionResponses() }.map { it.id })
+      assertEquals(
+        listOf("c1" to error),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(500L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_customToolFinishTimeout_stopsStillRunningCallAtThatTimeout() {
+    runTest(BackgroundToolCalls) {
+      val started = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          started.complete(Unit)
+          awaitCancellation()
+        }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          started.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+      val config = RunConfig(live = LiveRunConfig(toolFinishTimeout = 2.seconds))
+
+      val unused = runner.runLive("u", "s", LiveRequestQueue(), runConfig = config).toList()
+
+      val stopped = "lookup was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("c1" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(2_000L)
+      assertThat(testScheduler.currentTime).isLessThan(3_000L)
+    }
+  }
+
+  @Test
+  fun runLive_zeroToolFinishTimeout_deliversBufferedAnswerAndStopsRunningCallImmediately() {
+    runTest(BackgroundToolCalls) {
+      // buffered finishes while the collector pauses on first; slow never answers.
+      val firstSeen = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool("first") { "a" },
+          nonBlockingTool("buffered") {
+            firstSeen.await()
+            "ready"
+          },
+          nonBlockingTool("slow") { awaitCancellation() },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          firstSeen.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+      val config = RunConfig(live = LiveRunConfig(toolFinishTimeout = Duration.ZERO))
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue(), runConfig = config)
+          .onEach { event ->
+            if ("first" in event.functionResponses().map { it.id }) {
+              firstSeen.complete(Unit)
+              delay(100)
+            }
+          }
+          .toList()
+
+      val stopped = "slow was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf(
+          "first" to mapOf("result" to "a"),
+          "buffered" to mapOf("result" to "ready"),
+          "slow" to mapOf("status" to stopped),
+        ),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_hangUpWithCustomToolFinishTimeout_stopsStillRunningCallAtThatTimeout() {
+    runTest(BackgroundToolCalls) {
+      val queue = LiveRequestQueue()
+      val lookup = nonBlockingTool("lookup") { awaitCancellation() }
+      val conn =
+        ScriptedConn("agent") {
+          emit(modelFunctionCallResponse("lookup", id = "c1"))
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = listOf(lookup))
+      val runner = InMemoryRunner(agent = agent)
+      val config = RunConfig(live = LiveRunConfig(toolFinishTimeout = 2.seconds))
+
+      val unused =
+        runner
+          .runLive("u", "s", queue, runConfig = config)
+          .onEach { if (it.functionCalls().isNotEmpty()) queue.close() }
+          .toList()
+
+      val stopped = "lookup was stopped when its live session ended; its result will not arrive."
+      assertEquals(
+        listOf("c1" to mapOf("status" to stopped)),
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+      assertThat(testScheduler.currentTime).isAtLeast(2_000L)
+      assertThat(testScheduler.currentTime).isLessThan(3_000L)
+    }
+  }
+
+  @Test
   fun runLive_taskCompletedWhileATransferIsHeld_transfersOnceTheSpeechPasses() = runTest {
     val queue = LiveRequestQueue()
     val conn =
@@ -7589,6 +9598,8 @@ class LlmAgentTurnTest {
     parentConn.onSendRealtime = { awaitCancellation() }
     var childAtMs = -1L
     val childConn = ScriptedConn("child") { it.closed.await() }
+    val childSent = mutableListOf<Content>()
+    childConn.onSendContent = { childSent += it }
     val childModel =
       RecordingLiveModel(
         childConn,
@@ -7606,6 +9617,8 @@ class LlmAgentTurnTest {
     assertEquals(1, childModel.connectCalls)
     // Virtual time is exact: the 5 s answer bound, then the 1 s pause.
     assertEquals(6_000L, childAtMs)
+    // The answer the parent never wrote is dropped rather than sent to the child.
+    assertEquals(emptyList<Content>(), childSent)
   }
 
   @Test
@@ -8233,10 +10246,10 @@ class LlmAgentTurnTest {
         } == true
       }
       assertTrue(completedAt >= 0, "the task_completed answer never reached the connection")
-      // Streams stop before the step's closing pause, so nothing is sent during it.
+      // Like the step's other calls, its streams run through the closing pause before they stop.
       assertTrue(
-        step1Sent.drop(completedAt + 1).none { it.answers("c1", tick) },
-        "the stream kept sending after task_completed",
+        step1Sent.drop(completedAt + 1).any { it.answers("c1", tick) },
+        "the stream stopped before the step's closing pause",
       )
       assertTrue(
         step2Model.connections

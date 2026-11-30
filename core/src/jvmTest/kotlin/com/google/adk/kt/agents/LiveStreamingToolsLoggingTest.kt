@@ -31,12 +31,15 @@ import java.util.logging.Level
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 
 class LiveStreamingToolsLoggingTest {
 
@@ -92,6 +95,88 @@ class LiveStreamingToolsLoggingTest {
       records.single().message,
     )
   }
+
+  @Test
+  fun awaitRunningCalls_callStillRunningAtTheTimeout_logsIt(): Unit = runBlocking {
+    val tools =
+      LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", currentCoroutineContext())
+    try {
+      val started = CompletableDeferred<Unit>()
+      tools.runInBackground(DummyTool(name = "lookup"), "c1", Event()) {
+        started.complete(Unit)
+        awaitCancellation()
+      }
+      started.await()
+
+      val (_, records) =
+        capturingLogs(LOGGER, Level.WARNING) { tools.awaitRunningCalls(Duration.ZERO) { true } }
+
+      assertEquals(
+        "Live tool calls still running after 0s will be stopped: lookup",
+        records.single().message,
+      )
+    } finally {
+      withContext(NonCancellable) { tools.close() }
+    }
+  }
+
+  @Test
+  fun awaitRunningCalls_takeEndsTheWaitBeforeTheTimeout_logsNothing(): Unit = runBlocking {
+    val tools =
+      LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", currentCoroutineContext())
+    try {
+      tools.runInBackground(DummyTool(name = "first"), "c1", Event()) {
+        Event(content = Content.fromText(Role.USER, "1"))
+      }
+      tools.runInBackground(DummyTool(name = "late"), "c2", Event()) { awaitCancellation() }
+
+      // Taking first's answer ends the wait, as a handover does, while late still runs.
+      val (_, records) =
+        capturingLogs(LOGGER, Level.WARNING) {
+          tools.awaitRunningCalls(Duration.INFINITE) { false }
+        }
+
+      assertEquals(emptyList(), records)
+    } finally {
+      withContext(NonCancellable) { tools.close() }
+    }
+  }
+
+  @Test
+  fun awaitRunningCalls_lastCallAnswersPastTheTimeoutDuringADelivery_logsNothing(): Unit =
+    runBlocking {
+      val tools =
+        LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", currentCoroutineContext())
+      try {
+        val releaseSecond = CompletableDeferred<Unit>()
+        tools.runInBackground(DummyTool(name = "first"), "c1", Event()) {
+          Event(content = Content.fromText(Role.USER, "1"))
+        }
+        tools.runInBackground(DummyTool(name = "second"), "c2", Event()) {
+          releaseSecond.await()
+          Event(content = Content.fromText(Role.USER, "2"))
+        }
+        val taken = mutableListOf<String>()
+
+        // The timeout passes at once; second answers while first's answer is being delivered.
+        val (_, records) =
+          capturingLogs(LOGGER, Level.WARNING) {
+            tools.awaitRunningCalls(Duration.ZERO) { next ->
+              taken += next.event.content?.text().orEmpty()
+              if (taken.size == 1) {
+                releaseSecond.complete(Unit)
+                yield()
+              }
+              true
+            }
+          }
+
+        assertEquals(listOf("1", "2"), taken)
+        assertEquals(emptyList(), records)
+      } finally {
+        withContext(NonCancellable) { tools.close() }
+      }
+    }
 
   /** Starts [tool]'s stream as a live run does, runs [block], then closes the run's streams. */
   private suspend fun <T> streaming(tool: DummyTool, block: suspend (LiveStreamingTools) -> T): T {

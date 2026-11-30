@@ -40,6 +40,7 @@ import com.google.adk.kt.testing.modelTransferToAgentResponse
 import com.google.adk.kt.testing.nonBlockingTool
 import com.google.adk.kt.testing.storedEvents
 import com.google.adk.kt.testing.wholeText
+import com.google.adk.kt.tools.TaskCompletedTool.Companion.TASK_COMPLETED_TOOL_NAME
 import com.google.adk.kt.tools.TransferToAgentTool.Companion.TRANSFER_TO_AGENT_TOOL_NAME
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -960,4 +961,128 @@ class LlmAgentLiveTransferTest {
     // The losing transfer's answer reaches no model.
     assertThat(toolResponseNames(parentModel)).isEmpty()
   }
+
+  @Test
+  fun runLive_backgroundAnswerToTaskCompleted_endsTheStepAfterItsPause(): Unit =
+    runTest(BackgroundToolCalls) {
+      val step2Model = DummyLiveModel(listOf(wholeText("sunny"), EndStream))
+      val step1Model =
+        DummyLiveModel(
+          listOf(
+            Respond(modelFunctionCallResponse(TASK_COMPLETED_TOOL_NAME, id = "tc1")),
+            awaitToolResponse(),
+            // Read only by a step that kept talking after its task_completed answer.
+            wholeText("late"),
+            EndStream,
+          )
+        )
+      val sequence =
+        SequentialAgent(
+          name = "sequence",
+          subAgents =
+            listOf(
+              LlmAgent(
+                name = "step1",
+                description = "A sequential step.",
+                model = step1Model,
+                tools = listOf(nonBlockingTool(TASK_COMPLETED_TOOL_NAME) { "done" }),
+              ),
+              LlmAgent(name = "step2", description = "A sequential step.", model = step2Model),
+            ),
+        )
+
+      val events = InMemoryRunner(agent = sequence).runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertThat(events.map { it.contentText() }).doesNotContain("late")
+      assertThat(step2Model.connections).hasSize(1)
+      // The answer reached the step's model, and the step paused before the next one connected.
+      assertThat(toolResponseNames(step1Model)).containsExactly(TASK_COMPLETED_TOOL_NAME)
+      assertThat(testScheduler.currentTime).isAtLeast(1_000L)
+      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+    }
+
+  @Test
+  fun runLive_backgroundTaskCompletedBeforeABackgroundTransfer_endsWithoutTheTransfer(): Unit =
+    runTest(BackgroundToolCalls) {
+      val (weather, weatherModel) = talkingChild("weather_agent")
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) { "done" },
+          nonBlockingTool("route", transferTo = "weather_agent") {
+            taskCompletedSeen.await()
+            // Halfway through the one-second pause that follows the task_completed answer.
+            delay(500.milliseconds)
+            "routed"
+          },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val parentModel =
+        DummyLiveModel(listOf(Respond(LlmResponse(content = Content(Role.MODEL, calls)))))
+      val parent =
+        LlmAgent(name = "router", model = parentModel, subAgents = listOf(weather), tools = tools)
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            if (event.functionResponses().any { it.name == TASK_COMPLETED_TOOL_NAME }) {
+              taskCompletedSeen.complete(Unit)
+            }
+          }
+          .toList()
+
+      // The first answer wins; the transfer that lands in its pause is kept, without its transfer.
+      assertThat(weatherModel.connections).isEmpty()
+      val losing =
+        runner.storedEvents().single { e -> e.functionResponses().any { it.id == "route" } }
+      assertThat(losing.actions.transferToAgent).isNull()
+      assertThat(losing.functionResponses().single().response)
+        .isEqualTo(mapOf("result" to "routed"))
+      assertThat(toolResponseNames(parentModel)).containsExactly(TASK_COMPLETED_TOOL_NAME)
+    }
+
+  @Test
+  fun runLive_callFinishingDuringTheTaskCompletedPause_storesItsAnswer(): Unit =
+    runTest(BackgroundToolCalls) {
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          taskCompletedSeen.await()
+          // Halfway through the one-second pause that follows the task_completed answer.
+          delay(500.milliseconds)
+          "found"
+        }
+      val model =
+        DummyLiveModel(
+          listOf(
+            Respond(modelFunctionCallResponse("lookup", id = "l1")),
+            Respond(modelFunctionCallResponse(TASK_COMPLETED_TOOL_NAME, id = "tc1")),
+          )
+        )
+      val taskCompleted = DummyTool(TASK_COMPLETED_TOOL_NAME, onRun = { _, _ -> "done" })
+      val agent = LlmAgent(name = "agent", model = model, tools = listOf(lookup, taskCompleted))
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "tc1" }) taskCompletedSeen.complete(Unit)
+          }
+          .toList()
+
+      // The run ended by itself, and the late answer is stored after the one that ended it.
+      val answers =
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.name to it.response }
+      assertThat(answers)
+        .containsExactly(
+          TASK_COMPLETED_TOOL_NAME to mapOf("result" to "done"),
+          "lookup" to mapOf("result" to "found"),
+        )
+        .inOrder()
+      // The model stopped being read at task_completed, so it never hears the late answer.
+      assertThat(toolResponseNames(model)).containsExactly(TASK_COMPLETED_TOOL_NAME)
+    }
 }
