@@ -347,6 +347,58 @@ class GeminiJvmTest {
   }
 
   @Test
+  fun generateContent_adkBuiltClientOnCloudRun_sendsTheRuntimeTag() {
+    mockServer.enqueue(json(GENERATE_CONTENT_RESPONSE))
+
+    runBlocking {
+      val unused =
+        Gemini.withBaseUrl(
+            name = "gemini-3.1-flash-preview",
+            apiKey = "fake-key",
+            baseUrl = mockServer.url("/").toString(),
+            env = mapOf("K_SERVICE" to "service")::get,
+          )
+          .generateContent(
+            LlmRequest(contents = listOf(userMessage("Hello")), config = GenerateContentConfig()),
+            stream = false,
+          )
+          .toList()
+    }
+
+    assertRuntimeTag(mockServer.takeRequest(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS), "cloud_run")
+  }
+
+  @Test
+  fun generateContent_callerSuppliedClientOnCloudRun_sendsTheRuntimeTag() {
+    mockServer.enqueue(json(GENERATE_CONTENT_RESPONSE))
+
+    runBlocking {
+      Client(
+          apiKey = "fake-key",
+          httpOptions = HttpOptions(baseUrl = mockServer.url("/").toString()),
+        )
+        .use { client ->
+          val unused =
+            Gemini.withCallerClient(
+                client,
+                "gemini-3.1-flash-preview",
+                env = mapOf("K_SERVICE" to "service")::get,
+              )
+              .generateContent(
+                LlmRequest(
+                  contents = listOf(userMessage("Hello")),
+                  config = GenerateContentConfig(),
+                ),
+                stream = false,
+              )
+              .toList()
+        }
+    }
+
+    assertRuntimeTag(mockServer.takeRequest(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS), "cloud_run")
+  }
+
+  @Test
   fun generateContent_callerSuppliedClientUserAgent_isExtendedWithAdkTag() {
     mockServer.enqueue(json(GENERATE_CONTENT_RESPONSE))
 
@@ -1081,6 +1133,16 @@ class GeminiJvmTest {
       val tags = request.headers.values(name).single().split(' ')
       assertThat(tags.first()).startsWith("google-genai-sdk/")
       assertThat(tags).containsAtLeast("gl-kotlin/${KotlinVersion.CURRENT}", "google-adk/$VERSION")
+      assertThat(tags.map { it.substringBefore('/') }).containsNoDuplicates()
+    }
+  }
+
+  /** Asserts that both tracking headers received by the server carry ADK's tag for [runtime]. */
+  private fun assertRuntimeTag(request: RecordedRequest?, runtime: String) {
+    checkNotNull(request) { "Expected the genai SDK to send a request to the mock server." }
+    for (name in listOf("x-goog-api-client", "user-agent")) {
+      val tags = request.headers.values(name).single().split(' ')
+      assertThat(tags).contains("google-adk/$VERSION+$runtime")
       assertThat(tags.map { it.substringBefore('/') }).containsNoDuplicates()
     }
   }

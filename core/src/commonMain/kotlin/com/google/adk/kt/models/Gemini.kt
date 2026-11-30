@@ -19,6 +19,7 @@ import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.platform.getEnv
 import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.GenerateContentConfig
@@ -120,22 +121,22 @@ internal constructor(
   /**
    * Creates a [Gemini] instance from a preconfigured GenAI SDK [Client] for callers that need a
    * custom transport or auth. Each generate request and live connection appends ADK's tracking tag
-   * to the client's `user-agent` and `x-goog-api-client` headers; a client header spelled
-   * `User-Agent` replaces the merged value. On the Gemini API, requests also specify `v1beta`
-   * unless the client sets an API version.
+   * to the client's `user-agent` and `x-goog-api-client` headers, naming the detected hosting
+   * runtime as in `google-adk/1.0.0+cloud_run` even when the client's base URL, which ADK cannot
+   * read, is not a Google API; a client header spelled `User-Agent` replaces the merged value. On
+   * the Gemini API, requests also specify `v1beta` unless the client sets an API version.
    *
    * @param client The [Client] instance from the GenAI SDK used for making API calls.
    * @param name The name of the specific Gemini model to use (e.g.,
    *   "gemini-3.1-flash-lite-preview").
    * @param speechConfig The speech config for live sessions; see [Gemini.speechConfig].
    */
-  @OptIn(FrameworkInternalApi::class)
   @JvmOverloads
   constructor(
     client: Client,
     name: String,
     speechConfig: SpeechConfig? = null,
-  ) : this(client, name, speechConfig, HttpOptions(headers = TrackingHeaders.GENAI_SDK_HEADERS))
+  ) : this(client, name, speechConfig, callerClientHttpOptions())
 
   /**
    * Wrapper around the GenAI SDK's generate calls, expressed in ADK types, to allow mocking in
@@ -448,22 +449,38 @@ internal constructor(
      * Test-only factory that targets [baseUrl] (for example a local server) with the same HTTP
      * options as the public `apiKey` constructor. It is a function rather than an internal
      * constructor because Java sees internal constructors, and a third `String` parameter would
-     * make `new Gemini("m", "k", null)` ambiguous.
+     * make `new Gemini("m", "k", null)` ambiguous. Tests replace the environment through [env].
      */
-    internal fun withBaseUrl(name: String, apiKey: String?, baseUrl: String): Gemini =
+    internal fun withBaseUrl(
+      name: String,
+      apiKey: String?,
+      baseUrl: String,
+      env: (String) -> String? = ::getEnv,
+    ): Gemini =
       Gemini(
-        Client(apiKey = apiKey, httpOptions = adkHttpOptions(baseUrl)),
+        Client(apiKey = apiKey, httpOptions = adkHttpOptions(baseUrl, env)),
         name,
         speechConfig = null,
         requestHttpOptions = null,
       )
 
+    /**
+     * Test-only factory for a caller-built [client] with the same request options as the public
+     * `client` constructor, reading the environment through [env].
+     */
+    internal fun withCallerClient(client: Client, name: String, env: (String) -> String?): Gemini =
+      Gemini(client, name, speechConfig = null, callerClientHttpOptions(env))
+
+    @OptIn(FrameworkInternalApi::class)
+    private fun callerClientHttpOptions(env: (String) -> String? = ::getEnv) =
+      HttpOptions(headers = TrackingHeaders.genAiSdkHeaders(env))
+
     // The SDK makes one attempt unless retryOptions is set; HttpRetryOptions() uses its defaults.
     @OptIn(FrameworkInternalApi::class)
-    private fun adkHttpOptions(baseUrl: String? = null) =
+    private fun adkHttpOptions(baseUrl: String? = null, env: (String) -> String? = ::getEnv) =
       HttpOptions(
         baseUrl = baseUrl,
-        headers = TrackingHeaders.GENAI_SDK_HEADERS,
+        headers = TrackingHeaders.genAiSdkHeaders(env),
         retryOptions = HttpRetryOptions(),
       )
 
