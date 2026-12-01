@@ -510,7 +510,14 @@ internal class LlmAgentTurn(
     val queue = liveRun().requestQueue
     // Before connecting, so a second reader usually opens no session; the sender still claims it.
     liveRun().checkNoOtherReader(agent.name)
-    val request = prepareLiveSession(collector) ?: return false
+    // A background call's answer may not be stored yet, so the history must not drop its call.
+    liveRun().historyKeptCallIds = liveTools?.backgroundCallIds().orEmpty()
+    val request =
+      try {
+        prepareLiveSession(collector)
+      } finally {
+        liveRun().historyKeptCallIds = emptySet()
+      } ?: return false
     if (firstSession) agent.warnIfLiveOutputSchemaUnsupported()
     var attempt = 0
     while (true) {

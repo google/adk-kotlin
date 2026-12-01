@@ -31,6 +31,7 @@ import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmSynthetic
+import kotlin.jvm.Volatile
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -268,6 +269,13 @@ internal class LiveRun(
       return taken.stored
     }
   }
+
+  /**
+   * The calls the live tools ran in the background, which the history keeps unanswered since their
+   * answers may still arrive. Each live session sets it only while its request is built, so a later
+   * round's history leaves out the calls an earlier round's tools stopped.
+   */
+  @Volatile var historyKeptCallIds: Set<String> = emptySet()
 
   /** Whether [append] stores events; a run without a session service drops them. */
   val storesEvents: Boolean

@@ -118,6 +118,8 @@ private class LiveNodeModel(
   val requests = mutableListOf<LlmRequest>()
   /** Completes once this model first connects. */
   val connected = CompletableDeferred<Unit>()
+  /** Completes once this model connects a second time. */
+  val reconnected = CompletableDeferred<Unit>()
   private var nextTurnReply = 0
   private var failedSend = false
 
@@ -145,6 +147,7 @@ private class LiveNodeModel(
       .also {
         connections += it
         connected.complete(Unit)
+        if (connections.size == 2) reconnected.complete(Unit)
       }
   }
 
@@ -717,6 +720,38 @@ class WorkflowLiveTest {
       assertEquals(mapOf("result" to "memo"), events.mapNotNull { it.output }.single())
       assertTrue(stopped.isCompleted)
     }
+
+  @Test
+  fun taskNode_startedByRunNode_freshRestartWhileABackgroundCallRuns_keepsTheCall() {
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: a go-away with no handle follows the call, so the task restarts while it runs.
+      val model =
+        LiveNodeModel(
+          "writer",
+          listOf(
+            listOf(modelFunctionCall("lookup", id = "b1"), GO_AWAY),
+            listOf(finishTask("result" to "memo")),
+          ),
+        )
+      val lookup =
+        nonBlockingTool("lookup") {
+          model.reconnected.await()
+          "found"
+        }
+      val writer =
+        LlmAgent(name = "writer", model = model, tools = listOf(lookup), mode = AgentMode.TASK)
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+
+      val events = runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(writer)))), queue)
+
+      // Assert: the new session opened with the running call, which its answer then paired.
+      assertEquals(mapOf("result" to "memo"), events.mapNotNull { it.output }.single())
+      val history = model.requests[1].contents.flatMap { it.parts }
+      assertEquals(listOf("lookup"), history.mapNotNull { it.functionCall?.name })
+      assertEquals(listOf("lookup"), model.connections[1].receivedResponses().map { it.name })
+    }
+  }
 
   @Test
   fun taskNode_startedByRunNode_finishingResumably_doesNotEndAsAHandoff() = runBlocking {
@@ -2505,6 +2540,49 @@ class WorkflowLiveTest {
       "Booked.",
       events.last { it.author == "planner" && it.content != null }.contentText(),
     )
+  }
+
+  // A node records no answer for a background call its round's end stopped, so none ever comes.
+  @Test
+  fun chatNode_liveTaskDelegationWhileABackgroundCallRuns_leavesTheCallOutOfTheNextRound() {
+    runBlocking(BackgroundToolCalls) {
+      val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))))
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(
+            listOf(
+              modelFunctionCall("lookup", id = "b1"),
+              modelFunctionCall("booker", mapOf("request" to "book a trip")),
+            ),
+            listOf(modelMessage("Booked.")),
+          ),
+        )
+      val planner =
+        LlmAgent(
+          name = "planner",
+          model = chatModel,
+          tools = listOf(nonBlockingTool("lookup") { awaitCancellation() }),
+          subAgents = listOf(booker(taskModel)),
+          mode = AgentMode.CHAT,
+        )
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("plan a trip"))
+
+      // Act: the user's next words make the chat delegate, which ends its round.
+      val events =
+        runLiveWorkflow(Workflow("wf", listOf(Edge(Start, planner))), queue) { event ->
+          if (event.functionCalls().any { it.name == "lookup" }) {
+            queue.sendContent(userMessage("book it"))
+          }
+          if (event.contentText() == "Booked.") queue.close()
+        }
+
+      // Assert: the call is stored, but the chat's next round opens without it.
+      assertTrue(events.any { event -> event.functionCalls().any { it.name == "lookup" } })
+      val history = chatModel.requests[1].contents.flatMap { it.parts }
+      assertEquals(listOf("booker"), history.mapNotNull { it.functionCall?.name })
+    }
   }
 
   @Test

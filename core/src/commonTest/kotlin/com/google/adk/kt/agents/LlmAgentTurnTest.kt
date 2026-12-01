@@ -350,6 +350,136 @@ class LlmAgentTurnTest {
     }
 
   @Test
+  fun runLive_freshRestartWhileABackgroundCallRuns_keepsTheCallForItsAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val history = freshRestartWhileABackgroundCallRuns(liveSessionId = null)
+
+      assertThat(history.mapNotNull { it.functionCall?.name }).containsExactly("slow")
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartBesideAnAnsweredCall_keepsTheRunningBackgroundCall() {
+    runBlocking(BackgroundToolCalls) {
+      val syncAnswered = CompletableDeferred<Unit>()
+      val released = CompletableDeferred<Unit>()
+      val bgAnswered = CompletableDeferred<Unit>()
+      val parallelCalls =
+        LlmResponse(
+          content =
+            Content(
+              role = Role.MODEL,
+              parts =
+                listOf(
+                  Part(functionCall = FunctionCall(name = "fast", args = emptyMap(), id = "c1")),
+                  Part(functionCall = FunctionCall(name = "slow", args = emptyMap(), id = "b1")),
+                ),
+            )
+        )
+      val first =
+        ScriptedConn("c0") {
+          emit(parallelCalls)
+          syncAnswered.await()
+          emit(goAway())
+        }
+      first.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse?.name == "fast" }) syncAnswered.complete(Unit)
+      }
+      val keptIdsAfterRestart = CompletableDeferred<Set<String>?>()
+      val second =
+        ScriptedConn("c1") {
+          emit(modelFunctionCallResponse("fast", id = "c2"))
+          keptIdsAfterRestart.await()
+          bgAnswered.await()
+          emit(turnComplete())
+          it.closed.await()
+        }
+      second.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse?.name == "slow" }) bgAnswered.complete(Unit)
+      }
+      val model =
+        RecordingLiveModel(first, second) { connects -> if (connects == 2) released.complete(Unit) }
+      val fast =
+        DummyTool("fast") { toolContext, _ ->
+          if (toolContext.functionCallId == "c2") {
+            keptIdsAfterRestart.complete(toolContext.invocationContext.liveRun?.historyKeptCallIds)
+          }
+          "quick"
+        }
+      val slow =
+        nonBlockingTool("slow") {
+          released.await()
+          "done"
+        }
+      val queue = LiveRequestQueue()
+
+      val unused =
+        InMemoryRunner(agent = LlmAgent(name = "agent", model = model, tools = listOf(fast, slow)))
+          .runLive("u", "s", queue)
+          .onEach { if (it.turnComplete) queue.close() }
+          .toList()
+
+      val history = model.connectedRequests[1].contents.flatMap { it.parts }
+      assertThat(history.mapNotNull { it.functionCall?.name })
+        .containsExactly("fast", "slow")
+        .inOrder()
+      assertThat(history.mapNotNull { it.functionResponse?.name }).containsExactly("fast")
+      assertThat(keptIdsAfterRestart.await()).isEmpty()
+    }
+  }
+
+  // A call from a live session reaches the restarted session as narration.
+  @Test
+  fun runLive_freshRestartWhileABackgroundLiveSessionCallRuns_narratesTheCall() {
+    runBlocking(BackgroundToolCalls) {
+      val history = freshRestartWhileABackgroundCallRuns(liveSessionId = "live-1")
+
+      assertThat(history.mapNotNull { it.functionCall }).isEmpty()
+      assertThat(history.mapNotNull { it.text }.joinToString()).contains("called tool `slow`")
+    }
+  }
+
+  /**
+   * Restarts a fresh session on a go-away while a background call to `slow`, made in live session
+   * [liveSessionId], still runs, and returns the history the restarted connection opened with.
+   */
+  private suspend fun freshRestartWhileABackgroundCallRuns(liveSessionId: String?): List<Part> {
+    val released = CompletableDeferred<Unit>()
+    val answered = CompletableDeferred<Unit>()
+    val first =
+      ScriptedConn("c0") {
+        emit(modelFunctionCallResponse("slow", id = "c1").copy(liveSessionId = liveSessionId))
+        emit(goAway())
+      }
+    val second =
+      ScriptedConn("c1") {
+        answered.await()
+        emit(turnComplete())
+        it.closed.await()
+      }
+    second.onSendContent = { content ->
+      if (content.parts.any { it.functionResponse?.name == "slow" }) answered.complete(Unit)
+    }
+    // The call answers only once the restarted connection has its history.
+    val model =
+      RecordingLiveModel(first, second) { connects -> if (connects == 2) released.complete(Unit) }
+    val slow =
+      nonBlockingTool("slow") {
+        released.await()
+        "done"
+      }
+    val queue = LiveRequestQueue()
+
+    val unused =
+      InMemoryRunner(agent = LlmAgent(name = "agent", model = model, tools = listOf(slow)))
+        .runLive("u", "s", queue)
+        .onEach { if (it.turnComplete) queue.close() }
+        .toList()
+
+    return model.connectedRequests[1].contents.flatMap { it.parts }
+  }
+
+  @Test
   fun runLive_dropBeforeABackgroundFlowAnswers_streamsAfterReconnect(): Unit =
     runBlocking(BackgroundToolCalls) {
       val registered = CompletableDeferred<Unit>()

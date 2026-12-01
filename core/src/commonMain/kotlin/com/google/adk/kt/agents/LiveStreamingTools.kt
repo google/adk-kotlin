@@ -155,6 +155,9 @@ internal class LiveStreamingTools(
   // Failed calls' ids, whose failure answers the next stop must not discard.
   private val kept = AtomicReference<Set<String>>(emptySet())
 
+  // Background calls still running before their answers are queued.
+  private val backgroundIds = AtomicReference<Set<String>>(emptySet())
+
   // Calls the next stopAll owes a final answer: stopped, ended or never started.
   private val owed = AtomicReference<List<StreamingCall>>(emptyList())
 
@@ -336,8 +339,10 @@ internal class LiveStreamingTools(
     val call = StreamingCall(tool, callId, emptyMap(), job, inBackground = true)
     active.mutate { calls -> calls + call }
     kept.mutate { ids -> ids - callId }
+    backgroundIds.mutate { ids -> ids + callId }
     job.invokeOnCompletion {
       finished.mutate { ids -> ids + callId }
+      backgroundIds.mutate { ids -> ids - callId }
       active.mutate { calls -> calls - call }
     }
     job.start()
@@ -380,6 +385,11 @@ internal class LiveStreamingTools(
       if (call.callId == callId && !call.inBackground && !call.job.isActive) call.job.cancel()
     }
   }
+
+  /**
+   * The ids of the background calls still running, which a history keeps until they are answered.
+   */
+  fun backgroundCallIds(): Set<String> = backgroundIds.load()
 
   /** Waits for the next event a tool sent the caller, taking an undelivered one first. */
   suspend fun nextEvent(): ToolEvent = undelivered.exchange(null) ?: events.receive()

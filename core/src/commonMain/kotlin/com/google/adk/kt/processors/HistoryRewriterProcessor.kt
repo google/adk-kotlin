@@ -22,6 +22,7 @@ import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.applyRewinds
 import com.google.adk.kt.events.functionCallIds
 import com.google.adk.kt.events.isToolBranch
+import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.tools.TransferToAgentTool
@@ -38,6 +39,7 @@ import com.google.adk.kt.workflow.NodeInfo
  * Handles:
  * - Filtering "invisible" parts (pure thoughts).
  * - Rearranging/merging function response events (parallel calls).
+ * - Dropping function calls that no response answers.
  * - Merging stored live transcriptions into `user` and `model` text turns.
  * - Keeping only the events stamped with the agent's isolation scope, and opening a scoped history
  *   with the task the agent was given.
@@ -53,6 +55,8 @@ internal class HistoryRewriterProcessor {
     isolationScope: String? = null,
     userContent: Content? = null,
     handoffInputId: String? = null,
+    // Calls kept without a response, because their answers may still arrive.
+    keptCallIds: Set<String> = emptySet(),
   ): List<Content> {
     // A handoff target reads its router's input as its own, as ADK Python runs it inline.
     val events =
@@ -133,6 +137,8 @@ internal class HistoryRewriterProcessor {
         .let { if (nodePath != null) dropOrphanedFunctionResponses(it) else it }
         .let { rearrangeEventsForLatestFunctionResponse(it) }
         .let { rearrangeEventsForAsyncFunctionResponsesInHistory(it) }
+        // Last, so a dropped trailing call never makes an earlier answer the one to rearrange.
+        .let { dropOrphanedFunctionCalls(it, keptCallIds) }
         .mapNotNull { event ->
           val content = event.content ?: return@mapNotNull null
           stripClientFunctionCallIds(content)
@@ -803,6 +809,61 @@ internal class HistoryRewriterProcessor {
   }
 
   /**
+   * Drops the function calls that no response in [events] answers, such as those of a run cut off
+   * mid-tool, since a model can reject a call left unanswered. Calls without an id, long-running
+   * calls and [keptCallIds] stay, and an event left with nothing visible goes too. A dropped call's
+   * thought signature moves to the next call kept, since Gemini signs only the first call of a
+   * parallel turn and rejects the turn if that call has none.
+   */
+  private fun dropOrphanedFunctionCalls(
+    events: List<Event>,
+    keptCallIds: Set<String>,
+  ): List<Event> {
+    val answeredIds = buildSet {
+      for (event in events) {
+        event.functionResponses().mapNotNullTo(this) { it.id }
+        addAll(event.longRunningToolIds)
+      }
+    }
+    var dropped = 0
+    val kept = events.mapNotNull { event ->
+      val content = event.content
+      if (content == null || event.functionCalls().isEmpty()) return@mapNotNull event
+      var signature: ByteArray? = null
+      val parts = buildList {
+        for (part in content.parts) {
+          val id = part.functionCall?.id
+          when {
+            part.functionCall == null -> add(part)
+            id.isNullOrEmpty() || id in answeredIds || id in keptCallIds -> {
+              val carried = signature
+              val existing = part.thoughtSignature?.takeIf { it.isNotEmpty() }
+              add(
+                if (carried != null && existing == null) {
+                  part.copy(thoughtSignature = carried)
+                } else {
+                  part
+                }
+              )
+              signature = null
+            }
+            signature == null -> signature = part.thoughtSignature?.takeIf { it.isNotEmpty() }
+          }
+        }
+      }
+      dropped += content.parts.size - parts.size
+      when {
+        parts.size == content.parts.size -> event
+        parts.all(::isPartInvisible) -> null
+        else -> event.copy(content = content.copy(parts = parts))
+      }
+    }
+    // Only the count: call ids and names come from the model.
+    if (dropped > 0) logger.debug { "Dropped $dropped unanswered function call(s) from history." }
+    return kept
+  }
+
+  /**
    * Check if an event should be skipped due to missing or empty content, such as an event that only
    * changed session state. It is empty when it has no visible content (see [hasContent]) and no
    * transcription has text.
@@ -1191,6 +1252,7 @@ internal class HistoryRewriterProcessor {
   }
 
   companion object {
+    private val logger = LoggerFactory.getLogger(HistoryRewriterProcessor::class)
     private const val AF_FUNCTION_CALL_ID_PREFIX = "adk-"
     private const val SINGLE_TURN_NUDGE =
       "Important: You will not receive any user replies or clarifications." +
