@@ -45,6 +45,9 @@ import com.google.adk.kt.types.VideoMetadata
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import java.util.Base64
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.seconds
@@ -633,7 +636,7 @@ class A2aConvertersTest {
     val data = mapOf("name" to "func", "id" to "1", "args" to "{invalid}")
     val metadata = mapOf(MetadataKeys.TYPE to TYPE_FUNCTION_CALL)
     val dataPart = DataPart(data, metadata)
-    val result = dataPart.toAdk()
+    val result = assertWarningHidesPayload("{invalid}") { dataPart.toAdk() }
     val functionCall = result.functionCall
     assertThat(functionCall).isNotNull()
     assertThat(functionCall!!.args).isEqualTo(mapOf("value" to "{invalid}"))
@@ -2573,6 +2576,44 @@ class A2aConvertersTest {
   @Test
   fun serializerFor_unknownType_returnsNull() {
     assertThat(serializerFor(String::class)).isNull()
+  }
+
+  @Test
+  fun taskToEvent_withMalformedMetadata_dropsMetadataWithoutLoggingPayload() {
+    val secret = "{secret-metadata-payload"
+    val task =
+      Task.builder(peerTask(TaskState.TASK_STATE_WORKING))
+        .metadata(mapOf(MetadataKeys.GROUNDING to secret))
+        .build()
+    val result = assertWarningHidesPayload(secret) { task.toAdkEvent(invocationContext) }
+    assertThat(result.groundingMetadata).isNull()
+  }
+
+  private fun <T> assertWarningHidesPayload(payload: String, block: () -> T): T {
+    val records = mutableListOf<LogRecord>()
+    val handler =
+      object : Handler() {
+        override fun publish(record: LogRecord?) {
+          if (record != null) records += record
+        }
+
+        override fun flush() {}
+
+        override fun close() {}
+      }
+    val logger = Logger.getLogger("A2aConverters")
+    logger.addHandler(handler)
+    val result =
+      try {
+        block()
+      } finally {
+        logger.removeHandler(handler)
+      }
+    assertThat(records).hasSize(1)
+    assertThat(records.single().message).contains("(JsonDecodingException)")
+    assertThat(records.single().message).doesNotContain(payload)
+    assertThat(records.single().thrown).isNull()
+    return result
   }
 
   /** A file part whose bytes are not valid base64, so it cannot be converted. */

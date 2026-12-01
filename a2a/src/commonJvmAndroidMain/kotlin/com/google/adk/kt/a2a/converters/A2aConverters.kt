@@ -85,7 +85,7 @@ private val metadataParser =
         @Suppress("UNCHECKED_CAST")
         adkJson.decodeFromJsonElement(serializer, metadata.toMetadataJsonElement()) as T
       } catch (e: Exception) {
-        logger.warn("Failed to parse metadata of type ${clazz.simpleName}", e)
+        logger.warn("Failed to parse metadata of type ${clazz.simpleName} (${e::class.simpleName})")
         null
       }
     }
@@ -729,7 +729,7 @@ private fun coerceToMap(value: Any?): Map<String, Any?> =
           (jsonElementToAny(adkJson.parseToJsonElement(value)) as? Map<String, Any?>)
             ?: mapOf("value" to value)
         } catch (e: Exception) {
-          logger.warn("Failed to parse map from string payload", e)
+          logger.warn("Failed to parse map from string payload (${e::class.simpleName})")
           mapOf("value" to value)
         }
       }

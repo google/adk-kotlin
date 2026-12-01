@@ -69,6 +69,7 @@ kotlin {
         implementation(libs.kotlinx.coroutines.test)
         implementation(libs.okhttp)
         implementation(libs.okhttp.mockwebserver)
+        runtimeOnly(libs.slf4j.jdk14)
       }
     }
   }
