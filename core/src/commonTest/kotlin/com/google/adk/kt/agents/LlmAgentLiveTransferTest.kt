@@ -19,6 +19,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalLiveApi
+import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -33,6 +34,7 @@ import com.google.adk.kt.testing.DummyLiveStep.EndStream
 import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.awaitToolResponse
+import com.google.adk.kt.testing.connectionDrop
 import com.google.adk.kt.testing.goAway
 import com.google.adk.kt.testing.inputTranscription
 import com.google.adk.kt.testing.modelFunctionCallResponse
@@ -46,10 +48,12 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.Transcription
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -580,4 +584,383 @@ class LlmAgentLiveTransferTest {
           "held" to "held was stopped when its live session ended; its result will not arrive.",
         )
     }
+
+  /**
+   * An agent named [name] that says "sunny" over its own connection, and that connection's model.
+   */
+  private fun talkingChild(name: String): Pair<LlmAgent, DummyLiveModel> {
+    val model = DummyLiveModel(listOf(wholeText("sunny"), EndStream))
+    return LlmAgent(name = name, model = model) to model
+  }
+
+  @Test
+  fun runLive_backgroundAnswerTransfers_handsOverToTheTarget() {
+    runTest(BackgroundToolCalls) {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        DummyLiveModel(
+          listOf(
+            Respond(modelFunctionCallResponse("route", id = "r1")),
+            awaitToolResponse(),
+            // Read only by a parent that kept talking after the transfer.
+            wholeText("late"),
+            EndStream,
+          )
+        )
+      val route = nonBlockingTool("route", transferTo = "weather_agent") { "routed" }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val events = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(events.filter { it.author == "weather_agent" }.map { it.contentText() })
+        .contains("sunny")
+      assertThat(events.map { it.contentText() }).doesNotContain("late")
+      // The transfer's answer still reached the parent's model before it handed over.
+      assertThat(toolResponseNames(parentModel)).containsExactly("route")
+      // Its write ended the wait for it, which would otherwise last five seconds.
+      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+      val transfers = runner.storedEvents().filter { it.actions.transferToAgent != null }
+      assertThat(transfers.flatMap { e -> e.functionResponses().map { it.id } })
+        .containsExactly("r1")
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhoseAnswerWriteDrops_handsOverWithoutWaiting() {
+    runTest(BackgroundToolCalls) {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        DummyLiveModel.perConnection(
+          listOf(
+            listOf(Respond(modelFunctionCallResponse("route", id = "r1")), awaitToolResponse())
+          ),
+          onSend = { _, message ->
+            val parts = (message as? ContentInput)?.content?.parts.orEmpty()
+            if (parts.any { it.functionResponse != null }) throw connectionDrop()
+          },
+        )
+      val route = nonBlockingTool("route", transferTo = "weather_agent") { "routed" }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val unused = InMemoryRunner(agent = parent).runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertThat(parentModel.connections).hasSize(1)
+      assertThat(childModel.connections).hasSize(1)
+      // Nothing waits for a write that can no longer happen.
+      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferBehindADroppedWrite_handsOverWithoutWaiting() {
+    runTest(BackgroundToolCalls) {
+      val (child, childModel) = talkingChild("weather_agent")
+      val queue = LiveRequestQueue()
+      val parentModel =
+        DummyLiveModel.perConnection(
+          listOf(
+            listOf(Respond(modelFunctionCallResponse("route", id = "r1")), awaitToolResponse())
+          ),
+          onSend = { _, message ->
+            val parts = (message as? ContentInput)?.content?.parts.orEmpty()
+            if (parts.any { it.text == "hold on" }) {
+              delay(100.milliseconds)
+              throw connectionDrop()
+            }
+          },
+        )
+      val route =
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          // Queued first, so the answer waits behind a write that then drops the connection.
+          queue.sendContent(Content(Role.USER, listOf(Part(text = "hold on"))))
+          "routed"
+        }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val unused = InMemoryRunner(agent = parent).runLive("u", "s", queue).toList()
+
+      assertThat(parentModel.connections).hasSize(1)
+      assertThat(childModel.connections).hasSize(1)
+      // The parent never wrote the answer, and the child must not get it instead.
+      assertThat(toolResponseNames(childModel)).isEmpty()
+      // The drop ended the wait for the answer's write, which would otherwise last five seconds.
+      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferBehindASlowWrite_stillSendsItsAnswer() {
+    runTest(BackgroundToolCalls) {
+      val (child, childModel) = talkingChild("weather_agent")
+      val queue = LiveRequestQueue()
+      val parentModel =
+        DummyLiveModel.perConnection(
+          listOf(
+            listOf(Respond(modelFunctionCallResponse("route", id = "r1")), awaitToolResponse())
+          ),
+          onSend = { _, message ->
+            val parts = (message as? ContentInput)?.content?.parts.orEmpty()
+            if (parts.any { it.text == "hold on" }) delay(100.milliseconds)
+          },
+        )
+      val route =
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          // Queued first, so the answer is still queued when the other calls are stopped.
+          queue.sendContent(Content(Role.USER, listOf(Part(text = "hold on"))))
+          "routed"
+        }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val unused = InMemoryRunner(agent = parent).runLive("u", "s", queue).toList()
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(toolResponseNames(parentModel)).containsExactly("route")
+      assertThat(toolResponseNames(childModel)).isEmpty()
+      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhileTheModelKeepsTalking_stillSendsItsAnswer() {
+    runTest(BackgroundToolCalls) {
+      val (child, childModel) = talkingChild("weather_agent")
+      val queue = LiveRequestQueue()
+      val parentModel =
+        DummyLiveModel.perConnection(
+          listOf(
+            listOf(
+              Respond(modelFunctionCallResponse("route", id = "r1")),
+              AwaitSent("hold on") { message ->
+                (message as? ContentInput)?.content?.parts.orEmpty().any { it.text == "hold on" }
+              },
+              wholeText("late"),
+              EndStream,
+            )
+          ),
+          onSend = { _, message ->
+            val parts = (message as? ContentInput)?.content?.parts.orEmpty()
+            if (parts.any { it.text == "hold on" }) delay(100.milliseconds)
+          },
+        )
+      val route =
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          queue.sendContent(Content(Role.USER, listOf(Part(text = "hold on"))))
+          "routed"
+        }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      // Holding the answer's event lets the reading end on its own, so the stop after it runs.
+      val unused =
+        InMemoryRunner(agent = parent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) delay(10.milliseconds)
+          }
+          .toList()
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(toolResponseNames(parentModel)).containsExactly("route")
+      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferDuringAGoAwayDrain_handsOverWithoutWaiting() {
+    runTest(BackgroundToolCalls) {
+      // The drain stopped the parent's writes, so its answer goes out on neither connection.
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        DummyLiveModel(
+          listOf(
+            Respond(modelFunctionCallResponse("route", id = "r1")),
+            Respond(LlmResponse(content = modelMessage("checking"))),
+            Respond(goAway(timeLeft = 5.seconds)),
+            awaitToolResponse(),
+          )
+        )
+      val route =
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          delay(100.milliseconds)
+          "routed"
+        }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val events = InMemoryRunner(agent = parent).runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertThat(parentModel.connections).hasSize(1)
+      assertThat(toolResponseNames(parentModel)).isEmpty()
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(toolResponseNames(childModel)).isEmpty()
+      assertThat(events.filter { it.author == "weather_agent" }.map { it.contentText() })
+        .contains("sunny")
+      // The handover went at the answer, with no wait or pause inside the drain's four seconds.
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_twoBackgroundAnswersTransfer_handsOverToTheFirstOnly() {
+    runTest(BackgroundToolCalls) {
+      val (weather, weatherModel) = talkingChild("weather_agent")
+      val (news, newsModel) = talkingChild("news_agent")
+      val tools =
+        listOf(
+          nonBlockingTool("route_weather", transferTo = "weather_agent") { "routed" },
+          nonBlockingTool("route_news", transferTo = "news_agent") { "routed" },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val parentModel =
+        DummyLiveModel(
+          listOf(
+            Respond(LlmResponse(content = Content(Role.MODEL, calls))),
+            awaitToolResponse(),
+            EndStream,
+          )
+        )
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(weather, news),
+          tools = tools,
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+      assertThat(weatherModel.connections).hasSize(1)
+      assertThat(newsModel.connections).isEmpty()
+      // The losing answer is kept, without a transfer that never happened, and no model hears it.
+      val losing =
+        runner.storedEvents().single { e -> e.functionResponses().any { it.id == "route_news" } }
+      assertThat(losing.actions.transferToAgent).isNull()
+      assertThat(losing.functionResponses().single().response)
+        .isEqualTo(mapOf("result" to "routed"))
+      assertThat(toolResponseNames(parentModel)).containsExactly("route_weather")
+    }
+  }
+
+  @Test
+  fun runLive_backgroundAnswerTransfersAfterTheModelsTransfer_keepsTheModelsTarget() {
+    runTest(BackgroundToolCalls) {
+      val (weather, weatherModel) = talkingChild("weather_agent")
+      val (news, newsModel) = talkingChild("news_agent")
+      val modelTransferSeen = CompletableDeferred<Unit>()
+      val route =
+        nonBlockingTool("route", transferTo = "news_agent") {
+          modelTransferSeen.await()
+          "routed"
+        }
+      val calls =
+        Content(
+          Role.MODEL,
+          listOf(
+            Part(functionCall = FunctionCall("route", id = "r1")),
+            Part(
+              functionCall =
+                FunctionCall(
+                  TRANSFER_TO_AGENT_TOOL_NAME,
+                  mapOf("agent_name" to "weather_agent"),
+                  id = "t1",
+                )
+            ),
+          ),
+        )
+      val parentModel = DummyLiveModel(listOf(Respond(LlmResponse(content = calls)), EndStream))
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(weather, news),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "t1" }) modelTransferSeen.complete(Unit)
+          }
+          .toList()
+
+      assertThat(weatherModel.connections).hasSize(1)
+      assertThat(newsModel.connections).isEmpty()
+      val losing = runner.storedEvents().single { e -> e.functionResponses().any { it.id == "r1" } }
+      assertThat(losing.actions.transferToAgent).isNull()
+      assertThat(losing.functionResponses().single().response)
+        .isEqualTo(mapOf("result" to "routed"))
+      assertThat(toolResponseNames(parentModel)).containsExactly(TRANSFER_TO_AGENT_TOOL_NAME)
+    }
+  }
+
+  @Test
+  fun runLive_callbackTransferBeforeAToolTransfer_handsOverToTheFirst(): Unit = runTest {
+    val (weather, weatherModel) = talkingChild("weather_agent")
+    val (news, newsModel) = talkingChild("news_agent")
+    // Screening the speech beside the call hands over on the call's event, before its answer.
+    val handOff = AfterModelCallback { context, response ->
+      context.actions.transferToAgent = "weather_agent"
+      response
+    }
+    val speakingCall =
+      modelTransferToAgentResponse("news_agent")
+        .copy(outputTranscription = Transcription(text = "Transferring.", finished = false))
+    val parentModel = DummyLiveModel(listOf(Respond(speakingCall), EndStream))
+    val parent =
+      LlmAgent(
+        name = "router",
+        model = parentModel,
+        subAgents = listOf(weather, news),
+        afterModelCallbacks = listOf(handOff),
+      )
+    val runner = InMemoryRunner(agent = parent)
+
+    val unused = runner.runLive("u", "s", LiveRequestQueue()).toList()
+
+    assertThat(weatherModel.connections).hasSize(1)
+    assertThat(newsModel.connections).isEmpty()
+    val transfers = runner.storedEvents().mapNotNull { it.actions.transferToAgent }
+    assertThat(transfers).containsExactly("weather_agent")
+    // The losing transfer's answer reaches no model.
+    assertThat(toolResponseNames(parentModel)).isEmpty()
+  }
 }

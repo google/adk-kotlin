@@ -94,6 +94,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1824,6 +1825,49 @@ class WorkflowLiveTest {
   }
 
   @Test
+  fun taskNode_startedByRunNode_backgroundAnswerTransfer_endsTheTaskAndRunsTheTarget() {
+    runTest(BackgroundToolCalls) {
+      // Arrange: the live task calls a background tool whose answer hands the user to a helper.
+      val log = mutableListOf<String>()
+      val helperModel = LiveNodeModel("helper", listOf(listOf(modelMessage("helped"))), log = log)
+      val helper = LlmAgent(name = "helper", model = helperModel, description = "Helps.")
+      val routerModel =
+        LiveNodeModel("router", listOf(listOf(modelFunctionCall("route", emptyMap()))), log = log)
+      val router =
+        LlmAgent(
+          name = "router",
+          model = routerModel,
+          subAgents = listOf(helper),
+          tools = listOf(nonBlockingTool("route", transferTo = "helper") { "routed" }),
+          mode = AgentMode.TASK,
+        )
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("help me"))
+
+      // Act: the user hangs up once the helper has answered.
+      val events =
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, started(router)))),
+          queue,
+          resumable = true,
+          sessionService = sessions,
+        ) { event ->
+          if (event.contentText() == "helped") queue.close()
+        }
+
+      // Assert: the round ends at the answer, the helper runs once, and nothing waits on time.
+      assertEquals(listOf("router connect", "router close", "helper connect", "helper close"), log)
+      assertEquals(emptyList(), routerModel.connections.single().receivedResponses())
+      assertEquals(1, events.count { it.author == "router" && it.actions.endOfAgent })
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      val answers = stored.flatMap { it.functionResponses() }.filter { it.name == "route" }
+      assertEquals(listOf(mapOf("result" to "routed")), answers.map { it.response })
+      assertEquals(0L, testScheduler.currentTime)
+    }
+  }
+
+  @Test
   fun taskNodes_startedByRunNode_firstFinishesBeforeSendingATakenInput_dropsIt() = runBlocking {
     // Arrange: the first task finishes on "first start" while its sender holds "first end" unsent.
     val log = mutableListOf<String>()
@@ -2511,6 +2555,65 @@ class WorkflowLiveTest {
         events.last { it.author == "support" && it.content != null }.contentText(),
       )
     }
+
+  @Test
+  fun chatNode_startedByRunNode_backgroundAnswerTransferBesideATask_handsOverOnceTheTaskAnswers() {
+    runTest(BackgroundToolCalls) {
+      // Arrange: one chat turn delegates the booking and calls a tool that hands over to support.
+      val log = mutableListOf<String>()
+      val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("route", emptyMap())),
+          Part(functionCall = FunctionCall("booker", mapOf("request" to "book a trip"))),
+        )
+      val chatModel = LiveNodeModel("planner", listOf(listOf(turn)), log)
+      val supportModel = LiveNodeModel("support", listOf(listOf(modelMessage("Hi, support."))), log)
+      val support = LlmAgent(name = "support", model = supportModel, description = "Helps.")
+      val planner =
+        LlmAgent(
+          name = "planner",
+          model = chatModel,
+          subAgents = listOf(booker(taskModel), support),
+          tools = listOf(nonBlockingTool("route", transferTo = "support") { "routed" }),
+          mode = AgentMode.CHAT,
+        )
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("plan a trip"))
+
+      val events =
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, started(planner)))),
+          queue,
+          sessionService = sessions,
+        ) { event ->
+          if (event.contentText() == "Hi, support.") queue.close()
+        }
+
+      // Assert: the task runs first, then the chat hands over once, and nothing waits on time.
+      assertEquals(
+        listOf(
+          "planner connect",
+          "planner close",
+          "booker connect",
+          "booker close",
+          "support connect",
+          "support close",
+        ),
+        log,
+      )
+      assertEquals(emptyList(), chatModel.connections.single().receivedResponses())
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      val answers = stored.flatMap { it.functionResponses() }.filter { it.name == "route" }
+      assertEquals(listOf(mapOf("result" to "routed")), answers.map { it.response })
+      assertEquals(
+        "Hi, support.",
+        events.last { it.author == "support" && it.content != null }.contentText(),
+      )
+      assertEquals(0L, testScheduler.currentTime)
+    }
+  }
 
   @Test
   fun chatNode_startedByRunNode_liveToolCallbackTransferBesideATask_handsOverAfterTheTask() =

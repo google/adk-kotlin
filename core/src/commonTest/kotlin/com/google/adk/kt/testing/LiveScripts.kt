@@ -96,12 +96,22 @@ internal suspend fun InMemoryRunner.storedEvents(
   sessionId: String = "s",
 ): List<Event> = sessionService.getSession(SessionKey(appName, userId, sessionId))?.events.orEmpty()
 
-/** A non-blocking tool, which runs [onRun]. */
-internal fun nonBlockingTool(name: String, onRun: suspend () -> Any): BaseTool =
+/**
+ * A non-blocking tool, which runs [onRun] and, when [transferTo] is set, transfers the conversation
+ * to that agent.
+ */
+internal fun nonBlockingTool(
+  name: String,
+  transferTo: String? = null,
+  onRun: suspend () -> Any,
+): BaseTool =
   object : BaseTool(name, "A tool.") {
     override val behavior = Behavior.NON_BLOCKING
 
     override fun declaration() = FunctionDeclaration(name, description)
 
-    override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = onRun()
+    override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+      if (transferTo != null) context.actions.transferToAgent = transferTo
+      return onRun()
+    }
   }

@@ -415,9 +415,9 @@ internal class LiveStreamingTools(
 
   /**
    * Cancels every running call and waits for them as [stopAll] does, keeping their final answers
-   * for the next [stopAll].
+   * for the next [stopAll]. The queued answers to [keepAnswersTo] still reach the model.
    */
-  suspend fun stopRunning(): Unit =
+  suspend fun stopRunning(keepAnswersTo: Set<String> = emptySet()): Unit =
     withContext(NonCancellable) {
       val running = active.exchange(emptyList())
       // Before cancelling: a replaced call, or one stop_streaming ended, needs no stopped answer.
@@ -429,7 +429,7 @@ internal class LiveStreamingTools(
       }
       // Their values may still be queued, behind an answer whose write dropped the connection.
       val stale = finished.exchange(emptyList()) + running.map { it.callId }
-      queue.discardAnswersTo(stale - kept.exchange(emptySet()))
+      queue.discardAnswersTo(stale - kept.exchange(emptySet()) - keepAnswersTo)
     }
 
   /**

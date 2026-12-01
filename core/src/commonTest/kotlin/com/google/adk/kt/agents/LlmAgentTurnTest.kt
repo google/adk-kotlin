@@ -4868,6 +4868,34 @@ class LlmAgentTurnTest {
     }
 
   @Test
+  fun runLive_backgroundTransferWhileATransferIsHeldForBlockedSpeech_stillTransfers() {
+    runTest(BackgroundToolCalls) {
+      // The background answer's transfer lands while a transfer waits for speech a callback blocks.
+      val queue = LiveRequestQueue()
+      val heldTransferSet = CompletableDeferred<Unit>()
+      val route =
+        nonBlockingTool("route", transferTo = "child") {
+          heldTransferSet.await()
+          "routed"
+        }
+      val conn =
+        ScriptedConn("parent") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          emit(inputTranscription("hi", finished = false))
+          emit(LlmResponse(content = modelMessage("ok"), outputTranscription = Transcription("ok")))
+          heldTransferSet.complete(Unit)
+          it.closed.await()
+        }
+
+      val (events, connects) =
+        runTransferringParent(queue, conn, listOf(slowScreening(true)), listOf(route))
+
+      assertEquals(1 to 1, connects)
+      assertTrue(events.none { e -> e.content?.parts.orEmpty().any { it.text == "no" } })
+    }
+  }
+
+  @Test
   fun runLive_taskCompletedWhileATransferIsHeld_transfersOnceTheSpeechPasses() = runTest {
     val queue = LiveRequestQueue()
     val conn =
@@ -4983,7 +5011,7 @@ class LlmAgentTurnTest {
     queue: LiveRequestQueue,
     parentConn: ScriptedConn,
     beforeModelCallbacks: List<BeforeModelCallback>,
-    tools: List<DummyTool> = emptyList(),
+    tools: List<BaseTool> = emptyList(),
     onChildConnect: () -> Unit = {},
   ): Pair<List<Event>, Pair<Int, Int>> {
     val parentModel =

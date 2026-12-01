@@ -486,6 +486,29 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun stopRunning_keepingABackgroundAnswer_leavesOnlyItQueued() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+      for (callId in listOf("b1", "b2")) {
+        val answer =
+          Event(invocationId = "invocation", author = "agent", content = answerTo(callId))
+        tools.runInBackground(DummyTool("lookup"), callId, answer) { answer }
+        // The caller stores the answer, so the call queues it for the model and finishes.
+        tools.nextEvent().handled.complete(Unit)
+        yield()
+      }
+
+      tools.stopRunning(keepAnswersTo = setOf("b1"))
+      queue.close()
+
+      val received = (queue.receiveRequest()?.input as? ContentInput)?.content
+      assertThat(received).isEqualTo(answerTo("b1"))
+      assertWithMessage("an answer not kept was received").that(queue.receiveRequest()).isNull()
+    }
+  }
+
+  @Test
   fun onAnswersQueued_backgroundCallAnswersDuringAHandover_owesItNoStoppedAnswer(): Unit =
     runBlocking {
       val tools = toolsFor().apply { handingOver = { true } }
