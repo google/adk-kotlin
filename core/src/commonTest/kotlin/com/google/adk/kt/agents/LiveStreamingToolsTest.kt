@@ -775,4 +775,29 @@ class LiveStreamingToolsTest {
         .containsExactly("c1" to WHEN_IDLE)
     }
   }
+
+  @Test
+  fun relay_streamedValueAndFailureAnswer_areQueuedAsTheAgentsOwn(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+    val tool =
+      DummyTool(name = "ticker") { _, _ ->
+        flow {
+          emit("tick")
+          error("secret detail")
+        }
+      }
+    val requests =
+      try {
+        tools.startStream(tool, "c1")
+        withTimeout(10.seconds) {
+          listOf(checkNotNull(queue.receiveQueued()), checkNotNull(queue.receiveQueued()))
+        }
+      } finally {
+        withContext(NonCancellable) { tools.close() }
+      }
+
+    // Both answers carry the call's id, but neither counts as the caller answering it.
+    assertThat(requests.map { it.ownAnswer }).containsExactly(true, true)
+  }
 }

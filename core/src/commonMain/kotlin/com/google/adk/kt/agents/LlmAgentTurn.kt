@@ -450,6 +450,7 @@ internal class LlmAgentTurn(
     var turn = LlmAgentTurn(agent, context, requestProcessors, responseProcessors, tools)
     var firstSession = true
     var ended = false
+    var failed = false
     try {
       // Restarting in a loop keeps repeated restarts from nesting flows.
       while (turn.runLiveSession(this, firstSession) && !turn.context.isEndOfInvocation) {
@@ -459,7 +460,11 @@ internal class LlmAgentTurn(
       // Each restart runs on a copy, so an invocation one of them ended has to end here too.
       if (turn.context.isEndOfInvocation) context.isEndOfInvocation = true
       ended = true
+    } catch (e: Throwable) {
+      failed = e !is CancellationException
+      throw e
     } finally {
+      if (!failed) turn.recordPendingCallerAnswer()
       finishLiveRun(tools, ended)
     }
   }
@@ -861,9 +866,8 @@ internal class LlmAgentTurn(
          */
         suspend fun sendOrReplay(pending: PendingSend): Boolean {
           try {
-            // Only a typed turn adds a turn to the session, so only it waits behind the answer.
-            val storesTurn = (pending.request.input as? ContentInput)?.storesTurn == true
-            if (!pending.persisted && storesTurn) {
+            // Only an input the session stores as a turn waits behind the answer.
+            if (!pending.persisted && storesTurn(pending)) {
               try {
                 // yield() lets the receiver record an answer that already arrived; best effort.
                 yield()
@@ -904,16 +908,22 @@ internal class LlmAgentTurn(
           while (true) {
             // Left in the queue, so a restart, transfer or block after the drain still gets it.
             if (drain.isDraining) return@launch
-            val liveRequest = liveRun().receiveRequest(agent.name) ?: break
+            val queued = liveRun().receiveQueued(agent.name) ?: break
             // Held until the write returns, so a cancellation in between re-sends it.
-            val pending = PendingSend(liveRequest, persisted = false, screened = null)
+            val pending =
+              PendingSend(
+                queued.request,
+                persisted = false,
+                screened = null,
+                ownAnswer = queued.ownAnswer,
+              )
             pendingRequest.store(pending)
             // Copied once, as taken off the queue; the replay above is not copied again.
-            liveTools?.copyInput(liveRequest)
+            liveTools?.copyInput(queued.request)
             if (!sendOrReplay(pending)) return@launch
             pendingRequest.store(null)
           }
-          // receiveRequest returns null only once the caller has closed the queue.
+          // receiveQueued returns null only once the caller has closed the queue.
           liveTools?.closeInput()
           result.closedByCaller = true
           val closedInTime = close()
@@ -1379,8 +1389,27 @@ internal class LlmAgentTurn(
   private fun restartedTurn(): LlmAgentTurn {
     val restartContext = context.copy(runConfig = context.runConfig?.forNewLiveSession())
     val next = LlmAgentTurn(agent, restartContext, requestProcessors, responseProcessors, liveTools)
-    pendingRequest.load()?.takeIf { !it.persisted }?.let { next.pendingRequest.store(it) }
+    val pending = pendingRequest.load()
+    if (pending != null && !pending.persisted) {
+      next.pendingRequest.store(pending)
+    } else {
+      // A stored tool answer goes to the next connection in history, so record it as sent now.
+      recordPendingCallerAnswer(storedOnly = true)
+    }
     return next
+  }
+
+  /**
+   * Records a caller's pending tool answer whose write was cut off when this turn stopped without
+   * replaying it. With [storedOnly], records only an answer stored for the next session's history.
+   */
+  private fun recordPendingCallerAnswer(storedOnly: Boolean = false) {
+    val pending = pendingRequest.load() ?: return
+    if (pending.ownAnswer || !(if (storedOnly) pending.storedTurn else pending.persisted)) return
+    val input = pending.request.input
+    if (input is ContentInput && input.answersTools) {
+      recordSentAnswers(input.content, byCaller = true)
+    }
   }
 
   /**
@@ -1446,14 +1475,37 @@ internal class LlmAgentTurn(
    * later or resumed run sees what it is replying to.
    *
    * Partial content is skipped as superseded, and function responses reach the session by their own
-   * path. Realtime audio is not stored here; `saveLiveBlob` records it through the audio cache.
+   * path, except as [turnPartsToStore] says. Realtime audio is not stored here; `saveLiveBlob`
+   * records it through the audio cache.
    */
-  private suspend fun persistUserTurn(liveRequest: LiveRequest, input: ContentInput): Boolean {
-    if (!input.storesTurn) return false
+  private suspend fun persistUserTurn(pending: PendingSend): Boolean {
+    val parts = turnPartsToStore(pending)
+    if (parts.isEmpty()) return false
     val liveRun = liveRun()
     if (!liveRun.storesEvents) return false
-    liveRun.append(userEvent(liveRequest.stateDelta, input.contentWithRole()))
+    val content = (pending.request.input as ContentInput).content
+    // A tool answer is sent without a role but stored as the user's, as a turn-based answer is.
+    val stored = Content(role = content.role ?: Role.USER, parts = parts)
+    liveRun.append(userEvent(pending.request.stateDelta, stored))
     return true
+  }
+
+  private fun storesTurn(pending: PendingSend): Boolean = turnPartsToStore(pending).isNotEmpty()
+
+  /**
+   * The parts of [pending] to record as a user turn in the session: every part of a whole typed
+   * turn, or the caller's answers to long-running calls this turn's workflow node waits on, which a
+   * resume or retry reads as answered. Empty when [pending] adds no turn to the session.
+   */
+  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  private fun turnPartsToStore(pending: PendingSend): List<Part> {
+    val input = pending.request.input as? ContentInput ?: return emptyList()
+    if (input.partial) return emptyList()
+    if (!input.answersTools) return input.content.parts
+    if (pending.ownAnswer) return emptyList()
+    val node = context.frameworkData.nodeContext ?: return emptyList()
+    val waits = node.requireNodeState().interruptIds
+    return input.content.parts.filter { it.functionResponse?.id in waits }
   }
 
   /**
@@ -1548,7 +1600,7 @@ internal class LlmAgentTurn(
     val liveRequest = pending.request
     val input = liveRequest.input
     if (input is RealtimeInput.Audio) audioCache?.cacheInput(input.blob)
-    val storedTurn = input is ContentInput && persistUserTurn(liveRequest, input)
+    val storedTurn = persistUserTurn(pending)
     // A state delta reaches the session even when nothing was said to carry it.
     if (!storedTurn) persistStateDeltaOnly(liveRequest)
     pendingRequest.store(pendingRequest.load()?.copy(persisted = true, storedTurn = storedTurn))
@@ -1622,7 +1674,9 @@ internal class LlmAgentTurn(
         sendingToConnection { connection.sendContent(toSend, input.partial) }
         // Only once written, so a write replayed after a drop does not count as answered early. A
         // reply that overtakes this record can still reach the round first, as speech before it.
-        if (input.answersTools) recordSentAnswers(sent)
+        if (input.answersTools) {
+          recordSentAnswers(sent, byCaller = !pending.ownAnswer)
+        }
         val handover = pendingHandover.load()
         if (handover?.answer == sent) {
           val unused = handover.written.complete(Unit)
@@ -1633,13 +1687,16 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Records the calls [answers] answered for this turn's workflow node, whose round reads it to
-   * know the caller answered, since those answers reach no event it sees.
+   * Records the calls [answers] answered for this turn's workflow node, whose round sees no event
+   * for them. If [byCaller], the node also stops waiting on those calls; the agent's own answers
+   * leave it waiting.
    */
-  private fun recordSentAnswers(answers: Content) {
-    val nodePath = nodePath() ?: return
+  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  private fun recordSentAnswers(answers: Content, byCaller: Boolean) {
+    val node = context.frameworkData.nodeContext ?: return
     val ids = answers.parts.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }
-    if (ids.isNotEmpty()) liveRun().recordSentAnswers(nodePath, ids)
+    liveRun().recordSentAnswers(node.nodePath, ids)
+    if (byCaller) node.requireNodeState().removeInterruptIds(ids)
   }
 
   /**
@@ -1679,7 +1736,7 @@ internal class LlmAgentTurn(
   private suspend fun sendToolResponse(queue: LiveRequestQueue, event: Event) {
     val content = event.content ?: return
     if (content.parts.none { it.functionResponse != null }) return
-    queue.sendContent(content)
+    queue.sendOwnAnswer(content)
     liveTools?.onAnswersQueued(content)
   }
 
@@ -2546,6 +2603,7 @@ private val DRAIN_GRACE = 1.seconds
  * These fields live here rather than on [LiveRequest] because they track this delivery attempt, and
  * [LiveRequest] is public API.
  *
+ * @property ownAnswer whether the agent queued this request as its own tool answer, not the caller.
  * @property storedTurn whether those writes stored a user turn, which a failed write must not drop
  *   silently.
  */
@@ -2553,6 +2611,7 @@ private data class PendingSend(
   val request: LiveRequest,
   val persisted: Boolean,
   val screened: Content?,
+  val ownAnswer: Boolean,
   val storedTurn: Boolean = false,
 )
 
@@ -2716,11 +2775,7 @@ private fun LlmRequest.resumingFrom(handle: String): LlmRequest =
 private val ContentInput.answersTools: Boolean
   get() = content.parts.first().functionResponse != null
 
-/** Whether this input adds a user turn to the session: typed, whole, and not a tool answer. */
-private val ContentInput.storesTurn: Boolean
-  get() = !partial && !answersTools
-
-/** The content to store and send: without a role it is the user's; tool answers keep it unset. */
+/** The content to send: without a role it is the user's; tool answers keep it unset. */
 private fun ContentInput.contentWithRole(): Content =
   if (content.role == null && !answersTools) content.copy(role = Role.USER) else content
 

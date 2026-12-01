@@ -36,6 +36,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
+ * A [LiveRequest] taken off a [LiveRequestQueue], paired with whether the agent queued it as its
+ * own tool answer rather than the caller sending it.
+ */
+internal data class QueuedLiveRequest(val request: LiveRequest, val ownAnswer: Boolean = false)
+
+/**
  * The input side of a live conversation: everything the user sends reaches the agent through one of
  * these, from any thread and without suspending, so audio can be pushed from a microphone callback
  * or a UI handler without a coroutine. One live connection reads a queue at a time, so give each
@@ -50,17 +56,17 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
   // Only the constructor and senders need the opt-in, so a stable type can hold a queue without it.
 
   /**
-   * Holds a request the channel already handed to a [receiveRequest] call that was then cancelled,
+   * Holds a request the channel already handed to a [receiveQueued] call that was then cancelled,
    * so the next call returns it instead of losing it. That happens, for example, when a reconnect
    * or a transfer to another agent cancels the reader and starts a new one on the same queue. One
    * slot is enough because [receiving] lets only one call run at a time.
    */
-  private val redelivery = AtomicReference<LiveRequest?>(null)
+  private val redelivery = AtomicReference<QueuedLiveRequest?>(null)
   private val channel =
-    Channel<LiveRequest>(Channel.UNLIMITED, onUndeliveredElement = { redelivery.store(it) })
+    Channel<QueuedLiveRequest>(Channel.UNLIMITED, onUndeliveredElement = { redelivery.store(it) })
 
   /**
-   * Lets one [receiveRequest] call run at a time, so a cancelled call's request is already in
+   * Lets one [receiveQueued] call run at a time, so a cancelled call's request is already in
    * [redelivery] before the next call looks there.
    */
   private val receiving = Mutex()
@@ -75,7 +81,10 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
   private val _closed = CompletableDeferred<Unit>()
 
   // Each set of call ids is skipped until its mark, queued behind their answers, is received.
-  private class Discard(val callIds: Set<String>, val mark: LiveRequest = LiveRequest())
+  private class Discard(
+    val callIds: Set<String>,
+    val mark: QueuedLiveRequest = QueuedLiveRequest(LiveRequest()),
+  )
 
   private val discards = AtomicReference<List<Discard>>(emptyList())
 
@@ -87,18 +96,13 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
   internal val closed: Deferred<Unit>
     get() = _closed
 
-  /**
-   * Returns the next request in send order, or null after [close] once every request sent before it
-   * has been returned, skipping the answers [discardAnswersTo] dropped. Calls run one at a time: a
-   * call that is already cancelled takes nothing, and a request taken by a call cancelled while it
-   * waited is returned by the next one. A returned request never has [LiveRequest.close] set, and
-   * one whose [LiveRequest.input] is null carries only a [LiveRequest.stateDelta], which may be
-   * empty.
-   */
-  internal suspend fun receiveRequest(): LiveRequest? = receiving.withLock { nextKeptRequest() }
+  /** Returns the next queued item, as [receiveRequest] does, paired with its origin. */
+  internal suspend fun receiveQueued(): QueuedLiveRequest? = receiving.withLock {
+    nextKeptRequest()
+  }
 
   /**
-   * Returns the next request, as [receiveRequest] does, for the calling coroutine, this queue's
+   * Returns the next queued item, as [receiveQueued] does, for the calling coroutine, this queue's
    * reader until it stops. A queue has one reader at a time, whichever run reads it: two reading at
    * once would each get part of the input, so the second one fails instead, naming its [agent].
    *
@@ -108,14 +112,24 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
    * @throws IllegalStateException if another reader of this queue is still active; no request is
    *   taken.
    */
-  internal suspend fun receiveRequest(agent: String): LiveRequest? {
+  internal suspend fun receiveQueued(agent: String): QueuedLiveRequest? {
     claimReader(agent, currentCoroutineContext().job)
-    return receiveRequest()
+    return receiveQueued()
   }
 
   /**
+   * Returns the next request in send order, or null after [close] once every request sent before it
+   * has been returned, skipping the answers [discardAnswersTo] dropped. Calls run one at a time: a
+   * call that is already cancelled takes nothing, and a request taken by a call cancelled while it
+   * waited is returned by the next one. A returned request never has [LiveRequest.close] set, and
+   * one whose [LiveRequest.input] is null carries only a [LiveRequest.stateDelta], which may be
+   * empty.
+   */
+  internal suspend fun receiveRequest(): LiveRequest? = receiveQueued()?.request
+
+  /**
    * Fails, naming [agent], if another reader of this queue is already reading, so that case opens
-   * no connection; [receiveRequest] still claims the reader.
+   * no connection; [receiveQueued] still claims the reader.
    */
   internal suspend fun checkNoOtherReader(agent: String) {
     currentCoroutineContext().ensureActive()
@@ -138,15 +152,15 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
     "Live agent '$agent' found another reader already reading its LiveRequestQueue; " +
       "live agents that share a queue must read it one at a time."
 
-  private suspend fun nextKeptRequest(): LiveRequest? {
+  private suspend fun nextKeptRequest(): QueuedLiveRequest? {
     while (true) {
       // A queued request returns without suspending, so check for cancellation here.
       currentCoroutineContext().ensureActive()
-      val request = redelivery.exchange(null) ?: channel.receiveCatching().getOrNull()
-      val passed = discards.load().find { it.mark === request }
+      val queued = redelivery.exchange(null) ?: channel.receiveCatching().getOrNull()
+      val passed = discards.load().find { it.mark === queued }
       when {
         passed != null -> discards.mutate { it - passed }
-        request == null || !isDiscarded(request) -> return request
+        queued == null || !isDiscarded(queued.request) -> return queued
       }
     }
   }
@@ -170,6 +184,16 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
   }
 
   /**
+   * Sends [content], tool answers the agent made itself, marked so the live flow can tell them from
+   * the caller's: only a caller's answer stops a workflow node waiting on a long-running call.
+   */
+  internal fun sendOwnAnswer(content: Content) {
+    val request = LiveRequest(ContentInput(content, partial = false))
+    // trySend only fails after close, where dropping is the documented behaviour.
+    val unused = channel.trySend(QueuedLiveRequest(request, ownAnswer = true))
+  }
+
+  /**
    * Sends [request]; a [LiveRequest.close] request delivers its [LiveRequest.stateDelta], then
    * closes the queue.
    *
@@ -184,21 +208,21 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
     // Forward the state change before closing so it is delivered like any other request.
     if (queued.close) {
       if (queued.stateDelta.isNotEmpty()) {
-        val unused = channel.trySend(queued.copy(close = false))
+        val unused = channel.trySend(QueuedLiveRequest(queued.copy(close = false)))
       }
       close()
       return
     }
     // trySend only fails after close, where dropping is the documented behaviour.
-    val unused = channel.trySend(queued)
+    val unused = channel.trySend(QueuedLiveRequest(queued))
   }
 
   /**
    * Sends content in turn-by-turn mode.
    *
    * Throws [IllegalArgumentException] if [content] breaks a [ContentInput] rule. A complete turn is
-   * recorded in the session by the `LlmAgent` live flow; a partial one or a function response is
-   * not.
+   * recorded in the session by the `LlmAgent` live flow; a partial one is not, nor is a function
+   * response unless it answers a long-running call that a workflow node waits on.
    *
    * @param partial Whether this update leaves the model's current turn open.
    */

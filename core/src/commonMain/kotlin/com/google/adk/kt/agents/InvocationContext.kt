@@ -667,6 +667,7 @@ data class InvocationContext(
       author = agent.name,
       content = internalErrorContent(tool, callId),
       branch = branch,
+      customMetadata = mapOf(FAILED_LIVE_CALL_IDS_KEY to listOf(callId)),
     )
   }
 
@@ -933,8 +934,21 @@ data class InvocationContext(
       Content(role = "user", parts = events.mapNotNull { it.content?.parts }.flatten())
 
     val mergedActions = events.fold(EventActions()) { acc, event -> acc.mergeWith(event.actions) }
+    val failedIds = events.flatMap { it.failedLiveCallIds() }
+    val mergedMetadata =
+      events
+        .fold(emptyMap<String, Any?>()) { acc, event -> acc + event.customMetadata.orEmpty() }
+        .let { if (failedIds.isEmpty()) it else it + (FAILED_LIVE_CALL_IDS_KEY to failedIds) }
+        .ifEmpty { null }
     // New id: the first event's id belongs to its own tool span. Python also builds a new event.
-    return events.first().copy(id = Uuid.random(), content = mergedContent, actions = mergedActions)
+    return events
+      .first()
+      .copy(
+        id = Uuid.random(),
+        content = mergedContent,
+        actions = mergedActions,
+        customMetadata = mergedMetadata,
+      )
   }
 
   private suspend fun runBeforeToolCallbacks(

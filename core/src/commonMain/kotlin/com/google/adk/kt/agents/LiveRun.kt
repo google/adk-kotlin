@@ -279,8 +279,11 @@ internal class LiveRun(
   val appendCount: Int
     get() = appends.load()
 
+  /** Returns the next queued item from [requestQueue] for [agent], one reader at a time. */
+  suspend fun receiveQueued(agent: String): QueuedLiveRequest? = requestQueue.receiveQueued(agent)
+
   /** Returns the next request from [requestQueue] for [agent], one reader at a time. */
-  suspend fun receiveRequest(agent: String): LiveRequest? = requestQueue.receiveRequest(agent)
+  suspend fun receiveRequest(agent: String): LiveRequest? = receiveQueued(agent)?.request
 
   /** Fails, naming [agent], if another reader of [requestQueue] is already reading. */
   suspend fun checkNoOtherReader(agent: String) = requestQueue.checkNoOtherReader(agent)

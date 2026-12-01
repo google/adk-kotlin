@@ -56,6 +56,7 @@ import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.nonBlockingTool
+import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
@@ -108,24 +109,47 @@ private class LiveNodeModel(
   private val log: MutableList<String> = mutableListOf(),
   private val stallOn: String? = null,
   private val completesTurns: Boolean = true,
+  private val turnReplies: List<Content> = emptyList(),
+  private val failSendOnce: ((Content) -> Boolean)? = null,
+  private val stallAfterSend: ((Content) -> Boolean)? = null,
 ) : Model {
   val connections = mutableListOf<LiveNodeConnection>()
   val requests = mutableListOf<LlmRequest>()
   /** Completes once this model first connects. */
   val connected = CompletableDeferred<Unit>()
+  private var nextTurnReply = 0
+  private var failedSend = false
 
   override suspend fun connect(request: LlmRequest): LiveConnection {
     log += "$name connect"
     requests += request
     val turns = checkNotNull(scripts.getOrNull(connections.size)) { "$name connected unscripted" }
-    return LiveNodeConnection(name, turns, log, stallOn, completesTurns).also {
-      connections += it
-      connected.complete(Unit)
+    val shouldFailSend: (Content) -> Boolean = { content ->
+      if (!failedSend && failSendOnce?.invoke(content) == true) {
+        failedSend = true
+        true
+      } else {
+        false
+      }
     }
+    return LiveNodeConnection(
+        name,
+        turns,
+        log,
+        stallOn,
+        completesTurns,
+        shouldFailSend,
+        stallAfterSend ?: { false },
+      )
+      .also {
+        connections += it
+        connected.complete(Unit)
+      }
   }
 
   override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
-    error("$name runs only live")
+    val reply = checkNotNull(turnReplies.getOrNull(nextTurnReply++)) { "$name runs only live" }
+    emit(LlmResponse(content = reply))
   }
 }
 
@@ -139,6 +163,8 @@ private class LiveNodeConnection(
   private val log: MutableList<String>,
   private val stallOn: String?,
   private val completesTurns: Boolean,
+  private val shouldFailSend: (Content) -> Boolean = { false },
+  private val stallAfterSend: (Content) -> Boolean = { false },
 ) : SingleCollectorLiveConnection() {
   val received = mutableListOf<Content>()
   /** The realtime audio sent to this connection, each chunk's bytes read as text. */
@@ -173,8 +199,13 @@ private class LiveNodeConnection(
   override suspend fun sendContent(content: Content, partial: Boolean) {
     // Holds the sender with this input taken off the queue but not yet sent.
     if (content.text() == stallOn) awaitCancellation()
+    if (shouldFailSend(content)) {
+      val unused = replies.trySend(GO_AWAY)
+      error("dead socket")
+    }
     received += content
     answer()
+    if (stallAfterSend(content)) awaitCancellation()
   }
 
   override suspend fun sendRealtime(input: RealtimeInput) {
@@ -3743,7 +3774,7 @@ class WorkflowLiveTest {
           resumable = true,
           sessionService = sessions,
         ) { event ->
-          if (event.author == "booker" && event.output != null) queue.close()
+          if (event.contentText() == "Hi, support.") queue.close()
           event
             .functionCalls()
             .firstOrNull { it.name == "approve" }
@@ -3757,9 +3788,19 @@ class WorkflowLiveTest {
         }
       }
 
-    // Assert: the turn did not hand over before the task, and the handoff is stored for later,
-    // though a callback set it on a partial transcription.
-    assertEquals(listOf("planner connect", "planner close", "booker connect", "booker close"), log)
+    // Assert: the turn handed over only once the task answered, and the handoff is stored, though a
+    // callback set it on a partial transcription.
+    assertEquals(
+      listOf(
+        "planner connect",
+        "planner close",
+        "booker connect",
+        "booker close",
+        "support connect",
+        "support close",
+      ),
+      log,
+    )
     val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
     assertEquals(
       listOf("support"),
@@ -4031,5 +4072,664 @@ class WorkflowLiveTest {
       }
 
     assertEquals(listOf("planner connect", "planner close", "booker connect", "booker close"), log)
+  }
+
+  @Test
+  fun taskNode_inTheGraph_longRunningCallAnsweredLive_handsItsOutputOn() = runBlocking {
+    val (model, events) = runTaskWithALongRunningCallAnsweredLive(wrap = { it }, resumable = false)
+
+    // Assert: the caller's answer reached the task's connection, and its output the next node.
+    assertEquals(listOf("approve"), model.connections.single().receivedResponses().map { it.name })
+    assertEquals(
+      listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun taskNode_inTheGraph_longRunningCallAnsweredLiveResumably_endsTheWorkflow() = runBlocking {
+    val (_, events) = runTaskWithALongRunningCallAnsweredLive(wrap = { it }, resumable = true)
+
+    assertEquals(
+      listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+      events.mapNotNull { it.output },
+    )
+    assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_startedByRunNode_longRunningCallAnsweredLive_handsItsOutputOn() = runBlocking {
+    val (model, events) =
+      runTaskWithALongRunningCallAnsweredLive(wrap = ::started, resumable = false)
+
+    assertEquals(listOf("approve"), model.connections.single().receivedResponses().map { it.name })
+    assertEquals(
+      listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun taskNode_startedByRunNode_longRunningCallAnsweredLiveResumably_endsTheWorkflow() =
+    runBlocking {
+      val (_, events) = runTaskWithALongRunningCallAnsweredLive(wrap = ::started, resumable = true)
+
+      assertEquals(
+        listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+        events.mapNotNull { it.output },
+      )
+      assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+    }
+
+  @Test
+  fun taskNode_inTheGraph_oneOfTwoLongRunningCallsAnsweredLive_keepsWaitingOnTheOther() =
+    runBlocking {
+      // Arrange: the task asks to approve two items in one turn, then finishes.
+      val bothItems =
+        modelMessage(
+          Part(functionCall = FunctionCall("approve", mapOf("item" to "memo"))),
+          Part(functionCall = FunctionCall("approve", mapOf("item" to "draft"))),
+        )
+      val model =
+        LiveNodeModel("writer", listOf(listOf(bothItems, finishTask("result" to "approved"))))
+      val writer = approvingTask(model)
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+
+      // Act: the caller answers only the memo's call.
+      val events =
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, writer), Edge(writer, CaptureInput("capture")))),
+          queue,
+          resumable = true,
+        ) { event ->
+          answerApprovals(event, queue) { it.args["item"] == "memo" }
+        }
+
+      // Assert: the draft's open call keeps the task waiting, so its output goes no further.
+      assertEquals(
+        listOf("approve"),
+        model.connections.single().receivedResponses().map { it.name },
+      )
+      assertEquals(listOf(mapOf("result" to "approved")), events.mapNotNull { it.output })
+      assertFalse(events.any { it.actions.endOfAgent })
+    }
+
+  @Test
+  fun chatNode_longRunningCallAnsweredLiveResumably_endsTheWorkflow() = runBlocking {
+    // Arrange: the chat asks for approval, then speaks once it has the answer.
+    val model =
+      LiveNodeModel(
+        "planner",
+        listOf(listOf(modelFunctionCall("approve", mapOf("item" to "trip")), modelMessage("Done."))),
+      )
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = model,
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+        mode = AgentMode.CHAT,
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("plan"))
+
+    // Act: the caller answers the call, and hangs up once the chat speaks.
+    val events =
+      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, planner))), queue, resumable = true) { event
+        ->
+        if (event.contentText() == "Done.") queue.close()
+        answerApprovals(event, queue)
+      }
+
+    // Assert: with its call answered, the chat ends the workflow as one that made no call does.
+    assertEquals(listOf("approve"), model.connections.single().receivedResponses().map { it.name })
+    assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_longRunningToolsOwnFirstResult_keepsItWaitingOnTheCaller() = runBlocking {
+    // Arrange: the tool answers "pending" itself, and the caller never answers the call.
+    val model = approvingModel()
+    val writer = approvingTask(model, firstResult = mapOf("status" to "pending"))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events = runLiveWorkflow(writerCaptureWorkflow(writer), queue, resumable = true)
+
+    // Assert: the tool's own answer reached the model, but the call still waits on the caller.
+    assertEquals(listOf("approve"), model.connections.single().receivedResponses().map { it.name })
+    assertEquals(listOf(mapOf("result" to "approved")), events.mapNotNull { it.output })
+    assertFalse(events.any { it.actions.endOfAgent })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_callerAnswersAfterTheToolsOwnFirstResult_handsItsOutputOn() =
+    runBlocking {
+      // Arrange: the tool answers "pending" itself, and the model finishes once both answers came.
+      val model = approvingModel(middle = modelMessage("Waiting for approval."))
+      val writer = approvingTask(model, firstResult = mapOf("status" to "pending"))
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+
+      // Act: the caller answers the call as well.
+      val events =
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, writer), Edge(writer, CaptureInput("capture")))),
+          queue,
+          resumable = true,
+        ) { event ->
+          answerApprovals(event, queue)
+        }
+
+      // Assert: the caller's answer, not the tool's, stopped the task waiting.
+      assertEquals(
+        listOf("approve", "approve"),
+        model.connections.single().receivedResponses().map { it.name },
+      )
+      assertEquals(
+        listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+        events.mapNotNull { it.output },
+      )
+      assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+    }
+
+  @Test
+  fun taskNode_inTheGraph_longRunningStreamsOwnValue_keepsItWaitingOnTheCaller() = runBlocking {
+    // Arrange: the tool streams a value itself, and the caller never answers the call.
+    val model = approvingModel(middle = modelMessage("Waiting for approval."))
+    val writer = approvingTask(model, firstResult = flowOf(mapOf("progress" to 50)))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events = runLiveWorkflow(writerCaptureWorkflow(writer), queue, resumable = true)
+
+    // Assert: the stream's pending answer and its value reached the model; the call still waits.
+    assertEquals(
+      listOf("approve", "approve"),
+      model.connections.single().receivedResponses().map { it.name },
+    )
+    assertEquals(listOf(mapOf("result" to "approved")), events.mapNotNull { it.output })
+    assertFalse(events.any { it.actions.endOfAgent })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_resumedAfterALaterPause_handsItsOutputOn() = runBlocking {
+    // Arrange: the caller answers the task's call live, and the workflow pauses at `ask` after it.
+    val model = approvingModel()
+    val writer = approvingTask(model)
+    val ask = askNode()
+    val runner =
+      resumableRunner(
+        Workflow(
+          "wf",
+          listOf(Edge(Start, writer), Edge(writer, ask), Edge(ask, CaptureInput("capture"))),
+        )
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+    val live =
+      withTimeout(30.seconds) {
+        runner.runLive("user", "live", queue).onEach { answerApprovals(it, queue) }.toList()
+      }
+    assertEquals(listOf(mapOf("result" to "approved")), live.mapNotNull { it.output })
+
+    // Act: resume with `ask`'s answer.
+    val resumed =
+      withTimeout(30.seconds) {
+        runner.runAsync("user", "live", newMessage = requestInputAnswer("ask_1", "yes")).toList()
+      }
+
+    // Assert: the live-answered task replays instead of re-parking, so `ask` and `capture` finish.
+    assertEquals(1, model.connections.size)
+    val expected = mapOf("task" to mapOf("result" to "approved"), "ok" to "yes")
+    assertEquals(
+      listOf(mapOf("result" to "approved"), expected, mapOf("received" to expected)),
+      resumed.mapNotNull { it.output },
+    )
+    assertEquals(listOf("wf"), resumed.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_startedByRunNode_resumedAfterALaterPause_handsItsOutputOn() = runBlocking {
+    // Arrange: a `runNode` caller runs the task live, then pauses at `requestInput`.
+    val model = approvingModel()
+    val writer = approvingTask(model)
+    val parent =
+      node<Any?, Any?>("parent", rerunOnResume = true) { context, input ->
+        val taskOutput = context.runNode(writer, nodeInput = input)
+        val ok =
+          context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1", message = "Ok?")
+        mapOf("task" to taskOutput, "ok" to ok)
+      }
+    val runner =
+      resumableRunner(
+        Workflow("wf", listOf(Edge(Start, parent), Edge(parent, CaptureInput("capture"))))
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+    val unused =
+      withTimeout(30.seconds) {
+        runner.runLive("user", "live", queue).onEach { answerApprovals(it, queue) }.toList()
+      }
+
+    // Act: resume with `ask_1`'s answer.
+    val resumed =
+      withTimeout(30.seconds) {
+        runner.runAsync("user", "live", newMessage = requestInputAnswer("ask_1", "yes")).toList()
+      }
+
+    // Assert: `writer` replays inside `parent` without reconnecting, and `wf` finishes.
+    assertEquals(1, model.connections.size)
+    val expected = mapOf("task" to mapOf("result" to "approved"), "ok" to "yes")
+    assertEquals(listOf(expected, mapOf("received" to expected)), resumed.mapNotNull { it.output })
+    assertEquals(listOf("wf"), resumed.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun chatNode_twoLongRunningCallsAnsweredAcrossAPause_endsTheWorkflow() = runBlocking {
+    // Arrange: the chat asks to approve two items; one is answered live and the other on resume.
+    val bothItems =
+      modelMessage(
+        Part(functionCall = FunctionCall("approve", mapOf("item" to "memo"))),
+        Part(functionCall = FunctionCall("approve", mapOf("item" to "draft"))),
+      )
+    val model =
+      LiveNodeModel(
+        "planner",
+        scripts = listOf(listOf(bothItems, modelMessage("Waiting on draft."))),
+        turnReplies = listOf(modelMessage("All approved.")),
+      )
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = model,
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+        mode = AgentMode.CHAT,
+      )
+    val runner = resumableRunner(Workflow("wf", listOf(Edge(Start, planner))))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("plan"))
+    var draftId: String? = null
+    val live =
+      withTimeout(30.seconds) {
+        runner
+          .runLive("user", "live", queue)
+          .onEach { event ->
+            event
+              .functionCalls()
+              .firstOrNull { it.args["item"] == "draft" }
+              ?.let { draftId = it.id }
+            answerApprovals(event, queue) { it.args["item"] == "memo" }
+            if (event.contentText() == "Waiting on draft.") queue.close()
+          }
+          .toList()
+      }
+    assertFalse(live.any { it.actions.endOfAgent })
+
+    // Act: resume with the second call's answer.
+    val secondAnswer = userFunctionResponse("approve", checkNotNull(draftId), mapOf("ok" to true))
+    val resumed =
+      withTimeout(30.seconds) {
+        runner.runAsync("user", "live", newMessage = secondAnswer).toList()
+      }
+
+    // Assert: the first call stays answered, so the chat replies and ends the workflow.
+    assertEquals(listOf("All approved."), resumed.filter { it.author == "planner" }.replies())
+    assertEquals(
+      listOf("planner", "wf"),
+      resumed.filter { it.actions.endOfAgent }.map { it.author },
+    )
+  }
+
+  @Test
+  fun taskNode_inTheGraph_callersAnswerBesideTheToolsOwn_isStoredOnceAsTheUsers() = runBlocking {
+    // Arrange: the tool answers "pending" itself, and the caller answers the call too.
+    val model = approvingModel(middle = modelMessage("Waiting for approval."))
+    val writer = approvingTask(model, firstResult = mapOf("status" to "pending"))
+    val sessions = InMemorySessionService()
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val unused =
+      runLiveWorkflow(
+        writerCaptureWorkflow(writer),
+        queue,
+        resumable = true,
+        sessionService = sessions,
+      ) { event ->
+        answerApprovals(event, queue)
+      }
+
+    // Assert: the caller's answer is stored once as the user's; the tool's own stays the agent's.
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    val answers = stored.flatMap { event ->
+      event.functionResponses().filter { it.name == "approve" }.map { event.author to it.response }
+    }
+    assertEquals(
+      listOf("user" to mapOf("ok" to true), "writer" to mapOf("status" to "pending")),
+      answers.sortedBy { it.first },
+    )
+  }
+
+  @Test
+  fun taskNode_inASubWorkflow_retriedAfterACallAnsweredLive_handsItsOutputOn() = runBlocking {
+    // Arrange: the caller answers the task's call live, and the node after it fails once, which
+    // retries the sub-workflow in the same run.
+    val model = approvingModel()
+    val writer = approvingTask(model)
+    var checkRuns = 0
+    val checker =
+      node<Any?, Any?>("checker") { _, input ->
+        checkRuns++
+        if (checkRuns == 1) error("first check fails")
+        input
+      }
+    val sub =
+      Workflow(
+        "sub",
+        listOf(Edge(Start, writer), Edge(writer, checker)),
+        config =
+          NodeConfig(
+            retryConfig = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+          ),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, sub), Edge(sub, CaptureInput("capture")))),
+        queue,
+        resumable = true,
+      ) { event ->
+        answerApprovals(event, queue)
+      }
+
+    // Assert: the retry replays the answered task instead of waiting on it, so its output goes on.
+    assertEquals(2, checkRuns)
+    assertEquals(1, model.connections.size)
+    assertContains(
+      events.mapNotNull { it.output },
+      mapOf("received" to mapOf("result" to "approved")),
+    )
+  }
+
+  @Test
+  fun taskNode_inTheGraph_longRunningToolThrows_handsItsOutputOn() = runBlocking {
+    // Arrange: `approve` throws; the error answer lets the model finish with a fallback.
+    val model = approvingModel(result = "fallback")
+    val writer = approvingTask(model) { throw IllegalStateException("boom") }
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events = runLiveWorkflow(writerCaptureWorkflow(writer), queue, resumable = true)
+
+    // Assert: the failed call received its error answer and no longer holds the finished task.
+    assertEquals(
+      listOf("approve" to setOf("error")),
+      model.connections.single().receivedResponses().map { it.name to it.response.keys },
+    )
+    assertEquals(
+      listOf(mapOf("result" to "fallback"), mapOf("received" to mapOf("result" to "fallback"))),
+      events.mapNotNull { it.output },
+    )
+    assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_longRunningToolReturnsErrorText_keepsItWaitingOnTheCaller() =
+    runBlocking {
+      // Arrange: the tool returns the same error map as a failed invocation, without throwing.
+      val model = approvingModel()
+      val errorMap = mapOf("error" to "Invoking `approve()` failed with an internal error.")
+      val writer = approvingTask(model, firstResult = errorMap)
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+
+      val events = runLiveWorkflow(writerCaptureWorkflow(writer), queue, resumable = true)
+
+      // Assert: returning error text is not an invocation failure, so the call still waits.
+      assertEquals(listOf(mapOf("result" to "approved")), events.mapNotNull { it.output })
+      assertFalse(events.any { it.actions.endOfAgent })
+    }
+
+  @Test
+  fun taskNode_inTheGraph_resumedAfterALongRunningToolThrows_handsItsOutputOn() = runBlocking {
+    // Arrange: `approve` throws, the task finishes with a fallback, and the workflow pauses at
+    // `ask`.
+    val model = approvingModel(result = "fallback")
+    val writer = approvingTask(model) { throw IllegalStateException("boom") }
+    val ask = askNode()
+    val runner =
+      resumableRunner(
+        Workflow(
+          "wf",
+          listOf(Edge(Start, writer), Edge(writer, ask), Edge(ask, CaptureInput("capture"))),
+        )
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+    val unused = withTimeout(30.seconds) { runner.runLive("user", "live", queue).toList() }
+
+    // Act: resume with `ask`'s answer.
+    val resumed =
+      withTimeout(30.seconds) {
+        runner.runAsync("user", "live", newMessage = requestInputAnswer("ask_1", "yes")).toList()
+      }
+
+    // Assert: resume treats the failed call as closed, replaying `writer` without reconnecting.
+    assertEquals(1, model.connections.size)
+    val expected = mapOf("task" to mapOf("result" to "fallback"), "ok" to "yes")
+    assertEquals(
+      listOf(mapOf("result" to "fallback"), expected, mapOf("received" to expected)),
+      resumed.mapNotNull { it.output },
+    )
+    assertEquals(listOf("wf"), resumed.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_ownFirstResultReplayedAfterADrop_keepsItWaitingOnTheCaller() =
+    runBlocking {
+      // Arrange: writing the tool's own "pending" answer fails on the first connection and replays
+      // on the second; the caller never answers the call.
+      val model = failApproveSendModel()
+      val writer = approvingTask(model, firstResult = mapOf("status" to "pending"))
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+      val runConfig =
+        RunConfig(
+          live = LiveRunConfig(sessionResumption = SessionResumptionConfig(handle = "resume_1"))
+        )
+
+      val events =
+        runLiveWorkflow(
+          writerCaptureWorkflow(writer),
+          queue,
+          runConfig = runConfig,
+          resumable = true,
+          sessionService = sessions,
+        )
+
+      // Assert: the replayed answer stayed the agent's own, so the call still waits on the caller.
+      assertEquals(2, model.connections.size)
+      assertEquals(listOf("approve"), model.connections[1].receivedResponses().map { it.name })
+      assertEquals(listOf(mapOf("result" to "approved")), events.mapNotNull { it.output })
+      assertFalse(events.any { it.actions.endOfAgent })
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertTrue(stored.none { it.author == Role.USER && it.functionResponses().isNotEmpty() })
+    }
+
+  @Test
+  fun taskNode_inTheGraph_answerSendCancelledByFinishTask_handsItsOutputOn() = runBlocking {
+    assertAnswerSendCancelledByFinishTaskHandsOutputOn()
+  }
+
+  @Test
+  fun taskNode_inTheGraph_answerSendCancelledByFinishTaskWithResumptionHandle_handsItsOutputOn() =
+    runBlocking {
+      val runConfig =
+        RunConfig(
+          live = LiveRunConfig(sessionResumption = SessionResumptionConfig(handle = "resume_1"))
+        )
+      assertAnswerSendCancelledByFinishTaskHandsOutputOn(runConfig)
+    }
+
+  private suspend fun assertAnswerSendCancelledByFinishTaskHandsOutputOn(
+    runConfig: RunConfig? = null
+  ) {
+    // Arrange: `sendContent` delivers the caller's answer, triggering `finish_task`, and suspends
+    // until the ending round cancels the sender.
+    val model =
+      LiveNodeModel(
+        "writer",
+        scripts =
+          listOf(
+            listOf(
+              modelFunctionCall("approve", mapOf("item" to "memo")),
+              finishTask("result" to "approved"),
+            )
+          ),
+        stallAfterSend = ::answersApprove,
+      )
+    val writer = approvingTask(model)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events =
+      runLiveWorkflow(
+        writerCaptureWorkflow(writer),
+        queue,
+        runConfig = runConfig,
+        resumable = true,
+      ) { event ->
+        answerApprovals(event, queue)
+      }
+
+    // Assert: cancelling `sendContent` after delivery still clears the wait and passes output on.
+    assertEquals(
+      listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+      events.mapNotNull { it.output },
+    )
+    assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_callerAnswerStoredBeforeFreshRestart_handsItsOutputOn() = runBlocking {
+    // Arrange: the caller's answer is stored, then a handle-less go-away restarts the session
+    // fresh, sending the stored answer in the new connection's history.
+    val model = failApproveSendModel()
+    val writer = approvingTask(model)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events =
+      runLiveWorkflow(writerCaptureWorkflow(writer), queue, resumable = true) { event ->
+        answerApprovals(event, queue)
+      }
+
+    // Assert: the restarted turn records the stored answer as sent, so `capture` receives output.
+    assertEquals(2, model.connections.size)
+    assertEquals(
+      listOf(mapOf("result" to "approved"), mapOf("received" to mapOf("result" to "approved"))),
+      events.mapNotNull { it.output },
+    )
+    assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+  }
+}
+
+private fun writerCaptureWorkflow(first: Node) =
+  Workflow("wf", listOf(Edge(Start, first), Edge(first, CaptureInput("capture"))))
+
+private fun answersApprove(content: Content) =
+  content.parts.any { it.functionResponse?.name == "approve" }
+
+private fun failApproveSendModel() =
+  LiveNodeModel(
+    "writer",
+    scripts =
+      listOf(
+        listOf(modelFunctionCall("approve", mapOf("item" to "memo"))),
+        listOf(finishTask("result" to "approved")),
+      ),
+    failSendOnce = ::answersApprove,
+  )
+
+private fun resumableRunner(workflow: Workflow) =
+  InMemoryRunner(
+    app = App(appName = "app", rootNode = workflow, resumabilityConfig = ResumabilityConfig(true))
+  )
+
+private fun askNode() =
+  node<Any?, Any?>("ask", rerunOnResume = true) { context, input ->
+    val ok = context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1", message = "Ok?")
+    mapOf("task" to input, "ok" to ok)
+  }
+
+private fun requestInputAnswer(interruptId: String, value: Any?) =
+  userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, interruptId, mapOf("result" to value))
+
+private fun approvingModel(result: String = "approved", middle: Content? = null) =
+  LiveNodeModel(
+    "writer",
+    listOf(
+      listOfNotNull(
+        modelFunctionCall("approve", mapOf("item" to "memo")),
+        middle,
+        finishTask("result" to result),
+      )
+    ),
+  )
+
+/**
+ * Runs `Start -> first -> capture` live, resumable if [resumable], where [wrap] makes `first` from
+ * a `writer` task. The task calls the long-running `approve` tool, which the caller answers on the
+ * queue, then finishes. Returns the task's model and the events.
+ */
+private suspend fun runTaskWithALongRunningCallAnsweredLive(
+  wrap: (LlmAgent) -> Node,
+  resumable: Boolean,
+): Pair<LiveNodeModel, List<Event>> {
+  val model = approvingModel()
+  val first = wrap(approvingTask(model))
+  val queue = LiveRequestQueue()
+  queue.sendContent(userMessage("write"))
+  val events =
+    runLiveWorkflow(
+      Workflow("wf", listOf(Edge(Start, first), Edge(first, CaptureInput("capture")))),
+      queue,
+      resumable = resumable,
+    ) { event ->
+      answerApprovals(event, queue)
+    }
+  return model to events
+}
+
+/**
+ * A `writer` task on [model] whose long-running `approve` tool returns [firstResult], or runs
+ * [onApprove]; `Unit` leaves the answer to the caller.
+ */
+private fun approvingTask(
+  model: LiveNodeModel,
+  firstResult: Any = Unit,
+  onApprove: () -> Any = { firstResult },
+) =
+  LlmAgent(
+    name = "writer",
+    model = model,
+    tools =
+      listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> onApprove() })),
+    mode = AgentMode.TASK,
+  )
+
+/** Answers on [queue], as a live caller does, each `approve` call in [event] that [which] picks. */
+private fun answerApprovals(
+  event: Event,
+  queue: LiveRequestQueue,
+  which: (FunctionCall) -> Boolean = { true },
+) {
+  for (call in event.functionCalls().filter { it.name == "approve" && which(it) }) {
+    val answer = FunctionResponse(id = call.id, name = "approve", response = mapOf("ok" to true))
+    queue.sendContent(Content(role = Role.USER, parts = listOf(Part(functionResponse = answer))))
   }
 }

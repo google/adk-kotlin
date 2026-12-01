@@ -25,6 +25,7 @@ import com.google.adk.kt.agents.ChildRuns
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.failedLiveCallIds
 import com.google.adk.kt.agents.withoutLiveRun
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
@@ -375,6 +376,9 @@ private constructor(
           else -> true
         }
       if (event.longRunningToolIds.isNotEmpty()) nodeState.addInterruptIds(event.longRunningToolIds)
+      // A live long-running call whose invocation threw no longer waits on the caller.
+      val failedIds = event.failedLiveCallIds()
+      if (failedIds.isNotEmpty()) nodeState.removeInterruptIds(failedIds)
       // Only apply routing from this node's own events; events from nested nodes were already
       // handled at their own level.
       val isOwnEvent = event.author.isEmpty() || event.author == node.name

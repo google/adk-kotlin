@@ -91,6 +91,12 @@ private fun functionResponseContent(tool: BaseTool, callId: String, value: Any?)
 }
 
 /**
+ * The [Event.customMetadata] key holding the ids of live tool calls whose invocation threw and was
+ * answered with [internalErrorContent], so workflow nodes stop waiting on them.
+ */
+internal const val FAILED_LIVE_CALL_IDS_KEY = "adk_failed_live_call_ids"
+
+/**
  * Tells the model that its live call [callId] to [tool] failed. The exception's text is left out:
  * it can carry the user's or the model's data.
  */
@@ -101,6 +107,11 @@ internal fun internalErrorContent(tool: BaseTool, callId: String): Content =
     callId,
     mapOf(ERROR_KEY to "Invoking `${tool.name}()` failed with an internal error."),
   )
+
+/** The ids of live tool calls recorded on this event as having failed with an internal error. */
+@JvmSynthetic
+internal fun Event.failedLiveCallIds(): List<String> =
+  (customMetadata?.get(FAILED_LIVE_CALL_IDS_KEY) as? List<*>)?.filterIsInstance<String>().orEmpty()
 
 /** Replaces the value with [transform] of it, retrying when another thread got there first. */
 @JvmSynthetic
@@ -313,7 +324,12 @@ internal class LiveStreamingTools(
             val error = failureAnswer(tool, callId, e)
             dropFailedStream(callId)
             // Stamped when the call fails, as a successful answer is when it arrives.
-            errorEvent.copy(content = error, timestamp = Clock.System.now().toEpochMilliseconds())
+            errorEvent.copy(
+              content = error,
+              timestamp = Clock.System.now().toEpochMilliseconds(),
+              customMetadata =
+                errorEvent.customMetadata.orEmpty() + (FAILED_LIVE_CALL_IDS_KEY to listOf(callId)),
+            )
           }
         if (answer != null) deliver(answer)
       }
@@ -530,7 +546,7 @@ internal class LiveStreamingTools(
           sendToCaller(tool, callId, value)
         } else {
           // Not partial: Kotlin never sends a partial tool answer, and the wire ignores it anyway.
-          queue.sendContent(functionResponseContent(tool, callId, value))
+          queue.sendOwnAnswer(functionResponseContent(tool, callId, value))
         }
       }
     } catch (e: Throwable) {
@@ -538,7 +554,8 @@ internal class LiveStreamingTools(
       if (e is Error && e !is NotImplementedError) throw e
       val error = failureAnswer(tool, callId, e)
       failed.mutate { ids -> ids + callId }
-      queue.sendContent(error)
+      // Queued as an own answer with no event, so a long-running call stays waiting on the caller.
+      queue.sendOwnAnswer(error)
     } finally {
       context.liveInputSource = null
       closeInputOf(context)
@@ -566,7 +583,7 @@ internal class LiveStreamingTools(
     // Stored before the model hears it, as an answer in the call's turn would be.
     if (!events.trySend(delivered).isSuccess) return
     delivered.handled.await()
-    queue.sendContent(content)
+    queue.sendOwnAnswer(content)
     onAnswersQueued(content)
   }
 

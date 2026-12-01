@@ -393,6 +393,65 @@ class LiveRequestQueueTest {
     val received = queue.receiveAll().map { assertIs<ContentInput>(it.input).content }
     assertEquals(listOf(userFunctionResponse("monitor", "c1", mapOf("n" to 2))), received)
   }
+
+  @Test
+  fun receiveQueued_callersEqualAnswerAndOwnAnswer_carriesEachOrigin() = runBlocking {
+    val queue = LiveRequestQueue()
+    val answer = userFunctionResponse("approve", "c1", mapOf("ok" to true))
+
+    queue.sendContent(answer)
+    queue.sendOwnAnswer(answer)
+    queue.close()
+    val callers = assertNotNull(queue.receiveQueued())
+    val own = assertNotNull(queue.receiveQueued())
+
+    assertFalse(callers.ownAnswer)
+    assertTrue(own.ownAnswer)
+    assertEquals(answer, assertIs<ContentInput>(own.request.input).content)
+  }
+
+  @Test
+  fun receiveQueued_receiverCancelledAfterOwnAnswerHandedToIt_redeliversWithOrigin() = runBlocking {
+    val queue = LiveRequestQueue()
+    val receiver =
+      launch(start = CoroutineStart.UNDISPATCHED) {
+        val unused = queue.receiveQueued()
+      }
+
+    queue.sendOwnAnswer(userFunctionResponse("approve", "c1", mapOf("status" to "pending")))
+    receiver.cancelAndJoin()
+    queue.close()
+
+    val redelivered = assertNotNull(queue.receiveQueued())
+    assertTrue(redelivered.ownAnswer)
+    assertNull(queue.receiveQueued())
+  }
+
+  @Test
+  fun discardAnswersTo_ownAnswerQueuedBeforeTheDiscard_isSkipped() = runBlocking {
+    val queue = LiveRequestQueue()
+    val kept = userFunctionResponse("approve", "c2", mapOf("status" to "pending"))
+
+    queue.sendOwnAnswer(userFunctionResponse("approve", "c1", mapOf("status" to "pending")))
+    queue.sendOwnAnswer(kept)
+    queue.discardAnswersTo(listOf("c1"))
+    queue.close()
+
+    val received = assertNotNull(queue.receiveQueued())
+    assertTrue(received.ownAnswer)
+    assertEquals(kept, assertIs<ContentInput>(received.request.input).content)
+    assertNull(queue.receiveQueued())
+  }
+
+  @Test
+  fun sendOwnAnswer_afterClose_isDropped() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.close()
+
+    queue.sendOwnAnswer(userFunctionResponse("approve", "c1", mapOf("status" to "pending")))
+
+    assertNull(queue.receiveQueued())
+  }
 }
 
 private fun LiveRequest.text(): String? = (input as? ContentInput)?.content?.parts?.single()?.text

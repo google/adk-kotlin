@@ -23,6 +23,7 @@ import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.failedLiveCallIds
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
@@ -300,6 +301,7 @@ internal object ResumeScan {
       recordOutcome(event, isDirect, ownerPath, node)
       val raisedAny = recordRaisedInterrupts(event, node, isDirect)
       recordSequence(event, isDirect, ownerPath, node)
+      clearFailedInterrupts(event)
       if (!isDirect) {
         event.isolationScope?.let(node.nestedScopes::add)
       } else {
@@ -484,6 +486,19 @@ internal object ResumeScan {
         readSchema(request.args[RequestInput.RESPONSE_SCHEMA_KEY])?.let { schemas[id] = it }
       }
       return raised.isNotEmpty()
+    }
+
+    /** Stops waiting on long-running calls whose live invocation threw. */
+    private fun clearFailedInterrupts(event: Event) {
+      if (interruptOwner.isEmpty()) return
+      for (id in event.failedLiveCallIds()) {
+        interruptOwner.remove(id)?.let { owner ->
+          owner.interruptIds.remove(id)
+          owner.directInterruptIds.remove(id)
+        }
+        placeOwner.remove(id)?.close(id, byError = false, fromNode = true)
+        directPlaceOwner.remove(id)?.close(id, byError = false, fromNode = true)
+      }
     }
   }
 
