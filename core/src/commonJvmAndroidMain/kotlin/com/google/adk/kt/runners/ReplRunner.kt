@@ -32,7 +32,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.runBlocking
 
 /** A runner for Kotlin agents that provides a simple REPL for debugging. */
-open class ReplRunner(agent: BaseAgent) : InMemoryRunner(agent) {
+open class ReplRunner : InMemoryRunner {
+  constructor(agent: BaseAgent) : super(agent)
+
   private val userId = "user-" + UUID.randomUUID().toString()
   private val sessionId = "session-" + UUID.randomUUID().toString()
 
