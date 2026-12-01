@@ -26,15 +26,17 @@ import kotlinx.coroutines.withContext
 
 /**
  * Where a `transfer_to_agent` hands off to: the [agent] to run next and the [parent] it runs under,
- * or null to run at the top of the invocation, beside its root node.
+ * or null to run at the top of the invocation, beside its root node, or, in a run a tool started,
+ * under that tool.
  */
 internal data class TransferTarget(val agent: BaseAgent, val parent: Context?)
 
 /**
  * Follows the `transfer_to_agent` handoffs that [first], a run of [node] under [parent] (null at
- * the top of the invocation), requests, and returns the context of the agent that ends the loop:
- * one that fails, pauses, or finishes without a transfer. [runHop] runs each target under the
- * context it resolved to, or at the top of the invocation for null.
+ * the top of the invocation or of a tool's run), requests, and returns the context of the agent
+ * that ends the loop: one that fails, pauses, or finishes without a transfer. [runHop] runs each
+ * target under the context it resolved to, or, for null, at the top of the invocation or under the
+ * tool.
  */
 internal suspend fun followHandoffs(
   node: Node,
@@ -42,14 +44,14 @@ internal suspend fun followHandoffs(
   parent: Context?,
   runHop: suspend (agent: BaseAgent, parent: Context?) -> Context,
 ): Context {
-  val input = first.handoffInput
+  val pending = first.handoffInput
+  val input = pending?.event
   val events = first.invocationContext.session.events
   try {
     if (input != null) {
-      // Before the node's own events, where its turn read it.
-      val at = events.indexOfFirst {
-        it.invocationId == input.invocationId && it.nodeInfo?.path == first.nodePath
-      }
+      // Before this attempt's own events, where its turn read it.
+      val anchorId = pending.beforeEventId
+      val at = if (anchorId != null) events.indexOfFirst { it.id == anchorId } else -1
       events.add(if (at < 0) events.size else at, input)
     }
     return withContext(input?.let { HandoffInput(it.id) } ?: HandoffInput.NONE) {
@@ -90,9 +92,10 @@ internal class HandoffInput(val eventId: String?) : AbstractCoroutineContextElem
 
 /**
  * Resolves the agent [targetName] names for a transfer requested by [current], which ran as
- * [currentContext] under [parentContext] (null at the top of the invocation), and the context the
- * target runs under. Only a child, the parent, or a sibling of [current] can be reached, and a task
- * or single-turn child or sibling is not, as the `transfer_to_agent` tool does not offer it.
+ * [currentContext] under [parentContext] (null at the top of the invocation or of a tool's run),
+ * and the context the target runs under. Only a child, the parent, or a sibling of [current] can be
+ * reached, and a task or single-turn child or sibling is not, as the `transfer_to_agent` tool does
+ * not offer it.
  *
  * @throws IllegalArgumentException for a transfer to itself, a transfer the flags forbid, a target
  *   that is a task or single-turn agent, or one that is unknown or unrelated to [current].

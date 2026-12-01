@@ -54,11 +54,11 @@ import com.google.adk.kt.workflow.OutputState
 import com.google.adk.kt.workflow.ReplaySequence
 import com.google.adk.kt.workflow.ResumeScan
 import com.google.adk.kt.workflow.Route
+import com.google.adk.kt.workflow.StandaloneCall
 import com.google.adk.kt.workflow.UnsupportedWorkflowException
 import com.google.adk.kt.workflow.ValueCodec
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.followHandoffs
-import com.google.adk.kt.workflow.isStandaloneRun
 import com.google.adk.kt.workflow.requireJsonForm
 import com.google.adk.kt.workflow.scheduledInvocationContext
 import com.google.adk.kt.workflow.schemaForm
@@ -139,6 +139,8 @@ open class Context(
    * @param useAsOutput Whether this node's output also serves as its parent's output.
    * @param childRunIds Per-name run-ID counters for this node's children.
    * @param childRuns Runs of this node's children, shared by concurrent calls and later attempts.
+   * @param standaloneCall The call that runs this node outside a node activation, as from a tool,
+   *   or null to take the parent's.
    */
   @OptIn(FrameworkInternalApi::class)
   internal constructor(
@@ -155,6 +157,7 @@ open class Context(
     childRunIds: ChildRunIds = ChildRunIds(),
     childRuns: ChildRuns = ChildRuns(),
     isolationScope: String? = null,
+    standaloneCall: StandaloneCall? = null,
   ) : this(invocationContext, actions) {
     this.parent = parent
     this.runId = runId
@@ -187,6 +190,7 @@ open class Context(
             } else {
               invocationContext.frameworkData.isolationScope
             },
+        standaloneCall = standaloneCall ?: parentState?.standaloneCall,
       )
   }
 
@@ -648,10 +652,10 @@ open class Context(
   @Volatile internal var liveInputSource: LiveStreamingTools? = null
 
   /**
-   * The user turn carrying this single-turn node's input when its turn ended in a handoff, which
-   * the handoff puts back in the session while its targets run. A resumed turn injects none.
+   * The user turn carrying this single-turn node's input when its turn ended in a handoff, plus the
+   * first stored event id of that attempt so the input is restored before it.
    */
-  internal var handoffInput: Event? = null
+  internal var handoffInput: PendingHandoffInput? = null
 
   /**
    * Every [LiveRequest] the live run takes off its queue, caller input and tool answers alike,
@@ -738,9 +742,10 @@ open class Context(
   }
 
   /**
-   * Executes [node] under the caller's node path and returns its output. In a node activation, when
-   * [node] is an agent that hands off with `transfer_to_agent`, the handoffs are followed and the
-   * last agent's output is returned.
+   * Executes [node] under the caller's node path and returns its output. When [node] is an agent
+   * that hands off with `transfer_to_agent`, the handoffs are followed and the last agent's output
+   * is returned. Outside a node activation, as from a tool, the handoffs stay in the call: a target
+   * outside [node], even the calling agent, runs under the caller as well, as in ADK Python.
    *
    * Child events are recorded under `<callerNodePath>/<node.name>@<runId>`. If [node] fails, this
    * call throws [DynamicNodeFailedException], which fails a calling node unless caught. If [node]
@@ -778,15 +783,16 @@ open class Context(
    * @param overrideBranch Branch for [node] to run on instead of this node's branch.
    * @param overrideIsolationScope Isolation scope for [node] to run in instead of this node's
    *   scope. When `null`, an [AgentMode.TASK] child runs in a scope named by its own node path.
-   * @param raiseOnWait When `true` and [node] is a [Workflow] or sets [Node.waitForOutput] but
+   * @param raiseOnWait When `true` and [node] (or, after a handoff outside a node activation, the
+   *   last agent unless it is an [LlmAgent]) is a [Workflow] or sets [Node.waitForOutput] but
    *   finishes without an output, aborts this node's run like an interrupt, without recording one:
    *   this node completes with any output it already produced, or else waits only if it sets
    *   [Node.waitForOutput].
    * @throws IllegalStateException if this node does not set `rerunOnResume = true`, if this node
    *   already produced or delegated its output and [useAsOutput] is `true`, or, outside a node
    *   activation, if the invocation is not on the node path, which needs an [LlmAgent] run as
-   *   `App(rootNode = agent)` or inside a [Workflow], if it runs live, if [node] requests a
-   *   handoff, if [node] is left waiting, or if [raiseOnWait] aborts.
+   *   `App(rootNode = agent)` or inside a [Workflow], if it runs live, if [node] or an agent it
+   *   hands off to is left waiting, or if [raiseOnWait] aborts.
    * @throws IllegalArgumentException if [node]'s name or [runId] is invalid, if [nodeInput] fails
    *   [node]'s input schema, or if a handoff can't be followed: a node that is not an agent
    *   requests one, or an agent requests one to itself, to an agent its transfer flags forbid, to a
@@ -795,8 +801,8 @@ open class Context(
    *   [NodeInputValidationException][com.google.adk.kt.workflow.NodeInputValidationException]
    *   instead. A [parallelNode][com.google.adk.kt.workflow.parallelNode] checks each item instead,
    *   and a rejected item fails it.
-   * @throws DynamicNodeFailedException if [node] fails, or, outside a node activation, requests
-   *   input or hands off out of [node]; its `error` is the child's failure.
+   * @throws DynamicNodeFailedException if [node] or an agent it hands off to fails, or, outside a
+   *   node activation, requests input; its `error` is the child's failure.
    * @throws com.google.adk.kt.workflow.NodeExecutionException named `WorkflowInvariantException`
    *   if, on resume, [node] waits over 15 seconds for nodes or children recorded ahead of it.
    */
@@ -1070,15 +1076,14 @@ open class Context(
     val turnBased =
       root.invocationContext.liveRun != null &&
         (singleTurn != null || invocationContext.liveRun == null)
+    // As in ADK Python, a handoff out of a run that a tool started runs under that tool.
+    val call = requireNodeState().standaloneCall
+    var escaped = false
     return followHandoffs(node, first, parent = this) { agent, parent ->
-      if (parent == null && root.requireNodeState().eventSink.isStandaloneRun) {
-        // As ADK Python caps a handoff at the tool that ran the node, it can't leave this run.
-        throw UnsupportedWorkflowException(
-          "Agent '${agent.name}' is outside the node a tool ran, and a run outside a node" +
-            " activation cannot follow handoffs out of it yet."
-        )
-      }
-      if (parent == null) {
+      if (call != null && (parent == null || escaped)) {
+        escaped = true
+        NodeRunner.runStandaloneHop(agent, parent, call, handoffOutputOf = singleTurn)
+      } else if (parent == null) {
         // The top-level run checks the name as the root loop does, so a dotted root may run.
         NodeRunner.runAtTopLevel(agent, root, handoffOutputOf = singleTurn, turnBased = turnBased)
       } else {
@@ -1244,8 +1249,8 @@ open class Context(
 
   /**
    * Runs [node] outside a node activation, as from a tool or a callback, under the caller's node
-   * path, on the invocation's event sink, and returns its output. Such a run can't pause or follow
-   * a handoff yet, so either fails the call.
+   * path, on the invocation's event sink, follows its handoffs, and returns the last agent's
+   * output. Such a run can't pause yet, so a pause fails the call.
    */
   @OptIn(FrameworkInternalApi::class)
   private suspend fun runStandaloneNode(
@@ -1277,7 +1282,7 @@ open class Context(
       NodeRunner.runStandalone(
         node,
         invocationContext,
-        sink.sink,
+        sink,
         id,
         node.validateInput(nodeInput),
         useSubBranch,
@@ -1286,23 +1291,21 @@ open class Context(
       )
     val childState = childContext.requireNodeState()
     childState.failure?.let { throw DynamicNodeFailedException(it.cause, it.nodePath) }
-    if (childContext.actions.transferToAgent != null) {
-      throw UnsupportedWorkflowException(
-        "Node '${node.name}' requested a transfer_to_agent handoff, and a run outside a node" +
-          " activation cannot follow handoffs yet."
-      )
-    }
-    val leftWaiting = leftWaiting(node, childContext)
-    // A workflow marks a task node that ends without an output as waiting on the user. A task
-    // skipped because the caller ended the invocation is not waiting.
+    // The agent that ended the handoffs, or [node] if it handed off to none.
+    val last = childState.node
+    val firstPath = buildNodePath(invocationContext.frameworkData.nodePath, node.name, id)
+    val leftWaiting =
+      if (childState.nodePath == firstPath) leftWaiting(node, childContext)
+      else last !is LlmAgent && leftWaiting(last, childContext)
+    // A task agent ending the call without output waits, unless skipped after endInvocation().
     val taskWaits =
-      leftWaiting &&
+      !childState.hasProducedOutput &&
         !invocationContext.isEndOfInvocation &&
-        (node as? LlmAgent)?.nodeMode(childContext.invocationContext) == AgentMode.TASK
+        (last as? LlmAgent)?.nodeMode(childContext.invocationContext) == AgentMode.TASK
     // A request for input failed the child above; a child left waiting fails this call.
     if (childState.isPaused || taskWaits || (raiseOnWait && leftWaiting)) {
       throw UnsupportedWorkflowException(
-        "Node '${node.name}' paused for input or ended without an output, and a run outside a" +
+        "Node '${last.name}' paused for input or ended without an output, and a run outside a" +
           " node activation cannot pause yet."
       )
     }
@@ -1336,6 +1339,9 @@ open class Context(
   }
 }
 
+/** A single-turn node's injected input and the first stored event id of the attempt that ran it. */
+internal class PendingHandoffInput(val event: Event, val beforeEventId: String?)
+
 /** Mutable execution state for a single node activation. */
 @OptIn(ExperimentalAtomicApi::class)
 internal class NodeExecutionState(
@@ -1351,6 +1357,11 @@ internal class NodeExecutionState(
   val childRuns: ChildRuns = ChildRuns(),
   /** The isolation scope stamped on this activation's events; null when unscoped. */
   val isolationScope: String? = null,
+  /**
+   * The tool's [Context.runNode] call whose run this activation is in; a handoff that leaves that
+   * run lands under it. Null in the invocation's own run.
+   */
+  val standaloneCall: StandaloneCall? = null,
 ) {
   /** Node paths this activation's output satisfies: [nodePath] followed by [outputForAncestors]. */
   val outputFor: List<String> = listOf(nodePath) + outputForAncestors
@@ -1661,4 +1672,14 @@ internal class ChildRunIds {
 
   /** Returns the run ID [next] would return for [name], without taking it. */
   fun peek(name: String): String = ((counters.load()[name] ?: 0) + 1).toString()
+
+  /** Makes later IDs for [name] follow [runId] when it is a number, as a run already took it. */
+  fun reserve(name: String, runId: String) {
+    val taken = runId.toIntOrNull() ?: return
+    while (true) {
+      val current = counters.load()
+      if ((current[name] ?: 0) >= taken) return
+      if (counters.compareAndSet(current, current + (name to taken))) return
+    }
+  }
 }

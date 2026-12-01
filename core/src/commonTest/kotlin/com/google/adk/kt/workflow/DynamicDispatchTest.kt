@@ -17,7 +17,9 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.AgentMode
+import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Context
+import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
@@ -31,6 +33,7 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
 import com.google.adk.kt.testing.DummyLiveStep
 import com.google.adk.kt.testing.DummyModel
@@ -59,6 +62,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +75,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** A leaf node that interrupts by surfacing a long-running tool id instead of an output. */
 private class InterruptingChild(override val name: String, private val interruptId: String) : Node {
@@ -92,6 +97,31 @@ private class WaitingChild(override val name: String) : Node {
 private class EchoChild(override val name: String, private val prefix: String) : Node {
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
     emit("$prefix:$nodeInput")
+  }
+}
+
+/** An agent whose node run outputs [value], as a custom agent's can. */
+private class FixedOutputAgent(name: String, private val value: String) : BaseAgent(name = name) {
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow { emit(value) }
+}
+
+/**
+ * An agent that runs [step] on every visit and hands off to [next] on its first, then outputs the
+ * step's result.
+ */
+private class StepThenHandOffAgent(name: String, private val step: Node, private val next: String) :
+  BaseAgent(name = name) {
+  private var visits = 0
+  override val rerunOnResume = true
+
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    val result = context.runNode(step)
+    if (++visits == 1) emit(Event(author = "", actions = EventActions(transferToAgent = next)))
+    else emit("$name: $result")
   }
 }
 
@@ -2607,36 +2637,37 @@ class DynamicDispatchTest {
   }
 
   @Test
-  fun runNode_fromToolCallWorkflowStepHandsOffOutOfTheWorkflow_failsTheCall() {
-    // Arrange: a step of the tool's workflow hands off to the calling agent, outside the workflow.
-    var rootModelCalls = 0
+  fun runNode_fromToolCallWorkflowStepHandsOffOutOfTheWorkflow_runsEachHopUnderTheTool() {
+    // Arrange: a step two workflows deep hands off to the calling agent, which hands back once.
+    var stepModelCalls = 0
     val step =
       LlmAgent(
         name = "step",
         model =
           DummyModel("step_model") {
+            stepModelCalls++
             flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "root")))
           },
         mode = AgentMode.CHAT,
       )
     val inner = Workflow(name = "inner_wf", edges = listOf(Edge(Start, step)))
-    var thrown: DynamicNodeFailedException? = null
-    val tool = childRunningTool { context ->
-      try {
-        context.runNode(inner)
-      } catch (e: DynamicNodeFailedException) {
-        thrown = e
-        "caught"
-      }
-    }
+    val outer = Workflow(name = "outer_wf", edges = listOf(Edge(Start, inner)))
+    val tool = childRunningTool { context -> context.runNode(outer) }
+    var rootModelCalls = 0
     val root =
       LlmAgent(
         name = "root",
         model =
           DummyModel("root_model") {
-            rootModelCalls++
-            if (rootModelCalls == 1) flowOf(modelFunctionCallResponse("run_child", id = "fc_1"))
-            else flowOf(LlmResponse(content = modelMessage("Done.")))
+            when (++rootModelCalls) {
+              1 -> flowOf(modelFunctionCallResponse("run_child", id = "fc_1"))
+              2 ->
+                flowOf(
+                  modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "step"))
+                )
+              3 -> flowOf(LlmResponse(content = modelMessage("Handed back.")))
+              else -> flowOf(LlmResponse(content = modelMessage("Done.")))
+            }
           },
         tools = listOf(tool),
         subAgents = listOf(step),
@@ -2645,13 +2676,97 @@ class DynamicDispatchTest {
     // Act
     val session = runNodeAsApp(root)
 
-    // Assert: the calling agent doesn't run again inside its own tool call.
-    assertEquals(2, rootModelCalls)
-    assertContains(thrown?.error?.message.orEmpty(), "cannot follow handoffs out of it yet")
+    // Assert: as in ADK Python, every hop stays inside the tool call, and a revisit runs afresh.
+    assertEquals(2, stepModelCalls)
+    assertEquals(4, rootModelCalls)
     assertEquals(
-      mapOf("result" to "caught"),
-      session.events.flatMap { it.functionResponses() }.single { it.name == "run_child" }.response,
+      listOf("root@1/outer_wf@1/inner_wf@1/step@1", "root@1/root@hop-1/step@1"),
+      session.events
+        .filter { it.author == "step" && it.functionCalls().isNotEmpty() }
+        .map { it.nodeInfo?.path },
     )
+    val handedBack = session.events.single { it.content?.text() == "Handed back." }
+    assertEquals("root@1/root@hop-2", handedBack.nodeInfo?.path)
+    val response =
+      session.events.single { event -> event.functionResponses().any { it.name == "run_child" } }
+    assertTrue(session.events.indexOf(handedBack) < session.events.indexOf(response))
+    assertEquals(mapOf("result" to null), response.functionResponses().single().response)
+    assertEquals("Done.", session.events.last().content?.text())
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffBackToTheChild_runsItAgainWithoutReplayingItsStep() {
+    // Arrange: the child runs a step on each visit, which a revisit on its first path would replay.
+    var stepRuns = 0
+    val step = node<Any?, String>("step") { _, _ -> "step ${++stepRuns}" }
+    val child = StepThenHandOffAgent("child", step, next = "peer")
+    val peer =
+      LlmAgent(
+        name = "peer",
+        model =
+          DummyModel("peer_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "child")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(child, peer),
+      )
+    val tool = childRunningTool { context -> context.runNode(child) }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertEquals(2, stepRuns)
+    assertEquals(
+      listOf("agent@1/child@1/step@1", "agent@1/child@hop-1/step@1"),
+      session.events.filter { it.output is String && it.author == "step" }.map { it.nodeInfo?.path },
+    )
+    assertEquals(mapOf("result" to "child: step 2"), session.singleFunctionResponse("run_child"))
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffToATaskParentThatAsksTheUser_failsTheCall() {
+    // Arrange: the child hands back to its task parent, which asks a question instead of finishing.
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel("child_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "task")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val unusedTask =
+      LlmAgent(
+        name = "task",
+        model =
+          DummyModel.createSequential(
+            "task_model",
+            listOf(LlmResponse(content = modelMessage("Which one?"))),
+          ),
+        mode = AgentMode.TASK,
+        subAgents = listOf(child),
+      )
+    var thrown: IllegalStateException? = null
+    val tool = childRunningTool { context ->
+      try {
+        context.runNode(child)
+      } catch (e: IllegalStateException) {
+        thrown = e
+        "caught"
+      }
+    }
+
+    // Act
+    val unused = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: as for a task agent the tool runs itself, the call fails rather than returning null.
+    assertContains(thrown?.message.orEmpty(), "'task' paused for input or ended without an output")
   }
 
   @Test
@@ -2718,48 +2833,589 @@ class DynamicDispatchTest {
   }
 
   @Test
-  fun runNode_fromToolCallInRetriedWorkflowChildRequestsTransfer_failsWithoutRetry() {
-    // Arrange: as with a pause, a retrying workflow must not run the child again.
-    var helperRan = false
-    val helper =
-      LlmAgent(
-        name = "helper",
-        model =
-          DummyModel("model") {
-            helperRan = true
-            flowOf(LlmResponse(content = modelMessage("Helper.")))
-          },
-        mode = AgentMode.CHAT,
-      )
-    var childModelCalls = 0
+  fun runNode_fromToolCallChildHandsOffToAPeer_runsThePeerUnderTheToolAndReturnsItsOutput() {
+    // Arrange: the tool's child and its peer are both sub-agents of the calling agent.
     val child =
       LlmAgent(
         name = "child",
         model =
-          DummyModel("model") {
-            childModelCalls++
+          DummyModel("child_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val peer = FixedOutputAgent("peer", "peer output")
+    val tool = childRunningTool { context -> context.runNode(child) }
+    val root =
+      LlmAgent(
+        name = "root",
+        model =
+          DummyModel.createSequential(
+            "root_model",
+            listOf(
+              modelFunctionCallResponse("run_child", id = "fc_1"),
+              LlmResponse(content = modelMessage("Done.")),
+            ),
+          ),
+        tools = listOf(tool),
+        subAgents = listOf(child, peer),
+      )
+
+    // Act
+    val session = runNodeAsApp(root)
+
+    // Assert: as in ADK Python, the peer runs under the tool, and its output answers the call.
+    val peerOutput = session.events.single { it.output == "peer output" }
+    assertEquals("root@1/peer@hop-1", peerOutput.nodeInfo?.path)
+    assertEquals(mapOf("result" to "peer output"), session.singleFunctionResponse("run_child"))
+    assertEquals("Done.", session.events.last().content?.text())
+  }
+
+  @Test
+  fun runNode_fromToolCallSingleTurnChildHandsOffToSubAgent_forwardsOptionsAndReturnsReply() {
+    // Arrange: the sub-agent runs on its own sub-branch and still reads the router's input.
+    val helperRequests = mutableListOf<LlmRequest>()
+    val helper =
+      LlmAgent(
+        name = "helper",
+        model =
+          DummyModel("helper_model") { req ->
+            helperRequests += req
+            flowOf(LlmResponse(content = modelMessage("Helper reply.")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val triage =
+      LlmAgent(
+        name = "triage",
+        model =
+          DummyModel.createSequential(
+            "triage_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "helper"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+        subAgents = listOf(helper),
+      )
+    val tool = childRunningTool { context ->
+      context.runNode(
+        triage,
+        nodeInput = "NEED-HELP",
+        useSubBranch = true,
+        overrideBranch = "tool_branch",
+        overrideIsolationScope = "tool_scope",
+      )
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertTrue(helperRequests.single().contents.any { "NEED-HELP" in it.text() })
+    val reply = session.events.single { it.content?.text() == "Helper reply." }
+    assertEquals("agent@1/triage@1/helper@1", reply.nodeInfo?.path)
+    assertEquals("tool_branch.helper@1", reply.branch)
+    assertEquals("tool_scope", reply.isolationScope)
+    assertEquals(mapOf("result" to "Helper reply."), session.singleFunctionResponse("run_child"))
+  }
+
+  @Test
+  fun runNode_fromToolCallSingleTurnChildHandsOffToPeerOnSubBranch_passesInputAndReturnsReply() {
+    // Arrange: a peer runs on a sibling sub-branch, reads the router's input, and replies for it.
+    val peerRequests = mutableListOf<LlmRequest>()
+    val peer =
+      LlmAgent(
+        name = "peer",
+        model =
+          DummyModel("peer_model") { req ->
+            peerRequests += req
+            flowOf(LlmResponse(content = modelMessage("Peer reply.")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val triage =
+      LlmAgent(
+        name = "triage",
+        model =
+          DummyModel.createSequential(
+            "triage_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(triage, peer),
+      )
+    val tool = childRunningTool { context ->
+      context.runNode(triage, nodeInput = "NEED-HELP", useSubBranch = true)
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertTrue(peerRequests.single().contents.any { "NEED-HELP" in it.text() })
+    val reply = session.events.single { it.content?.text() == "Peer reply." }
+    assertEquals("agent@1/peer@hop-1", reply.nodeInfo?.path)
+    assertEquals("peer@hop-1", reply.branch)
+    assertEquals(mapOf("result" to "Peer reply."), session.singleFunctionResponse("run_child"))
+  }
+
+  @Test
+  fun runNode_fromToolCallChildHandsOffToUnknownAgent_throwsIllegalArgumentException() {
+    // Arrange: the child needs a transfer target so transfer_to_agent is registered as a tool.
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "child_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "missing"))),
+          ),
+        subAgents = listOf(FixedOutputAgent("other", "x")),
+        mode = AgentMode.CHAT,
+      )
+    var thrown: IllegalArgumentException? = null
+    val tool = childRunningTool { context ->
+      try {
+        context.runNode(child)
+      } catch (e: IllegalArgumentException) {
+        thrown = e
+        "caught"
+      }
+    }
+
+    // Act
+    val unused = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertContains(thrown?.message.orEmpty(), "not in the agent tree")
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffTargetPauses_failsWithoutStoringRequest() {
+    // Arrange
+    val approval = DummyTool(name = "wait_for_approval", isLongRunning = true) { _, _ -> Unit }
+    val helper = toolCallingAgent(approval, "wait_1", name = "helper", mode = AgentMode.CHAT)
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel("child_model") {
             flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "helper")))
           },
         subAgents = listOf(helper),
         mode = AgentMode.CHAT,
       )
-    val tool = childRunningTool { context -> context.runNode(child) }
-    val workflow =
-      Workflow(
-        name = "wf",
-        edges = listOf(Edge(Start, toolCallingAgent(tool, "fc_1", "fc_2", "fc_3"))),
-        config =
-          NodeConfig(RetryConfig(maxAttempts = 3, initialDelay = Duration.ZERO, jitter = 0.0)),
+    var thrown: DynamicNodeFailedException? = null
+    val tool = childRunningTool { context ->
+      try {
+        context.runNode(child)
+      } catch (e: DynamicNodeFailedException) {
+        thrown = e
+        "caught"
+      }
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertEquals("agent@1/child@1/helper@1", thrown?.errorNodePath)
+    assertIs<IllegalStateException>(thrown?.error)
+    assertContains(thrown?.error?.message.orEmpty(), "cannot pause yet")
+    assertTrue(session.events.none { it.longRunningToolIds.isNotEmpty() })
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffTargetFails_throwsDynamicNodeFailedExceptionForTheTarget() {
+    // Arrange
+    val broken =
+      LlmAgent(
+        name = "broken",
+        model = DummyModel("broken_model") { throw TestNodeException("target down") },
+        mode = AgentMode.CHAT,
+      )
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel("child_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "broken")))
+          },
+        subAgents = listOf(broken),
+        mode = AgentMode.CHAT,
+      )
+    var thrown: DynamicNodeFailedException? = null
+    val tool = childRunningTool { context ->
+      try {
+        context.runNode(child)
+      } catch (e: DynamicNodeFailedException) {
+        thrown = e
+        "caught"
+      }
+    }
+
+    // Act
+    val unused = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: the call fails with the error of the agent that ended the handoffs.
+    assertEquals("agent@1/child@1/broken@1", thrown?.errorNodePath)
+    assertContains(thrown?.error?.message.orEmpty(), "target down")
+  }
+
+  @Test
+  fun runNode_fromToolCallsWithDistinctRunIds_handoffTargetsRunFreshChildrenEachTime() {
+    // Arrange: two calls in one tool hand off to the same peer, which runs a child step each time.
+    var stepRuns = 0
+    val step = node<Any?, String>("step") { _, _ -> "step ${++stepRuns}" }
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel("child_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val peer = stepRunningPeer(step)
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(child, peer),
+      )
+    val tool = childRunningTool { context ->
+      listOf(context.runNode(child, runId = "a"), context.runNode(child, runId = "b"))
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: each handoff gets a fresh run ID under the caller, so the second visit runs afresh.
+    assertEquals(2, stepRuns)
+    assertEquals(
+      listOf("agent@1/peer@hop-1/step@1", "agent@1/peer@hop-2/step@1"),
+      session.events.filter { it.output is String && it.author == "step" }.map { it.nodeInfo?.path },
+    )
+    assertEquals(
+      mapOf("result" to listOf("peer: step 1", "peer: step 2")),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallWorkflowStepEscapesThenHandsOffToSubAgent_keepsCallOptionsAndRunsFresh() {
+    // Arrange: two tool calls run a workflow whose step escapes to root, which hands off to helper.
+    var helperRuns = 0
+    val helper =
+      object : BaseAgent(name = "helper") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          emit("helper ${++helperRuns}")
+        }
+      }
+    val step =
+      LlmAgent(
+        name = "step",
+        model =
+          DummyModel("step_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "root")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val inner = Workflow(name = "inner_wf", edges = listOf(Edge(Start, step)))
+    val tool = childRunningTool { context ->
+      listOf(
+        context.runNode(
+          inner,
+          runId = "a",
+          useSubBranch = true,
+          overrideBranch = "tool_branch",
+          overrideIsolationScope = "tool_scope",
+        ),
+        context.runNode(
+          inner,
+          runId = "b",
+          useSubBranch = true,
+          overrideBranch = "tool_branch",
+          overrideIsolationScope = "tool_scope",
+        ),
+      )
+    }
+    var rootModelCalls = 0
+    val root =
+      LlmAgent(
+        name = "root",
+        model =
+          DummyModel("root_model") {
+            when (++rootModelCalls) {
+              1 -> flowOf(modelFunctionCallResponse("run_child", id = "fc_1"))
+              2,
+              3 ->
+                flowOf(
+                  modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "helper"))
+                )
+              else -> flowOf(LlmResponse(content = modelMessage("Done.")))
+            }
+          },
+        tools = listOf(tool),
+        subAgents = listOf(step, helper),
       )
 
     // Act
-    val run = runWorkflowAsAppCatching(workflow)
+    val session = runNodeAsApp(root)
 
-    // Assert
-    assertEquals(1, childModelCalls)
-    assertFalse(helperRan)
-    assertIs<IllegalStateException>(run.failure)
-    assertContains(run.failure?.message.orEmpty(), "cannot follow handoffs yet")
+    // Assert: escaped child hops run fresh with the tool call's branch and scope options.
+    assertEquals(2, helperRuns)
+    val helperEvents = session.events.filter { it.output in listOf("helper 1", "helper 2") }
+    assertEquals(
+      listOf("root@1/root@hop-1/helper@1", "root@1/root@hop-2/helper@1"),
+      helperEvents.map { it.nodeInfo?.path },
+    )
+    assertTrue(helperEvents.all { it.branch == "tool_branch.helper@1" })
+    assertTrue(helperEvents.all { it.isolationScope == "tool_scope" })
+    assertEquals(
+      mapOf("result" to listOf("helper 1", "helper 2")),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallWorkflowSingleTurnStepHandsOffOutOfWorkflow_returnsTargetsReply() {
+    // Arrange: a single-turn workflow step hands off outside the workflow to the calling agent.
+    val step =
+      LlmAgent(
+        name = "step",
+        model =
+          DummyModel.createSequential(
+            "step_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "root"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val inner = Workflow(name = "inner_wf", edges = listOf(Edge(Start, step)))
+    val tool = childRunningTool { context -> context.runNode(inner, nodeInput = "NEED-HELP") }
+    var rootModelCalls = 0
+    val root =
+      LlmAgent(
+        name = "root",
+        model =
+          DummyModel("root_model") {
+            when (++rootModelCalls) {
+              1 -> flowOf(modelFunctionCallResponse("run_child", id = "fc_1"))
+              2 -> flowOf(LlmResponse(content = modelMessage("Root reply.")))
+              else -> flowOf(LlmResponse(content = modelMessage("Done.")))
+            }
+          },
+        tools = listOf(tool),
+        subAgents = listOf(step),
+      )
+
+    // Act
+    val session = runNodeAsApp(root)
+
+    // Assert: the target's reply answers for the single-turn step and becomes the tool's result.
+    val reply = session.events.single { it.content?.text() == "Root reply." }
+    assertEquals("root@1/root@hop-1", reply.nodeInfo?.path)
+    assertEquals(mapOf("result" to "Root reply."), session.singleFunctionResponse("run_child"))
+  }
+
+  @Test
+  fun runNode_fromActivationSingleTurnChildHandsOffToPeerOnSubBranch_passesInput() {
+    // Arrange: a workflow node runs a single-turn agent on a sub-branch that hands off to a peer.
+    val peerRequests = mutableListOf<LlmRequest>()
+    val peer =
+      LlmAgent(
+        name = "peer",
+        model =
+          DummyModel("peer_model") { req ->
+            peerRequests += req
+            flowOf(LlmResponse(content = modelMessage("Peer reply.")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val triage =
+      LlmAgent(
+        name = "triage",
+        model =
+          DummyModel.createSequential(
+            "triage_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(triage, peer),
+      )
+    val caller = Dispatcher("caller", child = triage, childInput = "NEED-HELP", useSubBranch = true)
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, caller)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: the peer runs on its sibling sub-branch and still reads the router's input.
+    assertTrue(peerRequests.single().contents.any { "NEED-HELP" in it.text() })
+    val reply = session.events.single { it.content?.text() == "Peer reply." }
+    assertEquals("wf@1/caller@1/peer@1", reply.nodeInfo?.path)
+    assertEquals("peer@1", reply.branch)
+    assertEquals(
+      "Peer reply.",
+      session.events.single { it.nodeInfo?.path == "wf@1/caller@1" }.output,
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallsAcrossResumedInvocation_handoffTargetsRunFreshAndDoNotWedge() {
+    // Arrange: turn 1 hands off (step_a + step_b) then pauses; turn 2 resumes and runs step_b.
+    var stepARuns = 0
+    var stepBRuns = 0
+    val stepA = node<Any?, String>("step_a") { _, _ -> "a${++stepARuns}" }
+    val stepB = node<Any?, String>("step_b") { _, _ -> "b${++stepBRuns}" }
+    val child =
+      object : BaseAgent(name = "child") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          emit(Event(author = "", actions = EventActions(transferToAgent = "peer")))
+        }
+      }
+    var peerVisits = 0
+    val peer =
+      object : BaseAgent(name = "peer") {
+        override val rerunOnResume = true
+
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          val out =
+            if (++peerVisits == 1) "${context.runNode(stepA)}+${context.runNode(stepB)}"
+            else "${context.runNode(stepB)}"
+          emit("peer: $out")
+        }
+      }
+    val runChild =
+      DummyTool(name = "run_child") { context, args ->
+        mapOf("result" to context.runNode(child, runId = args["id"] as String))
+      }
+    val approve = DummyTool(name = "approve", isLongRunning = true) { _, _ -> Unit }
+    var rootTurn = 0
+    val root =
+      LlmAgent(
+        name = "root",
+        model =
+          DummyModel("root_model") {
+            when (++rootTurn) {
+              1 -> flowOf(modelFunctionCallResponse("run_child", mapOf("id" to "a"), id = "fc_1"))
+              2 -> flowOf(modelFunctionCallResponse("approve", id = "lro_1"))
+              3 -> flowOf(modelFunctionCallResponse("run_child", mapOf("id" to "b"), id = "fc_2"))
+              else -> flowOf(LlmResponse(content = modelMessage("Done.")))
+            }
+          },
+        tools = listOf(runChild, approve),
+        subAgents = listOf(child, peer),
+      )
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "wf_app",
+          rootNode = root,
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+        )
+      )
+
+    // Act
+    val session = runBlocking {
+      val turn1 =
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userMessage("go")).toList()
+      val invocationId = turn1.first().invocationId
+      withTimeout(5.seconds) {
+        runner
+          .runAsync(
+            userId = "u",
+            sessionId = "s",
+            invocationId = invocationId,
+            newMessage = userFunctionResponse("approve", "lro_1", mapOf("ok" to true)),
+          )
+          .toList()
+      }
+      checkNotNull(runner.sessionService.getSession(SessionKey("wf_app", "u", "s")))
+    }
+
+    // Assert: turn 2 allocates peer@hop-2 from recorded history instead of replaying or wedging.
+    assertEquals(1, stepARuns)
+    assertEquals(2, stepBRuns)
+    assertEquals(
+      listOf("root@1/peer@hop-1/step_b@1", "root@1/peer@hop-2/step_b@1"),
+      session.events.filter { it.author == "step_b" && it.output != null }.map { it.nodeInfo?.path },
+    )
+    assertEquals(
+      listOf<Any?>(mapOf("result" to "peer: a1+b1"), mapOf("result" to "peer: b2")),
+      session.events
+        .flatMap { it.functionResponses() }
+        .filter { it.name == "run_child" }
+        .map { it.response },
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallsRepeatingSingleTurnDefaultRunId_handoffTargetReadsSecondInput() {
+    // Arrange: call 1 replies directly on default runId "1"; call 2 transfers to a NONE target.
+    val peerRequests = mutableListOf<LlmRequest>()
+    val peer =
+      LlmAgent(
+        name = "peer",
+        model =
+          DummyModel("peer_model") { req ->
+            peerRequests += req
+            flowOf(LlmResponse(content = modelMessage("Peer reply.")))
+          },
+        mode = AgentMode.CHAT,
+        includeContents = LlmAgent.IncludeContents.NONE,
+      )
+    val triage =
+      LlmAgent(
+        name = "triage",
+        model =
+          DummyModel.createSequential(
+            "triage_model",
+            listOf(
+              LlmResponse(content = modelMessage("First direct reply.")),
+              modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer")),
+            ),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(triage, peer),
+      )
+    val tool = childRunningTool { context ->
+      listOf(
+        context.runNode(triage, nodeInput = "FIRST-INPUT"),
+        context.runNode(triage, nodeInput = "SECOND-INPUT"),
+      )
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: the second call's input is restored before call 2's events, not call 1's.
+    val peerTexts = peerRequests.single().contents.map { it.text() }
+    assertTrue(peerTexts.any { "SECOND-INPUT" in it })
+    assertTrue(peerTexts.none { "FIRST-INPUT" in it })
+    assertEquals(
+      mapOf("result" to listOf("First direct reply.", "Peer reply.")),
+      session.singleFunctionResponse("run_child"),
+    )
   }
 
   @Test
@@ -3007,8 +3663,518 @@ class DynamicDispatchTest {
     assertContains(run.failure?.message.orEmpty(), "not declared in the state schema")
   }
 
-  private fun Session.singleFunctionResponse(): Map<String, Any?>? =
-    events.single { it.functionResponses().isNotEmpty() }.functionResponses().single().response
+  @Test
+  fun runNode_fromToolCallHandoffThenCallerHandoffToSamePeer_doesNotCollide() {
+    // Arrange: tool's handoff runs peer@hop-1 under root, then root transfers to peer in turn.
+    var stepRuns = 0
+    val step = node<Any?, String>("step") { _, _ -> "step ${++stepRuns}" }
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "child_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"))),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val peer = stepRunningPeer(step)
+    val tool = childRunningTool { context -> context.runNode(child, runId = "call_1") }
+    val root =
+      LlmAgent(
+        name = "root",
+        model =
+          DummyModel.createSequential(
+            "root_model",
+            listOf(
+              modelFunctionCallResponse("run_child", id = "fc_1"),
+              modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer")),
+            ),
+          ),
+        tools = listOf(tool),
+        subAgents = listOf(child, peer),
+      )
+
+    // Act
+    val session = runNodeAsApp(root)
+
+    // Assert: caller's own handoff takes peer@1 instead of colliding with tool hop peer@hop-1.
+    assertEquals(2, stepRuns)
+    assertEquals(
+      listOf("root@1/peer@hop-1/step@1", "root@1/peer@1/step@1"),
+      session.events
+        .filter { it.output is String && it.nodeInfo?.path?.endsWith("/step@1") == true }
+        .map { it.nodeInfo?.path },
+    )
+    assertEquals(mapOf("result" to "peer: step 1"), session.singleFunctionResponse("run_child"))
+  }
+
+  @Test
+  fun runNode_fromToolCallSingleTurnChildHandsOffToTaskParent_passesInput() {
+    // Arrange: a scoped TASK parent receives a handoff from its SINGLE_TURN sub-agent.
+    val taskRequests = mutableListOf<LlmRequest>()
+    val triage =
+      LlmAgent(
+        name = "triage",
+        model =
+          DummyModel.createSequential(
+            "triage_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "task"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val task =
+      LlmAgent(
+        name = "task",
+        model =
+          DummyModel("task_model") { req ->
+            taskRequests += req
+            flowOf(modelFunctionCallResponse("finish_task", mapOf("result" to "done"), id = "ft_1"))
+          },
+        subAgents = listOf(triage),
+        mode = AgentMode.TASK,
+      )
+    val tool = childRunningTool { context -> context.runNode(triage, nodeInput = "NEED-HELP") }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: the TASK parent's prompt includes the single-turn router's input.
+    assertTrue(taskRequests.single().contents.any { "NEED-HELP" in it.text() })
+    assertEquals(
+      mapOf("result" to mapOf("result" to "done")),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffToDottedRootAgent_runsUnderTheTool() {
+    // Arrange: a valid dotted root agent is handed off to from its child run inside a tool.
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "child_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "my.root"))),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val tool = childRunningTool { context -> context.runNode(child) }
+    val root =
+      LlmAgent(
+        name = "my.root",
+        model =
+          DummyModel.createSequential(
+            "root_model",
+            listOf(
+              modelFunctionCallResponse("run_child", id = "fc_1"),
+              LlmResponse(content = modelMessage("At dotted root.")),
+              LlmResponse(content = modelMessage("Done.")),
+            ),
+          ),
+        tools = listOf(tool),
+        subAgents = listOf(child),
+      )
+
+    // Act
+    val session = runNodeAsApp(root)
+
+    // Assert
+    val reply = session.events.single { it.content?.text() == "At dotted root." }
+    assertEquals("my.root@1/my.root@hop-1", reply.nodeInfo?.path)
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffAfterEndInvocationToTaskParent_runsTargetConsistently() {
+    // Arrange: child calls endInvocation() before handing off to its TASK parent (both branches).
+    var taskCalls = 0
+    val child =
+      object : BaseAgent(name = "child") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          context.endInvocation()
+          emit(Event(author = "", actions = EventActions(transferToAgent = "task")))
+        }
+      }
+    val task =
+      LlmAgent(
+        name = "task",
+        model =
+          DummyModel("task_model") {
+            taskCalls++
+            flowOf(modelFunctionCallResponse("finish_task", mapOf("result" to "done"), id = "ft_1"))
+          },
+        subAgents = listOf(child),
+        mode = AgentMode.TASK,
+      )
+    val tool = childRunningTool { context ->
+      listOf(
+        context.runNode(child, runId = "a"),
+        context.runNode(child, runId = "b", useSubBranch = true),
+      )
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: endInvocation() in child stays scoped to child regardless of useSubBranch.
+    assertEquals(2, taskCalls)
+    assertEquals(
+      mapOf("result" to listOf(mapOf("result" to "done"), mapOf("result" to "done"))),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromConcurrentToolCallsBeforeEventsStore_handoffSkipsReservedRunId() {
+    // Arrange: direct runNode(peer, runId = "hop-1") starts before events store while another hops.
+    val peerStarted = CompletableDeferred<Unit>()
+    val releaseFirstPeer = CompletableDeferred<Unit>()
+    var peerRuns = 0
+    var stepRuns = 0
+    val step = node<Any?, String>("step") { _, _ -> "step ${++stepRuns}" }
+    val peer =
+      object : BaseAgent(name = "peer") {
+        override val rerunOnResume = true
+
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          val visit = ++peerRuns
+          if (visit == 1) {
+            peerStarted.complete(Unit)
+            releaseFirstPeer.await()
+          }
+          val out = context.runNode(step)
+          if (visit > 1) releaseFirstPeer.complete(Unit)
+          emit("peer $visit: $out")
+        }
+      }
+    val child =
+      object : BaseAgent(name = "child") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          emit(Event(author = "", actions = EventActions(transferToAgent = "peer")))
+        }
+      }
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(child, peer),
+      )
+    val tool = childRunningTool { context ->
+      withTimeout(5.seconds) {
+        coroutineScope {
+          val first = async { context.runNode(peer, runId = "hop-1") }
+          val second = async {
+            peerStarted.await()
+            context.runNode(child, runId = "b")
+          }
+          listOf(first.await(), second.await())
+        }
+      }
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: upfront reservation gives the concurrent handoff hop-2 instead of colliding on hop-1.
+    assertEquals(2, stepRuns)
+    assertEquals(
+      listOf("agent@1/peer@hop-2/step@1", "agent@1/peer@hop-1/step@1"),
+      session.events.filter { it.output is String && it.author == "step" }.map { it.nodeInfo?.path },
+    )
+    assertEquals(
+      mapOf("result" to listOf("peer 1: step 2", "peer 2: step 1")),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallEndInvocationInChildHop_runsSiblingConsistently() {
+    // Arrange: sub1 (reached via parent != null) calls endInvocation() then hands off to sub2.
+    var sub2Calls = 0
+    val sub1 =
+      object : BaseAgent(name = "sub1") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          context.endInvocation()
+          emit(Event(author = "", actions = EventActions(transferToAgent = "sub2")))
+        }
+      }
+    val sub2 =
+      LlmAgent(
+        name = "sub2",
+        model =
+          DummyModel("sub2_model") {
+            sub2Calls++
+            flowOf(LlmResponse(content = modelMessage("sub2 reply")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    val lead =
+      LlmAgent(
+        name = "lead",
+        model =
+          DummyModel("lead_model") {
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "sub1")))
+          },
+        subAgents = listOf(sub1, sub2),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val tool = childRunningTool { context ->
+      listOf(
+        context.runNode(lead, runId = "a"),
+        context.runNode(lead, runId = "b", useSubBranch = true),
+      )
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: endInvocation() in sub1 stays scoped to sub1 regardless of useSubBranch.
+    assertEquals(2, sub2Calls)
+    assertEquals(
+      mapOf("result" to listOf("sub2 reply", "sub2 reply")),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffThenResumedCallerHandoffToSamePeer_doesNotCollide() {
+    // Arrange: turn 1 runs tool hop peer@hop-1 then pauses; turn 2 resumes and hands to peer.
+    var stepRuns = 0
+    val step = node<Any?, String>("step") { _, _ -> "step ${++stepRuns}" }
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "child_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"))),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val peer = stepRunningPeer(step)
+    val runChild = childRunningTool { context -> context.runNode(child, runId = "call_1") }
+    val approve = DummyTool(name = "approve", isLongRunning = true) { _, _ -> Unit }
+    var rootTurn = 0
+    val root =
+      LlmAgent(
+        name = "root",
+        model =
+          DummyModel("root_model") {
+            when (++rootTurn) {
+              1 -> flowOf(modelFunctionCallResponse("run_child", id = "fc_1"))
+              2 -> flowOf(modelFunctionCallResponse("approve", id = "lro_1"))
+              else ->
+                flowOf(
+                  modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"))
+                )
+            }
+          },
+        tools = listOf(runChild, approve),
+        subAgents = listOf(child, peer),
+      )
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "wf_app",
+          rootNode = root,
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+        )
+      )
+
+    // Act
+    val session = runBlocking {
+      val turn1 =
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userMessage("go")).toList()
+      val invocationId = turn1.first().invocationId
+      withTimeout(5.seconds) {
+        runner
+          .runAsync(
+            userId = "u",
+            sessionId = "s",
+            invocationId = invocationId,
+            newMessage = userFunctionResponse("approve", "lro_1", mapOf("ok" to true)),
+          )
+          .toList()
+      }
+      checkNotNull(runner.sessionService.getSession(SessionKey("wf_app", "u", "s")))
+    }
+
+    // Assert: resumed caller gets peer@1 rather than colliding with tool hop peer@hop-1.
+    assertEquals(2, stepRuns)
+    assertEquals(
+      listOf("root@1/peer@hop-1/step@1", "root@1/peer@1/step@1"),
+      session.events
+        .filter { it.output is String && it.nodeInfo?.path?.endsWith("/step@1") == true }
+        .map { it.nodeInfo?.path },
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallHandoffThenDirectRunOfSamePeer_runsFresh() {
+    // Arrange: tool calls handoff child -> peer (hop-1), then direct runNode(peer) (default "1").
+    var stepRuns = 0
+    val step = node<Any?, String>("step") { _, _ -> "step ${++stepRuns}" }
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "child_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"))),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val peer = stepRunningPeer(step)
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(child, peer),
+      )
+    val tool = childRunningTool { context ->
+      listOf(context.runNode(child, runId = "a"), context.runNode(peer))
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertEquals(2, stepRuns)
+    assertEquals(
+      listOf("agent@1/peer@hop-1/step@1", "agent@1/peer@1/step@1"),
+      session.events.filter { it.output is String && it.author == "step" }.map { it.nodeInfo?.path },
+    )
+    assertEquals(
+      mapOf("result" to listOf("peer: step 1", "peer: step 2")),
+      session.singleFunctionResponse("run_child"),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolCallRaiseOnWaitHandoffToWaitingBaseAgent_abortsCall() {
+    // Arrange: single-turn router hands off to a custom waitForOutput=true BaseAgent.
+    val waiter =
+      object : BaseAgent(name = "waiter") {
+        override val waitForOutput = true
+
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {}
+      }
+    val triage =
+      LlmAgent(
+        name = "triage",
+        model =
+          DummyModel.createSequential(
+            "triage_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "waiter"))),
+          ),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(triage, waiter),
+      )
+    val tool = childRunningTool { context -> context.runNode(triage, raiseOnWait = true) }
+
+    // Act & Assert
+    val error =
+      assertFailsWith<IllegalStateException> { runNodeAsApp(toolCallingAgent(tool, "fc_1")) }
+    assertContains(error.message.orEmpty(), "waiter")
+    assertContains(error.message.orEmpty(), "cannot pause yet")
+  }
+
+  @Test
+  fun runNode_fromToolCallRaiseOnWaitHandoffCycleToChatAgent_returnsNull() {
+    // Arrange: CHAT cycle child -> peer -> child ends on text without aborting raiseOnWait.
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "child_model",
+            listOf(
+              modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer")),
+              LlmResponse(content = modelMessage("Back at child.")),
+            ),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val peer =
+      LlmAgent(
+        name = "peer",
+        model =
+          DummyModel.createSequential(
+            "peer_model",
+            listOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "child"))),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val unusedLead =
+      LlmAgent(
+        name = "lead",
+        model = DummyModel.createSequential("lead_model", emptyList()),
+        subAgents = listOf(child, peer),
+      )
+    val tool = childRunningTool { context -> context.runNode(child, raiseOnWait = true) }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertEquals(mapOf("result" to null), session.singleFunctionResponse("run_child"))
+  }
+
+  @Test
+  fun runNode_fromToolCallRaiseOnWaitDirectChatAgent_abortsCall() {
+    // Arrange: 0-hop CHAT agent ending on text without output still aborts raiseOnWait.
+    val chat =
+      LlmAgent(
+        name = "chat",
+        model =
+          DummyModel.createSequential(
+            "chat_model",
+            listOf(LlmResponse(content = modelMessage("Just chatting."))),
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val tool = childRunningTool { context -> context.runNode(chat, raiseOnWait = true) }
+
+    // Act & Assert
+    val error =
+      assertFailsWith<IllegalStateException> { runNodeAsApp(toolCallingAgent(tool, "fc_1")) }
+    assertContains(error.message.orEmpty(), "chat")
+    assertContains(error.message.orEmpty(), "cannot pause yet")
+  }
+
+  private fun stepRunningPeer(step: Node): BaseAgent =
+    object : BaseAgent(name = "peer") {
+      override val rerunOnResume = true
+
+      override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+      override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+        emit("peer: ${context.runNode(step)}")
+      }
+    }
+
+  private fun Session.singleFunctionResponse(name: String? = null): Map<String, Any?>? =
+    if (name == null) {
+      events.single { it.functionResponses().isNotEmpty() }.functionResponses().single().response
+    } else {
+      events.flatMap { it.functionResponses() }.single { it.name == name }.response
+    }
 
   /**
    * A workflow `wf` that runs [toolNode] after a step that outputs nothing, so it gets no input.

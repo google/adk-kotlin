@@ -105,8 +105,8 @@ constructor(val node: Node, name: String? = null, description: String? = null) :
    * steps, reaches the calling agent. If the node fails, this rethrows its exception.
    *
    * @throws IllegalStateException if the calling agent is not on the node path or runs live, if
-   *   this tool runs as a workflow step through `asNode`, if the node pauses for input or hands off
-   *   with `transfer_to_agent`, or if a workflow or `waitForOutput` node ends without an output.
+   *   this tool runs as a workflow step through `asNode`, if the node pauses for input, or if a
+   *   workflow or `waitForOutput` node ends without an output.
    */
   @OptIn(FrameworkInternalApi::class)
   override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
