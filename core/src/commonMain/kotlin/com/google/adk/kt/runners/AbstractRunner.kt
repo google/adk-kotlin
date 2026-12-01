@@ -79,6 +79,7 @@ import com.google.adk.kt.workflow.requireRunnableLive
 import com.google.adk.kt.workflow.traceWorkflowEntrypoint
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.jvm.JvmOverloads
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -90,6 +91,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 /** An abstract base class for [Runner] implementations that provides common orchestration logic. */
 abstract class AbstractRunner : Runner {
@@ -205,6 +207,11 @@ abstract class AbstractRunner : Runner {
    * collector that stops early) or fails with an [Error]. A failed flush is thrown, or attached as
    * suppressed if the run already failed; an end-of-run flush can fail only after the last event
    * was emitted.
+   *
+   * A canceled run stores an `INVOCATION_ABORTED` error response for each call it left unanswered,
+   * except calls that a pending confirmation, credential request, or long-running tool still waits
+   * on. Let a canceled collection finish, for example with `cancelAndJoin()`, before sending the
+   * next message in the session.
    *
    * @param userId The user ID of the session.
    * @param sessionId The session ID, fetched (or created, if this runner creates missing sessions)
@@ -782,6 +789,15 @@ abstract class AbstractRunner : Runner {
           }
         } catch (e: Throwable) {
           val stop = callerStop
+          // A cancel, not a caller's early stop, seals the turn, as in ADK Python; a live turn not.
+          if (
+            stop == null &&
+              liveRun == null &&
+              e is CancellationException &&
+              !currentCoroutineContext().isActive
+          ) {
+            withContext(NonCancellable) { sealAbortedInvocation(context) }
+          }
           when {
             // No caller stop: the run failed or was canceled, so rethrow it unchanged.
             stop == null -> {}
@@ -816,6 +832,35 @@ abstract class AbstractRunner : Runner {
       runOnRunErrorCallbacksPipeline(pluginManager.onRunErrorCallbacks, context, e)
       // An Error is fatal, so it is still thrown, as on the completion path.
       if (e is Error) throw e
+    }
+  }
+
+  /**
+   * Stores the events that seal the canceled invocation of [context] (see [buildAbortEvents]),
+   * leaving open the calls an open interrupt waits on, so the invocation can still resume. A
+   * failure is logged and dropped, so the caller still gets the cancellation.
+   */
+  private suspend fun sealAbortedInvocation(context: InvocationContext) {
+    try {
+      val events = context.session.events
+      val invocationEvents = events.filter { it.invocationId == context.invocationId }
+      val seal =
+        buildAbortEvents(
+          events,
+          context.invocationId,
+          rootName = root.name,
+          branch = context.branch,
+          keepOpen = guardedCallIds(invocationEvents),
+        )
+      for (event in seal) {
+        val unused =
+          sessionService.appendEvent(
+            context.session,
+            processEventWithPluginCallbacks(context, event),
+          )
+      }
+    } catch (e: Exception) {
+      logger.error(e) { "Failed to seal a canceled invocation" }
     }
   }
 
@@ -1268,19 +1313,24 @@ abstract class AbstractRunner : Runner {
    * Returns the latest event of the task still waiting on the user: the newest live event, left
    * after rewinds, whose task has not finished since. A node path scope repeats in every
    * invocation, so a terminal `finish_task` response closes only the events before it and the rest
-   * of its invocation.
+   * of its invocation; a sealed, canceled invocation closes its tasks, as in ADK Python. Compaction
+   * events, which carry an invocation id of their own, are skipped, as in ADK Python.
    */
   private fun pausedTaskEvent(events: List<Event>): Event? {
     val live = applyRewinds(events)
     val lastFinish = mutableMapOf<String, IndexedValue<Event>>()
+    val aborted = mutableSetOf<String?>()
     for (indexed in live.withIndex()) {
+      if (indexed.value.isAbortEvent) aborted += indexed.value.invocationId
       val scope = indexed.value.isolationScope ?: continue
       if (FinishTaskTool.isTerminalResponse(indexed.value)) lastFinish[scope] = indexed
     }
     return live
       .withIndex()
       .lastOrNull { (index, event) ->
+        if (event.isCompactionEvent()) return@lastOrNull false
         val scope = event.isolationScope ?: return@lastOrNull false
+        if (event.invocationId in aborted) return@lastOrNull false
         val finish = lastFinish[scope]
         finish == null || (index > finish.index && event.invocationId != finish.value.invocationId)
       }
@@ -1306,10 +1356,12 @@ abstract class AbstractRunner : Runner {
     // Python ADK 1.x `runners.py:_find_agent_to_run`.
     if (lastEvent?.author == Role.USER && lastEvent.functionResponses().isNotEmpty()) {
       val liveEvents = applyRewinds(context.session.events)
+      // As in ADK Python, an answer that follows a seal is not routed by the call it answers.
+      val afterSeal = liveEvents.lastOrNull { it.author != Role.USER }?.isAbortEvent == true
       val matchingCall =
         findCallAnsweredBy(liveEvents, lastEvent)
           ?: context.findMatchingFunctionCall(lastEvent)?.takeIf { it in liveEvents }
-      if (matchingCall != null && matchingCall.author != Role.USER) {
+      if (!afterSeal && matchingCall != null && matchingCall.author != Role.USER) {
         // An author no longer in the agent tree falls through to the history scan, as in Python.
         val agentToRun = rootAgent.findAgent(matchingCall.author)
         if (agentToRun != null) {
@@ -1329,7 +1381,11 @@ abstract class AbstractRunner : Runner {
     val filteredEvents =
       context.getEvents(currentInvocation = false, currentBranch = false).reversed().filter { event
         ->
-        event.author != Role.USER && event.actions.agentState == null && !event.actions.endOfAgent
+        // A seal's author does not say who holds the conversation, as in ADK Python.
+        event.author != Role.USER &&
+          !event.isAbortEvent &&
+          event.actions.agentState == null &&
+          !event.actions.endOfAgent
       }
 
     for (event in filteredEvents) {

@@ -49,12 +49,17 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 
 /**
  * Answers each request with the next scripted turn, repeating the last, and records the requests.
@@ -2600,4 +2605,168 @@ class LlmAgentModeTest {
     // Assert
     assertContains(error.message.orEmpty(), "AgentMode.CHAT following node 'capture'")
   }
+
+  // -- A canceled task does not keep the next message, as in ADK Python ---------------------------
+
+  @Test
+  fun taskMode_canceledWhileTheTaskWorks_nextMessageReachesTheCoordinator() = runBlocking {
+    // Arrange
+    val worker = slowTaskAgent(ModeScriptedModel(call("slow", emptyMap()), text("worker resumed")))
+    val rootModel =
+      ModeScriptedModel(
+        call("task_worker", mapOf("request" to "look it up")),
+        text("Coordinator reply"),
+      )
+    val runner = runnerFor(coordinator(rootModel, listOf(worker)))
+    runner.sendAndCancelAt("Run task") {
+      it.author == "task_worker" && it.functionCalls().isNotEmpty()
+    }
+
+    // Act
+    val events = runner.send("Follow up")
+
+    // Assert: the delegation and the task's own call are both answered with the abort error.
+    val stored = checkNotNull(runner.sessionService.getSession(SessionKey("app", "u", "s"))).events
+    val delegation = stored.first { it.author == "root_agent" }.functionCalls().single()
+    assertEquals(
+      setOf("root_agent" to null, "task_worker" to delegation.id),
+      stored
+        .filter { it.errorCode == "INVOCATION_ABORTED" }
+        .map { it.author to it.isolationScope }
+        .toSet(),
+    )
+    assertEquals(listOf("Coordinator reply"), events.contentful().map { it.contentText() })
+    assertTrue("Follow up" in rootModel.requests.last().texts())
+  }
+
+  @Test
+  fun taskMode_taskCanceledOnALaterTurn_nextMessageReachesTheCoordinator() = runBlocking {
+    // Arrange: the task asks first, then works on the answer until the run is canceled.
+    val worker =
+      slowTaskAgent(
+        ModeScriptedModel(text("Which city?"), call("slow", emptyMap()), text("worker resumed"))
+      )
+    val rootModel =
+      ModeScriptedModel(
+        call("task_worker", mapOf("request" to "check the weather")),
+        text("Coordinator reply"),
+      )
+    val runner = runnerFor(coordinator(rootModel, listOf(worker)))
+    val asked = runner.send("Run task")
+    runner.sendAndCancelAt("Paris") {
+      it.author == "task_worker" && it.functionCalls().isNotEmpty()
+    }
+
+    // Act
+    val events = runner.send("Follow up")
+
+    // Assert
+    assertEquals("Which city?", asked.contentful().last().contentText())
+    assertEquals(listOf("Coordinator reply"), events.contentful().map { it.contentText() })
+    assertTrue("Follow up" in rootModel.requests.last().texts())
+  }
+
+  @Test
+  fun taskMode_canceledAfterTheTaskAsked_keepsTheTaskWaitingForTheAnswer() = runBlocking {
+    // Arrange: the cancel lands once the task already paused on its question.
+    val workerModel = ModeScriptedModel(text("Which city?"), text("Sunny in Paris"))
+    val worker = slowTaskAgent(workerModel)
+    val rootModel =
+      ModeScriptedModel(
+        call("task_worker", mapOf("request" to "check the weather")),
+        text("Coordinator reply"),
+      )
+    val runner = runnerFor(coordinator(rootModel, listOf(worker)))
+    runner.sendAndCancelAt("Run task") { it.author == "task_worker" }
+
+    // Act
+    val events = runner.send("Paris")
+
+    // Assert
+    val stored = checkNotNull(runner.sessionService.getSession(SessionKey("app", "u", "s"))).events
+    assertTrue(stored.none { it.errorCode == "INVOCATION_ABORTED" })
+    assertEquals(
+      listOf("Sunny in Paris"),
+      events.filter { it.author == "task_worker" }.map { it.contentText() },
+    )
+    assertTrue("Paris" in workerModel.requests.last().texts())
+  }
+
+  @Test
+  fun taskNode_canceledWhileItWorks_nextMessageStartsTheGraphAgain() = runBlocking {
+    for (resumable in listOf(false, true)) {
+      // Arrange: `fixer` runs a tool when the user cancels the run.
+      val coderModel = ModeScriptedModel(text("coder one"), text("coder two"))
+      val coder =
+        LlmAgent(
+          "coder",
+          coderModel,
+          includeContents = LlmAgent.IncludeContents.DEFAULT,
+          mode = AgentMode.SINGLE_TURN,
+        )
+      val fixer =
+        slowTaskAgent(
+          ModeScriptedModel(
+            call("slow", emptyMap()),
+            call("finish_task", mapOf("result" to "done")),
+          ),
+          name = "fixer",
+        )
+      val runner =
+        runnerFor(Workflow("wf", listOf(Edge(Start, coder), Edge(coder, fixer))), resumable)
+      runner.sendAndCancelAt("go") { it.author == "fixer" && it.functionCalls().isNotEmpty() }
+
+      // Act
+      val unused = runner.send("next")
+
+      // Assert: the message is outside the task's scope and in a new invocation.
+      val stored =
+        checkNotNull(runner.sessionService.getSession(SessionKey("app", "u", "s"))).events
+      val next = stored.single { it.author == Role.USER && it.contentText() == "next" }
+      assertNull(next.isolationScope, "resumable=$resumable")
+      assertTrue(next.invocationId != stored.first().invocationId, "resumable=$resumable")
+      assertEquals(2, coderModel.requests.size, "resumable=$resumable")
+      assertTrue("next" in coderModel.requests.last().texts(), "resumable=$resumable")
+    }
+  }
 }
+
+/**
+ * A task agent named [name] with a tool `slow` whose first run lasts until it is canceled; later
+ * runs return at once, so a test whose task resumes by mistake fails instead of hanging.
+ */
+private fun slowTaskAgent(model: Model, name: String = "task_worker"): LlmAgent {
+  var runs = 0
+  val slow =
+    DummyTool(
+      "slow",
+      onRun = { _, _ ->
+        if (runs++ == 0) awaitCancellation()
+        mapOf("done" to true)
+      },
+    )
+  return LlmAgent(
+    name = name,
+    model = model,
+    description = "Does $name.",
+    tools = listOf(slow),
+    mode = AgentMode.TASK,
+  )
+}
+
+/** Sends [message] and cancels the run once an event matches [cancelAt]. */
+private suspend fun InMemoryRunner.sendAndCancelAt(message: String, cancelAt: (Event) -> Boolean) =
+  coroutineScope {
+    launch {
+        runAsync("u", "s", newMessage = Content.fromText(Role.USER, message)).collect {
+          // yield() throws the cancellation out of emit while the caller's job is no longer active.
+          if (cancelAt(it)) {
+            cancel()
+            yield()
+          }
+        }
+      }
+      .join()
+  }
+
+private fun LlmRequest.texts(): List<String> = contents.flatMap { it.parts }.mapNotNull { it.text }
