@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(AdkJavaInteropApi::class, ExperimentalLiveApi::class)
+@file:OptIn(ExperimentalLiveApi::class)
 
 package com.google.adk.kt.interop
 
@@ -257,23 +257,16 @@ object ReflectiveTools {
     }
 
     override fun declaration(): FunctionDeclaration {
-      val declaration = FunctionDeclaration.builder().name(name).description(description)
       if (bound.isEmpty()) {
-        return declaration.build()
+        return FunctionDeclaration(name = name, description = description)
       }
-      val properties = mutableMapOf<String, Schema>()
-      val required = mutableListOf<String>()
-      for (b in bound) {
-        properties[b.spec.name] = schemaFor(b.type, b.spec.description)
-        if (b.required) {
-          required.add(b.spec.name)
-        }
-      }
-      var schema = Schema.builder().type(Type.OBJECT).properties(properties)
-      if (required.isNotEmpty()) {
-        schema = schema.required(required)
-      }
-      return declaration.parameters(schema.build()).build()
+      val parameters =
+        Schema(
+          type = Type.OBJECT,
+          properties = bound.associate { it.spec.name to schemaFor(it.type, it.spec.description) },
+          required = bound.filter { it.required }.map { it.spec.name }.ifEmpty { null },
+        )
+      return FunctionDeclaration(name = name, description = description, parameters = parameters)
     }
 
     override suspend fun execute(context: ToolContext, args: Map<String, Any?>): Any {
@@ -369,14 +362,11 @@ object ReflectiveTools {
                 " boolean or enum."
             )
         }
-      var schema = Schema.builder().type(kind)
-      if (description.isNotEmpty()) {
-        schema = schema.description(description)
-      }
-      if (type.isEnum) {
-        schema = schema.enumValues(type.enumConstants!!.map { (it as Enum<*>).name })
-      }
-      return schema.build()
+      return Schema(
+        type = kind,
+        description = description.ifEmpty { null },
+        enum = type.enumConstants?.map { (it as Enum<*>).name },
+      )
     }
   }
 }
