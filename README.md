@@ -299,9 +299,10 @@ providers you want, since that list turns off the ones it leaves out.
 ADK records traces only, so metrics and logs are exported only when
 `OTEL_METRICS_EXPORTER` or `OTEL_LOGS_EXPORTER` asks for them, for example for
 your own instruments. The Development UI trace view keeps working alongside the
-export. Spans carry prompt and response content only when
-`captureMessageContent` is on, but they always record exceptions and their
-messages.
+export. Spans carry prompt and response content, exception events, and exception
+messages only when `captureMessageContent` is on (off by default). When it is
+off, failed spans record only the error type as `error.type` and the ERROR
+status (stricter than Python ADK, which always records span exceptions).
 
 If the settings fail to apply, the server logs a warning and runs without
 exporting. If your application registers OpenTelemetry before the server starts,

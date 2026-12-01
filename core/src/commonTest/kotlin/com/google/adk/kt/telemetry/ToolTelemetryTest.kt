@@ -272,6 +272,7 @@ class ToolTelemetryTest {
 
   @Test
   fun executeSingleFunctionCall_toolThrows_marksTheSpanFailed() = runTest {
+    TelemetryConfig.captureMessageContent = true
     assertFailsWith<IllegalStateException> {
       createInvocationContext()
         .executeSingleFunctionCall(
@@ -285,6 +286,20 @@ class ToolTelemetryTest {
     assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
     assertEquals(listOf("boom"), span.recordedExceptions.map { it.message })
     assertEquals("IllegalStateException: boom", span.errorStatus)
+  }
+
+  @Test
+  fun executeSingleFunctionCall_toolThrowsWithCaptureOff_omitsExceptionAndMessage() = runBlocking {
+    val canary = "secret-canary-tool-exec"
+    val tool = ResponseBaseTool(Unit, detect = { null }, failure = IllegalStateException(canary))
+
+    assertFailsWith<IllegalStateException> { recordToolSpan(tool) }
+
+    val span = fakeTracer.recordedSpans.single { it.name == "execute_tool ${tool.name}" }
+    assertTrue(span.recordedExceptions.isEmpty())
+    assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("IllegalStateException", span.errorStatus)
+    assertTrue(canary !in span.errorStatus.orEmpty())
   }
 
   /**
@@ -691,6 +706,7 @@ class ToolTelemetryTest {
 
   @Test
   fun executeSingleFunctionCall_toolThrows_recordsTheExceptionNotAReportedFailure() = runBlocking {
+    TelemetryConfig.captureMessageContent = true
     val tool = ResponseBaseTool(Unit, detect = { "CustomError" }, failure = IllegalStateException())
 
     assertFailsWith<IllegalStateException> { recordToolSpan(tool) }

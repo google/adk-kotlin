@@ -19,15 +19,16 @@ package com.google.adk.kt.telemetry
 import com.google.adk.kt.platform.getEnv
 import kotlinx.serialization.json.JsonElement
 
-/**
- * Global configuration for ADK telemetry behavior.
- *
- * @property captureMessageContent Whether to capture raw prompts and payloads into spans. Seeded at
- *   startup from the [ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS] env var (`true`/`1` enables it);
- *   defaults to `false` when unset, diverging from Python/Java/JS (which default to `true`) to
- *   avoid recording PII or large payloads. `@Volatile` for cross-thread visibility.
- */
+/** Global configuration for ADK telemetry behavior. */
 object TelemetryConfig {
+  /**
+   * Whether to capture raw prompts, payloads, and exception details into spans; when `false`,
+   * failed spans record only the error type. Seeded at startup from the
+   * `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` env var (`true`/`1` enables it) and defaults to `false`
+   * when unset, diverging from Python ADK (which defaults to `true` and always records span
+   * exceptions) to avoid recording PII, secrets, or large payloads. `@Volatile` for cross-thread
+   * visibility.
+   */
   @Volatile var captureMessageContent: Boolean = defaultCaptureMessageContent()
 }
 

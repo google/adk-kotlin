@@ -60,6 +60,7 @@ import io.opentelemetry.api.baggage.Baggage
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.Span as OpenTelemetrySpan
 import io.opentelemetry.api.trace.SpanContext
+import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.context.Context as OpenTelemetryContext
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.ReadableSpan
@@ -109,6 +110,7 @@ class TelemetryTest {
   @After
   fun tearDown() {
     Telemetry.resetTracer()
+    TelemetryConfig.captureMessageContent = false
   }
 
   @Test
@@ -813,6 +815,49 @@ class TelemetryTest {
         assertThat(OpenTelemetryContext.current()).isSameInstanceAs(before)
       }
     }
+  }
+
+  @Test
+  fun trace_failingBodyWithCaptureOff_omitsExceptionEventAndMessage() {
+    TelemetryConfig.captureMessageContent = false
+    val canary = "secret-canary-otel"
+    val exported = withOtelTracer {
+      runBlocking {
+        assertFailsWith<IllegalStateException> {
+          flow<Int> { throw IllegalStateException(canary) }.trace("failing_scope").collect {}
+        }
+      }
+    }
+
+    val span = exported.single { it.name == "failing_scope" }
+    assertThat(span.status.statusCode).isEqualTo(StatusCode.ERROR)
+    assertThat(span.attributes[AttributeKey.stringKey("error.type")])
+      .isEqualTo("IllegalStateException")
+    assertThat(span.status.description).isEqualTo("IllegalStateException")
+    assertThat(span.status.description).doesNotContain(canary)
+    assertThat(span.events).isEmpty()
+  }
+
+  @Test
+  fun trace_failingBodyWithCaptureOn_recordsExceptionEventAndMessage() {
+    TelemetryConfig.captureMessageContent = true
+    val canary = "secret-canary-otel"
+    val exported = withOtelTracer {
+      runBlocking {
+        assertFailsWith<IllegalStateException> {
+          flow<Int> { throw IllegalStateException(canary) }.trace("failing_scope").collect {}
+        }
+      }
+    }
+
+    val span = exported.single { it.name == "failing_scope" }
+    assertThat(span.status.statusCode).isEqualTo(StatusCode.ERROR)
+    assertThat(span.attributes[AttributeKey.stringKey("error.type")])
+      .isEqualTo("IllegalStateException")
+    assertThat(span.status.description).isEqualTo("IllegalStateException: $canary")
+    val exceptionEvent = span.events.single { it.name == "exception" }
+    assertThat(exceptionEvent.attributes[AttributeKey.stringKey("exception.message")])
+      .isEqualTo(canary)
   }
 
   @Test

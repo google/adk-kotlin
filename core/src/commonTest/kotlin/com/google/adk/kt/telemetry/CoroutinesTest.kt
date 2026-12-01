@@ -48,11 +48,13 @@ class CoroutinesTest {
   fun setUp() {
     tracer = DummyTracer()
     Telemetry.setTracerForTest(tracer)
+    TelemetryConfig.captureMessageContent = false
   }
 
   @AfterTest
   fun tearDown() {
     Telemetry.resetTracer()
+    TelemetryConfig.captureMessageContent = false
   }
 
   @Test
@@ -102,6 +104,7 @@ class CoroutinesTest {
 
   @Test
   fun inSpan_blockThrows_recordsExceptionEndsSpanAndRethrows() {
+    TelemetryConfig.captureMessageContent = true
     val exception = RuntimeException("Test exception")
 
     val thrown = assertFailsWith<RuntimeException> { inSpan("error_span") { throw exception } }
@@ -111,6 +114,24 @@ class CoroutinesTest {
     assertEquals("error_span", span.name)
     assertTrue(span.isEnded)
     assertEquals(listOf<Throwable>(exception), span.recordedExceptions)
+    assertEquals("RuntimeException: Test exception", span.errorStatus)
+  }
+
+  @Test
+  fun inSpan_blockThrowsWithCaptureOff_omitsExceptionAndMessage() {
+    val canary = "secret-canary-inSpan"
+    val exception = RuntimeException(canary)
+
+    val thrown = assertFailsWith<RuntimeException> { inSpan("error_span") { throw exception } }
+
+    assertSame(exception, thrown)
+    val span = tracer.recordedSpans.single()
+    assertEquals("error_span", span.name)
+    assertTrue(span.isEnded)
+    assertEquals(emptyList(), span.recordedExceptions)
+    assertEquals("RuntimeException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("RuntimeException", span.errorStatus)
+    assertFalse(canary in span.errorStatus.orEmpty())
   }
 
   @Test
@@ -224,6 +245,7 @@ class CoroutinesTest {
 
   @Test
   fun tracedFlow_recordsExceptionAndEndsSpan() = runTest {
+    TelemetryConfig.captureMessageContent = true
     val boom = RuntimeException("boom")
 
     val thrown =
@@ -239,6 +261,30 @@ class CoroutinesTest {
     val span = tracer.recordedSpans.single()
     assertTrue(span.isEnded)
     assertEquals(listOf<Throwable>(boom), span.recordedExceptions)
+    assertEquals("RuntimeException: boom", span.errorStatus)
+  }
+
+  @Test
+  fun tracedFlow_throwsWithCaptureOff_omitsExceptionAndMessage() = runBlocking {
+    val canary = "secret-canary-flow"
+    val boom = RuntimeException(canary)
+
+    val thrown =
+      assertFailsWith<RuntimeException> {
+        tracedFlow<Int>("failing", isOwnFailure = { true }) { _, _ ->
+            emit(1)
+            throw boom
+          }
+          .toList()
+      }
+
+    assertSame(boom, thrown)
+    val span = tracer.recordedSpans.single()
+    assertTrue(span.isEnded)
+    assertEquals(emptyList(), span.recordedExceptions)
+    assertEquals("RuntimeException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("RuntimeException", span.errorStatus)
+    assertFalse(canary in span.errorStatus.orEmpty())
   }
 
   @Test

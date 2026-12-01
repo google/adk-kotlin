@@ -44,15 +44,8 @@ class FailuresTest {
   }
 
   @Test
-  fun recordFailure_recordsTheErrorItsTypeAndAnErrorStatus() {
-    val span = DummyTracer().spanBuilder("span").startSpan() as DummySpan
-    val error = IllegalStateException("boom")
-
-    span.recordFailure(error)
-
-    assertEquals(listOf<Throwable>(error), span.recordedExceptions)
-    assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
-    assertEquals("IllegalStateException: boom", span.errorStatus)
+  fun failureDescription_error_isItsClassNameAndMessage() {
+    assertEquals("IllegalStateException: boom", failureDescription(IllegalStateException("boom")))
   }
 
   @Test
@@ -64,5 +57,75 @@ class FailuresTest {
   fun isFailure_cancellationOrNodePause_isFalse() {
     assertFalse(isFailure(CancellationException("cancelled")))
     assertFalse(isFailure(NodeInterruptedException()))
+  }
+
+  @Test
+  fun recordFailure_captureOff_recordsOnlyTheErrorTypeAndSkipsStatusDescription() {
+    val span = DummyTracer().spanBuilder("span").startSpan() as DummySpan
+    val canary = "secret-canary-failure"
+    val error = IllegalStateException(canary)
+    var statusDescriptionCalled = false
+
+    withCapture(false) {
+      span.recordFailure(error) {
+        statusDescriptionCalled = true
+        "custom $canary"
+      }
+    }
+
+    assertFalse(statusDescriptionCalled)
+    assertEquals(emptyList(), span.recordedExceptions)
+    assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("IllegalStateException", span.errorStatus)
+    assertFalse(canary in span.errorStatus.orEmpty())
+  }
+
+  @Test
+  fun recordFailure_captureOffWithGenAiApiError_recordsHttpStatusAsErrorTypeAndStatus() {
+    val span = DummyTracer().spanBuilder("span").startSpan() as DummySpan
+    val canary = "secret-canary-genai"
+    val error = ClientException(code = 429, status = "RESOURCE_EXHAUSTED", message = canary)
+
+    withCapture(false) { span.recordFailure(error) }
+
+    assertEquals(emptyList(), span.recordedExceptions)
+    assertEquals("429", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("429", span.errorStatus)
+    assertFalse(canary in span.errorStatus.orEmpty())
+  }
+
+  @Test
+  fun recordFailure_captureOn_recordsTheErrorItsTypeAndItsMessage() {
+    val span = DummyTracer().spanBuilder("span").startSpan() as DummySpan
+    val canary = "secret-canary-failure"
+    val error = IllegalStateException(canary)
+
+    withCapture(true) { span.recordFailure(error) }
+
+    assertEquals(listOf<Throwable>(error), span.recordedExceptions)
+    assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("IllegalStateException: $canary", span.errorStatus)
+  }
+
+  @Test
+  fun recordFailure_captureOnWithCustomStatusDescription_usesProvidedDescription() {
+    val span = DummyTracer().spanBuilder("span").startSpan() as DummySpan
+    val error = IllegalStateException("secret-canary-failure")
+
+    withCapture(true) { span.recordFailure(error) { "custom: ${it.message}" } }
+
+    assertEquals(listOf<Throwable>(error), span.recordedExceptions)
+    assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("custom: secret-canary-failure", span.errorStatus)
+  }
+
+  private fun <T> withCapture(capture: Boolean, block: () -> T): T {
+    val previous = TelemetryConfig.captureMessageContent
+    TelemetryConfig.captureMessageContent = capture
+    try {
+      return block()
+    } finally {
+      TelemetryConfig.captureMessageContent = previous
+    }
   }
 }

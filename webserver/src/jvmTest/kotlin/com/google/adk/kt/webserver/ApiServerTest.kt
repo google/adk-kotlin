@@ -41,6 +41,7 @@ import com.google.adk.kt.sessions.ListSessionsResponse
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
+import com.google.adk.kt.telemetry.TelemetryConfig
 import com.google.adk.kt.testing.DummyLiveModel
 import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.modelMessage
@@ -82,7 +83,13 @@ import io.ktor.server.websocket.timeout
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
+import java.util.logging.SimpleFormatter
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -731,6 +738,69 @@ class ApiServerTest {
   fun runLive_serverPlugins_reachTheLiveEvents() = testApplication {
     assertThat(firstLiveFrame(serverPlugins = listOf(StampingPlugin())))
       .contains("stamped by the plugin")
+  }
+
+  @Test
+  fun adkApiModule_captureMessageContentEnabled_warnsAboutContentAndExceptions() {
+    val logs = capturingLogs {
+      testApplication {
+        try {
+          application {
+            adkApiModule(testConfig().copy(captureMessageContent = true), webUiEnabled = false)
+          }
+          client.get("/health")
+          assertThat(TelemetryConfig.captureMessageContent).isTrue()
+        } finally {
+          TelemetryConfig.captureMessageContent = false
+        }
+      }
+    }
+    assertThat(logs).contains("exception details")
+    assertThat(logs).contains("PII or secrets")
+  }
+
+  @Test
+  fun adkApiModule_captureMessageContentDisabled_doesNotWarnAboutCapture() {
+    val logs = capturingLogs {
+      testApplication {
+        application {
+          adkApiModule(testConfig().copy(captureMessageContent = false), webUiEnabled = false)
+        }
+        client.get("/health")
+        assertThat(TelemetryConfig.captureMessageContent).isFalse()
+      }
+    }
+    assertThat(logs).doesNotContain("message-content capture")
+  }
+
+  /**
+   * Runs [block] and returns what was logged meanwhile, under either SLF4J binding:
+   * `java.util.logging` or slf4j-simple to stderr.
+   */
+  private fun capturingLogs(block: () -> Unit): String {
+    val logs = StringBuffer()
+    val handler =
+      object : Handler() {
+        override fun publish(record: LogRecord) {
+          logs.append(SimpleFormatter().formatMessage(record)).append('\n')
+        }
+
+        override fun flush() {}
+
+        override fun close() {}
+      }
+    val stderr = ByteArrayOutputStream()
+    val originalStderr = System.err
+    val rootLogger = Logger.getLogger("")
+    rootLogger.addHandler(handler)
+    System.setErr(PrintStream(stderr, true))
+    try {
+      block()
+    } finally {
+      System.setErr(originalStderr)
+      rootLogger.removeHandler(handler)
+    }
+    return "$logs$stderr"
   }
 
   /** Serves a live app answering "hi" with these plugins and returns its first frame. */

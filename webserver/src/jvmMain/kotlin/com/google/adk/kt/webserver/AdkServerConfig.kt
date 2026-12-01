@@ -44,9 +44,10 @@ import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
  * @property agentLoader The agents to serve. Deprecated: set [appLoader] instead. Set exactly one
  *   of the two.
  * @property appLoader The apps to serve. Set exactly one of [agentLoader] and this.
- * @property captureMessageContent When true the server records prompt and response content into
- *   telemetry spans so the Dev UI trace view can display it. This may capture PII, so it defaults
- *   to false; enable it only for local development.
+ * @property captureMessageContent When true the server records prompt and response content, as well
+ *   as exception events and messages, into telemetry spans so the Dev UI trace view can display
+ *   them. This may capture PII or secrets, so it defaults to false (failed spans record only the
+ *   error type); enable it only for local development.
  * @property host Interface [AdkApiServer] and
  *   [AdkDevServer][com.google.adk.kt.webserver.dev.AdkDevServer] bind to; IPv4 loopback by default,
  *   since these endpoints are unauthenticated; nothing listens on ::1. Installing a module into

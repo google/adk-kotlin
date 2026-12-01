@@ -28,13 +28,20 @@ internal fun isFailure(e: Throwable): Boolean =
   e !is CancellationException && e !is NodeInterruptedException
 
 /**
- * Records [e] on this span with its `error.type` and an ERROR status saying [statusDescription], as
- * Python ADK does for an error escaping a span.
+ * Records [e] on this span with its `error.type` and an ERROR status. The message can carry user or
+ * tool data, so the exception event and [statusDescription] (evaluated only when capture is on) are
+ * recorded only when [TelemetryConfig.captureMessageContent] is enabled; otherwise the status names
+ * [errorType].
  */
-internal fun Span.recordFailure(e: Throwable, statusDescription: String = failureDescription(e)) {
-  recordException(e)
-  this[TelemetryAttributes.ERROR_TYPE] = errorType(e)
-  setErrorStatus(statusDescription)
+internal fun Span.recordFailure(
+  e: Throwable,
+  statusDescription: (Throwable) -> String = ::failureDescription,
+) {
+  val capture = TelemetryConfig.captureMessageContent
+  val type = errorType(e)
+  if (capture) recordException(e)
+  this[TelemetryAttributes.ERROR_TYPE] = type
+  setErrorStatus(if (capture) statusDescription(e) else type)
 }
 
 /** Describes [e] for an ERROR status as OpenTelemetry does: `<class name>: <message>`. */

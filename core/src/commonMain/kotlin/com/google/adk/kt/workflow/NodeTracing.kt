@@ -46,8 +46,10 @@ import kotlinx.coroutines.withContext
  * @param nested whether a workflow encloses [node] in the node tree. A workflow started in another
  *   workflow's span, such as the root of a runner a node started, is flagged nested even when this
  *   is false.
- * @param statusDescription describes the failure [failure] reads for the span's ERROR status; by
- *   default the failure's message, as Python ADK describes a nested workflow's failed child.
+ * @param statusDescription describes the failure [failure] reads for the span's ERROR status when
+ *   [com.google.adk.kt.telemetry.TelemetryConfig.captureMessageContent] is on; by default the
+ *   failure's message, as Python ADK describes a nested workflow's failed child. Evaluated only
+ *   when capture is on; otherwise the span records only the error type.
  */
 internal suspend fun <T> traceNode(
   node: Node,
@@ -87,7 +89,7 @@ internal suspend fun <T> traceNode(
         // withContext throws on exit once cancelled; a node that swallowed it still returns.
         (outcome ?: throw e).getOrThrow()
       }
-    failure(result)?.let { span.recordFailure(it, statusDescription(it)) }
+    failure(result)?.let { span.recordFailure(it, statusDescription) }
     span.recordAssociatedEvents(eventIds)
     return result
   } catch (e: Throwable) {

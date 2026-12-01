@@ -43,6 +43,7 @@ import com.google.adk.kt.sessions.SessionException
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.telemetry.Telemetry
+import com.google.adk.kt.telemetry.TelemetryConfig
 import com.google.adk.kt.telemetry.otel.OtelTracer
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.DummyModel
@@ -104,11 +105,13 @@ class NodeTracingTest {
   @Before
   fun setUp() {
     Telemetry.setTracerForTest(OtelTracer(provider.get("test")))
+    TelemetryConfig.captureMessageContent = false
   }
 
   @After
   fun tearDown() {
     Telemetry.resetTracer()
+    TelemetryConfig.captureMessageContent = false
     provider.close()
   }
 
@@ -457,6 +460,7 @@ class NodeTracingTest {
 
   @Test
   fun run_retriedNode_getsASpanPerAttemptAndTheFailedOneRecordsTheError() {
+    TelemetryConfig.captureMessageContent = true
     var calls = 0
     val flaky =
       node<Any?, String>(
@@ -526,6 +530,7 @@ class NodeTracingTest {
 
   @Test
   fun run_childFailure_marksEveryEnclosingWorkflowSpan() {
+    TelemetryConfig.captureMessageContent = true
     val boom = node<Any?, String>("boom") { _, _ -> throw TestNodeException("boom") }
     val inner = Workflow("inner", edges = listOf(Edge(Start, boom)))
 
@@ -546,6 +551,58 @@ class NodeTracingTest {
     // Python raises the root's failure through its span.
     assertThat(span("invoke_workflow outer").status.description)
       .isEqualTo("TestNodeException: boom")
+  }
+
+  @Test
+  fun run_childFailureWithCaptureOff_omitsExceptionEventAndMessage() {
+    val canary = "secret-canary-node"
+    val boom = node<Any?, String>("boom") { _, _ -> throw TestNodeException(canary) }
+    val inner = Workflow("inner", edges = listOf(Edge(Start, boom)))
+
+    assertFailsWith<TestNodeException> {
+      runAsApp(Workflow("outer", edges = listOf(Edge(Start, inner))))
+    }
+
+    for (name in listOf("invoke_node boom", "invoke_workflow inner", "invoke_workflow outer")) {
+      val failedSpan = span(name)
+      assertWithMessage(name).that(failedSpan.attributes[ERROR_TYPE]).isEqualTo("TestNodeException")
+      assertWithMessage(name).that(failedSpan.status.statusCode).isEqualTo(StatusCode.ERROR)
+      assertWithMessage(name).that(failedSpan.status.description).isEqualTo("TestNodeException")
+      assertWithMessage(name).that(failedSpan.status.description).doesNotContain(canary)
+      assertWithMessage(name).that(failedSpan.events).isEmpty()
+    }
+  }
+
+  @Test
+  fun traceNode_captureOff_doesNotEvaluateStatusDescription() {
+    val canary = "secret-canary-lazy"
+    val target = node<Any?, String>("lazy") { _, _ -> "ignored" }
+    var statusDescriptionEvaluated = false
+
+    val result = runBlocking {
+      traceNode(
+        node = target,
+        conversationId = SESSION_ID,
+        nested = false,
+        eventIds = emptyList(),
+        failure = { TestNodeException(canary) },
+        statusDescription = {
+          statusDescriptionEvaluated = true
+          it.message.orEmpty()
+        },
+      ) {
+        "result"
+      }
+    }
+
+    assertThat(result).isEqualTo("result")
+    assertThat(statusDescriptionEvaluated).isFalse()
+    val nodeSpan = span("invoke_node lazy")
+    assertThat(nodeSpan.attributes[ERROR_TYPE]).isEqualTo("TestNodeException")
+    assertThat(nodeSpan.status.statusCode).isEqualTo(StatusCode.ERROR)
+    assertThat(nodeSpan.status.description).isEqualTo("TestNodeException")
+    assertThat(nodeSpan.status.description).doesNotContain(canary)
+    assertThat(nodeSpan.events).isEmpty()
   }
 
   @Test
@@ -785,6 +842,7 @@ class NodeTracingTest {
 
   @Test
   fun runRoot_workflowWithoutARunner_opensItsOwnSpanAndRecordsItsFailure() = runBlocking {
+    TelemetryConfig.captureMessageContent = true
     val boom = node<Any?, String>("boom") { _, _ -> throw TestNodeException("boom") }
 
     assertFailsWith<TestNodeException> {

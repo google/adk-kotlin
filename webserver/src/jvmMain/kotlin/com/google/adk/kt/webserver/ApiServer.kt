@@ -219,14 +219,14 @@ internal fun Application.adkApiModule(
 
   ServerTelemetry.install(config.apiServerSpanExporter)
 
-  // The Dev UI trace view needs message content, but it records potential PII into spans.
+  // Dev UI trace views need message content, which can record PII or secrets in spans.
   TelemetryConfig.captureMessageContent = config.captureMessageContent
   if (config.captureMessageContent) {
     logger.warn(
       """
-      ADK web server enabled telemetry message-content capture: prompt/response content (which
-      may contain PII) will be recorded in trace spans. This is intended for local development
-      only.
+      ADK web server enabled telemetry message-content capture: prompt/response content and
+      exception details (which may contain PII or secrets) will be recorded in trace spans. This is
+      intended for local development only.
       """
         .trimIndent()
     )

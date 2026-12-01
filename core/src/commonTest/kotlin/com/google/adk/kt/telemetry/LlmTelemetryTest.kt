@@ -669,6 +669,7 @@ class LlmTelemetryTest {
 
   @Test
   fun runAsync_modelFailureRecoveredByCallback_isRecordedOnGenerateContent() = runBlocking {
+    TelemetryConfig.captureMessageContent = true
     val failure = IllegalStateException("model boom")
     val testModel = DummyModel("test-model") { flow { throw failure } }
     val recover = OnModelErrorCallback { _, _, _ ->
@@ -687,6 +688,27 @@ class LlmTelemetryTest {
     assertEquals("IllegalStateException: model boom", span.errorStatus)
     // The recovered response is the callback's, not the model's.
     assertNull(span.attributes[TelemetryAttributes.GEN_AI_RESPONSE_FINISH_REASONS])
+  }
+
+  @Test
+  fun runAsync_modelFailureWithCaptureOff_omitsExceptionAndMessage() = runBlocking {
+    val canary = "secret-canary-model"
+    val testModel = DummyModel("test-model") { flow { throw IllegalStateException(canary) } }
+    val recover = OnModelErrorCallback { _, _, _ ->
+      CallbackChoice.Break(
+        LlmResponse(content = modelMessage("Recovered"), finishReason = FinishReason.STOP)
+      )
+    }
+    val agent =
+      LlmAgent(name = "test-agent", model = testModel, onModelErrorCallbacks = listOf(recover))
+
+    agent.runAsync(newContext(agent)).toList()
+
+    val span = dummyTracer.recordedSpans.single { it.name == "generate_content test-model" }
+    assertTrue(span.recordedExceptions.isEmpty())
+    assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("IllegalStateException", span.errorStatus)
+    assertTrue(canary !in span.errorStatus.orEmpty())
   }
 
   @Test
@@ -748,6 +770,7 @@ class LlmTelemetryTest {
 
   @Test
   fun runAsync_toolFailure_marksTheToolSpanFailedNotCallLlm() = runBlocking {
+    TelemetryConfig.captureMessageContent = true
     val agent =
       LlmAgent(
         name = "test-agent",
@@ -768,6 +791,29 @@ class LlmTelemetryTest {
     val tool = dummyTracer.recordedSpans.single { it.name == "execute_tool dummy_tool" }
     assertEquals("IllegalStateException", tool.attributes[TelemetryAttributes.ERROR_TYPE])
     assertEquals("IllegalStateException: tool boom", tool.errorStatus)
+  }
+
+  @Test
+  fun runAsync_toolFailureWithCaptureOff_omitsExceptionAndMessage() = runBlocking {
+    val canary = "secret-canary-tool"
+    val agent =
+      LlmAgent(
+        name = "test-agent",
+        model =
+          DummyModel.createSequential(
+            "test-model",
+            listOf(modelFunctionCallResponse("dummy_tool")),
+          ),
+        tools = listOf(DummyTool(onRun = { _, _ -> throw IllegalStateException(canary) })),
+      )
+
+    assertFailsWith<IllegalStateException> { agent.runAsync(newContext(agent)).toList() }
+
+    val tool = dummyTracer.recordedSpans.single { it.name == "execute_tool dummy_tool" }
+    assertTrue(tool.recordedExceptions.isEmpty())
+    assertEquals("IllegalStateException", tool.attributes[TelemetryAttributes.ERROR_TYPE])
+    assertEquals("IllegalStateException", tool.errorStatus)
+    assertTrue(canary !in tool.errorStatus.orEmpty())
   }
 
   @Test
