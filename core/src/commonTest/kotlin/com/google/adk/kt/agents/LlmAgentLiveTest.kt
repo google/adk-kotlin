@@ -19,6 +19,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalLiveApi
+import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -30,7 +31,10 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.RealtimeInput
+import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.runners.InMemoryRunner
+import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
 import com.google.adk.kt.testing.DummyLiveStep
 import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
@@ -64,6 +68,7 @@ import kotlin.test.Test
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
@@ -115,8 +120,8 @@ class LlmAgentLiveTest {
   }
 
   /**
-   * A tool whose [behavior], [isStreaming], declared behavior and [responseScheduling] each test
-   * chooses.
+   * A tool whose [behavior], [isStreaming], declared behavior, [responseScheduling] and result each
+   * test chooses.
    */
   @OptIn(FrameworkInternalApi::class)
   private class DeclaredTool(
@@ -125,11 +130,12 @@ class LlmAgentLiveTest {
     override val isStreaming: Boolean = false,
     private val declared: Behavior? = null,
     override val responseScheduling: FunctionResponseScheduling? = null,
+    private val onRun: suspend (ToolContext) -> Any = { "done" },
   ) : BaseTool(name, "A tool.") {
     override fun declaration(): FunctionDeclaration =
       FunctionDeclaration(name, description, behavior = declared)
 
-    override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = "done"
+    override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = onRun(context)
   }
 
   /** A hand-written tool that streams two ticks and declares itself non-blocking. */
@@ -140,6 +146,10 @@ class LlmAgentLiveTest {
     override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any =
       flowOf("tick 1", "tick 2")
   }
+
+  /** The answer a live run gives a streaming call at once. */
+  private val pendingAnswer =
+    mapOf("status" to "The function is running asynchronously and the results are pending.")
 
   /** Whether a message sent to the model answers [callId] with [response]. */
   private fun answers(callId: String, response: Map<String, Any?>): (Any) -> Boolean = { message ->
@@ -857,6 +867,314 @@ class LlmAgentLiveTest {
     val repeatAnswers =
       runner.storedEvents().flatMap { it.functionResponses() }.filter { it.id == "c2" }
     assertThat(repeatAnswers.map { it.response }).containsExactly(internalError("ticker"))
+  }
+
+  private fun agentRunner(model: DummyLiveModel, vararg tools: BaseTool) =
+    InMemoryRunner(agent = LlmAgent(name = "agent", model = model, tools = tools.toList()))
+
+  private val done = mapOf("result" to "done")
+
+  @Test
+  fun runLive_nonBlockingCall_isStoredThenAnsweredFromTheBackground(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val release = CompletableDeferred<Unit>()
+      val slow =
+        DeclaredTool("slow", behavior = Behavior.NON_BLOCKING) { ctx ->
+          release.await()
+          ctx.actions.stateDelta["forecast"] = "sunny"
+          "raw"
+        }
+      val checked = mapOf("result" to "checked")
+      val rewrite = AfterToolCallback { _, tool, _, r -> if (tool.name == "slow") checked else r }
+      val calls =
+        modelParallelFunctionCallsResponse(
+          FunctionCall("slow", id = "b1"),
+          FunctionCall("q", id = "q1"),
+        )
+      val script =
+        listOf(
+          Respond(calls.copy(liveSessionId = "live-1")),
+          AwaitSent("quick", answers("q1", done)),
+          AwaitSent("slow", answers("b1", checked)),
+          turnCompleteStep(),
+        )
+      var storedWhenSent: Boolean? = null
+      val sessions = InMemorySessionService()
+      val model =
+        DummyLiveModel.perConnection(listOf(script)) { _, msg ->
+          if (answers("q1", done)(msg)) release.complete(Unit)
+          if (answers("b1", checked)(msg)) {
+            val evs = sessions.getSession(SessionKey("app", "u", "s"))?.events.orEmpty()
+            storedWhenSent = evs.any { it.functionResponses().any { r -> r.id == "b1" } }
+          }
+        }
+      val agent =
+        LlmAgent(
+          "agent",
+          model,
+          tools = listOf(slow, DeclaredTool("q")),
+          afterToolCallbacks = listOf(rewrite),
+        )
+      val runner = InMemoryRunner(agent = agent, appName = "app", sessionService = sessions)
+
+      val events = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+      model.connections.single().assertAllWaitsMet()
+      assertThat(events.map { e -> e.functionResponses().map { it.id } }.filter { it.isNotEmpty() })
+        .containsExactly(listOf("q1"), listOf("b1"))
+        .inOrder()
+      assertThat(storedWhenSent).isTrue()
+      val stored = runner.storedEvents()
+      val call = stored.single { it.functionCalls().isNotEmpty() }
+      val answer = stored.single { e -> e.functionResponses().any { it.id == "b1" } }
+      assertThat(answer.branch).isEqualTo(call.branch)
+      assertThat(answer.liveSessionId).isEqualTo("live-1")
+      assertThat(sessions.getSession(SessionKey("app", "u", "s"))?.state?.get("forecast"))
+        .isEqualTo("sunny")
+    }
+
+  @Test
+  fun runLive_slowOrdinaryTool_keepsReadingTheModelUntilItAnswers(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val spoke = CompletableDeferred<Unit>()
+      val slow =
+        DeclaredTool("check_calendar") {
+          spoke.await()
+          "free"
+        }
+      val script =
+        listOf(
+          Respond(modelFunctionCallResponse("check_calendar", id = "c1")),
+          wholeText("Still checking."),
+          AwaitSent("answer", answers("c1", mapOf("result" to "free"))),
+          turnCompleteStep(),
+        )
+      val model = DummyLiveModel(script)
+      val queue = LiveRequestQueue()
+      val speaks = { e: Event -> e.content?.parts?.any { it.text == "Still checking." } == true }
+
+      val events =
+        withTimeout(5000.milliseconds) {
+          agentRunner(model, slow)
+            .runLive("u", "s", queue)
+            .onEach { e ->
+              if (speaks(e)) spoke.complete(Unit)
+              if (e.turnComplete) queue.close()
+            }
+            .toList()
+        }
+
+      model.connections.single().assertAllWaitsMet()
+      val answerAt = events.indexOfFirst { e -> e.functionResponses().any { it.id == "c1" } }
+      assertThat(events.indexOfFirst(speaks)).isIn(0 until answerAt)
+      assertThat(events[answerAt].customMetadata?.get(OUT_OF_TURN_ANSWER_KEY)).isEqualTo(true)
+      assertThat(behaviorsOf(model.connectRequests.single()))
+        .containsExactly("check_calendar", null)
+    }
+
+  @Test
+  fun runLive_twoBackgroundCalls_areAnsweredSeparately(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val calls =
+        modelParallelFunctionCallsResponse(
+          FunctionCall("a", id = "b1"),
+          FunctionCall("b", id = "b2"),
+        )
+      val heard = mutableSetOf<String>()
+      val both =
+        AwaitSent("both") { msg ->
+          listOf("b1", "b2").filterTo(heard) { answers(it, done)(msg) }
+          heard.size == 2
+        }
+      val model = DummyLiveModel(listOf(Respond(calls), both, turnCompleteStep()))
+      val runner =
+        agentRunner(model, DeclaredTool("a", behavior = Behavior.NON_BLOCKING), DeclaredTool("b"))
+
+      val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+      model.connections.single().assertAllWaitsMet()
+      val answered =
+        clientContents(model).map { it.content.parts.mapNotNull { p -> p.functionResponse?.id } }
+      assertThat(answered.filter { it.isNotEmpty() }).containsExactly(listOf("b1"), listOf("b2"))
+    }
+
+  @Test
+  fun runLive_nonBlockingCallFails_isAnsweredWithAnErrorWithoutItsText(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val failing = DeclaredTool("lookup", behavior = Behavior.NON_BLOCKING) { flowOf("tick") }
+      val fail = AfterToolCallback { _, _, _, _ ->
+        delay(50.milliseconds)
+        error("secret")
+      }
+      val error = internalError("lookup")
+      val script =
+        listOf(
+          Respond(modelFunctionCallResponse("lookup", id = "b1")),
+          AwaitSent("error", answers("b1", error)),
+          turnCompleteStep(),
+        )
+      val model = DummyLiveModel(script)
+      val agent =
+        LlmAgent("agent", model, tools = listOf(failing), afterToolCallbacks = listOf(fail))
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+      model.connections.single().assertAllWaitsMet()
+      val stored = runner.storedEvents()
+      assertThat(stored.flatMap { it.functionResponses() }.map { it.id to it.response })
+        .containsExactly("b1" to error)
+      val call = stored.single { it.functionCalls().isNotEmpty() }
+      val answer = stored.single { it.functionResponses().isNotEmpty() }
+      assertThat(answer.timestamp - call.timestamp).isAtLeast(50L)
+    }
+
+  @Test
+  fun runLive_flowTools_streamWhetherMarkedOrNot(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val idle = flow<String> { awaitCancellation() }
+      val tools =
+        listOf(
+          DeclaredTool("marked", behavior = Behavior.NON_BLOCKING, isStreaming = true) { idle },
+          DeclaredTool("blocking", behavior = Behavior.BLOCKING) { idle },
+          DeclaredTool("plain") { flowOf("tick") },
+        )
+      val calls =
+        modelParallelFunctionCallsResponse(
+          FunctionCall("marked", id = "m1"),
+          FunctionCall("blocking", id = "k1"),
+          FunctionCall("plain", id = "p1"),
+        )
+      val seen = mutableSetOf<String>()
+      val allSent: (Any) -> Boolean = { msg ->
+        for (id in listOf("m1", "k1", "p1")) if (answers(id, pendingAnswer)(msg)) seen += id
+        if (answers("p1", mapOf("result" to "tick"))(msg)) seen += "tick"
+        seen.size == 4
+      }
+      val model =
+        DummyLiveModel(listOf(Respond(calls), AwaitSent("all", allSent), turnCompleteStep()))
+      val runner = agentRunner(model, *tools.toTypedArray())
+
+      val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+      model.connections.single().assertAllWaitsMet()
+      val byId =
+        runner.storedEvents().flatMap { e ->
+          e.functionResponses().map { it.id to e.customMetadata?.get(OUT_OF_TURN_ANSWER_KEY) }
+        }
+      assertThat(byId).containsAtLeast("m1" to null, "k1" to true, "p1" to true)
+      assertThat(behaviorsOf(model.connectRequests.single()))
+        .isEqualTo(
+          mapOf("marked" to Behavior.NON_BLOCKING, "blocking" to Behavior.BLOCKING, "plain" to null)
+        )
+    }
+
+  @OptIn(ExperimentalWorkflowApi::class)
+  @Test
+  fun runLive_turnSteeringCalls_areAnsweredInTheirTurn(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val task = LlmAgent("delegate", DummyLiveModel(emptyList()), mode = AgentMode.TASK)
+      val calls =
+        modelParallelFunctionCallsResponse(
+          FunctionCall("delegate", id = "d1"),
+          FunctionCall("finish_task", mapOf("result" to "ok"), id = "f1"),
+          FunctionCall("task_completed", id = "t1"),
+        )
+      val s1 =
+        LlmAgent(
+          "s1",
+          DummyLiveModel(listOf(Respond(calls))),
+          tools = listOf(TaskAgentTool(task), FinishTaskTool(task)),
+        )
+      val s2 = LlmAgent("s2", DummyLiveModel(listOf(turnCompleteStep())))
+      val runner = InMemoryRunner(agent = SequentialAgent(name = "seq", subAgents = listOf(s1, s2)))
+
+      val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+      val answer = runner.storedEvents().single { it.functionResponses().isNotEmpty() }
+      assertThat(answer.functionResponses().map { it.id }).containsExactly("d1", "f1", "t1")
+      assertThat(answer.customMetadata?.get(OUT_OF_TURN_ANSWER_KEY)).isNull()
+    }
+
+  @Test
+  fun runLive_stopStreamingOnBackgroundTools_stopsOnlyTheirStreams(): Unit =
+    runBlocking(BackgroundToolCalls) {
+      val release = CompletableDeferred<Unit>()
+      val ticking = flow {
+        emit("tick")
+        awaitCancellation()
+      }
+      val tools =
+        listOf(
+          DeclaredTool("monitor", behavior = Behavior.NON_BLOCKING) { ticking },
+          DeclaredTool("news", behavior = Behavior.NON_BLOCKING) { ticking },
+          DeclaredTool("slow", behavior = Behavior.NON_BLOCKING) {
+            release.await()
+            "done"
+          },
+          DummyTool(name = "stop_streaming", declares = true),
+        )
+      fun stop(name: String, id: String) =
+        Respond(modelFunctionCallResponse("stop_streaming", mapOf("function_name" to name), id))
+      val stoppedMonitor = mapOf("status" to "Successfully stopped streaming function monitor")
+      val slowNotFound = mapOf("status" to "No active streaming function named slow found")
+      val tick = mapOf("result" to "tick")
+      val script =
+        listOf(
+          Respond(modelFunctionCallResponse("slow", id = "b1")),
+          Respond(modelFunctionCallResponse("monitor", id = "m1")),
+          AwaitSent("m1 pending", answers("m1", pendingAnswer)),
+          AwaitSent("m1 tick", answers("m1", tick)),
+          Respond(modelFunctionCallResponse("news", id = "n1")),
+          AwaitSent("n1 tick", answers("n1", tick)),
+          stop("monitor", "s1"),
+          AwaitSent("m1 stop", answers("s1", stoppedMonitor)),
+          stop("slow", "s2"),
+          AwaitSent("slow stop", answers("s2", slowNotFound)),
+          AwaitSent("slow done", answers("b1", done)),
+          turnCompleteStep(),
+        )
+      val model =
+        DummyLiveModel.perConnection(listOf(script)) { _, msg ->
+          if (answers("s2", slowNotFound)(msg)) release.complete(Unit)
+        }
+      val runner = agentRunner(model, *tools.toTypedArray())
+
+      val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+      model.connections.single().assertAllWaitsMet()
+      val stoppedNews =
+        mapOf(
+          "status" to
+            "news stopped streaming when its live session ended; no more updates will arrive."
+        )
+      val answers =
+        runner
+          .storedEvents()
+          .flatMap { it.functionResponses() }
+          .filter { it.id in setOf("b1", "m1", "n1") }
+      assertThat(answers.map { it.id to it.response })
+        .containsExactly(
+          "b1" to done,
+          "m1" to pendingAnswer,
+          "n1" to pendingAnswer,
+          "n1" to stoppedNews,
+        )
+    }
+
+  @Test
+  fun runLive_nonBlockingCall_isAnsweredInItsTurn(): Unit = runBlocking {
+    val calls =
+      modelParallelFunctionCallsResponse(FunctionCall("a", id = "c1"), FunctionCall("b", id = "c2"))
+    val both = AwaitSent("both") { answers("c1", done)(it) && answers("c2", done)(it) }
+    val model = DummyLiveModel(listOf(Respond(calls), both, turnCompleteStep()))
+    val runner =
+      agentRunner(model, DeclaredTool("a", behavior = Behavior.NON_BLOCKING), DeclaredTool("b"))
+
+    val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+    val answer = runner.storedEvents().single { it.functionResponses().isNotEmpty() }
+    assertThat(answer.customMetadata?.get(OUT_OF_TURN_ANSWER_KEY)).isNull()
   }
 
   @Test

@@ -19,6 +19,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalLiveApi
+import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -38,7 +39,9 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -114,19 +117,20 @@ class LiveStreamingToolsTest {
     }
 
   @Test
-  fun onAnswersQueued_mayNotStart_neverStartsTheStream() {
+  fun onAnswersQueued_handingOver_neverStartsTheStream() {
     runBlocking {
       val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      tools.handingOver = { true }
       var started = false
       val tool = DummyTool(name = "monitor") { _, _ -> flow<String> { started = true } }
 
       val closed: List<Content>
       try {
         val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
-        tools.onAnswersQueued(answerTo("c1"), mayStart = false)
+        tools.onAnswersQueued(answerTo("c1"))
         yield()
       } finally {
-        closed = withContext(NonCancellable) { tools.close() }
+        closed = withContext(NonCancellable) { tools.close().streams }
       }
 
       assertWithMessage("a stream answered alongside a handover should never start")
@@ -149,7 +153,7 @@ class LiveStreamingToolsTest {
       tools.onAnswersQueued(answerTo("c1"))
       yield()
     } finally {
-      closed = withContext(NonCancellable) { tools.close() }
+      closed = withContext(NonCancellable) { tools.close().streams }
     }
 
     assertWithMessage("a stream whose pending answer was dropped should never start")
@@ -169,8 +173,8 @@ class LiveStreamingToolsTest {
 
       tools.stopRunning()
 
-      val stopped = tools.stopAll().flatMap { it.parts }.map { it.functionResponse?.id }
-      val closed = tools.close()
+      val stopped = tools.stopAll().streams.flatMap { it.parts }.map { it.functionResponse?.id }
+      val closed = tools.close().streams
 
       assertThat(stopped).containsExactly("c1")
       assertThat(closed).isEmpty()
@@ -190,7 +194,7 @@ class LiveStreamingToolsTest {
     queue.close()
 
     assertThat(queue.nextAnswers(1).map { it.id }).containsExactly("c1")
-    assertThat(tools.close()).isEmpty()
+    assertThat(tools.close().streams).isEmpty()
   }
 
   @Test
@@ -206,7 +210,7 @@ class LiveStreamingToolsTest {
       // A later call that reused the id failed, not the stream already running under it.
       tools.onCallFailed("c1")
       queue.sendContent(internalErrorContent(tool, "c1"))
-      val stopped = tools.stopAll().flatMap { it.parts }.map { it.functionResponse?.id }
+      val stopped = tools.stopAll().streams.flatMap { it.parts }.map { it.functionResponse?.id }
       queue.close()
 
       // Still running when stopped, so it owes a final answer.
@@ -293,7 +297,7 @@ class LiveStreamingToolsTest {
       val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
       tools.onBeforeConnect()
 
-      assertThat(tools.close().flatMap { it.parts }.map { it.functionResponse?.id })
+      assertThat(tools.close().streams.flatMap { it.parts }.map { it.functionResponse?.id })
         .containsExactly("c1")
     }
   }
@@ -308,7 +312,7 @@ class LiveStreamingToolsTest {
 
       val repeat = tools.run(tool, streamingToolContext("c2"), emptyMap())
 
-      val stopped = tools.close().flatMap { it.parts }.map { it.functionResponse?.id }
+      val stopped = tools.close().streams.flatMap { it.parts }.map { it.functionResponse?.id }
 
       assertThat((repeat as Map<*, *>)["status"].toString()).contains("already running")
       assertThat(stopped).containsExactly("c1", "c2")
@@ -326,7 +330,7 @@ class LiveStreamingToolsTest {
       val again = tools.run(tool, streamingToolContext("c1"), emptyMap())
       tools.onAnswersQueued(answerTo("c1"))
 
-      val stopped = tools.close().flatMap { it.parts }.map { it.functionResponse?.id }
+      val stopped = tools.close().streams.flatMap { it.parts }.map { it.functionResponse?.id }
 
       assertThat((again as Map<*, *>)["status"].toString()).contains("pending")
       assertThat(stopped).containsExactly("c1")
@@ -346,7 +350,7 @@ class LiveStreamingToolsTest {
       val replacement = tools.run(tool, streamingToolContext("c1"), mapOf("symbol" to "silver"))
       tools.onAnswersQueued(answerTo("c1"))
 
-      val stopped = tools.close().flatMap { it.parts }.map { it.functionResponse?.id }
+      val stopped = tools.close().streams.flatMap { it.parts }.map { it.functionResponse?.id }
 
       assertThat((repeat as Map<*, *>)["status"].toString()).contains("already running")
       assertThat((replacement as Map<*, *>)["status"].toString()).contains("pending")
@@ -372,7 +376,7 @@ class LiveStreamingToolsTest {
 
       release.complete(Unit)
       yield()
-      val closed = tools.close().flatMap { it.parts }.mapNotNull { it.functionResponse }
+      val closed = tools.close().streams.flatMap { it.parts }.mapNotNull { it.functionResponse }
 
       assertThat((repeat as Map<*, *>)["status"].toString()).contains("already running")
       val finished = mapOf("status" to "ticker finished streaming; no more updates will arrive.")
@@ -390,7 +394,7 @@ class LiveStreamingToolsTest {
       tools.onAnswersQueued(answerTo("c1"))
 
       yield()
-      val closed = tools.close().flatMap { it.parts }.mapNotNull { it.functionResponse }
+      val closed = tools.close().streams.flatMap { it.parts }.mapNotNull { it.functionResponse }
 
       assertThat(closed.map { it.id to it.response })
         .containsExactly(
@@ -414,7 +418,7 @@ class LiveStreamingToolsTest {
       tools.onAnswersQueued(answerTo("c1"))
       yield()
     } finally {
-      closed = withContext(NonCancellable) { tools.close() }
+      closed = withContext(NonCancellable) { tools.close().streams }
     }
     queue.close()
 
@@ -461,6 +465,84 @@ class LiveStreamingToolsTest {
       .isNull()
   }
 
+  private fun CoroutineScope.toolsFor(queue: LiveRequestQueue = LiveRequestQueue()) =
+    LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+
+  private fun b1Answer() =
+    Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+
+  @Test
+  fun stopAll_backgroundAnswerStillQueued_isNeverReceived(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val tools = toolsFor(queue)
+    tools.onCallFailed("b1")
+    tools.runInBackground(DummyTool("lookup"), "b1", b1Answer()) { b1Answer() }
+    tools.nextEvent().handled.complete(Unit)
+    yield()
+    val unused = tools.close()
+    queue.close()
+
+    assertWithMessage("queued answer was received").that(queue.receiveRequest()).isNull()
+  }
+
+  @Test
+  fun onAnswersQueued_backgroundCallAnswersDuringAHandover_owesItNoStoppedAnswer(): Unit =
+    runBlocking {
+      val tools = toolsFor().apply { handingOver = { true } }
+      tools.runInBackground(DummyTool("lookup"), "b1", b1Answer()) { b1Answer() }
+      tools.nextEvent().handled.complete(Unit)
+      yield()
+
+      assertThat(tools.stopAll().background).isEmpty()
+    }
+
+  @Test
+  fun stopAll_backgroundCallSwallowingItsCancellation_neverHandsOverItsAnswer(): Unit =
+    runBlocking {
+      val tools = toolsFor()
+      tools.runInBackground(DummyTool("lookup"), "b1", b1Answer()) {
+        try {
+          awaitCancellation()
+        } catch (_: CancellationException) {}
+        b1Answer()
+      }
+      yield()
+
+      assertThat(tools.stopAll().background).hasSize(1)
+      assertThat(tools.drainEvents()).isEmpty()
+    }
+
+  @Test
+  fun runInBackground_callThrowingAnError_isAnsweredWithAnError(): Unit = runBlocking {
+    val tools = toolsFor()
+    val started = CompletableDeferred<Unit>()
+    val monitor = startedTool(started)
+    tools.startStream(monitor, "c1")
+    started.await()
+    val err = Event(invocationId = "invocation", author = "agent")
+
+    // Repeating monitor before failing owes b1 no final answer, and c1's stream keeps running.
+    tools.runInBackground(DummyTool("lookup"), "b1", err) {
+      val unused = tools.run(monitor, streamingToolContext("b1"), emptyMap())
+      throw AssertionError("secret")
+    }
+    tools.runInBackground(monitor, "c1", err) { error("secret") }
+    val delivered =
+      List(2) {
+        withTimeout(5.seconds) { tools.nextEvent() }.also { it.handled.complete(Unit) }.event
+      }
+
+    assertThat(delivered.flatMap { it.functionResponses() }.associate { it.id to it.response })
+      .containsExactly(
+        "b1",
+        mapOf("error" to "Invoking `lookup()` failed with an internal error."),
+        "c1",
+        mapOf("error" to "Invoking `monitor()` failed with an internal error."),
+      )
+    assertThat(tools.close().streams.flatMap { it.parts }.map { it.functionResponse?.id })
+      .containsExactly("c1")
+  }
+
   @Test
   fun stopAll_streamRunning_leavesNoStreamToStop() {
     runBlocking {
@@ -473,10 +555,10 @@ class LiveStreamingToolsTest {
       val answer =
         try {
           tools.startStream(tool, "c1")
-          stopped = tools.stopAll()
+          stopped = tools.stopAll().streams
           tools.run(stop, streamingToolContext("s1"), mapOf("function_name" to "monitor"))
         } finally {
-          closed = withContext(NonCancellable) { tools.close() }
+          closed = withContext(NonCancellable) { tools.close().streams }
         }
 
       assertThat(stopped).hasSize(1)
@@ -528,7 +610,7 @@ class LiveStreamingToolsTest {
           tools.startStream(news, "n1")
           tools.run(stop, streamingToolContext("s1"), mapOf("function_name" to "monitor"))
         } finally {
-          closed = withContext(NonCancellable) { tools.close() }
+          closed = withContext(NonCancellable) { tools.close().streams }
         }
 
       assertThat(answer)
@@ -685,7 +767,7 @@ class LiveStreamingToolsTest {
       val closed = tools.close()
 
       assertThat(
-          closed
+          closed.streams
             .flatMap { it.parts }
             .mapNotNull { it.functionResponse }
             .map { it.id to it.scheduling }
