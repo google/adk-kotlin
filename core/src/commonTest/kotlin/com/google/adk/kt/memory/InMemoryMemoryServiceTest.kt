@@ -21,6 +21,7 @@ import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import kotlin.test.Test
@@ -69,6 +70,75 @@ class InMemoryMemoryServiceTest {
 
     val response = memoryService.searchMemory("app-1", "user-1", "world")
     assertEquals(2, response.memories.size)
+  }
+
+  @Test
+  fun searchMemory_returnsTenBestMatchesAcrossEventsAndExplicitMemories() = runTest {
+    val weaker = (1..10).map { "coffee coffee coffee $it" }
+    val events = weaker.mapIndexed { index, text -> createEvent("event-$index", text) }
+    memoryService.addEventsToMemory("app-1", "user-1", events)
+    val best = "Coffee order"
+    memoryService.addMemory(
+      "app-1",
+      "user-1",
+      listOf(MemoryEntry(content = Content.fromText(Role.USER, best))),
+    )
+
+    val results = memoryService.searchMemory("app-1", "user-1", "coffee order").memories
+
+    assertEquals(listOf(best) + weaker.take(9), results.map { it.content.text() })
+  }
+
+  @Test
+  fun searchMemory_neitherMatchesNorReturnsThoughtParts() = runTest {
+    val thought = Part(text = "draft", thought = true)
+    val answer = Part(text = "receipt", thought = false)
+    val attachment = Part(fileData = FileData(fileUri = "gs://example/receipt"))
+    val content = Content(role = Role.MODEL, parts = listOf(thought, answer, attachment))
+    val event = Event(author = "agent", content = content)
+    memoryService.addEventsToMemory("app-1", "user-1", listOf(event))
+    val memory = MemoryEntry(content = content, id = "receipt", customMetadata = mapOf("page" to 1))
+    memoryService.addMemory("app-1", "user-1", listOf(memory))
+
+    assertTrue(memoryService.searchMemory("app-1", "user-1", "draft").memories.isEmpty())
+    val results = memoryService.searchMemory("app-1", "user-1", "receipt").memories
+
+    val visible = content.copy(parts = listOf(answer, attachment))
+    assertEquals(listOf(visible, visible), results.map { it.content })
+    assertEquals(memory.copy(content = visible), results.last())
+  }
+
+  @Test
+  fun searchMemory_doesNotCountThoughtWordsTowardsTheScore() = runTest {
+    val thoughtAndAnswer =
+      Content(
+        role = Role.MODEL,
+        parts = listOf(Part(text = "draft", thought = true), Part(text = "receipt")),
+      )
+    val visibleOnly = Content.fromText(Role.MODEL, "draft receipt")
+    memoryService.addEventsToMemory(
+      "app-1",
+      "user-1",
+      listOf(
+        Event(id = "thought", author = "agent", content = thoughtAndAnswer),
+        Event(id = "visible", author = "agent", content = visibleOnly),
+      ),
+    )
+
+    val results = memoryService.searchMemory("app-1", "user-1", "draft receipt").memories
+
+    assertEquals(
+      listOf("draft receipt", "receipt"),
+      results.map { memory -> memory.content.parts.joinToString(" ") { it.text.orEmpty() } },
+    )
+  }
+
+  @Test
+  fun searchMemory_returnsEmptyForQueryWithoutWords() = runTest {
+    memoryService.addSessionToMemory(createSession("app-1", "user-1", "session-1", "Hello world"))
+
+    assertTrue(memoryService.searchMemory("app-1", "user-1", "").memories.isEmpty())
+    assertTrue(memoryService.searchMemory("app-1", "user-1", "123 !@#").memories.isEmpty())
   }
 
   @Test
