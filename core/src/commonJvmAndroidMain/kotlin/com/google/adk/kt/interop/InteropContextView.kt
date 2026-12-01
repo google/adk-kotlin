@@ -49,8 +49,9 @@ import kotlinx.coroutines.future.future
  * future-returning call runs in the caller's OpenTelemetry context, on the calling thread until it
  * first suspends (so [runNode] children get their run IDs in call order) and then on
  * [Dispatchers.IO], as [PublisherRunner] runs agents. Each future-returning call is canceled with
- * its future and with the `Job` given to [of], if any, or otherwise when the node run that owns the
- * context, if any, ends, so await each call before the node finishes.
+ * its future and with the `Job` given to [of], if any; otherwise it is canceled when the owning
+ * node run ends (so a node must await each call), or when the owning non-streaming tool call is
+ * canceled before returning, while calls still running after a tool returns keep running.
  */
 @AdkJavaInteropApi
 class InteropContextView
@@ -266,7 +267,7 @@ private constructor(private val context: Context, private val coroutineContext: 
 
   private fun <T> call(block: suspend () -> T): CompletableFuture<T> {
     // Supervise so a failed call does not cancel other calls in the run or in the caller's Job.
-    val job = SupervisorJob(coroutineContext[Job] ?: context.activationJob)
+    val job = SupervisorJob(coroutineContext[Job] ?: context.activationJob ?: context.toolCallJob)
     @Suppress("GlobalCoroutineDispatchers") // Use IO for blocking tools in child agents.
     val scope = CoroutineScope(job + Dispatchers.IO)
     // Start undispatched so a runNode child takes its run ID and output claim before returning.
@@ -285,7 +286,7 @@ private constructor(private val context: Context, private val coroutineContext: 
     /**
      * Returns a view of [context] whose calls also run in [coroutineContext], such as
      * `MDCContext()` from kotlinx-coroutines-slf4j or another dispatcher. If [coroutineContext]
-     * contains a `Job`, it replaces the node run as the parent of each call.
+     * contains a `Job`, it replaces the node run or tool call as the parent of each call.
      */
     @JvmStatic
     @JvmOverloads

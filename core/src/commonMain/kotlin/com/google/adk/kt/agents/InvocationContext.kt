@@ -1240,7 +1240,7 @@ internal typealias ToolRunner =
  */
 @get:JvmSynthetic
 internal val DEFAULT_TOOL_RUNNER: ToolRunner = { tool, context, args ->
-  val result = tool.run(context, args)
+  val result = context.runToolCall { tool.run(context, args) }
   check(result !is Flow<*>) {
     "Only a connected live run can stream a tool's Flow; return a value instead."
   }

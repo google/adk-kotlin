@@ -319,7 +319,7 @@ internal class LiveStreamingTools(
       if (repeatId != null) original.repeatIds.mutate { ids -> ids + repeatId }
       return alreadyRunning(tool.name)
     }
-    val result = tool.run(context, args)
+    val result = context.runToolCall { tool.run(context, args) }
     val stream = result as? Flow<*> ?: return result
     // Every live call has an id: the turn fills in a missing one before any tool runs.
     val callId = checkNotNull(context.functionCallId) { "A live tool call has no id." }
