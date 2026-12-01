@@ -90,6 +90,80 @@ class InstructionStateInjectorTest {
   }
 
   @Test
+  fun injectSessionState_dollarBraceExpressions_areLeftUntouched() = runTest {
+    val context = createFakeContext(session = testSession())
+    val template = "JavaScript: `Hello ${'$'}{name}`; shell: echo ${'$'}{HOME}"
+
+    val result = InstructionStateInjector.injectSessionState(context = context, template = template)
+
+    assertEquals(template, result)
+  }
+
+  @Test
+  fun injectSessionState_escapedPlaceholder_isLeftUntouched() = runTest {
+    val context =
+      createFakeContext(
+        session =
+          Session(
+            key = SessionKey(appName = "app", userId = "user", id = "sess"),
+            state = State().apply { this["name"] = "Alice" },
+          )
+      )
+    val template = "Escaped: \\{name}; valid: {name}"
+
+    val result = InstructionStateInjector.injectSessionState(context = context, template = template)
+
+    assertEquals("Escaped: \\{name}; valid: Alice", result)
+  }
+
+  @Test
+  fun injectSessionState_dollarBraceWithExistingStateVariable_isLeftUntouched() = runTest {
+    val context =
+      createFakeContext(
+        session =
+          Session(
+            key = SessionKey(appName = "app", userId = "user", id = "sess"),
+            state = State().apply { this["name"] = "Alice" },
+          )
+      )
+    val template = "JavaScript: `Hello ${'$'}{name}`; artifact: ${'$'}{artifact.doc}; valid: {name}"
+
+    val result = InstructionStateInjector.injectSessionState(context = context, template = template)
+
+    assertEquals(
+      "JavaScript: `Hello ${'$'}{name}`; artifact: ${'$'}{artifact.doc}; valid: Alice",
+      result,
+    )
+  }
+
+  @Test
+  fun injectSessionState_escapedMissingStateVariable_doesNotThrow() = runTest {
+    val context = createFakeContext(session = testSession())
+    val template = "Escaped: \\{missing_var}"
+
+    val result = InstructionStateInjector.injectSessionState(context = context, template = template)
+
+    assertEquals(template, result)
+  }
+
+  @Test
+  fun injectSessionState_doubleBracePlaceholder_isStillResolved() = runTest {
+    val context =
+      createFakeContext(
+        session =
+          Session(
+            key = SessionKey(appName = "app", userId = "user", id = "sess"),
+            state = State().apply { this["name"] = "Alice" },
+          )
+      )
+    val template = "Resolved: {{name}}; dollar: ${'$'}{{name}}"
+
+    val result = InstructionStateInjector.injectSessionState(context = context, template = template)
+
+    assertEquals("Resolved: Alice; dollar: ${'$'}{{name}}", result)
+  }
+
+  @Test
   fun injectSessionState_withMissingStateVariable_throwsException() = runTest {
     val context = createFakeContext(session = testSession())
     val template = "Hello {missing_var}!"
