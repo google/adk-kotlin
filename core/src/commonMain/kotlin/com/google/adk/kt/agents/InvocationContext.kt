@@ -58,6 +58,7 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.workflow.EventSink
 import com.google.adk.kt.workflow.Node
+import com.google.adk.kt.workflow.NodeInfo
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmSynthetic
@@ -161,9 +162,14 @@ data class InvocationContext(
   val userContent: Content? = null,
 
   // Mutable state
-  /** The state of the agent for this invocation. */
+  /**
+   * The state of each agent in this invocation, keyed as [setAgentState] keys it; custom agents
+   * should read it via [BaseAgent.loadAgentState].
+   */
   val agentStates: MutableMap<String, TypedData> = concurrentMutableMapOf(),
-  /** The end of agent status for each agent in this invocation. */
+  /**
+   * The end of agent status for each agent in this invocation, keyed as [setAgentState] keys it.
+   */
   val endOfAgents: MutableMap<String, Boolean> = concurrentMutableMapOf(),
   /**
    * Tools that each [LlmAgent] run under this context offers in addition to its own
@@ -329,26 +335,40 @@ data class InvocationContext(
     if (root is BaseAgent) copy(agent = root, node = null)
     else copy(agent = NodeViewAgent(root), node = root)
 
-  /** Set state of an agent explicitly. Does not implicitly initialize. */
+  /**
+   * Set state of an agent explicitly. Does not implicitly initialize. Keyed by the agent's workflow
+   * node path when it runs as that node, so two runs of one agent keep separate states, and else by
+   * its name.
+   */
   fun setAgentState(agentName: String, agentState: TypedData? = null, endOfAgent: Boolean = false) {
+    val key = agentStateKey(agentName)
     if (endOfAgent) {
-      endOfAgents[agentName] = true
-      agentStates.remove(agentName)
+      endOfAgents[key] = true
+      agentStates.remove(key)
     } else if (agentState != null) {
-      agentStates[agentName] = agentState
-      endOfAgents[agentName] = false
+      agentStates[key] = agentState
+      endOfAgents[key] = false
     } else {
-      endOfAgents.remove(agentName)
-      agentStates.remove(agentName)
+      endOfAgents.remove(key)
+      agentStates.remove(key)
     }
   }
 
+  /** The key [setAgentState] uses for [agentName]. Mirrors ADK Python's `_agent_state_key`. */
+  @OptIn(FrameworkInternalApi::class)
+  internal fun agentStateKey(agentName: String): String =
+    agentStateKey(frameworkData.nodePath, agentName)
+
   /** Resets the state of all sub-agents of the given agent recursively. */
   fun resetSubAgentStates(agentName: String) {
-    val targetAgent = agent.findAgent(agentName) ?: return
+    resetDescendants(agent.findAgent(agentName) ?: return)
+  }
+
+  private fun resetDescendants(targetAgent: BaseAgent) {
     for (subAgent in targetAgent.subAgents) {
-      setAgentState(subAgent.name, null, false) // Clear state
-      resetSubAgentStates(subAgent.name) // Recurse
+      endOfAgents.remove(subAgent.name)
+      agentStates.remove(subAgent.name)
+      resetDescendants(subAgent)
     }
   }
 
@@ -356,7 +376,7 @@ data class InvocationContext(
    * Populates agent states for the current invocation if it is resumable.
    *
    * For history events that contain agent state information, set the agentState and endOfAgent of
-   * the agent that generated the event.
+   * the agent that generated the event, keyed as [setAgentState] keys them.
    *
    * For non-workflow agents, also set an initial agentState if it has already generated some
    * contents.
@@ -366,16 +386,18 @@ data class InvocationContext(
     val events = getEvents(currentInvocation = true)
     for (event in events) {
       val author = event.author
+      // An agent node relays its sub-agents' events under its own path, so key those by author.
+      val key = agentStateKey(event.nodeInfo?.path, author)
       val agentState = event.actions.agentState
       if (event.actions.endOfAgent) {
-        endOfAgents[author] = true
-        agentStates.remove(author)
+        endOfAgents[key] = true
+        agentStates.remove(key)
       } else if (agentState != null) {
-        agentStates[author] = agentState
-        endOfAgents[author] = false
-      } else if (author != "user" && event.content != null && !agentStates.containsKey(author)) {
-        agentStates[author] = TypedData.MapValue(emptyMap())
-        endOfAgents[author] = false
+        agentStates[key] = agentState
+        endOfAgents[key] = false
+      } else if (author != "user" && event.content != null && !agentStates.containsKey(key)) {
+        agentStates[key] = TypedData.MapValue(emptyMap())
+        endOfAgents[key] = false
       }
     }
   }
@@ -1173,6 +1195,10 @@ private fun buildToolNotFoundResponse(toolName: String, available: String): Map<
         "call are: $available. You could retry, but it is IMPORTANT that you only call a tool " +
         "from that list."
   )
+
+/** Returns [nodePath] when its last segment names [agentName], and else [agentName]. */
+private fun agentStateKey(nodePath: String?, agentName: String): String =
+  if (!nodePath.isNullOrEmpty() && NodeInfo(nodePath).name == agentName) nodePath else agentName
 
 /**
  * Framework-internal per-invocation data holder. Groups scratch state used by ADK's own machinery

@@ -285,15 +285,24 @@ abstract class BaseAgent(
       eventActions.rewindBeforeInvocationId != null
 
   /**
-   * Loads the state of this agent from the invocation context.
+   * Loads the state of this agent from the invocation context, keyed as
+   * [InvocationContext.setAgentState] keys it.
    *
    * @param context The invocation context.
    * @param mapper A function to map the [TypedData] to the specific state type.
    * @return The mapped state object.
    */
   protected fun <T> loadAgentState(context: InvocationContext, mapper: (TypedData?) -> T): T {
-    val node = context.agentStates[name]
-    return mapper(node)
+    val key = context.agentStateKey(name)
+    // Falls back to a state kept under the name, like one from events with no node path.
+    val state =
+      context.agentStates[key]
+        ?: if (key != name && key !in context.endOfAgents) {
+          context.agentStates[name]
+        } else {
+          null
+        }
+    return mapper(state)
   }
 
   /**

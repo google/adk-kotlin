@@ -522,12 +522,12 @@ class LlmAgent(
       answerPendingDelegations(context, toolsByName, ownScopeOnly = finishTool != null)
     val scope = context.isolationScope.takeIf { finishTool != null }
     unansweredDeferredTransfer(context.session.events, name, toolsByName, scope)?.let {
-      emitDeferredTransfer(context, it)
+      emitDeferredTransfer(agentContext, it)
       return@flow
     }
     // A run stopped after the tasks answered but before a callback's handoff hands off now.
     pendingDeferredHandoff(context.session.events, name, scope)?.let {
-      emitDeferredHandoff(context, it)
+      emitDeferredHandoff(agentContext, it)
       return@flow
     }
     // As after a round's tasks, a caller that hung up gets no new round.
@@ -606,11 +606,11 @@ class LlmAgent(
       if (round.delegations.isEmpty()) return@flow
       for (call in round.delegations) emitTaskResponse(context, call)
       round.deferredTransfer?.let {
-        emitDeferredTransfer(context, it)
+        emitDeferredTransfer(agentContext, it)
         return@flow
       }
       round.deferredHandoff?.let {
-        emitDeferredHandoff(context, it)
+        emitDeferredHandoff(agentContext, it)
         return@flow
       }
       if (!canStartNextRound(round, agentContext)) return@flow
@@ -1494,17 +1494,20 @@ class LlmAgent(
 
   /** Answers a deferred transfer [call], which hands off once this run ends. */
   private suspend fun FlowCollector<Any?>.emitDeferredTransfer(
-    context: Context,
+    agentContext: InvocationContext,
     call: FunctionCall,
   ) {
     emit(transferResponseEvent(name, call))
-    endRunAtHandoff(context.invocationContext)
+    endRunAtHandoff(agentContext)
   }
 
   /** Hands off to [target], which a callback set beside tasks that have now answered. */
-  private suspend fun FlowCollector<Any?>.emitDeferredHandoff(context: Context, target: String) {
+  private suspend fun FlowCollector<Any?>.emitDeferredHandoff(
+    agentContext: InvocationContext,
+    target: String,
+  ) {
     emit(Event(author = name, actions = EventActions(transferToAgent = target)))
-    endRunAtHandoff(context.invocationContext)
+    endRunAtHandoff(agentContext)
   }
 
   /** Returns this step without its handoff, recording [target] for a resume to hand off to. */
@@ -1742,7 +1745,7 @@ class LlmAgent(
   }
 
   override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
-    val agentState = context.agentStates[name]
+    val agentState = loadAgentState(context) { it }
 
     if (agentState != null) {
       val agentToTransfer = getSubagentToResume(context)
