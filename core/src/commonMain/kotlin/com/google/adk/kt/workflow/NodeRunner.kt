@@ -117,13 +117,9 @@ private constructor(
       (node !is LlmAgent || node.nodeMode(invocationContext) != AgentMode.SINGLE_TURN)
 
   // A root reads its invocation's events once, for its own answers and replay; a standalone node
-  // never does.
+  // reads them only for its own answers, as it is never replayed.
   private val rootHistory: List<Event>? =
-    if (parent == null && !standalone && !resumesItself) {
-      ResumeScan.invocationEvents(invocationContext)
-    } else {
-      null
-    }
+    if (parent == null && !resumesItself) ResumeScan.invocationEvents(invocationContext) else null
 
   // A standalone node runs under its caller, if it has a path; a follow-up turn's sub-agent, or a
   // sub-agent a live root agent's tool runs, under its ancestor agents, as in ADK Python.
@@ -208,7 +204,7 @@ private constructor(
    * the way a workflow intercepts its children. Returns null when the node must run.
    */
   private suspend fun replayRoot(): Context? {
-    if (rootHistory == null || node is Workflow) return null
+    if (rootHistory == null || standalone || node is Workflow) return null
     val segment = BranchPath.segment(node.name, runId)
     val recovered =
       ResumeScan.scan(rootHistory, basePath = "", invocationContext.invocationId)[segment]
@@ -267,8 +263,9 @@ private constructor(
         runAttempt(nodeInput, validateInput)
         flushPending()
       } catch (e: NodeInterruptedException) {
-        // A dispatched child paused, or raiseOnWait aborted the run. Any interrupt ids are already
-        // recorded where the child was dispatched, so this attempt counts as finished.
+        // A dispatched child paused, or raiseOnWait aborted the run, so this attempt counts as
+        // finished. A dispatched child's ids are already recorded; a tool's child brings its own.
+        nodeState.addInterruptIds(e.interruptIds)
         nodeState.childWaiting = true
         flushPending()
       } catch (e: DynamicNodeFailedException) {
@@ -302,6 +299,10 @@ private constructor(
           val requests = e.requests
           if (requests.isEmpty()) throw e
           for (request in requests) dispatch(request.toEvent())
+          if (e.interruptIds.isNotEmpty()) {
+            nodeState.addInterruptIds(e.interruptIds)
+            nodeState.childWaiting = true
+          }
         }
       }
       if (tracesWholeRun) return attempt()
@@ -433,7 +434,7 @@ private constructor(
       // When content carries message-as-output, clear output to prevent duplicate text on the wire.
       val stamped = stamp(if (event.isMessageAsOutput) event.copy(output = null) else event)
       // Reject a pause before withPendingDeltas takes the deltas, so fail() puts them on the error.
-      (nodeState.eventSink as? PauseRejectingSink)?.rejectPause(stamped)
+      (nodeState.eventSink as? StandaloneRunSink)?.rejectPause(stamped)
       val outgoing = if (stamped.partial) stamped else withPendingDeltas(stamped)
       nodeState.eventSink.send(outgoing)
 
@@ -522,26 +523,47 @@ private constructor(
   companion object {
     /**
      * Runs [node] standalone, outside any node activation, as for a tool call: under the caller's
-     * node path if any, sending its events to [sink]; [node] itself is never replayed. A pause
-     * fails [node] before its request is stored, since a standalone run cannot pause yet. A run
+     * node path if any, sending its events to [eventSink]. [node] can pause only in a turn-based
+     * run when [eventSink] allows it and on a sub-branch strictly below the caller's named after
+     * [callId], the tool call an agent runs again once the user answers; elsewhere a pause fails
+     * [node] before its request is stored. [node] itself is never replayed: as in ADK Python, a run
+     * after a pause runs it again, with the answers to its requests in its resume inputs. A run
      * that the tool call [callId] starts does not read what its caller, such as a live agent that
      * keeps talking, records after that call.
      */
     suspend fun runStandalone(
       node: Node,
       invocationContext: InvocationContext,
-      sink: EventSink,
+      eventSink: InvocationEventSink,
       runId: String,
       input: Any?,
       useSubBranch: Boolean,
       overrideBranch: String?,
       overrideIsolationScope: String?,
       callId: String? = null,
+      queuedInterrupts: MutableMap<String, Unit>? = null,
     ): Context {
       val frameworkData = invocationContext.frameworkData
       val parentPath = frameworkData.nodePath ?: ancestorAgentPath(node)
       val toolCallRun =
         callId?.let { startToolCallRun(invocationContext, it) } ?: frameworkData.toolCallRun
+      val branch =
+        scheduledInvocationContext(
+            invocationContext,
+            overrideBranch,
+            useSubBranch,
+            node.name,
+            runId,
+          )
+          .branch
+      // The answer lands on the request's branch, whose first sub-segment must name this call.
+      val canPause =
+        eventSink.canPause &&
+          invocationContext.liveRun == null &&
+          invocationContext.liveRequestQueue == null &&
+          !callId.isNullOrEmpty() &&
+          BranchPath.firstRunIdBelow(branch, invocationContext.branch) == callId
+      val childSink = eventSink.forStandaloneRun(canPause, queuedInterrupts)
       return NodeRunner(
           node = node,
           // The caller's node context and mode are its own, not the child's. As in ADK Python, the
@@ -551,10 +573,15 @@ private constructor(
             invocationContext.copy(
               frameworkData =
                 frameworkData
-                  .copy(nodeContext = null, agentModeOverride = null, toolCallRun = toolCallRun)
+                  .copy(
+                    nodeContext = null,
+                    agentModeOverride = null,
+                    eventSink = childSink,
+                    toolCallRun = toolCallRun,
+                  )
                   .also { it.liveRun = null }
             ),
-          eventSink = PauseRejectingSink(sink),
+          eventSink = StandaloneRunSink(childSink.sink, canPause, childSink.queuedInterrupts),
           runId = runId,
           useSubBranch = useSubBranch,
           overrideBranch = overrideBranch,
@@ -660,19 +687,26 @@ private constructor(
       val failure = coroutineScope {
         val channel = Channel<QueuedEvent>(Channel.BUFFERED)
 
-        suspend fun send(event: Event, nodeFailure: Exception?, own: Boolean) {
+        suspend fun send(
+          event: Event,
+          nodeFailure: Exception?,
+          own: Boolean,
+          onQueued: () -> Unit = {},
+        ) {
           try {
             // A late sender, after the collector stopped or [body] ended, finds the sink closed
             // too.
             if (stop.load() != null || bodyEnded.load()) throw EventSinkClosedException()
             if (event.partial && !own) {
               channel.sendOrClosed(QueuedEvent(event, processed = null, nodeFailure))
+              onQueued()
               return
             }
             val processed = CompletableDeferred<Unit>()
             waiting[processed] = own
             try {
               channel.sendOrClosed(QueuedEvent(event, processed, nodeFailure))
+              onQueued()
               processed.await()
             } finally {
               waiting.remove(processed)
@@ -685,7 +719,20 @@ private constructor(
 
         val failureDeferred = async {
           try {
-            val sink = EventSink { event, nodeFailure -> send(event, nodeFailure, own = false) }
+            val sink =
+              object : QueuingEventSink {
+                override suspend fun send(event: Event, nodeFailure: Exception?) {
+                  send(event, nodeFailure, own = false)
+                }
+
+                override suspend fun sendQueued(
+                  event: Event,
+                  nodeFailure: Exception?,
+                  onQueued: () -> Unit,
+                ) {
+                  send(event, nodeFailure, own = false, onQueued = onQueued)
+                }
+              }
             val ownSink =
               if (ownEventsInStep) {
                 EventSink { event, nodeFailure -> send(event, nodeFailure, own = true) }
@@ -694,8 +741,10 @@ private constructor(
               }
             // Every context derived from this one copies the sink. A copy of the holder starts
             // without the live run, so pass it on.
+            val eventSink =
+              InvocationEventSink(sink, turnUserEventId = context.frameworkData.turnUserEventId)
             val frameworkData =
-              context.frameworkData.copy(eventSink = InvocationEventSink(sink)).also {
+              context.frameworkData.copy(eventSink = eventSink).also {
                 it.liveRun = context.frameworkData.liveRun
               }
             body(context.copy(frameworkData = frameworkData), ownSink)
@@ -839,20 +888,58 @@ private suspend fun Channel<QueuedEvent>.sendOrClosed(event: QueuedEvent) {
 
 /** Whether this is a standalone run's sink, from which a handoff can't leave the run yet. */
 internal val EventSink.isStandaloneRun: Boolean
-  get() = this is PauseRejectingSink
+  get() = this is StandaloneRunSink
+
+/** Whether a standalone run using this sink can pause for input. */
+internal val EventSink.canPauseStandaloneRun: Boolean
+  get() = (this as? StandaloneRunSink)?.canPause ?: true
+
+/** An [EventSink] that notifies `onQueued` once an event is queued for emission before waiting. */
+private interface QueuingEventSink : EventSink {
+  suspend fun sendQueued(event: Event, nodeFailure: Exception?, onQueued: () -> Unit)
+}
 
 /**
- * The sink of a node run outside a node activation, which cannot pause yet: [rejectPause] fails a
- * pause before its request is stored.
+ * The sink of a node run outside a node activation. Unless the run [canPause], [rejectPause] fails
+ * a pause before its request is stored; once a non-partial event is queued, any unresolved
+ * interrupt IDs are recorded into [queuedInterrupts] (if a full `BUFFERED` channel hits prompt
+ * cancellation inside `send`, the queued event may be missed).
  */
-private class PauseRejectingSink(sink: EventSink) : EventSink by sink {
-  /** Throws if [event], already stamped with its node's path, pauses for input. */
+private class StandaloneRunSink(
+  private val sink: EventSink,
+  val canPause: Boolean,
+  private val queuedInterrupts: List<MutableMap<String, Unit>>,
+) : EventSink {
+  override suspend fun send(event: Event, nodeFailure: Exception?) {
+    if (sink is QueuingEventSink) {
+      sink.sendQueued(event, nodeFailure) { recordInterrupts(event) }
+    } else {
+      sink.send(event, nodeFailure)
+      recordInterrupts(event)
+    }
+  }
+
+  /**
+   * Throws if this run can't pause and [event], already stamped with its path, pauses for input.
+   */
   fun rejectPause(event: Event) {
-    if (event.longRunningToolIds.isEmpty()) return
+    if (canPause || event.longRunningToolIds.isEmpty()) return
     throw UnsupportedWorkflowException(
-      "Node '${event.nodeInfo?.path}' paused for input, and a run outside a node activation" +
-        " cannot pause yet."
+      "Node '${event.nodeInfo?.path}' paused for input, and a run outside a node activation can" +
+        " pause only in a turn-based run on a sub-branch named after its tool call (without '.'" +
+        " or '@' in the call ID)."
     )
+  }
+
+  private fun recordInterrupts(event: Event) {
+    if (event.partial || queuedInterrupts.isEmpty()) return
+    val raised = event.longRunningToolIds
+    val answered = event.functionResponses().mapNotNull { it.id }
+    if (raised.isEmpty() && answered.isEmpty()) return
+    for (target in queuedInterrupts) {
+      for (id in raised) target[id] = Unit
+      for (id in answered) target.remove(id)
+    }
   }
 }
 

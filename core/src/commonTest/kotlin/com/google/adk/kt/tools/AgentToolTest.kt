@@ -24,6 +24,7 @@ import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.agents.ToolExecutionMode
+import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterAgentCallback
@@ -60,10 +61,16 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
+import com.google.adk.kt.workflow.Edge
+import com.google.adk.kt.workflow.Start
+import com.google.adk.kt.workflow.Workflow
+import com.google.adk.kt.workflow.node
+import com.google.adk.kt.workflow.requestInput
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlinx.coroutines.flow.flowOf
@@ -310,6 +317,71 @@ class AgentToolTest {
 
     // Assert
     assertEquals("coordinator done", result)
+  }
+
+  @Test
+  @OptIn(ExperimentalNodeToolApi::class)
+  fun run_wrappedModeAgentCallsPausingNodeTool_returnsErrorAndClearsSkipSummarization() =
+    runBlocking {
+      // Arrange: a nested NodeTool pause cannot resume across AgentTool's throwaway session.
+      val ask =
+        node<Any?, String>("ask") { _, _ -> requestInput(interruptId = "ask_1", message = "Name?") }
+      val subWorkflow =
+        Workflow(
+          name = "sub_wf",
+          edges = listOf(Edge(Start, ask)),
+          inputSchema = Schema(type = Type.OBJECT),
+        )
+      val inner =
+        LlmAgent(
+          name = "inner",
+          model =
+            DummyModel.createSequential(
+              "m",
+              listOf(modelFunctionCallResponse("sub_wf", emptyMap(), id = "fc_inner")),
+            ),
+          tools = listOf(NodeTool(subWorkflow)),
+          mode = AgentMode.CHAT,
+        )
+      val tool = AgentTool(inner, skipSummarization = true)
+      val context = testToolContext(testInvocationContext(agent = inner))
+
+      // Act
+      val result = tool.run(context, mapOf("request" to "go"))
+
+      // Assert
+      assertContains(result, "Error: agent 'inner' stopped waiting on unresolved long-running")
+      assertContains(result, "ask_1")
+      assertFalse(context.actions.skipSummarization)
+    }
+
+  @Test
+  fun run_wrappedAgentResolvesLongRunningCall_returnsAgentsReply() = runBlocking {
+    // Arrange: a long-running tool that answers synchronously resolves its pending id.
+    val immediateLro =
+      DummyTool(name = "quick_lro", isLongRunning = true) { _, _ -> mapOf("ok" to true) }
+    val inner =
+      LlmAgent(
+        name = "inner",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(
+              modelFunctionCallResponse("quick_lro", emptyMap(), id = "lro_1"),
+              LlmResponse(content = modelMessage("All finished.")),
+            ),
+          ),
+        tools = listOf(immediateLro),
+        mode = AgentMode.CHAT,
+      )
+    val tool = AgentTool(inner)
+    val context = testToolContext(testInvocationContext(agent = inner))
+
+    // Act
+    val result = tool.run(context, mapOf("request" to "go"))
+
+    // Assert
+    assertEquals("All finished.", result)
   }
 
   @Test
@@ -1094,8 +1166,8 @@ class AgentToolTest {
     }
 
   /**
-   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records none
-   * of it, and the caller's own `temp:` value is unchanged. Mirrors Python
+   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records
+   * none of it, and the caller's own `temp:` value is unchanged. Mirrors Python
    * `test_agent_tool_temp_state_is_not_copied_back_to_caller`, except that the wrapped agent writes
    * new `temp:` keys rather than editing the caller's, since Kotlin does not pass the caller's
    * `temp:` state to it.

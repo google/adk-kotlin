@@ -117,11 +117,13 @@ constructor(
   /**
    * Runs [node] on [args] and answers with its output, or with an `error` the model can retry on if
    * the node rejects them. A request to skip summarization, from the node or one of its workflow
-   * steps, reaches the calling agent. If the node fails, this rethrows its exception.
+   * steps, reaches the calling agent. If the node pauses for input, the agent waits and runs the
+   * call again once the user answers; if the node fails, this rethrows its exception.
    *
    * @throws IllegalStateException if the calling agent is not on the node path, if this tool runs
-   *   as a workflow step through `asNode`, if the node pauses for input or hands off with
-   *   `transfer_to_agent`, or if a workflow or `waitForOutput` node ends without an output.
+   *   as a workflow step through `asNode`, if the node pauses in a live run, is left waiting
+   *   without a request for input, or hands off with `transfer_to_agent`, or if a workflow or
+   *   `waitForOutput` node ends without an output.
    */
   @OptIn(FrameworkInternalApi::class)
   override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
@@ -166,8 +168,8 @@ constructor(
     val callId = context.functionCallId?.takeIf { it.isNotEmpty() } ?: Uuid.random()
     // The branch keeps the raw call ID, as in ADK Python, so one with '.' or '@' stays in history.
     val toolBranch = BranchPath.subBranch(context.branch, name, callId)
-    // A call ID that isn't path-safe gets a fresh run ID, so calls never share one.
-    val runId = callId.takeIf { '/' !in it && '@' !in it && '.' !in it } ?: Uuid.random()
+    // An escaped call ID keeps calls apart, and a call run again after a pause finds its run.
+    val runId = escapeRunId(callId)
 
     return try {
       context.runNode(
@@ -229,6 +231,19 @@ private fun itemNodeOf(node: Node): Node? =
     is FunctionNode<*, *> -> node.itemNode
     else -> null
   }
+
+/** Returns [callId] with '%' and the characters a run ID can't hold percent-encoded. */
+private fun escapeRunId(callId: String): String = buildString {
+  for (c in callId) {
+    when (c) {
+      '%' -> append("%25")
+      '.' -> append("%2E")
+      '/' -> append("%2F")
+      '@' -> append("%40")
+      else -> append(c)
+    }
+  }
+}
 
 /**
  * Validates [input] for [node] and for each node it passes the input to: a workflow's entry nodes

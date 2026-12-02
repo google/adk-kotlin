@@ -558,9 +558,15 @@ class LlmAgent(
           emitAll(
             events.transformWhile { event ->
               if (round.live && event.hasFileData()) round.recordingIds += event.id
-              emitRoundEvent(context, event, round, finish, toolsByName).also { goesOn ->
-                if (goesOn && liveRun != null) updateAnswerHold(liveRun, round)
-              }
+              emitRoundEvent(
+                  context,
+                  event,
+                  round,
+                  finish,
+                  toolsByName,
+                  agentContext.frameworkData.emittingKeptResponses,
+                )
+                .also { goesOn -> if (goesOn && liveRun != null) updateAnswerHold(liveRun, round) }
             }
           )
         } finally {
@@ -1192,6 +1198,7 @@ class LlmAgent(
     round: DelegationRound,
     finish: FinishState?,
     toolsByName: Map<String, BaseTool>,
+    emittingKeptResponses: Boolean,
   ): Boolean {
     // Drain answers written before [event], so a reused call id in [event] is never cleared early.
     context.invocationContext.liveRun?.let {
@@ -1236,7 +1243,7 @@ class LlmAgent(
       trackTurnCalls(event, round, branch, toolsByName)
     }
     if (round.delegations.isNotEmpty()) {
-      return emitDelegatingStepResponse(context, event, round, toolsByName)
+      return emitDelegatingStepResponse(context, event, round, toolsByName, emittingKeptResponses)
     }
     if (finish != null) {
       when (val step = finishStepOf(event, finish, toolsByName)) {
@@ -1311,6 +1318,7 @@ class LlmAgent(
     event: Event,
     round: DelegationRound,
     toolsByName: Map<String, BaseTool>,
+    emittingKeptResponses: Boolean,
   ): Boolean {
     val branch = context.invocationContext.branch
     // A saved recording is the turn's history, not the model's next step, so it goes out now.
@@ -1392,9 +1400,10 @@ class LlmAgent(
         } else {
           event.functionResponses().isNotEmpty()
         }
-    // The turn hands over at a transfer, even with calls still due, so the step ends there too.
+    // The turn hands over at a transfer, even with calls still due; keep collecting on kept sibling
+    // responses so the pausing exception right after them reaches runWithDelegations.
     val handsOver = round.live && isOwnStep(event, branch) && event.actions.transferToAgent != null
-    val continues = !handsOver && !answered
+    val continues = !handsOver && (emittingKeptResponses || !answered)
     if (withoutTransfer.content == null || withoutTransfer.content.parts.isNotEmpty()) {
       val rejected = withoutTransfer.withFinishTaskRejected()
       // Speech goes out now after what was held; the rest waits unless only the caller can answer.

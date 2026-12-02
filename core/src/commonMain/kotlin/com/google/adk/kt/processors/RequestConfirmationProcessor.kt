@@ -255,3 +255,49 @@ internal class RequestConfirmationProcessor : LlmRequestProcessor {
     private val logger = LoggerFactory.getLogger(RequestConfirmationProcessor::class)
   }
 }
+
+/**
+ * Returns the [ToolConfirmation]s recorded in [events] for [agentName]'s [expectedCalls] (keyed by
+ * call ID), validating that [agentName] requested confirmation for that call ID and that the
+ * synthetic call's embedded `name` and `args` match the emitted call.
+ */
+internal fun recordedToolConfirmations(
+  events: List<Event>,
+  agentName: String,
+  expectedCalls: Map<String, FunctionCall>,
+): Map<String, ToolConfirmation> {
+  if (expectedCalls.isEmpty()) return emptyMap()
+  val confirmationsBySynthId = mutableMapOf<String, ToolConfirmation>()
+  val requestedIds = mutableSetOf<String>()
+  for (event in events) {
+    if (event.author == agentName) {
+      requestedIds.addAll(event.actions.requestedToolConfirmations.keys)
+    }
+    if (event.author != Role.USER) continue
+    for (response in event.functionResponses()) {
+      if (response.name != FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME) continue
+      val id = response.id ?: continue
+      parseToolConfirmation(response.response)?.let { confirmationsBySynthId[id] = it }
+    }
+  }
+  if (confirmationsBySynthId.isEmpty() || requestedIds.isEmpty()) return emptyMap()
+  val result = mutableMapOf<String, ToolConfirmation>()
+  for (event in events) {
+    if (event.author != agentName) continue
+    for (synth in event.functionCalls()) {
+      if (!synth.isConfirmationRequest) continue
+      val original = synth.embeddedOriginalCall() ?: continue
+      val originalId = original.id ?: continue
+      val expected = expectedCalls[originalId] ?: continue
+      if (
+        originalId in requestedIds &&
+          original.name == expected.name &&
+          original.args == expected.args
+      ) {
+        val confirmation = synth.id?.let(confirmationsBySynthId::get)
+        if (confirmation != null) result[originalId] = confirmation else result.remove(originalId)
+      }
+    }
+  }
+  return result
+}

@@ -62,6 +62,7 @@ import com.google.adk.kt.workflow.ThrowingNode
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.asNode
 import com.google.adk.kt.workflow.node
+import com.google.adk.kt.workflow.requestInput
 import com.google.adk.kt.workflow.runNodeAsApp
 import com.google.adk.kt.workflow.runWorkflow
 import com.google.adk.kt.workflow.runWorkflowAsAppCatching
@@ -177,6 +178,36 @@ private class BlockingJavaChildRunningTool(private val child: Node) :
   override fun runAsync(context: ToolContext, args: Map<String, Any?>): CompletableFuture<Any> =
     CompletableFuture.supplyAsync {
       mapOf("result" to InteropContextView.of(context).runNode(child).get(5, TimeUnit.SECONDS))
+    }
+}
+
+/** Like [JavaChildRunningTool], but runs [child] on a sub-branch named after its call. */
+private class JavaChildRunningToolOnItsCall(private val child: Node) :
+  BaseFutureTool(name = "run_child", description = "Runs a child node.") {
+  override fun declaration(): FunctionDeclaration? = null
+
+  override fun runAsync(context: ToolContext, args: Map<String, Any?>): CompletableFuture<Any> =
+    InteropContextView.of(context)
+      .runNode(child, config = RunNodeConfig(runId = context.functionCallId, useSubBranch = true))
+      .thenApply { mapOf("result" to it) }
+}
+
+/** Like [JavaChildRunningToolOnItsCall], but blocks on the child with `get()`. */
+private class BlockingJavaChildRunningToolOnItsCall(private val child: Node) :
+  BaseFutureTool(name = "run_child", description = "Runs a child node.") {
+  override fun declaration(): FunctionDeclaration? = null
+
+  override fun runAsync(context: ToolContext, args: Map<String, Any?>): CompletableFuture<Any> =
+    CompletableFuture.supplyAsync {
+      mapOf(
+        "result" to
+          InteropContextView.of(context)
+            .runNode(
+              child,
+              config = RunNodeConfig(runId = context.functionCallId, useSubBranch = true),
+            )
+            .get(5, TimeUnit.SECONDS)
+      )
     }
 }
 
@@ -306,6 +337,54 @@ class InteropContextViewTest {
     // Assert
     assertEquals(1, childRuns)
     assertIs<TestNodeException>(run.failure)
+  }
+
+  @Test
+  fun runNode_fromJavaToolOnItsCallsBranch_childAsksForInput_agentResumesWithTheAnswer() {
+    // Arrange: the failed future carries the pause to the agent, which waits for the answer.
+    val asks =
+      node<Any?, Any?>("asks", rerunOnResume = true) { context, _ ->
+        context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1")
+      }
+    val agent = toolCallingAgent(JavaChildRunningToolOnItsCall(asks), "fc_1")
+    val runner = InMemoryRunner(App(appName = "agent_app", rootNode = agent))
+    val answer = userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, "ask_1", mapOf("a" to "b"))
+
+    // Act
+    val asked = runBlocking { runner.runAsync("u", "s", newMessage = userMessage("go")).toList() }
+    val answered = runBlocking { runner.runAsync("u", "s", newMessage = answer).toList() }
+
+    // Assert
+    assertTrue(asked.none { it.functionResponses().isNotEmpty() || it.errorCode != null })
+    assertTrue(asked.any { it.longRunningToolIds == setOf("ask_1") })
+    assertEquals(
+      mapOf("result" to mapOf("a" to "b")),
+      answered.flatMap { it.functionResponses() }.single().response,
+    )
+  }
+
+  @Test
+  fun runNode_fromBlockingJavaToolOnItsCallsBranch_childAsksForInput_agentResumesWithTheAnswer() {
+    // Arrange: blocking `get()` wraps NodeInterruptedException in ExecutionException.
+    val asks =
+      node<Any?, Any?>("asks", rerunOnResume = true) { context, _ ->
+        context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1")
+      }
+    val agent = toolCallingAgent(BlockingJavaChildRunningToolOnItsCall(asks), "fc_1")
+    val runner = InMemoryRunner(App(appName = "agent_app", rootNode = agent))
+    val answer = userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, "ask_1", mapOf("a" to "b"))
+
+    // Act
+    val asked = runBlocking { runner.runAsync("u", "s", newMessage = userMessage("go")).toList() }
+    val answered = runBlocking { runner.runAsync("u", "s", newMessage = answer).toList() }
+
+    // Assert
+    assertTrue(asked.none { it.functionResponses().isNotEmpty() || it.errorCode != null })
+    assertTrue(asked.any { it.longRunningToolIds == setOf("ask_1") })
+    assertEquals(
+      mapOf("result" to mapOf("a" to "b")),
+      answered.flatMap { it.functionResponses() }.single().response,
+    )
   }
 
   @Test

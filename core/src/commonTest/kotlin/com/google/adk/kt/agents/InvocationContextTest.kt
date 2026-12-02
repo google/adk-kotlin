@@ -46,6 +46,7 @@ import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
+import com.google.adk.kt.tools.SetModelResponseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -53,6 +54,7 @@ import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -1756,6 +1758,118 @@ class InvocationContextTest {
 
       // An outer timeout cancels the call, so it is not answered as the tool's own failure.
       assertThat(failed).isEmpty()
+    }
+
+  @Test
+  fun handleFunctionCalls_callPauses_keepsThePlainResultsOfFinishedCalls(): Unit = runBlocking {
+    // As in ADK Python, a pause cancels running siblings and keeps only finished plain results
+    // (dropping control actions, finish_task, and set_model_response).
+    val tools =
+      listOf(
+          DummyTool(name = "plain") { _, _ -> mapOf("ok" to true) },
+          DummyTool(name = "saves") { context, _ ->
+            context.actions.stateDelta["saved"] = true
+            mapOf("ok" to true)
+          },
+          DummyTool(name = "escalates") { context, _ ->
+            context.actions.escalate = true
+            mapOf("ok" to true)
+          },
+          DummyTool(name = "transfers") { context, _ ->
+            context.actions.transferToAgent = "other"
+            mapOf("ok" to true)
+          },
+          DummyTool(name = "confirms") { context, _ ->
+            context.requestConfirmation(hint = "approve?")
+            mapOf("ok" to true)
+          },
+          DummyTool(name = FinishTaskTool.NAME) { _, _ -> mapOf("result" to "success") },
+          DummyTool(name = SetModelResponseTool.NAME) { _, _ -> mapOf("answer" to "42") },
+          DummyTool(name = "pauses") { _, _ ->
+            yield()
+            throw NodeInterruptedException(interruptIds = setOf("ask_1"))
+          },
+          DummyTool(name = "slow") { _, _ -> awaitCancellation() },
+        )
+        .associateBy { it.name }
+    val context = testInvocationContext(agent = LlmAgent(name = "agent", model = DummyModel("m")))
+
+    val pause =
+      assertFailsWith<NodeInterruptedException> {
+        context.handleFunctionCalls(
+          tools.keys.map { FunctionCall(name = it, args = emptyMap(), id = "call_$it") },
+          tools,
+        )
+      }
+
+    assertThat(pause.interruptIds).containsExactly("ask_1")
+    val kept = checkNotNull(pause.keptResponses)
+    assertThat(kept.functionResponses().map { it.id }).containsExactly("call_plain", "call_saves")
+    assertThat(kept.actions.stateDelta).containsExactly("saved", true)
+  }
+
+  @Test
+  fun handleFunctionCalls_liveRunCallPauses_keepsNoResponses(): Unit = runBlocking {
+    // Mirrors Python's live skip (Kotlin has no InvocationContext.is_aborted flag).
+    val tools =
+      listOf(
+          DummyTool(name = "fast") { _, _ -> mapOf("ok" to true) },
+          DummyTool(name = "pauses") { _, _ ->
+            yield()
+            throw NodeInterruptedException(interruptIds = setOf("ask_1"))
+          },
+        )
+        .associateBy { it.name }
+    val context = testInvocationContext(agent = LlmAgent(name = "agent", model = DummyModel("m")))
+
+    LiveRequestQueue().use { queue ->
+      context.openLiveRun(queue)
+      val pause =
+        assertFailsWith<NodeInterruptedException> {
+          context.handleFunctionCalls(
+            tools.keys.map { FunctionCall(name = it, args = emptyMap(), id = "call_$it") },
+            tools,
+          )
+        }
+
+      assertThat(pause.interruptIds).containsExactly("ask_1")
+      assertThat(pause.keptResponses).isNull()
+    }
+  }
+
+  @Test
+  fun handleFunctionCalls_sequentialModeCallPauses_keepsEarlierResultsAndSkipsTheRest(): Unit =
+    runBlocking {
+      var thirdToolStarted = false
+      val tools =
+        listOf(
+            DummyTool(name = "tool_a") { _, _ -> mapOf("ok" to true) },
+            DummyTool(name = "tool_b") { _, _ ->
+              throw NodeInterruptedException(interruptIds = setOf("ask_1"))
+            },
+            DummyTool(name = "tool_c") { _, _ ->
+              thirdToolStarted = true
+              mapOf("ok" to true)
+            },
+          )
+          .associateBy { it.name }
+      val context =
+        testInvocationContext(
+          agent = LlmAgent(name = "agent", model = DummyModel("m")),
+          runConfig = RunConfig(toolExecutionMode = ToolExecutionMode.SEQUENTIAL),
+        )
+
+      val pause =
+        assertFailsWith<NodeInterruptedException> {
+          context.handleFunctionCalls(
+            tools.keys.map { FunctionCall(name = it, args = emptyMap(), id = "call_$it") },
+            tools,
+          )
+        }
+
+      assertThat(pause.keptResponses?.functionResponses()?.map { it.id })
+        .containsExactly("call_tool_a")
+      assertThat(thirdToolStarted).isFalse()
     }
 
   @Test

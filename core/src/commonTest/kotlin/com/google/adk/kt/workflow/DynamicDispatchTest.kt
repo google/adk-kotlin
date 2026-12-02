@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+@file:OptIn(ExperimentalNodeToolApi::class)
+
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.AgentMode
@@ -22,6 +24,7 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.SequentialAgent
+import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.OnToolErrorCallback
@@ -43,6 +46,7 @@ import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.AgentTool
+import com.google.adk.kt.tools.NodeTool
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.Part
@@ -2374,7 +2378,7 @@ class DynamicDispatchTest {
 
     // Assert
     assertEquals(1, runs)
-    assertContains(run.failure?.message.orEmpty(), "cannot pause yet")
+    assertContains(run.failure?.message.orEmpty(), "cannot wait for either yet")
   }
 
   @Test
@@ -2461,8 +2465,11 @@ class DynamicDispatchTest {
     val error =
       assertFailsWith<IllegalStateException> { runNodeAsApp(toolCallingAgent(tool, "fc_1")) }
 
-    // Assert: an uncaught pause fails the run.
-    assertContains(error.message!!, "cannot pause yet")
+    // Assert: an uncaught pause off the call's branch fails the run.
+    assertContains(
+      error.message!!,
+      "can pause only in a turn-based run on a sub-branch named after its tool call",
+    )
   }
 
   @Test
@@ -2500,7 +2507,7 @@ class DynamicDispatchTest {
       assertFailsWith<IllegalStateException> { runNodeAsApp(toolCallingAgent(tool, "fc_1")) }
 
     // Assert: the waiting task fails the call rather than giving the tool a null result.
-    assertContains(error.message!!, "cannot pause yet")
+    assertContains(error.message!!, "cannot wait for either yet")
   }
 
   @Test
@@ -2530,7 +2537,7 @@ class DynamicDispatchTest {
     val unused = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
 
     // Assert
-    assertContains(thrown?.message.orEmpty(), "cannot pause yet")
+    assertContains(thrown?.message.orEmpty(), "cannot wait for either yet")
   }
 
   @Test
@@ -2552,6 +2559,97 @@ class DynamicDispatchTest {
     // Assert
     assertIs<IllegalStateException>(thrown?.error)
     assertEquals("agent@1/asks@1", thrown?.errorNodePath)
+  }
+
+  @Test
+  fun runNode_fromToolCallOnASubBranchNamedAfterTheCall_childPausesThenAnswersTheCall() {
+    // Arrange: the answer lands on the call's sub-branch, which leads the agent back to the call.
+    val asks =
+      node<Any?, Any?>("asks", rerunOnResume = true) { context, _ ->
+        context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1")
+      }
+    val tool = childRunningTool { context ->
+      context.runNode(asks, runId = context.functionCallId, useSubBranch = true)
+    }
+    val runner =
+      InMemoryRunner(App(appName = "agent_app", rootNode = toolCallingAgent(tool, "fc_1")))
+    val answer = userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, "ask_1", mapOf("a" to "b"))
+
+    // Act
+    val asked = runBlocking { runner.runAsync("u", "s", newMessage = userMessage("go")).toList() }
+    val answered = runBlocking { runner.runAsync("u", "s", newMessage = answer).toList() }
+
+    // Assert: the agent waits on the child's request, then the call answers with its output.
+    assertEquals("asks@fc_1", asked.single { it.longRunningToolIds == setOf("ask_1") }.branch)
+    assertTrue(asked.none { it.functionResponses().isNotEmpty() || it.errorCode != null })
+    assertEquals(
+      mapOf("result" to mapOf("a" to "b")),
+      answered.flatMap { it.functionResponses() }.single().response,
+    )
+    assertTrue(answered.any { it.content?.text() == "Done." })
+  }
+
+  @Test
+  fun runNode_fromOffBranchToolCall_innerNodeToolPauseIsRejectedBeforeStoring() {
+    // Arrange: outer runNode runs off-branch (canPause=false), so an inner NodeTool can't pause.
+    val asks =
+      node<Any?, Any?>("asks", rerunOnResume = true, inputSchema = Schema(type = Type.OBJECT)) {
+        context,
+        _ ->
+        context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1")
+      }
+    val innerAgent = toolCallingAgent(NodeTool(asks), "fc_inner", name = "inner")
+    val outerTool = childRunningTool { context -> context.runNode(innerAgent) }
+    val outerAgent = toolCallingAgent(outerTool, "fc_outer", name = "outer")
+
+    // Act
+    val run =
+      runWorkflowAsAppCatching(Workflow(name = "wf", edges = listOf(Edge(Start, outerAgent))))
+
+    // Assert
+    assertContains(
+      run.failure?.message.orEmpty(),
+      "can pause only in a turn-based run on a sub-branch named after its tool call",
+    )
+    assertTrue(run.session.events.none { it.longRunningToolIds.isNotEmpty() })
+  }
+
+  @Test
+  fun runNode_fromToolCallOnFanOutBranch_unrelatedOverrideOrAncestorCallIdRejectsPause() {
+    // Arrange: fan-out puts `agent` on branch `agent@1`; neither an unrelated overrideBranch nor
+    // an off-branch call whose id coincides with the ancestor run id "1" sits strictly below it.
+    val asks =
+      node<Any?, Any?>("asks", rerunOnResume = true) { context, _ ->
+        context.resumeInputs["ask_1"] ?: requestInput(interruptId = "ask_1")
+      }
+    val cases =
+      listOf(
+        "unrelated_override" to
+          (childRunningTool { context -> context.runNode(asks, overrideBranch = "other@fc_1") } to
+            "fc_1"),
+        "ancestor_call_id" to (childRunningTool { context -> context.runNode(asks) } to "1"),
+      )
+
+    for ((label, pair) in cases) {
+      val (tool, callId) = pair
+      val agent = toolCallingAgent(tool, callId)
+      val workflow =
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, agent), Edge(Start, Emitter("peer", "ok"))),
+        )
+
+      // Act
+      val run = runWorkflowAsAppCatching(workflow)
+
+      // Assert
+      assertContains(
+        run.failure?.message.orEmpty(),
+        "can pause only in a turn-based run on a sub-branch named after its tool call",
+        message = label,
+      )
+      assertTrue(run.session.events.none { it.longRunningToolIds.isNotEmpty() }, label)
+    }
   }
 
   @Test

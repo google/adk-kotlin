@@ -71,6 +71,7 @@ import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.Node
 import com.google.adk.kt.workflow.NodeRunner
 import com.google.adk.kt.workflow.ParallelWorkerNode
@@ -990,6 +991,7 @@ abstract class AbstractRunner : Runner {
 
     // A live run stores user input from the turn as it arrives, so only turn-based runs call this.
     val unused = sessionService.appendEvent(context.session, event)
+    currentContext.frameworkData.ownTurnUserEventId = event.id
 
     return currentContext
   }
@@ -1091,7 +1093,12 @@ abstract class AbstractRunner : Runner {
     if (liveEvents.lastOrNull { it.author == unitToRun.name }?.isolationScope != replyScope) {
       return routed
     }
-    return routed.copy(frameworkData = routed.frameworkData.copy(isolationScope = replyScope))
+    return routed.copy(
+      frameworkData =
+        routed.frameworkData.copy(isolationScope = replyScope).also {
+          it.ownTurnUserEventId = routed.frameworkData.ownTurnUserEventId
+        }
+    )
   }
 
   /**
@@ -1281,7 +1288,12 @@ abstract class AbstractRunner : Runner {
     val rootAgent = node as? LlmAgent ?: return agent.runAsync(context)
     val mode = AgentModeOverride(agent = rootAgent, mode = rootAgent.mode ?: AgentMode.CHAT)
     val nodeContext =
-      context.copy(frameworkData = context.frameworkData.copy(agentModeOverride = mode))
+      context.copy(
+        frameworkData =
+          context.frameworkData.copy(agentModeOverride = mode).also {
+            it.ownTurnUserEventId = context.frameworkData.ownTurnUserEventId
+          }
+      )
     return NodeRunner.runRoot(agent, nodeContext)
   }
 
@@ -1343,7 +1355,9 @@ abstract class AbstractRunner : Runner {
           ?: context.findMatchingFunctionCall(lastEvent)?.takeIf { it in liveEvents }
       if (matchingCall != null && matchingCall.author != Role.USER) {
         // An author no longer in the agent tree falls through to the history scan, as in Python.
-        val agentToRun = rootAgent.findAgent(matchingCall.author)
+        val agentToRun =
+          rootAgent.findAgent(matchingCall.author)
+            ?: findBranchCallerAgent(liveEvents, matchingCall, rootAgent)
         if (agentToRun != null) {
           return resolveTaskDelegator(agentToRun, rootAgent)
         }
@@ -1378,6 +1392,37 @@ abstract class AbstractRunner : Runner {
     }
 
     return rootAgent
+  }
+
+  /**
+   * Resolves the agent in [rootAgent]'s tree that opened [callEvent]'s sub-branch (e.g. a sub-agent
+   * that called a pausing [NodeTool]), matching Python's `_resolve_resumed_agent`.
+   */
+  private fun findBranchCallerAgent(
+    events: List<Event>,
+    callEvent: Event,
+    rootAgent: BaseAgent,
+  ): BaseAgent? {
+    if (callEvent.branch.isNullOrEmpty()) return null
+    val callIndex = events.lastIndexOf(callEvent)
+    // Prefer prior events; fall back to later ones when a delegating step flushed on pause.
+    val candidates =
+      if (callIndex >= 0) {
+        events.subList(0, callIndex).asReversed() + events.subList(callIndex + 1, events.size)
+      } else {
+        events.asReversed()
+      }
+    for (event in candidates) {
+      if (event.invocationId != callEvent.invocationId) continue
+      if (event.author.isEmpty() || event.author == Role.USER) continue
+      val openedId = BranchPath.firstRunIdBelow(callEvent.branch, event.branch) ?: continue
+      if (event.functionCalls().any { it.id == openedId }) {
+        rootAgent.findAgent(event.author)?.let {
+          return it
+        }
+      }
+    }
+    return null
   }
 
   /**

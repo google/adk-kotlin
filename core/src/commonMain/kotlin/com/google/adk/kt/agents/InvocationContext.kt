@@ -46,6 +46,7 @@ import com.google.adk.kt.telemetry.withSpan
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.NodeTool
+import com.google.adk.kt.tools.SetModelResponseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -56,6 +57,8 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.workflow.EventSink
 import com.google.adk.kt.workflow.Node
+import com.google.adk.kt.workflow.NodeInterruptedException
+import com.google.adk.kt.workflow.findNodeInterruptedException
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmSynthetic
@@ -493,31 +496,37 @@ data class InvocationContext(
   }
 
   /**
-   * Returns whether any long-running call this invocation paused on remains unanswered, scanning
-   * all events in the current invocation and branch including the last. Including the last event is
-   * intentional and load-bearing: it lets a resume catch a last-event long-running call before the
-   * replay path would re-run it, and keeps partially answered parallel calls waiting while a fully
-   * answered set resumes.
+   * Returns whether any call on a paused long-running event in this invocation and branch remains
+   * unanswered, scanning all events including the last.
    */
-  internal suspend fun hasUnansweredPausedCall(): Boolean {
+  internal suspend fun hasUnansweredPausedCall(): Boolean =
+    unansweredPausedIds(includeAllCalls = true).isNotEmpty()
+
+  /** Returns only the unanswered `longRunningToolIds` on paused events in this branch. */
+  internal suspend fun unansweredPausedInterruptIds(): Set<String> =
+    unansweredPausedIds(includeAllCalls = false)
+
+  @OptIn(FrameworkInternalApi::class)
+  private suspend fun unansweredPausedIds(includeAllCalls: Boolean): Set<String> {
+    if (!isResumable && frameworkData.eventSink == null) return emptySet()
     val events = getEvents(currentInvocation = true, currentBranch = true)
-    if (events.isEmpty()) return false
+    if (events.isEmpty()) return emptySet()
     val awaited = mutableSetOf<String>()
     for (event in events) {
-      if (!shouldPauseInvocation(event)) continue
-      for (call in event.functionCalls()) {
-        call.id?.let { awaited.add(it) }
-      }
+      if (event.longRunningToolIds.isEmpty()) continue
+      val calls = event.functionCalls()
+      if (calls.none { it.id != null && it.id in event.longRunningToolIds }) continue
+      if (includeAllCalls) calls.mapNotNullTo(awaited) { it.id }
       awaited.addAll(event.longRunningToolIds)
     }
-    if (awaited.isEmpty()) return false
+    if (awaited.isEmpty()) return emptySet()
     val answered = mutableSetOf<String>()
     for (event in events) {
       for (response in event.functionResponses()) {
         response.id?.let { answered.add(it) }
       }
     }
-    return !answered.containsAll(awaited)
+    return awaited - answered
   }
 
   /**
@@ -580,6 +589,7 @@ data class InvocationContext(
   }
 
   // Each call builds its own isolated ToolContext and EventActions; merging happens after awaitAll.
+  // A call that pauses ends the batch, and the calls that finished before it keep their responses.
   @Suppress("UnsafeCoroutineCrossing")
   private suspend fun executeFunctionCalls(
     functionCalls: List<FunctionCall>,
@@ -589,34 +599,84 @@ data class InvocationContext(
     onCallFailed: ((callId: String) -> Unit)?,
   ): List<Event> =
     when (runConfig?.toolExecutionMode ?: ToolExecutionMode.PARALLEL) {
-      ToolExecutionMode.SEQUENTIAL ->
-        functionCalls.mapNotNull { functionCall ->
-          executeFunctionCall(
-            functionCall,
-            tools,
-            toolConfirmations[functionCall.id],
-            toolRunner,
-            onCallFailed,
+      ToolExecutionMode.SEQUENTIAL -> {
+        val finished = mutableListOf<Event>()
+        for (functionCall in functionCalls) {
+          try {
+            executeFunctionCall(
+                functionCall,
+                tools,
+                toolConfirmations[functionCall.id],
+                toolRunner,
+                onCallFailed,
+              )
+              ?.let(finished::add)
+          } catch (e: NodeInterruptedException) {
+            throw keepingResponses(e, finished)
+          }
+        }
+        finished
+      }
+      ToolExecutionMode.PARALLEL -> {
+        val results = arrayOfNulls<Event>(functionCalls.size)
+        val pausedIds = arrayOfNulls<Set<String>>(functionCalls.size)
+        val queuedInterrupts = List(functionCalls.size) { concurrentMutableMapOf<String, Unit>() }
+        try {
+          coroutineScope {
+            functionCalls
+              .mapIndexed { index, functionCall ->
+                async {
+                  try {
+                    executeFunctionCall(
+                        functionCall,
+                        tools,
+                        toolConfirmations[functionCall.id],
+                        toolRunner,
+                        onCallFailed,
+                        queuedInterrupts[index],
+                      )
+                      .also { results[index] = it }
+                  } catch (e: NodeInterruptedException) {
+                    pausedIds[index] = e.interruptIds
+                    throw e
+                  }
+                }
+              }
+              .awaitAll()
+              .filterNotNull()
+          }
+        } catch (e: NodeInterruptedException) {
+          val allInterruptIds = buildSet {
+            for (ids in pausedIds) {
+              if (ids != null) addAll(ids)
+            }
+            addAll(e.interruptIds)
+            for (index in queuedInterrupts.indices) {
+              if (results[index] == null) addAll(queuedInterrupts[index].keys)
+            }
+          }
+          throw keepingResponses(
+            NodeInterruptedException(e.requests, allInterruptIds),
+            results.filterNotNull(),
           )
         }
-      ToolExecutionMode.PARALLEL ->
-        coroutineScope {
-          functionCalls
-            .map { functionCall ->
-              async {
-                executeFunctionCall(
-                  functionCall,
-                  tools,
-                  toolConfirmations[functionCall.id],
-                  toolRunner,
-                  onCallFailed,
-                )
-              }
-            }
-            .awaitAll()
-            .filterNotNull()
-        }
+      }
     }
+
+  /**
+   * Returns [pause] with the [finished] calls' plain results merged into its kept responses, as ADK
+   * Python keeps them for the turn to save before it pauses. A live run keeps none.
+   */
+  private suspend fun keepingResponses(
+    pause: NodeInterruptedException,
+    finished: List<Event>,
+  ): NodeInterruptedException {
+    val kept = finished.filter(::isPlainResult)
+    if (kept.isEmpty() || liveRequestQueue != null) return pause
+    val merged = mergeParallelFunctionResponseEvents(kept)
+    if (kept.size > 1) recordMergedToolCallSpan(merged)
+    return NodeInterruptedException(pause.requests, pause.interruptIds, keptResponses = merged)
+  }
 
   /**
    * Runs [functionCall] as [executeSingleFunctionCall] does. Given [onCallFailed], an exception or
@@ -629,12 +689,19 @@ data class InvocationContext(
     toolConfirmation: ToolConfirmation?,
     toolRunner: ToolRunner,
     onCallFailed: ((callId: String) -> Unit)?,
+    queuedInterrupts: MutableMap<String, Unit>? = null,
   ): Event? {
     if (onCallFailed == null) {
-      return executeSingleFunctionCall(functionCall, tools, toolConfirmation, toolRunner)
+      return executeSingleFunctionCall(
+        functionCall,
+        tools,
+        toolConfirmation,
+        toolRunner,
+        queuedInterrupts,
+      )
     }
     return try {
-      executeSingleFunctionCall(functionCall, tools, toolConfirmation, toolRunner)
+      executeSingleFunctionCall(functionCall, tools, toolConfirmation, toolRunner, queuedInterrupts)
     } catch (e: CancellationException) {
       // A timeout or cancellation from inside the call; answerFailure rethrows an outer cancel.
       answerFailure(functionCall, tools, e, onCallFailed)
@@ -707,6 +774,7 @@ data class InvocationContext(
     tools: Map<String, BaseTool>,
     toolConfirmation: ToolConfirmation? = null,
     toolRunner: ToolRunner = DEFAULT_TOOL_RUNNER,
+    queuedInterrupts: MutableMap<String, Unit>? = null,
   ): Event? {
     val resolvedTool = tools[functionCall.name]
     // The placeholder lets the tool callbacks answer a call the registry could not resolve.
@@ -714,10 +782,11 @@ data class InvocationContext(
     val llmAgent = this.agent as? LlmAgent
     val toolContext =
       ToolContext(
-        invocationContext = this,
-        functionCallId = functionCall.id,
-        toolConfirmation = toolConfirmation,
-      )
+          invocationContext = this,
+          functionCallId = functionCall.id,
+          toolConfirmation = toolConfirmation,
+        )
+        .also { it.queuedInterrupts = queuedInterrupts }
 
     val safeArgs = safeCastToMapStringAny(functionCall.args)
     val responseEventId = Uuid.random()
@@ -757,6 +826,8 @@ data class InvocationContext(
             // CancellationException is an Exception in Kotlin; rethrow before recovery sees it.
             throw e
           } catch (e: Exception) {
+            // A Java tool blocking on `get()`/`join()` wraps a child's pause; propagate it.
+            e.findNodeInterruptedException()?.let { throw it }
             // withSpan records the error that escapes it.
             runErrorBaseToolCallbacks(llmAgent, tool, currentArgs, toolContext, e) ?: throw e
           }
@@ -1133,6 +1204,26 @@ private fun buildToolNotFoundResponse(toolName: String, available: String): Map<
   )
 
 /**
+ * Whether [event] is a tool result with no actions besides state, artifact and skip-summarization
+ * changes, and neither a `finish_task` nor a `set_model_response` answer: any other action is a
+ * step the paused turn never took. Mirrors Python's `_is_plain_result`, and also drops
+ * `set_model_response`, whose final response event a kept answer would skip.
+ */
+@OptIn(ExperimentalAuthApi::class)
+private fun isPlainResult(event: Event): Boolean {
+  val controlActions =
+    event.actions.copy(
+      skipSummarization = false,
+      stateDelta = concurrentMutableMapOf(),
+      artifactDelta = concurrentMutableMapOf(),
+    )
+  return controlActions == EventActions() &&
+    event.functionResponses().none {
+      it.name == FinishTaskTool.NAME || it.name == SetModelResponseTool.NAME
+    }
+}
+
+/**
  * Framework-internal per-invocation data holder. Groups scratch state used by ADK's own machinery
  * and the ADK Java interop so it stays off [InvocationContext]'s public constructor. The type
  * itself needs no opt-in; its public members are marked [FrameworkInternalApi].
@@ -1186,6 +1277,13 @@ data class ContextFrameworkData(
   @Volatile internal var liveRun: LiveRun? = null
 
   /**
+   * True only while [LlmAgentTurn] emits kept sibling responses right before rethrowing
+   * [com.google.adk.kt.workflow.NodeInterruptedException], so [LlmAgent]'s delegation loop keeps
+   * collecting until the pause propagates. Scoped to one emit on the owning agent's holder.
+   */
+  @Volatile internal var emittingKeptResponses: Boolean = false
+
+  /**
    * Paths of workflow nodes cancelled mid-run in this turn. Their events show progress rather than
    * a result, so a retry runs them again. Copies of the holder share them through [eventSink], so a
    * node a tool runs sees them too; a [copy] without one starts with none.
@@ -1195,6 +1293,16 @@ data class ContextFrameworkData(
     get() = eventSink?.cancelledNodePaths ?: ownCancelledNodePaths
 
   private var ownCancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
+
+  /**
+   * ID of this turn's user event, or `null` on a `newMessage = null` resume; shared via
+   * [eventSink].
+   */
+  @OptIn(FrameworkInternalApi::class)
+  internal val turnUserEventId: String?
+    get() = eventSink?.turnUserEventId ?: ownTurnUserEventId
+
+  @Volatile internal var ownTurnUserEventId: String? = null
 
   /**
    * Run IDs of the nodes that run without a parent activation, by the path of their ancestor agents
@@ -1213,6 +1321,7 @@ data class ContextFrameworkData(
   internal fun withoutLiveRun(): ContextFrameworkData =
     copy().also {
       it.ownCancelledNodePaths = ownCancelledNodePaths
+      it.ownTurnUserEventId = ownTurnUserEventId
       it.topLevelRunIds = topLevelRunIds
     }
 }
@@ -1286,9 +1395,32 @@ internal constructor(internal val agent: BaseAgent, internal val mode: AgentMode
  * its events. The type is public only because it is a [ContextFrameworkData] property type; its
  * constructor and members are non-public.
  */
-class InvocationEventSink internal constructor(internal val sink: EventSink) {
+class InvocationEventSink
+internal constructor(
+  internal val sink: EventSink,
   /** The invocation's [ContextFrameworkData.cancelledNodePaths], shared by every holder copy. */
-  internal val cancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
+  internal val cancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf(),
+  /** Whether a node started under this sink may pause for input. */
+  internal val canPause: Boolean = true,
+  /**
+   * Per-call maps recording interrupt IDs queued onto [sink] by standalone runs, so a sibling
+   * cancelled while awaiting persistence does not lose an already-emitted interrupt.
+   */
+  internal val queuedInterrupts: List<MutableMap<String, Unit>> = emptyList(),
+  /** ID of the user event appended for this turn, or `null` when resuming without a message. */
+  internal val turnUserEventId: String? = null,
+) {
+  /** Returns this sink with [canPause] tightened by [allow] and [queued] appended when non-null. */
+  internal fun forStandaloneRun(allow: Boolean, queued: MutableMap<String, Unit>?) =
+    if (canPause == (canPause && allow) && queued == null) this
+    else
+      InvocationEventSink(
+        sink,
+        cancelledNodePaths,
+        canPause && allow,
+        if (queued == null) queuedInterrupts else queuedInterrupts + queued,
+        turnUserEventId,
+      )
 }
 
 /**
