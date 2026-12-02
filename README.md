@@ -433,6 +433,21 @@ and `turn_on_tv`, the same way. To start it, or its Java port
 Then pick `parallel_tools_agent` in the dev UI, click the microphone button, and
 ask it to turn on the lights and the TV: the model calls both tools in one turn.
 
+`LiveToolCallbacksAgent` serves an agent whose tool calls pass through chains of
+callbacks. Before a call runs, they log it, refuse weather for the restricted
+locations `classified` and `secret`, and stop a division by zero; after it runs,
+they add metadata to its result. To start it, or its Java port
+`LiveToolCallbacksAgentJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveToolCallbacksAgent
+./gradlew :google-adk-kotlin-examples-java:runLiveToolCallbacksAgentJava
+```
+
+Then pick `tool_callbacks_agent` in the dev UI, click the microphone button, and
+ask for the weather in London and in `classified`, or to divide 10 by 0. The
+server's console shows each callback as it runs.
+
 ## 📂 Examples
 
 The agent snippet above is the short version. Every runnable example lives under

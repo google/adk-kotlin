@@ -97,6 +97,15 @@ tasks.register<JavaExec>("runLiveServerJava") {
   classpath = sourceSets["main"].runtimeClasspath
 }
 
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew \
+//     :google-adk-kotlin-examples-java:runLiveToolCallbacksAgentJava
+tasks.register<JavaExec>("runLiveToolCallbacksAgentJava") {
+  group = "application"
+  description = "Serves a live agent with tool callbacks and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveToolCallbacksAgentJava")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
 // e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples-java:runLiveWorkflowJava
 tasks.register<JavaExec>("runLiveWorkflowJava") {
   group = "application"
