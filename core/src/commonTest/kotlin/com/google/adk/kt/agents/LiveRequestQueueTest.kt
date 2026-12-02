@@ -31,6 +31,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -448,6 +449,22 @@ class LiveRequestQueueTest {
     queue.sendOwnAnswer(userFunctionResponse("approve", "c1", mapOf("status" to "pending")))
 
     assertNull(queue.receiveQueued())
+  }
+
+  @Test
+  fun discardRequests_anEqualRequestQueuedEarlier_isStillReceived() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val earlier = LiveRequest(ContentInput(userFunctionResponse("lookup", "c1", mapOf("n" to 1))))
+      val answer = earlier.copy()
+
+      assertTrue(queue.enqueue(earlier))
+      assertTrue(queue.enqueue(answer))
+      queue.discardRequests(listOf(answer))
+      queue.close()
+
+      assertSame(earlier, queue.receiveAll().single())
+    }
   }
 }
 

@@ -28,13 +28,16 @@ import com.google.adk.kt.types.SpeechConfig
 import com.google.adk.kt.types.TranslationConfig
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Settings of a live run, held in [RunConfig.live]. Only live runs read them.
  *
- * Every property but [saveLiveBlob] configures the live connection, set once when it opens and not
- * changed per turn; [saveLiveBlob] instead tells ADK to record the conversation's audio and never
- * reaches the connection.
+ * Every property but [saveLiveBlob] and [toolFinishTimeout] configures the live connection, set
+ * once when it opens and not changed per turn; those two control ADK-side behavior and never reach
+ * the connection.
  *
  * @property responseModalities The modalities the model may return. Empty leaves it unset, and the
  *   SDK then asks for audio on a live connection, as unset does in ADK Python. A value set here is
@@ -59,6 +62,9 @@ import kotlin.jvm.JvmStatic
  *   session, so prefer an artifact service backed by durable storage over an in-memory one for
  *   anything but short sessions.
  * @property avatarConfig The avatar the model renders its replies as.
+ * @property toolFinishTimeout How long a live run ending normally waits for running background tool
+ *   calls to answer before stopping them, 10 seconds by default. [Duration.ZERO] skips the wait and
+ *   stops them immediately; must not be negative.
  */
 data class LiveRunConfig
 @JvmOverloads
@@ -76,7 +82,15 @@ constructor(
   val contextWindowCompression: ContextWindowCompressionConfig? = null,
   val saveLiveBlob: Boolean = false,
   val avatarConfig: AvatarConfig? = null,
+  val toolFinishTimeout: Duration = DEFAULT_TOOL_FINISH_TIMEOUT,
 ) {
+  init {
+    require(toolFinishTimeout >= Duration.ZERO) { "toolFinishTimeout must not be negative." }
+  }
+
+  /** Returns [toolFinishTimeout] in whole milliseconds (its getter is mangled for Java). */
+  fun toolFinishTimeoutMillis(): Long = toolFinishTimeout.inWholeMilliseconds
+
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
    * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
@@ -98,6 +112,7 @@ constructor(
       .contextWindowCompression(contextWindowCompression)
       .saveLiveBlob(saveLiveBlob)
       .avatarConfig(avatarConfig)
+      .toolFinishTimeout(toolFinishTimeout)
 
   /**
    * Fluent builder for [LiveRunConfig], provided primarily for Java callers. Any property left
@@ -119,6 +134,7 @@ constructor(
     private var contextWindowCompression: ContextWindowCompressionConfig? = null
     private var saveLiveBlob: Boolean = false
     private var avatarConfig: AvatarConfig? = null
+    private var toolFinishTimeout: Duration = DEFAULT_TOOL_FINISH_TIMEOUT
 
     fun responseModalities(responseModalities: List<Modality>): Builder = apply {
       this.responseModalities = responseModalities
@@ -172,6 +188,16 @@ constructor(
       this.avatarConfig = avatarConfig
     }
 
+    // Lets toBuilder keep sub-millisecond precision that the millisecond setter would truncate.
+    internal fun toolFinishTimeout(toolFinishTimeout: Duration): Builder = apply {
+      this.toolFinishTimeout = toolFinishTimeout
+    }
+
+    /** Sets [LiveRunConfig.toolFinishTimeout] in milliseconds; `0` skips the wait. */
+    fun toolFinishTimeoutMillis(toolFinishTimeoutMillis: Long): Builder = apply {
+      this.toolFinishTimeout = toolFinishTimeoutMillis.milliseconds
+    }
+
     fun build(): LiveRunConfig =
       LiveRunConfig(
         responseModalities = responseModalities,
@@ -187,10 +213,13 @@ constructor(
         contextWindowCompression = contextWindowCompression,
         saveLiveBlob = saveLiveBlob,
         avatarConfig = avatarConfig,
+        toolFinishTimeout = toolFinishTimeout,
       )
   }
 
   companion object {
+    internal val DEFAULT_TOOL_FINISH_TIMEOUT: Duration = 10.seconds
+
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
   }
 }

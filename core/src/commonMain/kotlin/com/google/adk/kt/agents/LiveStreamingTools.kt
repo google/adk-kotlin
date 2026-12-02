@@ -20,6 +20,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
@@ -27,20 +28,26 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.NodeInterruptedException
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.jvm.JvmSynthetic
 import kotlin.jvm.Volatile
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -49,8 +56,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -154,6 +163,9 @@ internal class LiveStreamingTools(
   // Failed calls' ids, whose failure answers the next stop must not discard.
   private val kept = AtomicReference<Set<String>>(emptySet())
 
+  // Background answers queued or pending write, not yet sent or discarded.
+  private val queuedAnswers = AtomicReference<List<QueuedAnswer>>(emptyList())
+
   // Background calls still running before their answers are queued.
   private val backgroundIds = AtomicReference<Set<String>>(emptySet())
 
@@ -162,6 +174,9 @@ internal class LiveStreamingTools(
 
   // Calls whose stream failed, so their final answer says so.
   private val failed = AtomicReference<Set<String>>(emptySet())
+
+  // The first pause a background call's node raised, which pauses the run as an inline one does.
+  private val pause = CompletableDeferred<NodeInterruptedException>()
 
   // An event whose hand-off was cancelled after it left the channel; taken first next time.
   private val undelivered = AtomicReference<ToolEvent?>(null)
@@ -185,6 +200,8 @@ internal class LiveStreamingTools(
     val args: Map<String, Any?>,
     val job: Job,
     val inBackground: Boolean = false,
+    // Completed once a background call's answer waits for the caller, or once its job ends.
+    val answered: CompletableDeferred<Unit> = CompletableDeferred(),
   ) {
     val toolName: String
       get() = tool.name
@@ -304,8 +321,9 @@ internal class LiveStreamingTools(
   /**
    * Runs call [callId] to [tool] in the background, where [execute] runs its tool pipeline. Its
    * answer reaches the caller, then the model; a failure is answered with an error on a copy of
-   * [errorEvent]. A stream it returns starts only if the run is not [handingOver] when the answer
-   * arrives; `stop_streaming` leaves the call itself running.
+   * [errorEvent], and a pause of its node gets no answer but pauses the run. A stream it returns
+   * starts only if the run is not [handingOver] when the answer arrives; `stop_streaming` leaves
+   * the call itself running.
    */
   // Only the launched coroutine reads errorEvent, and the state it shares here is atomic.
   @Suppress("UnsafeCoroutineCrossing")
@@ -315,12 +333,17 @@ internal class LiveStreamingTools(
     errorEvent: Event,
     execute: suspend () -> Event?,
   ) {
+    val answered = CompletableDeferred<Unit>()
     // Lazy, so the call is listed before it can finish and leave the list.
     val job =
       scope.launch(start = CoroutineStart.LAZY) {
         val answer =
           try {
             execute()
+          } catch (e: NodeInterruptedException) {
+            // Kept even for a call being stopped, since its node already records the pause.
+            pause.complete(e)
+            return@launch
           } catch (e: Throwable) {
             // An Error is answered too: rethrown, it would only be logged and leave the call open.
             val error = failureAnswer(tool, callId, e)
@@ -333,9 +356,10 @@ internal class LiveStreamingTools(
                 errorEvent.customMetadata.orEmpty() + (FAILED_LIVE_CALL_IDS_KEY to listOf(callId)),
             )
           }
-        if (answer != null) deliver(answer)
+        if (answer != null) deliver(answer, answered)
       }
-    val call = StreamingCall(tool, callId, emptyMap(), job, inBackground = true)
+    val call =
+      StreamingCall(tool, callId, emptyMap(), job, inBackground = true, answered = answered)
     active.mutate { calls -> calls + call }
     kept.mutate { ids -> ids - callId }
     backgroundIds.mutate { ids -> ids + callId }
@@ -343,6 +367,8 @@ internal class LiveStreamingTools(
       finished.mutate { ids -> ids + callId }
       backgroundIds.mutate { ids -> ids - callId }
       active.mutate { calls -> calls - call }
+      // Last, so a wait that ends on it no longer finds the call running.
+      answered.complete(Unit)
     }
     job.start()
   }
@@ -386,12 +412,32 @@ internal class LiveStreamingTools(
   }
 
   /**
-   * The ids of the background calls still running, which a history keeps until they are answered.
+   * The ids of the background calls still running or whose queued answers are not yet sent, which a
+   * history keeps until they are answered.
    */
-  fun backgroundCallIds(): Set<String> = backgroundIds.load()
+  fun backgroundCallIds(): Set<String> =
+    backgroundIds.load() + queuedAnswers.load().flatMap { it.callIds() }
 
-  /** Waits for the next event a tool sent the caller, taking an undelivered one first. */
-  suspend fun nextEvent(): ToolEvent = undelivered.exchange(null) ?: events.receive()
+  /**
+   * Waits for the next event a tool sent the caller, taking an undelivered one first. Once a
+   * background call has paused its node, throws that pause instead, after the events sent before.
+   */
+  suspend fun nextEvent(): ToolEvent =
+    undelivered.exchange(null)
+      ?: select {
+        // First, so an event that is waiting goes out before the pause.
+        events.onReceive { it }
+        pause.onAwait { throw it }
+      }
+
+  /** Whether a background call has paused its node. */
+  val isPaused: Boolean
+    get() = pause.isCompleted
+
+  /** Throws the pause of a background call that paused its node, if one did. */
+  suspend fun throwIfPaused() {
+    if (pause.isCompleted) throw pause.await()
+  }
 
   /** Puts back an event whose hand-off to the caller never reached it. */
   fun putBack(event: ToolEvent) {
@@ -416,10 +462,59 @@ internal class LiveStreamingTools(
     }
   }
 
+  /** Takes the oldest event a tool sent the caller that is not delivered yet, or null if none. */
+  fun pollEvent(): ToolEvent? = undelivered.exchange(null) ?: events.tryReceive().getOrNull()
+
   /** Takes every event tools sent the caller that is not delivered yet, oldest first. */
-  fun drainEvents(): List<Event> = buildList {
-    undelivered.exchange(null)?.let { add(it.event) }
-    addAll(generateSequence { events.tryReceive().getOrNull()?.event })
+  fun drainEvents(): List<Event> = generateSequence { pollEvent()?.event }.toList()
+
+  /**
+   * Hands [take] the events tools sent the caller, oldest first, until it returns false or the wait
+   * ends: every background call running now has answered, [timeout] has passed, or a call paused.
+   * If [timeout] ended the wait, logs any calls from that snapshot still unanswered afterwards.
+   */
+  // The waiting coroutine only awaits the snapshot's thread-safe `answered` deferreds.
+  @Suppress("UnsafeCoroutineCrossing")
+  suspend fun awaitRunningCalls(timeout: Duration, take: suspend (ToolEvent) -> Boolean) {
+    val running =
+      active.load().filter { it.inBackground && it.job.isActive && !it.answered.isCompleted }
+    // Runs beside the loop, so the timeout never cuts a delivery short.
+    val answeredInTime: Deferred<Boolean> =
+      if (running.isEmpty()) {
+        CompletableDeferred(true)
+      } else {
+        scope.async {
+          withTimeoutOrNull(timeout) { for (call in running) call.answered.await() } != null
+        }
+      }
+    var timedOut = false
+    try {
+      while (true) {
+        val next =
+          undelivered.exchange(null)
+            ?: select {
+              // First, so an answer that is in goes out before the wait ends.
+              events.onReceiveCatching { it.getOrNull() }
+              answeredInTime.onAwait { inTime ->
+                timedOut = !inTime
+                null
+              }
+              pause.onAwait { null }
+            }
+            ?: break
+        if (!take(next)) break
+      }
+    } finally {
+      answeredInTime.cancel()
+    }
+    // A call can still answer after the timeout, while an earlier event is being delivered.
+    val late = running.filter { !it.answered.isCompleted }
+    if (timedOut && late.isNotEmpty()) {
+      logger.warn {
+        "Live tool calls still running after $timeout will be stopped: " +
+          late.joinToString { it.toolName }
+      }
+    }
   }
 
   /**
@@ -437,8 +532,14 @@ internal class LiveStreamingTools(
         val unused = cancelAndAwait(running)
       }
       // Their values may still be queued, behind an answer whose write dropped the connection.
-      val stale = finished.exchange(emptyList()) + running.map { it.callId }
-      queue.discardAnswersTo(stale - kept.exchange(emptySet()) - keepAnswersTo)
+      val discarded =
+        (finished.exchange(emptyList()) + running.map { it.callId }).toSet() -
+          kept.exchange(emptySet()) -
+          keepAnswersTo
+      queuedAnswers.mutate { answers ->
+        answers.filterNot { answer -> answer.callIds().any { it in discarded } }
+      }
+      queue.discardAnswersTo(discarded)
     }
 
   /**
@@ -581,19 +682,83 @@ internal class LiveStreamingTools(
     return internalErrorContent(tool, callId)
   }
 
-  /** Hands a background call's [answer] to the caller and, once the caller has it, to the model. */
-  private suspend fun deliver(answer: Event) {
+  /**
+   * Hands a background call's [answer] to the caller and, once the caller has it, to the model.
+   * Completes [answered] once the answer waits for the caller.
+   */
+  private suspend fun deliver(answer: Event, answered: CompletableDeferred<Unit>) {
     // A stopped call is owed a stopped answer, so its own late one must not reach the caller.
     currentCoroutineContext().ensureActive()
     val content = answer.content ?: return
+    val request = LiveRequest(ContentInput(content))
     // A background answer can land after later turns, which the next run's history must keep.
     val marked = answer.customMetadata.orEmpty() + (OUT_OF_TURN_ANSWER_KEY to true)
     val delivered = ToolEvent(answer.copy(customMetadata = marked))
+    val job = currentCoroutineContext().job
+    val enqueuing = AtomicBoolean(false)
+    val queued = CompletableDeferred<Unit>()
+    // Queued once the caller has it, so a restart then finds it, unless a stop came first.
+    delivered.handled.invokeOnCompletion { cause ->
+      enqueuing.store(true)
+      try {
+        if (cause != null || !job.isActive) return@invokeOnCompletion
+        // Tracked before it is queued, so the sender taking it always finds the entry.
+        val queuedAnswer = QueuedAnswer(answer.id, request)
+        queuedAnswers.mutate { answers -> answers + queuedAnswer }
+        // Drop or untrack the answer if the queue closed or a stop cancelled the call.
+        when {
+          !queue.enqueue(request, ownAnswer = true) -> {
+            queuedAnswers.mutate { answers -> answers - queuedAnswer }
+          }
+          !job.isActive -> {
+            queuedAnswers.mutate { answers -> answers - queuedAnswer }
+            queue.discardRequests(listOf(request))
+          }
+        }
+      } finally {
+        queued.complete(Unit)
+      }
+    }
     // Stored before the model hears it, as an answer in the call's turn would be.
     if (!events.trySend(delivered).isSuccess) return
-    delivered.handled.await()
-    queue.sendOwnAnswer(content)
+    answered.complete(Unit)
+    // Waits for the handler too, so a stream the call returned starts after its answer is queued.
+    try {
+      queued.await()
+    } catch (e: CancellationException) {
+      // Finish an enqueue already in flight so stopRunning() queues its discard mark after it.
+      if (enqueuing.load()) withContext(NonCancellable) { queued.await() }
+      throw e
+    }
     onAnswersQueued(content)
+  }
+
+  /**
+   * Drops the queued background answers whose events a fresh session's history holds, by their
+   * [heldEventIds]; the others stay tracked, so a later fresh session can still drop them.
+   *
+   * @return the dropped requests, so the caller can also drop one already held as pending.
+   */
+  fun discardQueuedAnswers(heldEventIds: Set<String>): List<LiveRequest> {
+    var held = emptyList<QueuedAnswer>()
+    queuedAnswers.mutate { answers ->
+      val (inHistory, others) = answers.partition { it.eventId in heldEventIds }
+      held = inHistory
+      others
+    }
+    val dropped = held.map { it.request }
+    queue.discardRequests(dropped)
+    return dropped
+  }
+
+  /** Whether [request] is a tracked background answer that has not been written or discarded. */
+  fun isQueuedAnswer(request: LiveRequest): Boolean =
+    queuedAnswers.load().any { it.request === request }
+
+  /** Stops tracking a background answer once the sender has written [request] to the connection. */
+  fun onRequestWritten(request: LiveRequest) {
+    if (queuedAnswers.load().none { it.request === request }) return
+    queuedAnswers.mutate { answers -> answers.filterNot { it.request === request } }
   }
 
   private suspend fun sendToCaller(tool: BaseTool, callId: String, event: Event) {
@@ -651,6 +816,13 @@ internal class LiveStreamingTools(
       }
     }
     return stopped
+  }
+
+  private class QueuedAnswer(val eventId: String, val request: LiveRequest) {
+    fun callIds(): List<String> =
+      (request.input as? ContentInput)?.content?.parts.orEmpty().mapNotNull {
+        it.functionResponse?.id
+      }
   }
 
   /** An event a tool sent the caller, and the signal that the caller has handled it. */

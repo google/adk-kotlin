@@ -29,6 +29,11 @@ import com.google.adk.kt.types.SpeechConfig
 import com.google.adk.kt.types.TranslationConfig
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.microseconds
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 // Opts in to the Java-interop builders under test.
 @OptIn(AdkJavaInteropApi::class)
@@ -53,6 +58,8 @@ class LiveRunConfigTest {
         contextWindowCompression = ContextWindowCompressionConfig(triggerTokens = 1024L),
         saveLiveBlob = true,
         avatarConfig = AvatarConfig(avatarName = "avatar-1"),
+        // Sub-millisecond value ensures toBuilder() preserves precision instead of truncating.
+        toolFinishTimeout = 1_500.microseconds,
       )
 
     assertThat(config.toBuilder().build()).isEqualTo(config.copy())
@@ -72,7 +79,7 @@ class LiveRunConfigTest {
           " realtimeInputConfig=null, explicitVadSignal=null, translationConfig=null," +
           " enableAffectiveDialog=null, proactivity=null," +
           " sessionResumption=null, contextWindowCompression=null, saveLiveBlob=false," +
-          " avatarConfig=null)"
+          " avatarConfig=null, toolFinishTimeout=10s)"
       )
   }
 
@@ -90,5 +97,29 @@ class LiveRunConfigTest {
 
     assertThat(config.outputAudioTranscription).isNull()
     assertThat(config.inputAudioTranscription).isNull()
+  }
+
+  @Test
+  fun toolFinishTimeout_defaultZeroAndMillisBuilder() {
+    assertThat(LiveRunConfig().toolFinishTimeout).isEqualTo(10.seconds)
+    assertThat(LiveRunConfig().toolFinishTimeoutMillis()).isEqualTo(10_000L)
+
+    val disabled = LiveRunConfig(toolFinishTimeout = Duration.ZERO)
+    assertThat(disabled.toolFinishTimeout).isEqualTo(Duration.ZERO)
+    assertThat(disabled.toolFinishTimeoutMillis()).isEqualTo(0L)
+
+    val fromBuilder = LiveRunConfig.builder().toolFinishTimeoutMillis(2_500L).build()
+    assertThat(fromBuilder.toolFinishTimeout).isEqualTo(2_500.milliseconds)
+    assertThat(fromBuilder.toolFinishTimeoutMillis()).isEqualTo(2_500L)
+  }
+
+  @Test
+  fun toolFinishTimeout_negative_rejected() {
+    assertFailsWith<IllegalArgumentException> {
+      LiveRunConfig(toolFinishTimeout = (-1).milliseconds)
+    }
+    assertFailsWith<IllegalArgumentException> {
+      LiveRunConfig.builder().toolFinishTimeoutMillis(-1L).build()
+    }
   }
 }
