@@ -229,6 +229,11 @@ class InMemorySessionServiceTest {
   }
 
   @Test
+  fun appendEvent_credentialInState_keepsItsSecrets(): Unit = runBlocking {
+    SessionServiceAssertions.appendPersistsCredentialSecretsInState(InMemorySessionService())
+  }
+
+  @Test
   fun appendEvent_removedSentinel_deletesKey(): Unit = runBlocking {
     SessionServiceAssertions.appendRemovesStateWithSentinel(InMemorySessionService())
   }

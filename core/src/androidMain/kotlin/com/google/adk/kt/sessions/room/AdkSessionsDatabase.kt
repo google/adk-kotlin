@@ -23,8 +23,8 @@ import androidx.room.TypeConverters
 /**
  * The Room database host for [RoomSessionService].
  *
- * Holds four tables ([StorageSession], [StorageEvent], [StorageAppState], [StorageUserState]). JSON
- * columns are converted via [JsonConverters].
+ * Holds four tables ([StorageSession], [StorageEvent], [StorageAppState], [StorageUserState]).
+ * State columns are converted via [JsonConverters].
  *
  * Internal: instances are constructed via [RoomSessionService.fromContext], not directly.
  */

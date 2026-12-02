@@ -937,6 +937,11 @@ class BufferedSessionServiceTest {
   }
 
   @Test
+  fun appendEvent_credentialInState_keepsItsSecrets() = runBlocking {
+    SessionServiceAssertions.appendPersistsCredentialSecretsInState(service)
+  }
+
+  @Test
   fun appendEvent_removedSentinel_deletesKey() = runBlocking {
     SessionServiceAssertions.appendRemovesStateWithSentinel(service)
   }

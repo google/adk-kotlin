@@ -16,6 +16,10 @@
 
 package com.google.adk.kt.testing
 
+import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.annotations.SecretAccess
+import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.sessions.Session
@@ -211,6 +215,20 @@ object SessionServiceAssertions {
     val reloaded = service.getSession(session.key)
     assertThat(reloaded).isNotNull()
     assertThat(reloaded!!.state["k"]).isEqualTo("v")
+  }
+
+  /** A credential in session state keeps its secrets when the session is read back. */
+  @OptIn(ExperimentalAuthApi::class, SecretAccess::class)
+  suspend fun appendPersistsCredentialSecretsInState(service: SessionService) {
+    val session = service.createSession(SessionKey(APP_NAME, USER_ID, id = null))
+    val credential = AuthCredential.ApiKey(Secret("sentinel-api-key"))
+    val unused = service.appendEvent(session, session.nextAgentEvent(mapOf("key" to credential)))
+    val stored = service.getSession(session.key)?.state?.get("key")
+    // A store gives the credential back as it was stored or in its JSON form.
+    val apiKey =
+      if (stored is AuthCredential.ApiKey) stored.apiKey?.reveal()
+      else (stored as? Map<*, *>)?.get("apiKey")
+    assertThat(apiKey).isEqualTo("sentinel-api-key")
   }
 
   /** appendEvent with the REMOVED sentinel deletes a session-scoped key. */

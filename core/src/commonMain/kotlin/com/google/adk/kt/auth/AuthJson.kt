@@ -80,3 +80,36 @@ internal fun <T> decodeFromPlainOrNull(deserializer: DeserializationStrategy<T>,
   } catch (e: IllegalArgumentException) {
     null
   }
+
+/**
+ * Runs [encode] on a value that can hold secrets in clear.
+ *
+ * @throws IllegalArgumentException if encoding fails. Its message names no input and it keeps no
+ *   cause, since a serializer's message can quote partial output or map keys.
+ */
+internal inline fun encodeToSecretJson(encode: () -> String): String =
+  try {
+    encode()
+  } catch (e: IllegalArgumentException) {
+    throw IllegalArgumentException(UNENCODABLE_JSON)
+  }
+
+/**
+ * Returns [json], which can hold secrets in clear, decoded with [deserializer].
+ *
+ * @throws IllegalArgumentException if [json] isn't that shape. Its message names no input and it
+ *   keeps no cause, since a parser's message can quote the secrets in [json].
+ */
+@OptIn(FrameworkInternalApi::class)
+internal fun <T> decodeFromSecretJson(deserializer: DeserializationStrategy<T>, json: String): T =
+  try {
+    adkJson.decodeFromString(deserializer, json)
+  } catch (e: IllegalArgumentException) {
+    throw IllegalArgumentException(MALFORMED_JSON)
+  } catch (e: IllegalStateException) {
+    // AnySerializer reports a JSON null where a value must be.
+    throw IllegalArgumentException(MALFORMED_JSON)
+  }
+
+private const val UNENCODABLE_JSON = "Value cannot be encoded as JSON."
+private const val MALFORMED_JSON = "Malformed JSON."

@@ -537,6 +537,7 @@ class BufferedSessionServiceCacheTest {
         SessionServiceAssertions::deleteRemovesSession,
         SessionServiceAssertions::deleteUnknownSessionIsNoOp,
         SessionServiceAssertions::appendPersistsSessionScopedState,
+        SessionServiceAssertions::appendPersistsCredentialSecretsInState,
         SessionServiceAssertions::appendRemovesStateWithSentinel,
         SessionServiceAssertions::appendSyncsCallerSession,
         SessionServiceAssertions::createSessionRejectsDuplicateId,

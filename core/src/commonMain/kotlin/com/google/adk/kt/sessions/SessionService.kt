@@ -20,9 +20,10 @@ import com.google.adk.kt.events.Event
 import kotlin.time.Instant
 
 /**
- * Defines the contract for managing [Session]s and their associated [Event]s. Provides methods for
- * creating, retrieving, listing, and deleting sessions, as well as listing and appending events to
- * a session. Implementations of this interface handle the underlying storage and retrieval logic.
+ * Defines the contract for managing [Session]s and their associated [Event]s: creating, retrieving,
+ * listing, and deleting sessions, as well as listing and appending events to a session.
+ * Implementations handle the underlying storage, and one that stores events or state as JSON writes
+ * it with [SessionJson], which keeps the credential secrets ADK's other JSON leaves out.
  */
 interface SessionService {
 

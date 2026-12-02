@@ -20,6 +20,8 @@ import android.content.Context
 import android.database.sqlite.SQLiteConstraintException
 import androidx.room.Room
 import androidx.room.withTransaction
+import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.logging.LoggerFactory
@@ -28,6 +30,7 @@ import com.google.adk.kt.sessions.ListEventsResponse
 import com.google.adk.kt.sessions.ListSessionsResponse
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionException
+import com.google.adk.kt.sessions.SessionJson
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.sessions.State
@@ -116,6 +119,7 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
     }
   }
 
+  @OptIn(ExperimentalAuthApi::class)
   override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? {
     val id = requireNotNull(key.id) { "SessionKey.id must not be null for getSession" }
     // Wrap reads in a transaction so the returned Session is a consistent snapshot across
@@ -147,7 +151,7 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
       buildSession(
         key = SessionKey(row.appName, row.userId, row.id),
         sessionState = row.state,
-        events = eventRows.map { JsonConverters.eventFromJson(it.eventData) }.toMutableList(),
+        events = eventRows.map { SessionJson.decodeEvent(it.eventData) }.toMutableList(),
         lastUpdateMs = row.updateTime,
       )
     }
@@ -182,10 +186,11 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
     // Events cascade via FK ON DELETE CASCADE.
   }
 
+  @OptIn(ExperimentalAuthApi::class)
   override suspend fun listEvents(key: SessionKey): ListEventsResponse {
     val id = requireNotNull(key.id) { "SessionKey.id must not be null for listEvents" }
     val rows = dao.listEvents(key.appName, key.userId, id)
-    val events = rows.map { JsonConverters.eventFromJson(it.eventData) }
+    val events = rows.map { SessionJson.decodeEvent(it.eventData) }
     return ListEventsResponse(events = events)
   }
 
@@ -198,6 +203,7 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
     database.close()
   }
 
+  @OptIn(ExperimentalAuthApi::class, SecretAccess::class)
   override suspend fun appendEvent(session: Session, event: Event): Event {
     // Partial (streaming) events are superseded by the final aggregated event, so skip them.
     if (event.partial) return event
@@ -239,7 +245,7 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
           sessionId = id,
           invocationId = event.invocationId,
           timestamp = event.timestamp,
-          eventData = JsonConverters.eventToJson(event),
+          eventData = SessionJson.encodeEvent(event),
         ),
     )
 

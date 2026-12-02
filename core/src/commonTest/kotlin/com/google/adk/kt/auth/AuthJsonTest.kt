@@ -19,6 +19,8 @@ package com.google.adk.kt.auth
 import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.SecretAccess
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import org.junit.Test
 
@@ -55,5 +57,18 @@ class AuthJsonTest {
     val credential = AuthCredential.ApiKey(Secret("k"))
 
     assertEquals(credential, decodeFromPlainOrNull(AuthCredentialSerializer, credential))
+  }
+
+  @Test
+  fun encodeToSecretJson_failureQuotingSecret_throwsWithoutQuotingIt() {
+    val secret = "sentinel-secret-value"
+
+    val failure =
+      assertFailsWith<IllegalArgumentException> {
+        encodeToSecretJson { throw IllegalArgumentException(secret, IllegalStateException(secret)) }
+      }
+
+    assertFalse(secret in failure.message.orEmpty())
+    assertNull(failure.cause)
   }
 }

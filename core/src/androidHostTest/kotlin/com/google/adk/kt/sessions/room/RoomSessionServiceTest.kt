@@ -21,6 +21,11 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.auth.AuthConfig
+import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.AuthScheme
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmResponse
@@ -290,6 +295,61 @@ class RoomSessionServiceTest {
   @Test
   fun appendEvent_sessionScopedKey_isPersisted(): Unit = runBlocking {
     SessionServiceAssertions.appendPersistsSessionScopedState(service)
+  }
+
+  @Test
+  fun appendEvent_credentialInState_keepsItsSecrets(): Unit = runBlocking {
+    SessionServiceAssertions.appendPersistsCredentialSecretsInState(service)
+  }
+
+  @OptIn(ExperimentalAuthApi::class)
+  @Test
+  fun appendEvent_requestedAuthConfigInEvent_keepsSecretInListedEvents(): Unit = runBlocking {
+    val session = service.createSession(SessionKey(appName = "app", userId = "user", id = null))
+    val config =
+      AuthConfig(
+        AuthScheme.ApiKey(name = "X-Key", location = AuthScheme.ApiKey.Location.HEADER),
+        rawAuthCredential = AuthCredential.ApiKey(Secret("room-event-secret")),
+      )
+    val event =
+      Event(
+        id = "evt-auth",
+        author = "agent",
+        actions = EventActions(requestedAuthConfigs = mutableMapOf("call-1" to config)),
+        timestamp = 1L,
+      )
+
+    val unused = service.appendEvent(session, event)
+
+    val listed = service.listEvents(session.key).events
+    assertThat(listed.single().actions.requestedAuthConfigs).isEqualTo(mapOf("call-1" to config))
+  }
+
+  @Test
+  fun appendEvent_appAndUserTempPrefixedKeys_arePersisted(): Unit = runBlocking {
+    val session = service.createSession(SessionKey(appName = "app", userId = "user", id = null))
+    val event =
+      Event(
+        id = "evt-scoped-temp",
+        author = "agent",
+        actions =
+          EventActions(
+            stateDelta =
+              mutableMapOf(
+                "app:temp:k" to "app-val",
+                "user:temp:k" to "user-val",
+                "temp:k" to "drop",
+              )
+          ),
+        timestamp = 1L,
+      )
+
+    val unused = service.appendEvent(session, event)
+
+    val reloaded = service.getSession(session.key)
+    assertThat(reloaded?.state?.get("app:temp:k")).isEqualTo("app-val")
+    assertThat(reloaded?.state?.get("user:temp:k")).isEqualTo("user-val")
+    assertThat(reloaded?.state?.containsKey("temp:k")).isFalse()
   }
 
   @Test

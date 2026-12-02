@@ -754,6 +754,13 @@ class VertexAiSessionServiceTest {
   }
 
   @Test
+  fun appendEvent_credentialInState_keepsItsSecrets(): Unit = runBlocking {
+    SessionServiceAssertions.appendPersistsCredentialSecretsInState(
+      service(FakeVertexAiSessionsClient())
+    )
+  }
+
+  @Test
   fun appendEvent_removedSentinel_deletesKey(): Unit = runBlocking {
     SessionServiceAssertions.appendRemovesStateWithSentinel(service(FakeVertexAiSessionsClient()))
   }
