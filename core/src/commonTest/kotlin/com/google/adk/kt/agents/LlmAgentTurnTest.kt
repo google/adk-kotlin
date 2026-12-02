@@ -347,6 +347,331 @@ class LlmAgentTurnTest {
     }
 
   @Test
+  fun runLive_freshRestartWithAStoredBackgroundAnswerQueued_dropsTheQueuedAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true)
+
+      assertThat(restart.heard).isEmpty()
+      assertThat(restart.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithAStoredAnswerToACallWithoutAnId_dropsTheQueuedAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val restart =
+        freshRestartWithAQueuedAnswer(stored = true, callId = null, liveSessionId = null)
+
+      assertThat(restart.heard).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithAnUnstoredBackgroundAnswerQueued_stillSendsIt() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = false)
+
+      assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithQueuedAnswerMissingFromHistory_keepsItsCallInHistory() {
+    runBlocking(BackgroundToolCalls) {
+      val restart =
+        freshRestartWithAQueuedAnswer(stored = true, liveSessionId = null, storeAnswer = false)
+
+      assertThat(restart.history.mapNotNull { it.functionCall?.name }).containsExactly("slow")
+      assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartAfterBackgroundAnswerWriteFails_dropsStoredAndReplaysUnstored() {
+    runBlocking(BackgroundToolCalls) {
+      val stored = freshRestartWithAQueuedAnswer(stored = true, failOnAnswerWrite = true)
+      assertThat(stored.heard).isEmpty()
+      assertThat(stored.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+
+      val unstored =
+        freshRestartWithAQueuedAnswer(
+          stored = true,
+          liveSessionId = null,
+          storeAnswer = false,
+          failOnAnswerWrite = true,
+        )
+      assertThat(unstored.history.mapNotNull { it.functionCall?.name }).containsExactly("slow")
+      assertThat(unstored.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartAfterInTurnAnswerWriteCancels_doesNotResendIt() {
+    runBlocking {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, failOnAnswerWrite = true)
+
+      assertThat(restart.heard).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWhoseHistoryLacksAStoredBackgroundAnswer_stillSendsItOnce() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, currentTurnOnly = true)
+
+      assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
+    }
+  }
+
+  @Test
+  fun runLive_freshRestartWithABackgroundStreamQueued_dropsOnlyItsStoredPendingAnswer() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, streams = true)
+
+      assertThat(restart.heard).containsExactly(mapOf("result" to "300"))
+    }
+  }
+
+  @Test
+  fun runLive_storedBackgroundAnswerDuringTheDrain_reachesTheFreshSessionOnlyInItsHistory() {
+    runBlocking(BackgroundToolCalls) {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, drains = true)
+
+      assertThat(restart.heard).isEmpty()
+      assertThat(restart.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+    }
+  }
+
+  @Test
+  fun runLive_secondFreshRestartWhoseHistoryDropsTheNarratedAnswer_stillSendsTheQueuedOne() {
+    runBlocking(BackgroundToolCalls) {
+      secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = false)
+    }
+  }
+
+  @Test
+  fun runLive_secondFreshRestartKeepingAnEarlierAnswerToTheSameCallId_stillSendsTheQueuedOne() {
+    runBlocking(BackgroundToolCalls) {
+      secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = true)
+    }
+  }
+
+  /**
+   * Restarts fresh twice while `slow`'s answer is queued; the third session's history drops its
+   * narration. With [reusesCallId], an earlier call answered under the same id stays in it.
+   */
+  private suspend fun secondFreshRestartDroppingTheNarratedAnswer(reusesCallId: Boolean) {
+    // Arrange: `slow`'s queued answer is narrated before `fast`'s last answer, which drops it.
+    val oldAnswered = CompletableDeferred<Unit>()
+    val writing = CompletableDeferred<Unit>()
+    val slowReleased = CompletableDeferred<Unit>()
+    val slowAnswered = CompletableDeferred<Unit>()
+    val fastAnswered = CompletableDeferred<Unit>()
+    val nextSent = CompletableDeferred<Unit>()
+    val first =
+      ScriptedConn("c0") {
+        if (reusesCallId) {
+          emit(modelFunctionCallResponse("old", id = "c1"))
+          oldAnswered.await()
+        }
+        emit(modelFunctionCallResponse("slow", id = "c1").copy(liveSessionId = "live-1"))
+        emit(goAway())
+      }
+    val second =
+      ScriptedConn("c1") {
+        writing.await()
+        emit(modelFunctionCallResponse("fast", id = "c2"))
+        fastAnswered.await()
+        emit(goAway())
+      }
+    second.onSendRealtime = {
+      writing.complete(Unit)
+      awaitCancellation()
+    }
+    val heard = mutableListOf<Map<String, Any?>>()
+    val third =
+      ScriptedConn("c2") {
+        nextSent.await()
+        emit(turnComplete())
+        it.closed.await()
+      }
+    third.onSendContent = { content ->
+      content.parts.mapNotNullTo(heard) {
+        it.functionResponse?.takeIf { r -> r.name == "slow" }?.response
+      }
+      if (content.parts.any { it.text == "next" }) nextSent.complete(Unit)
+    }
+    val queue = LiveRequestQueue()
+    val audio = RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = ByteArray(640)))
+    val model =
+      RecordingLiveModel(first, second, third) { connects ->
+        if (connects == 2) queue.sendRealtime(audio)
+        if (connects == 3) queue.sendContent(userMessage("next"))
+      }
+    val slow =
+      nonBlockingTool("slow") {
+        slowReleased.await()
+        "late"
+      }
+    // Streaming tools answer in the turn, so its response triggers the latest-response rewrite.
+    val fast =
+      @OptIn(FrameworkInternalApi::class)
+      object : BaseTool("fast", "A tool.") {
+        override val isStreaming = true
+
+        override fun declaration() = null
+
+        override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+          slowReleased.complete(Unit)
+          slowAnswered.await()
+          return "quick"
+        }
+      }
+    val old = DummyTool("old") { _, _ -> "earlier" }
+    val agent = LlmAgent(name = "agent", model = model, tools = listOf(old, slow, fast))
+
+    val unused =
+      InMemoryRunner(agent = agent)
+        .runLive("u", "s", queue)
+        .onEach { event ->
+          val answered = event.functionResponses().map { it.name }
+          if ("old" in answered) oldAnswered.complete(Unit)
+          if ("slow" in answered) slowAnswered.complete(Unit)
+          if ("fast" in answered) fastAnswered.complete(Unit)
+          if (event.turnComplete) queue.close()
+        }
+        .toList()
+
+    // Assert: the third session's history lacks the answer, so it hears the queued copy once.
+    val history = model.connectedRequests[2].contents.flatMap { it.parts }
+    assertThat(history.mapNotNull { it.text }.joinToString()).doesNotContain("late")
+    assertThat(heard).containsExactly(mapOf("result" to "late"))
+  }
+
+  /** What a restarted connection heard as answers to `slow`, and the history it opened with. */
+  private data class RestartResult(val heard: List<Map<String, Any?>>, val history: List<Part>)
+
+  /**
+   * Restarts a fresh session on a go-away while a background answer to `slow`, called as [callId]
+   * in live session [liveSessionId], is still queued. [stored] runs through a runner, whose session
+   * stores the answer; otherwise nothing stores it. [streams] makes the call return a Flow whose
+   * first value the go-away waits for, [currentTurnOnly] keeps only the turn the user's next words
+   * start, [drains] answers during a go-away's drain instead of behind a stuck write, and
+   * [storeAnswer] controls whether the session stores `slow`'s answer event, and
+   * [failOnAnswerWrite] stalls/cancels the first connection while writing `slow`'s answer.
+   */
+  private suspend fun freshRestartWithAQueuedAnswer(
+    stored: Boolean,
+    callId: String? = "c1",
+    liveSessionId: String? = "live-1",
+    streams: Boolean = false,
+    currentTurnOnly: Boolean = false,
+    drains: Boolean = false,
+    storeAnswer: Boolean = true,
+    failOnAnswerWrite: Boolean = false,
+  ): RestartResult {
+    val writing = CompletableDeferred<Unit>()
+    val draining = CompletableDeferred<Unit>()
+    val answerSeen = CompletableDeferred<Unit>()
+    val valueQueued = CompletableDeferred<Unit>()
+    val nextSent = CompletableDeferred<Unit>()
+    // A stuck write, or a drain's stopped sender, keeps the answer unsent for the restart.
+    val first =
+      ScriptedConn("c0") {
+        if (!drains && !failOnAnswerWrite) writing.await()
+        emit(modelFunctionCallResponse("slow", id = callId).copy(liveSessionId = liveSessionId))
+        if (drains) {
+          emit(LlmResponse(content = modelMessage("checking")))
+          emit(goAway(timeLeft = 5.seconds))
+          draining.complete(Unit)
+        }
+        answerSeen.await()
+        if (failOnAnswerWrite) writing.await()
+        if (streams) valueQueued.await()
+        if (currentTurnOnly) emit(inputTranscription("And tomorrow?", finished = true))
+        emit(if (drains) turnComplete() else goAway())
+      }
+    first.onSendRealtime = {
+      writing.complete(Unit)
+      awaitCancellation()
+    }
+    if (failOnAnswerWrite) {
+      first.onSendContent = {
+        writing.complete(Unit)
+        awaitCancellation()
+      }
+    }
+    val heard = mutableListOf<Map<String, Any?>>()
+    val second =
+      ScriptedConn("c1") {
+        nextSent.await()
+        emit(turnComplete())
+        it.closed.await()
+      }
+    second.onSendContent = { content ->
+      content.parts.mapNotNullTo(heard) {
+        it.functionResponse?.takeIf { r -> r.name == "slow" }?.response
+      }
+      if (content.parts.any { it.text == "next" }) nextSent.complete(Unit)
+    }
+    val queue = LiveRequestQueue()
+    // Queued behind anything left over, so the restarted connection writes those first.
+    val model =
+      RecordingLiveModel(first, second) { connects ->
+        if (connects == 2) queue.sendContent(userMessage("next"))
+      }
+    val slow =
+      nonBlockingTool("slow") {
+        if (drains) draining.await()
+        if (!streams) return@nonBlockingTool "done"
+        flow {
+          emit("300")
+          // The value is queued once emit returns.
+          valueQueued.complete(Unit)
+          awaitCancellation()
+        }
+      }
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model = model,
+        tools = listOf(slow),
+        includeContents = if (currentTurnOnly) LlmAgent.IncludeContents.NONE else null,
+      )
+    if (!drains && !failOnAnswerWrite) {
+      queue.sendRealtime(
+        RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = ByteArray(640)))
+      )
+    }
+    val events =
+      if (stored) {
+        val inner = InMemorySessionService()
+        val sessions =
+          if (storeAnswer) inner
+          else
+            object : SessionService by inner {
+              override suspend fun appendEvent(session: Session, event: Event): Event =
+                if (event.functionResponses().any { it.name == "slow" }) event
+                else inner.appendEvent(session, event)
+            }
+        InMemoryRunner(agent = agent, sessionService = sessions).runLive("u", "s", queue)
+      } else {
+        agent.runLive(liveContextFor(agent, queue))
+      }
+
+    val unused =
+      events
+        .onEach { event ->
+          if (event.functionResponses().any { it.name == "slow" }) answerSeen.complete(Unit)
+          // Only the restarted session's turn ends the run; a drain's turn ends before it.
+          if (event.turnComplete && nextSent.isCompleted) queue.close()
+        }
+        .toList()
+
+    return RestartResult(heard, model.connectedRequests[1].contents.flatMap { it.parts })
+  }
+
+  @Test
   fun runLive_freshRestartWhileABackgroundCallRuns_keepsTheCallForItsAnswer() {
     runBlocking(BackgroundToolCalls) {
       val history = freshRestartWhileABackgroundCallRuns(liveSessionId = null)

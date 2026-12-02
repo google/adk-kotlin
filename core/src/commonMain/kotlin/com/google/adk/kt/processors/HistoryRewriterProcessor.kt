@@ -55,6 +55,8 @@ internal class HistoryRewriterProcessor {
     isolationScope: String? = null,
     userContent: Content? = null,
     handoffInputId: String? = null,
+    // Collects the ids of the events whose function responses are kept, narrated or not.
+    answerIds: MutableSet<String> = mutableSetOf(),
     // Calls kept without a response, because their answers may still arrive.
     keptCallIds: Set<String> = emptySet(),
   ): List<Content> {
@@ -115,6 +117,10 @@ internal class HistoryRewriterProcessor {
 
     // A result goes with its call when the call is presented as context, or it pairs with nothing.
     val narratedCallIds = mutableSetOf<String>()
+    // Rearranging can merge answers into one event but reuses their parts, mapped to their events.
+    val answerEvents = mutableMapOf<PartRef, String>()
+    // A narrated answer counts as kept only if its narration survives the rearranging below.
+    val narratedAnswers = mutableMapOf<EventRef, String>()
     val filteredEvents = buildList {
       for (event in mergeTranscriptions(recoveredEvents)) {
         if (event.content == null) continue
@@ -123,10 +129,17 @@ internal class HistoryRewriterProcessor {
             event.functionResponses().any { it.id in narratedCallIds }
         if (!narrate) {
           add(event)
+          event.content.parts
+            .filter { it.functionResponse != null }
+            .associateTo(answerEvents) { PartRef(it) to event.id }
           continue
         }
         event.functionCalls().mapNotNullTo(narratedCallIds) { it.id }
-        presentOtherAgentMessage(event)?.let { add(it) }
+        val narrated = presentOtherAgentMessage(event) ?: continue
+        add(narrated)
+        if (event.functionResponses().isNotEmpty()) {
+          narratedAnswers[EventRef(narrated)] = event.id
+        }
       }
     }
 
@@ -141,6 +154,8 @@ internal class HistoryRewriterProcessor {
         .let { dropOrphanedFunctionCalls(it, keptCallIds) }
         .mapNotNull { event ->
           val content = event.content ?: return@mapNotNull null
+          content.parts.mapNotNullTo(answerIds) { answerEvents[PartRef(it)] }
+          narratedAnswers[EventRef(event)]?.let(answerIds::add)
           stripClientFunctionCallIds(content)
         }
     // The unscoped delegating call was filtered out, so restate the task as the opening turn.
@@ -430,6 +445,13 @@ internal class HistoryRewriterProcessor {
     override fun equals(other: Any?): Boolean = other is EventRef && event === other.event
 
     override fun hashCode(): Int = event.id.hashCode()
+  }
+
+  /** Wraps a function-response [Part] so map keys compare by reference identity (`===`). */
+  private class PartRef(val part: Part) {
+    override fun equals(other: Any?): Boolean = other is PartRef && part === other.part
+
+    override fun hashCode(): Int = part.functionResponse?.id.hashCode()
   }
 
   /**

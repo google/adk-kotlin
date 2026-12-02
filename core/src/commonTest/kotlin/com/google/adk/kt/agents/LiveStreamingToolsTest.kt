@@ -34,12 +34,17 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -47,6 +52,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -564,6 +570,115 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun discardQueuedAnswers_rightAfterTheCallerStoredTheAnswer_dropsIt() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+      val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+      tools.runInBackground(DummyTool("lookup"), "b1", answer) { answer }
+      // A restart can discard as soon as the caller has stored the answer, before the call resumes.
+      tools.nextEvent().handled.complete(Unit)
+      assertThat(tools.discardQueuedAnswers(setOf(answer.id))).hasSize(1)
+      yield()
+      queue.close()
+
+      assertWithMessage("an answer the fresh session's history holds was received")
+        .that(queue.receiveRequest())
+        .isNull()
+    }
+  }
+
+  @Test
+  fun discardQueuedAnswers_answerOnlyALaterHistoryHolds_dropsItThen() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+      val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+      tools.runInBackground(DummyTool("lookup"), "b1", answer) { answer }
+      tools.nextEvent().handled.complete(Unit)
+      yield()
+
+      // The first fresh session's history lacks the answer; the second one's holds it.
+      assertThat(tools.discardQueuedAnswers(emptySet())).isEmpty()
+      assertThat(tools.discardQueuedAnswers(setOf(answer.id))).hasSize(1)
+      queue.close()
+
+      assertWithMessage("an answer the second fresh session's history holds was received")
+        .that(queue.receiveRequest())
+        .isNull()
+    }
+  }
+
+  @Test
+  fun stopRunning_beforeTheCallerStoredABackgroundAnswer_neverQueuesIt() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+      val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+      tools.runInBackground(DummyTool("lookup"), "b1", answer) { answer }
+      val delivered = tools.nextEvent()
+
+      tools.stopRunning()
+      // A handover's turn still emits the event it took, after the stop.
+      delivered.handled.complete(Unit)
+      queue.close()
+
+      assertWithMessage("a stopped background call's answer was received")
+        .that(queue.receiveRequest())
+        .isNull()
+    }
+  }
+
+  @Test
+  fun stopRunning_whileHandledIsEnqueuing_waitsForEnqueueToFinish() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", Dispatchers.Default)
+      val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+      tools.runInBackground(DummyTool("lookup"), "b1", answer) { answer }
+      val delivered = tools.nextEvent()
+
+      // A suspended receiveRequest() dispatches synchronously inside queue.enqueue(), letting the
+      // test hold the completion handler mid-enqueue while stopRunning() cancels the call.
+      val inEnqueue = CompletableDeferred<Unit>()
+      val releaseEnqueue = CompletableDeferred<Unit>()
+      val intercept =
+        object : CoroutineDispatcher() {
+          override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (inEnqueue.complete(Unit)) runBlocking { releaseEnqueue.await() }
+            Dispatchers.Default.dispatch(context, block)
+          }
+        }
+      val waiting =
+        launch(intercept, start = CoroutineStart.UNDISPATCHED) {
+          val unused = queue.receiveRequest()
+        }
+      val completing = launch(Dispatchers.Default) { delivered.handled.complete(Unit) }
+      val stoppedEarly =
+        try {
+          inEnqueue.await()
+          val stopping = async(Dispatchers.Default) { tools.stopRunning() }
+          val early = withTimeoutOrNull(100.milliseconds) { stopping.await() } != null
+          releaseEnqueue.complete(Unit)
+          withTimeout(5.seconds) { stopping.await() }
+          early
+        } finally {
+          releaseEnqueue.complete(Unit)
+          queue.close()
+          withContext(NonCancellable) {
+            completing.join()
+            waiting.join()
+            tools.close()
+          }
+        }
+
+      assertWithMessage("stopRunning returned before an in-flight enqueue finished")
+        .that(stoppedEarly)
+        .isFalse()
+    }
+  }
+
+  @Test
   fun stopAll_streamRunning_leavesNoStreamToStop() {
     runBlocking {
       val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
@@ -819,5 +934,45 @@ class LiveStreamingToolsTest {
 
     // Both answers carry the call's id, but neither counts as the caller answering it.
     assertThat(requests.map { it.ownAnswer }).containsExactly(true, true)
+  }
+
+  @Test
+  fun backgroundCallIds_keepsACallUntilItsQueuedAnswerIsTaken() {
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+      val release = CompletableDeferred<Unit>()
+      val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+
+      tools.runInBackground(DummyTool("lookup"), "b1", answer) {
+        release.await()
+        answer
+      }
+      assertThat(tools.backgroundCallIds()).containsExactly("b1")
+      release.complete(Unit)
+      tools.nextEvent().handled.complete(Unit)
+      yield()
+      assertThat(tools.backgroundCallIds()).containsExactly("b1")
+      val queued = checkNotNull(queue.receiveQueued())
+      assertThat(queued.ownAnswer).isTrue()
+      tools.onRequestWritten(queued.request)
+
+      assertThat(tools.backgroundCallIds()).isEmpty()
+      val unused = tools.close()
+    }
+  }
+
+  @Test
+  fun backgroundCallIds_queueClosedBeforeHandledCompletes_doesNotKeepCall() = runBlocking {
+    val queue = LiveRequestQueue()
+    val tools = toolsFor(queue)
+    tools.runInBackground(DummyTool("lookup"), "b1", b1Answer()) { b1Answer() }
+    val delivered = tools.nextEvent()
+    queue.close()
+    delivered.handled.complete(Unit)
+    yield()
+
+    assertThat(tools.backgroundCallIds()).isEmpty()
+    val unused = tools.close()
   }
 }

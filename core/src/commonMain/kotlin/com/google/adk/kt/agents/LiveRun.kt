@@ -270,6 +270,12 @@ internal class LiveRun(
   }
 
   /**
+   * The ids of the answer events the last built request's history holds, narrated or not. A call id
+   * can be answered more than once, so the answers are told apart by their events.
+   */
+  @Volatile var historyAnswerIds: Set<String> = emptySet()
+
+  /**
    * The calls the live tools ran in the background, which the history keeps unanswered since their
    * answers may still arrive. Each live session sets it only while its request is built, so a later
    * round's history leaves out the calls an earlier round's tools stopped.

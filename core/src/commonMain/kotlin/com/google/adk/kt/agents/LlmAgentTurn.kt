@@ -515,6 +515,12 @@ internal class LlmAgentTurn(
         liveRun().historyKeptCallIds = emptySet()
       } ?: return false
     if (firstSession) agent.warnIfLiveOutputSchemaUnsupported()
+    // A fresh session's history may already hold a queued background answer; send it only once.
+    if (resumptionHandle.load() == null) {
+      val dropped = liveTools?.discardQueuedAnswers(liveRun().historyAnswerIds).orEmpty()
+      val pending = pendingRequest.load()
+      if (pending != null && dropped.any { it === pending.request }) pendingRequest.store(null)
+    }
     var attempt = 0
     while (true) {
       liveTools?.onBeforeConnect()
@@ -913,7 +919,10 @@ internal class LlmAgentTurn(
         }
         val sender = launch {
           // Re-send what the dead attempt had taken off the queue but not yet written.
-          pendingRequest.load()?.let { pending -> if (!sendOrReplay(pending)) return@launch }
+          pendingRequest.load()?.let { pending ->
+            if (!sendOrReplay(pending)) return@launch
+            liveTools?.onRequestWritten(pending.request)
+          }
           pendingRequest.store(null)
           while (true) {
             // Left in the queue, so a restart, transfer or block after the drain still gets it.
@@ -931,6 +940,7 @@ internal class LlmAgentTurn(
             // Copied once, as taken off the queue; the replay above is not copied again.
             liveTools?.copyInput(queued.request)
             if (!sendOrReplay(pending)) return@launch
+            liveTools?.onRequestWritten(queued.request)
             pendingRequest.store(null)
           }
           // receiveQueued returns null only once the caller has closed the queue.
@@ -1438,14 +1448,17 @@ internal class LlmAgentTurn(
    * spoken input, as ADK Python's restart does, or after a go-away with no handle.
    *
    * It runs with the resumption handle cleared and reads the same queue, which redelivers a request
-   * whose receive was cancelled. A request the sender took but had not stored goes first; a stored
-   * one is already in the history. It also starts with a fresh reconnect budget.
+   * whose receive was cancelled. An unstored request or a tracked background answer the sender had
+   * not finished writing goes first; [runLiveSession] drops a background answer the fresh history
+   * already holds. It also starts with a fresh reconnect budget.
    */
   private fun restartedTurn(): LlmAgentTurn {
     val restartContext = context.copy(runConfig = context.runConfig?.forNewLiveSession())
     val next = LlmAgentTurn(agent, restartContext, requestProcessors, responseProcessors, liveTools)
     val pending = pendingRequest.load()
-    if (pending != null && !pending.persisted) {
+    if (
+      pending != null && (!pending.persisted || liveTools?.isQueuedAnswer(pending.request) == true)
+    ) {
       next.pendingRequest.store(pending)
     } else {
       // A stored tool answer goes to the next connection in history, so record it as sent now.
