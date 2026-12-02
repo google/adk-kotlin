@@ -975,7 +975,7 @@ class A2aConvertersTest {
 
   @Test
   fun taskToEvent_withStructUsageOnFirstArtifact_skipsLaterArtifacts() {
-    // ADK Python sends usage as a protobuf Struct, whose numbers arrive as doubles.
+    // A2A metadata is a protobuf Struct, whose numbers arrive as doubles.
     val task = taskWithFirstArtifact(MetadataKeys.USAGE to mapOf("totalTokenCount" to 7.0))
 
     assertThat(task.toAdkEvent(invocationContext).errorCode).isNull()
@@ -2565,6 +2565,60 @@ class A2aConvertersTest {
     assertThat(result.content?.parts).isEmpty()
     assertThat(result.taskId).isEqualTo("task-1")
     assertThat(result.contextId).isEqualTo("context-1")
+  }
+
+  @Test
+  fun taskToEvent_withStructMetadataOnArtifact_readsWholeNumberDoubles() {
+    val grounding =
+      mapOf(
+        "groundingSupports" to
+          listOf(
+            mapOf("groundingChunkIndices" to listOf(0.0, 1.0), "confidenceScores" to listOf(0.5))
+          )
+      )
+    val usage = mapOf("totalTokenCount" to 7.0)
+    val task =
+      peerTask(
+        TaskState.TASK_STATE_COMPLETED,
+        artifacts =
+          listOf(
+            artifact(
+              "artifact-1",
+              mapOf(MetadataKeys.USAGE to usage, MetadataKeys.GROUNDING to grounding),
+            )
+          ),
+      )
+
+    val result = task.toAdkEvent(invocationContext)
+
+    assertThat(result.usageMetadata?.totalTokenCount).isEqualTo(7)
+    val support = result.groundingMetadata?.groundingSupports?.single()
+    assertThat(support?.groundingChunkIndices).containsExactly(0, 1).inOrder()
+    assertThat(support?.confidenceScores).containsExactly(0.5f)
+  }
+
+  @Test
+  fun taskToEvent_withWholeNumberDoubleInJsonString_readsIt() {
+    val task =
+      peerTask(
+        TaskState.TASK_STATE_COMPLETED,
+        artifacts =
+          listOf(artifact("artifact-1", mapOf(MetadataKeys.USAGE to "{\"totalTokenCount\":7.0}"))),
+      )
+
+    assertThat(task.toAdkEvent(invocationContext).usageMetadata?.totalTokenCount).isEqualTo(7)
+  }
+
+  @Test
+  fun taskToEvent_withFractionalUsageCount_dropsUsage() {
+    val usage = mapOf("totalTokenCount" to 7.5)
+    val task =
+      peerTask(
+        TaskState.TASK_STATE_COMPLETED,
+        artifacts = listOf(artifact("artifact-1", mapOf(MetadataKeys.USAGE to usage))),
+      )
+
+    assertThat(task.toAdkEvent(invocationContext).usageMetadata).isNull()
   }
 
   @Test

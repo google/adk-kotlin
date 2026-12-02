@@ -50,7 +50,11 @@ import kotlin.enums.enumEntries
 import kotlin.reflect.KClass
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
 import org.a2aproject.sdk.client.ClientEvent
 import org.a2aproject.sdk.client.MessageEvent
 import org.a2aproject.sdk.client.TaskEvent
@@ -102,7 +106,26 @@ internal fun serializerFor(clazz: KClass<*>): KSerializer<*>? =
 
 // A2A metadata values arrive either as a JSON string or as an already-decoded Map/primitive tree.
 private fun Any.toMetadataJsonElement(): JsonElement =
-  if (this is String) adkJson.parseToJsonElement(this) else anyToJsonElement(this)
+  (if (this is String) adkJson.parseToJsonElement(this) else anyToJsonElement(this))
+    .withWholeNumbers()
+
+/**
+ * Returns this element with every whole decimal such as `7.0` written as an integer. A2A metadata
+ * is a protobuf Struct, whose numbers are all doubles, so a count of 7 can arrive as `7.0`.
+ */
+private fun JsonElement.withWholeNumbers(): JsonElement =
+  when (this) {
+    is JsonObject -> JsonObject(mapValues { it.value.withWholeNumbers() })
+    is JsonArray -> JsonArray(map { it.withWholeNumbers() })
+    is JsonPrimitive ->
+      // Only decimals change; an integer is kept as written.
+      if (isString || '.' !in content) {
+        this
+      } else {
+        val number = doubleOrNull
+        number?.toLong()?.takeIf { it.toDouble() == number }?.let(::JsonPrimitive) ?: this
+      }
+  }
 
 private val PENDING_STATES = setOf(TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_SUBMITTED)
 
