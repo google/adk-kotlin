@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.models
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.AvatarConfig
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration

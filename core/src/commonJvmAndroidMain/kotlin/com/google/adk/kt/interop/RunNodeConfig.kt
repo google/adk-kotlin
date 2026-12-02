@@ -18,14 +18,12 @@ package com.google.adk.kt.interop
 
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 
 /**
  * Options for [InteropContextView.runNode] and [InteropContextView.runNodeBlocking]. Each property
  * has the default and meaning of the [Context.runNode] argument with the same name.
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 data class RunNodeConfig(
   val runId: String? = null,
   val useAsOutput: Boolean = false,

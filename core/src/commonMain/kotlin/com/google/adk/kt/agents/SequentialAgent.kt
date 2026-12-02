@@ -17,7 +17,6 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.events.Event
@@ -110,7 +109,6 @@ class SequentialAgent(
    * handle. A live run has no natural end, so each [LlmAgent] step is offered a `task_completed`
    * tool to signal it is done; calling it ends that step and the next takes over.
    */
-  @OptIn(ExperimentalLiveApi::class)
   override fun runLiveImpl(context: InvocationContext): Flow<Event> = flow {
     for ((index, subAgent) in subAgents.withIndex()) {
       // A hang-up skips the later steps; the first still sends what the caller queued before it.

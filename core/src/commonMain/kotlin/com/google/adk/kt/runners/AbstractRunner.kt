@@ -34,8 +34,6 @@ import com.google.adk.kt.agents.openLiveRun
 import com.google.adk.kt.agents.runsAsTool
 import com.google.adk.kt.agents.signalsTaskCompleted
 import com.google.adk.kt.agents.storedFromLiveModel
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ArtifactService
@@ -220,7 +218,6 @@ abstract class AbstractRunner : Runner {
    * @throws SessionNotFoundException from the flow if the session does not exist and this runner
    *   does not create missing sessions.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   override fun runAsync(
     userId: String,
     sessionId: String,
@@ -324,7 +321,6 @@ abstract class AbstractRunner : Runner {
    * @throws IllegalStateException from the flow if another live connection is reading
    *   [liveRequestQueue], or if a live node of the run starts while another one is connected.
    */
-  @ExperimentalLiveApi
   override fun runLive(
     userId: String,
     sessionId: String,
@@ -470,7 +466,6 @@ abstract class AbstractRunner : Runner {
    * Collects every [Toolset][com.google.adk.kt.tools.Toolset] and [BaseTool] reachable from
    * [current] into [into], walking [BaseAgent.subAgents], [Workflow] graphs, and [ToolNode]s.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun collectToolsToClose(current: Node, into: MutableSet<AutoCloseable>) {
     when (current) {
       is LlmAgent -> {
@@ -1207,7 +1202,6 @@ abstract class AbstractRunner : Runner {
    * [Workflow][com.google.adk.kt.workflow.Workflow] or a standalone node) runs through
    * [NodeRunner], and an agent as [runAgentRoot] decides.
    */
-  @OptIn(ExperimentalWorkflowApi::class, ExperimentalLiveApi::class)
   private fun runRoot(context: InvocationContext, isLiveCall: Boolean): Flow<Event> =
     when (val root = context.node ?: context.agent) {
       is BaseAgent -> if (isLiveCall) root.runLive(context) else runAgentRoot(root, context)
@@ -1218,7 +1212,6 @@ abstract class AbstractRunner : Runner {
    * Rejects, when the runner is built, a root that can't run. An agent root not passed as a node
    * keeps the classic flow, so no agent in its tree may set a mode.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun requireRunnableRoot() {
     val rootAgent = root as? BaseAgent ?: return
     if (rootAgent is LlmAgent && runsOnNodePath) {
@@ -1251,7 +1244,7 @@ abstract class AbstractRunner : Runner {
    * Runs an agent root. Under an [LlmAgent] passed as the runner's [node], the agent picked for
    * this turn runs as a workflow node; any other agent root keeps its own lifecycle.
    */
-  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  @OptIn(FrameworkInternalApi::class)
   private fun runAgentRoot(agent: BaseAgent, context: InvocationContext): Flow<Event> {
     val rootAgent = node as? LlmAgent ?: return agent.runAsync(context)
     val mode = AgentModeOverride(agent = rootAgent, mode = rootAgent.mode ?: AgentMode.CHAT)
@@ -1268,7 +1261,6 @@ abstract class AbstractRunner : Runner {
    * Picks which agent handles this turn. A follow-up turn can land on a sub-agent chosen from the
    * prior turn's history; a node root has no agent tree, so it always runs itself.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private suspend fun selectAgentToRun(context: InvocationContext): Node =
     (root as? BaseAgent)?.let { findAgentToRun(context, it) } ?: root
 
@@ -1362,7 +1354,6 @@ abstract class AbstractRunner : Runner {
    * `_resolve_task_delegator`, and the ancestor authors Python's `_resolve_resumed_agent` uses for
    * an interrupt inside a tool's sub-branch.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun resolveTaskDelegator(agent: BaseAgent, rootAgent: BaseAgent): BaseAgent {
     var delegator = agent
     var current = agent

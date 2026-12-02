@@ -17,7 +17,6 @@
 package com.google.adk.kt.interop
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.CONCURRENT_COLLECTION_MESSAGE
 import com.google.adk.kt.models.CONTEXT_UPDATES_UNSUPPORTED_MESSAGE
@@ -51,7 +50,6 @@ import org.reactivestreams.Publisher
  * any blocking work inside it, and fail a future rather than cancel it.
  */
 @AdkJavaInteropApi
-@ExperimentalLiveApi
 abstract class BaseFutureLiveConnection : LiveConnection {
 
   // receive()'s one-collector guard, as in SingleCollectorLiveConnection, which is internal.

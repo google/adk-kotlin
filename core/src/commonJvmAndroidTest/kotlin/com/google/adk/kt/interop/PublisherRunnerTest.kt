@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.interop
 
 import com.google.adk.kt.agents.LiveRequestQueue
@@ -23,8 +21,6 @@ import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.ContentInput
@@ -401,7 +397,6 @@ class PublisherRunnerTest {
     assertThat(model.connections[1].sent).contains(ContentInput(userMessage("second")))
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun runLive_workflowRoot_deliversItsNodesEventsThenCompletes(): Unit = runBlocking {
     val greet = node<Any?, String>("greet") { _, _ -> "hello" }

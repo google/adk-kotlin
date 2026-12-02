@@ -20,7 +20,6 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.openLiveRun
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
@@ -31,7 +30,6 @@ import kotlin.test.assertSame
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
-@OptIn(ExperimentalLiveApi::class)
 class TaskCompletionProcessorTest {
 
   private fun offeredToolNames(request: LlmRequest): List<String> =

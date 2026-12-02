@@ -15,7 +15,6 @@
  */
 package com.google.adk.kt.models
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
@@ -160,7 +159,6 @@ class GeminiLiveSendTest {
     assertThat(parts.mapNotNull { it.fileData?.fileUri }).containsExactly(gcsUri)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun sendRealtime_audioWithoutMimeType_goesAsSixteenKilohertzPcm(): Unit = runBlocking {
     val (connection, session) = connectionOn(MODEL)

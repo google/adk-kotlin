@@ -17,8 +17,6 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.callbacks.BeforeToolCallbacksResult
@@ -893,7 +891,6 @@ data class InvocationContext(
     this[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_CALL_ARGS] = capturedJson { toTraceJson(args) }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   private fun buildResponseEvent(
     tool: BaseTool,
     toolResult: Any?,
@@ -1219,7 +1216,6 @@ internal fun ContextFrameworkData.modeOverrideFor(agent: BaseAgent): AgentMode? 
  * [LlmAgent.includeContents], and a schema mismatch in its output saves nothing to
  * [LlmAgent.outputKey]. As in Python, only a node placement does this.
  */
-@OptIn(ExperimentalWorkflowApi::class)
 internal fun ContextFrameworkData.isSingleTurnNode(agent: BaseAgent): Boolean =
   modeOverrideFor(agent) == AgentMode.SINGLE_TURN
 
@@ -1227,7 +1223,6 @@ internal fun ContextFrameworkData.isSingleTurnNode(agent: BaseAgent): Boolean =
  * Whether [agent] runs single-turn by its node's mode override or else its own mode, which decides
  * its identity prompt, as Python checks `mode` there.
  */
-@OptIn(ExperimentalWorkflowApi::class)
 internal fun ContextFrameworkData.runsSingleTurn(agent: BaseAgent): Boolean =
   (modeOverrideFor(agent) ?: (agent as? LlmAgent)?.mode) == AgentMode.SINGLE_TURN
 

@@ -14,12 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -1069,7 +1065,6 @@ class LlmAgentLiveTest {
         )
     }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun runLive_turnSteeringCalls_areAnsweredInTheirTurn(): Unit =
     runBlocking(BackgroundToolCalls) {

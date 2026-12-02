@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(AdkJavaInteropApi::class, ExperimentalWorkflowApi::class)
+@file:OptIn(AdkJavaInteropApi::class)
 
 package com.google.adk.kt.interop
 
@@ -57,7 +57,6 @@ import com.fasterxml.jackson.databind.util.TokenBuffer
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.fitsInto
 import com.google.adk.kt.ids.Uuid
@@ -103,7 +102,6 @@ import kotlinx.coroutines.CoroutineDispatcher
  * number.
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 object FunctionNodes {
   /**
    * Returns a node named [name] that runs [body] on each input read as [inputType] and writes its

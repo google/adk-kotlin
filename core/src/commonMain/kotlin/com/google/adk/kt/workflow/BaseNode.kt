@@ -18,7 +18,6 @@ package com.google.adk.kt.workflow
 
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.agents.Context
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.serialization.anyToJsonElement
@@ -57,7 +56,6 @@ import kotlinx.coroutines.flow.flow
  * @property stateSchema Declares the state keys the node uses; keys containing a colon are not
  *   checked. Child nodes inherit it unless they declare their own.
  */
-@ExperimentalWorkflowApi
 @FrameworkInternalApi
 abstract class BaseNode(
   final override val name: String,

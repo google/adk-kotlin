@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.processors
 
@@ -24,8 +24,6 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.LlmAgent.IncludeContents
 import com.google.adk.kt.agents.openLiveRun
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
@@ -1589,7 +1587,6 @@ class ContentsProcessorTest {
   }
 
   // A live run's background call may still be answered; a turn-based run has nothing to wait for.
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_unansweredBackgroundCall_isKeptOnlyInALiveRun() {
     runBlocking {

@@ -14,13 +14,11 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
@@ -302,7 +300,7 @@ abstract class BaseAgent(
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
     val ic = context.invocationContext
     // The agent and its sub-agents build their history from the node's path and isolation scope.
-    @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+    @OptIn(FrameworkInternalApi::class)
     val agentContext =
       ic.copy(
         frameworkData =
@@ -328,7 +326,6 @@ abstract class BaseAgent(
    * The agent callbacks run as they do in [runAsync]; the model callbacks run where the agent
    * type's live flow calls them.
    */
-  @ExperimentalLiveApi
   fun runLive(parentContext: InvocationContext): Flow<Event> =
     runWithAgentCallbacks(parentContext) { runLiveImpl(it) }
 
@@ -343,7 +340,6 @@ abstract class BaseAgent(
    * @throws IllegalStateException when collected, if another live agent still reads the same
    *   [LiveRequestQueue].
    */
-  @ExperimentalLiveApi
   protected open fun runLiveImpl(context: InvocationContext): Flow<Event> = flow {
     throw UnsupportedOperationException(
       "${this@BaseAgent::class.simpleName} does not support live runs"

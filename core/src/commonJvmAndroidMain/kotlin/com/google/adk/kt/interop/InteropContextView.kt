@@ -19,7 +19,6 @@ package com.google.adk.kt.interop
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.events.Event
@@ -129,7 +128,6 @@ private constructor(private val context: Context, private val coroutineContext: 
    * before the calling node's published events are stored, so pass any data [node] needs as
    * [nodeInput] or write that data to state in an earlier node.
    */
-  @ExperimentalWorkflowApi
   @JvmOverloads
   fun runNode(
     node: Node,
@@ -163,7 +161,6 @@ private constructor(private val context: Context, private val coroutineContext: 
    *   the waiting thread is interrupted; that thread stays interrupted, and the event may still be
    *   stored
    */
-  @ExperimentalWorkflowApi
   fun emit(event: Event) {
     val hooks =
       checkNotNull(context.javaInteropHooks) {
@@ -175,7 +172,6 @@ private constructor(private val context: Context, private val coroutineContext: 
   }
 
   /** Sends [content] as a message from this node's Java body, as [emit] with an [Event] does. */
-  @ExperimentalWorkflowApi
   fun emit(content: Content) {
     emit(Event(content = content))
   }
@@ -191,7 +187,6 @@ private constructor(private val context: Context, private val coroutineContext: 
    *   three-argument overload instead
    */
   @CanIgnoreReturnValue
-  @ExperimentalWorkflowApi
   fun runNodeBlocking(node: Node, nodeInput: Any?): Any? {
     require(nodeInput !is RunNodeConfig) {
       "Pass the RunNodeConfig as the third argument of runNodeBlocking, not as the node input."
@@ -237,7 +232,6 @@ private constructor(private val context: Context, private val coroutineContext: 
    *   call, a [node] that finishes before the call blocks still returns its result.
    */
   @CanIgnoreReturnValue
-  @ExperimentalWorkflowApi
   fun runNodeBlocking(node: Node, nodeInput: Any?, config: RunNodeConfig): Any? {
     val hooks =
       checkNotNull(context.javaInteropHooks) {

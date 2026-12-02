@@ -18,7 +18,6 @@ package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Context
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.types.Schema
 import kotlinx.coroutines.flow.Flow
@@ -27,10 +26,6 @@ import kotlinx.coroutines.flow.Flow
  * A unit of work in a workflow graph.
  *
  * Node names must be unique within a graph, since the scheduler keys on them.
- *
- * Every member except [name] and [description] requires opting in to [ExperimentalWorkflowApi], so
- * implementing a node does too; those two need no opt-in because `App`, `Runner` and
- * `InvocationContext` expose a node as stable API.
  *
  * @property name Identifies the node within its graph.
  * @property description What the node does, for humans and for a model that may call it.
@@ -55,27 +50,21 @@ interface Node {
   val description: String
     get() = ""
 
-  @ExperimentalWorkflowApi
   val rerunOnResume: Boolean
     get() = false
 
-  @ExperimentalWorkflowApi
   val waitForOutput: Boolean
     get() = false
 
-  @ExperimentalWorkflowApi
   val config: NodeConfig
     get() = NodeConfig()
 
-  @ExperimentalWorkflowApi
   val inputSchema: Schema?
     get() = null
 
-  @ExperimentalWorkflowApi
   val outputSchema: Schema?
     get() = null
 
-  @ExperimentalWorkflowApi
   val stateSchema: Schema?
     get() = null
 
@@ -83,7 +72,6 @@ interface Node {
    * Whether the node runs only once every predecessor has completed, receiving all their outputs
    * keyed by node name. A fan-in node overrides this to true.
    */
-  @ExperimentalWorkflowApi
   val requiresAllPredecessors: Boolean
     get() = false
 
@@ -108,11 +96,11 @@ interface Node {
    * Java callers extend `BasePublisherNode`, which implements this from a Reactive Streams
    * `Publisher`.
    */
-  @ExperimentalWorkflowApi fun runNode(context: Context, nodeInput: Any?): Flow<Any?>
+  fun runNode(context: Context, nodeInput: Any?): Flow<Any?>
 }
 
 /** Validates [nodeInput] as this node does when it runs. */
-@OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@OptIn(FrameworkInternalApi::class)
 internal fun Node.validateInput(nodeInput: Any?): Any? = asBaseNode(this).validateInput(nodeInput)
 
 /** Validates that [name] is non-empty and contains no '/', '@', or '.' characters. */

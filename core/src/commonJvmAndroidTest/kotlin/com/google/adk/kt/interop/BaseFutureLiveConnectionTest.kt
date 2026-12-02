@@ -14,12 +14,9 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.interop
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.CONCURRENT_COLLECTION_MESSAGE
 import com.google.adk.kt.models.CONTEXT_UPDATES_UNSUPPORTED_MESSAGE
 import com.google.adk.kt.models.LlmResponse

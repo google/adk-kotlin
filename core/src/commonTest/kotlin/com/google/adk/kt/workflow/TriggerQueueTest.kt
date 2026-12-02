@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
-
 package com.google.adk.kt.workflow
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull

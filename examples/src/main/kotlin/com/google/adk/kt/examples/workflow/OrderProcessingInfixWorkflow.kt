@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
-
 package com.google.adk.kt.examples.workflow
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.models.Gemini
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.VertexCredentials

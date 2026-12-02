@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(AdkJavaInteropApi::class, ExperimentalLiveApi::class, FrameworkInternalApi::class)
+@file:OptIn(AdkJavaInteropApi::class, FrameworkInternalApi::class)
 
 package com.google.adk.kt.interop
 
@@ -25,7 +25,6 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.Param
 import com.google.adk.kt.annotations.Requiredness

@@ -14,11 +14,10 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class, ExperimentalAtomicApi::class)
+@file:OptIn(ExperimentalAtomicApi::class)
 
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.types.Content
@@ -52,9 +51,7 @@ internal data class QueuedLiveRequest(val request: LiveRequest, val ownAnswer: B
  *
  * ADK Python makes the same trade, with an `asyncio.Queue` that sets no maximum.
  */
-class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
-  // Only the constructor and senders need the opt-in, so a stable type can hold a queue without it.
-
+class LiveRequestQueue : AutoCloseable {
   /**
    * Holds a request the channel already handed to a [receiveQueued] call that was then cancelled,
    * so the next call returns it instead of losing it. That happens, for example, when a reconnect
@@ -202,7 +199,6 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
    *
    * Use this one to attach a [LiveRequest.stateDelta]; the other senders send input without one.
    */
-  @ExperimentalLiveApi
   fun send(request: LiveRequest) {
     val queued = request.copy(stateDelta = request.stateDelta.toMap())
     // Forward the state change before closing so it is delivered like any other request.
@@ -227,7 +223,6 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
    * @param partial Whether this update leaves the model's current turn open.
    */
   @JvmOverloads
-  @ExperimentalLiveApi
   fun sendContent(content: Content, partial: Boolean = false) {
     send(LiveRequest(ContentInput(content, partial)))
   }
@@ -236,25 +231,21 @@ class LiveRequestQueue @ExperimentalLiveApi constructor() : AutoCloseable {
    * Sends a [RealtimeInput.Audio] chunk, a [RealtimeInput.Video] frame, or an activity signal in
    * realtime mode.
    */
-  @ExperimentalLiveApi
   fun sendRealtime(input: RealtimeInput) {
     send(LiveRequest(input))
   }
 
   /** Marks the start of user activity, when automatic activity detection is disabled. */
-  @ExperimentalLiveApi
   fun sendActivityStart() {
     sendRealtime(RealtimeInput.ActivityStart)
   }
 
   /** Marks the end of user activity, when automatic activity detection is disabled. */
-  @ExperimentalLiveApi
   fun sendActivityEnd() {
     sendRealtime(RealtimeInput.ActivityEnd)
   }
 
   /** Marks the end of the audio stream, forcing the model to flush what it has. */
-  @ExperimentalLiveApi
   fun sendAudioStreamEnd() {
     sendRealtime(RealtimeInput.AudioStreamEnd)
   }

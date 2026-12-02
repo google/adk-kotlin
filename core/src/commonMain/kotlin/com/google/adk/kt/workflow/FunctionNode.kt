@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 // typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
 @file:Suppress("KotlinReflectNeeded")
 
@@ -25,7 +25,6 @@ import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.auth.adkSecretRevealingJson
@@ -70,7 +69,6 @@ import kotlinx.serialization.descriptors.nullable
  *   output, an [Event] passes through as it is, and a [RequestInput] fails. Any other value, a
  *   [Content] included, is output as its JSON form under [O]'s serializer.
  */
-@ExperimentalWorkflowApi
 class FunctionNode<I, O>
 private constructor(
   name: String,
@@ -304,7 +302,6 @@ private constructor(
    * from its own confirmation.
    */
   @AdkJavaInteropApi
-  @ExperimentalWorkflowApi
   fun toBuilder(): Builder<I, O> =
     Builder.create<I, O>()
       .name(name)
@@ -331,7 +328,6 @@ private constructor(
    * decode without a type.
    */
   @AdkJavaInteropApi
-  @ExperimentalWorkflowApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder<I, O> private constructor() {
     private var name: String? = null
@@ -525,7 +521,6 @@ private constructor(
      * @throws WorkflowConfigurationException if [maxParallelWorkers] is less than 1.
      */
     @AdkJavaInteropApi
-    @ExperimentalWorkflowApi
     @JvmStatic
     @JvmOverloads
     fun <I, O> parallelOf(
@@ -614,7 +609,6 @@ private constructor(
  * successors, its `runNode` caller, or its parallel output slot get `null`.
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 fun interface NodeBody<I, O> {
   @Throws(Exception::class) fun apply(context: Context, input: I): O
 
@@ -663,7 +657,6 @@ internal fun requireNoOutput(nodeName: String, event: Event) {
  * so it must not block, and an exception it throws fails the run.
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 fun interface ConfirmationPredicate<in I> {
   @Throws(Exception::class) fun test(context: Context, input: I): Boolean
 }
@@ -810,7 +803,6 @@ internal fun PortCodec<*>.schemaForm(value: Any?, what: String): Any? =
  *   type, a nested `ByteArray`, or has no usable serializer and is not `Content`, `Event`, `Any`,
  *   or `Unit`, or if [requireConfirmation] is true with `rerunOnResume = false`.
  */
-@ExperimentalWorkflowApi
 inline fun <reified I, reified O> node(
   name: String,
   description: String = "",
@@ -850,7 +842,6 @@ inline fun <reified I, reified O> node(
  * @throws WorkflowConfigurationException if [I] or [O] is not a valid port type, as in the other
  *   [node] overload, or with `rerunOnResume = false`.
  */
-@ExperimentalWorkflowApi
 inline fun <reified I, reified O> node(
   name: String,
   description: String = "",
@@ -916,7 +907,6 @@ internal inline fun <reified I, reified O> buildFunctionNode(
  * [Node]'s `flow {}`, `emit(content)` emits a raw value instead, which becomes the output. A Java
  * body uses `InteropContextView.of(context).emit(content)`.
  */
-@ExperimentalWorkflowApi
 suspend fun FlowCollector<Event>.emit(content: Content) {
   emit(Event(content = content))
 }
@@ -990,7 +980,6 @@ private fun isOpenPolymorphic(serializer: KSerializer<*>, classifier: KClassifie
  * @throws IllegalArgumentException if [name] is invalid, as in [node].
  * @throws WorkflowConfigurationException if [maxParallelWorkers] is less than 1, or as in [node].
  */
-@ExperimentalWorkflowApi
 inline fun <reified I, reified O> parallelNode(
   name: String,
   description: String = "",
@@ -1031,7 +1020,6 @@ inline fun <reified I, reified O> parallelNode(
  * @throws IllegalArgumentException if [name] is invalid, as in [node].
  * @throws WorkflowConfigurationException if [maxParallelWorkers] is less than 1, or as in [node].
  */
-@ExperimentalWorkflowApi
 inline fun <reified I, reified O> parallelNode(
   name: String,
   description: String = "",
@@ -1070,7 +1058,6 @@ inline fun <reified I, reified O> parallelNode(
  * @param maxParallelWorkers Maximum number of items run at a time, or `null` for no limit.
  * @throws WorkflowConfigurationException if [maxParallelWorkers] is less than 1.
  */
-@ExperimentalWorkflowApi
 inline fun <reified I, reified O> parallelNode(
   node: FunctionNode<I, O>,
   maxParallelWorkers: Int? = null,

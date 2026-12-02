@@ -23,7 +23,6 @@ import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.agents.ToolExecutionMode
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterAgentCallback
@@ -233,7 +232,6 @@ class AgentToolTest {
   }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun run_wrappedTreeWithATaskAgent_runsTheTaskAndReturnsTheReply() = runBlocking {
     // Arrange: the wrapped coordinator delegates to a task agent, which needs the node path.
     val worker =
@@ -271,7 +269,6 @@ class AgentToolTest {
   }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun constructor_nonLlmAgentWithAModeBelow_throws() {
     // Arrange: only an LlmAgent root can run its tree's modes as a node.
     val worker = LlmAgent(name = "worker", model = DummyModel("w"), mode = AgentMode.TASK)
@@ -288,7 +285,6 @@ class AgentToolTest {
   }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun constructor_singleTurnAgent_throws() {
     // Arrange: a mode puts the tree on the node path, whose runner rejects a single-turn root.
     val agent = LlmAgent(name = "single", model = DummyModel("s"), mode = AgentMode.SINGLE_TURN)
@@ -301,7 +297,6 @@ class AgentToolTest {
   }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun constructor_taskAgent_throws() {
     // Arrange: a task's output is a finish_task response, which AgentTool's text result loses.
     val agent = LlmAgent(name = "task", model = DummyModel("t"), mode = AgentMode.TASK)

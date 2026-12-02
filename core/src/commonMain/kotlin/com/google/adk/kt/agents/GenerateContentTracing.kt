@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.ExperimentalPrewarmingApi
 import com.google.adk.kt.models.Gemini
 import com.google.adk.kt.models.LlmRequest
@@ -144,7 +143,7 @@ private fun aggregateTokens(first: Int?, second: Int?): Int? =
  * for every Gemini id and for that last case.
  */
 // Only reads which model a pool wraps, which is not experimental behavior.
-@OptIn(ExperimentalLiveApi::class, ExperimentalPrewarmingApi::class)
+@OptIn(ExperimentalPrewarmingApi::class)
 internal fun genAiSystemName(model: Model): String {
   // A pool reports the system of the model whose connections it keeps.
   if (model is PrewarmingLiveModel) return genAiSystemName(model.model)

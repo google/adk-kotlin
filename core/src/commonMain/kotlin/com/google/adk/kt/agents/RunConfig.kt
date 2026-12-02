@@ -17,7 +17,6 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.logging.LoggerFactory
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
@@ -89,7 +88,7 @@ constructor(
   val streamingMode: StreamingMode = StreamingMode.NONE,
   val maxLlmCalls: Int = 500,
   val customMetadata: Map<String, Any>? = null,
-  @OptIn(ExperimentalLiveApi::class) val live: LiveRunConfig = LiveRunConfig(),
+  val live: LiveRunConfig = LiveRunConfig(),
   val toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL,
 ) {
   init {
@@ -125,7 +124,7 @@ constructor(
     private var streamingMode: StreamingMode = StreamingMode.NONE
     private var maxLlmCalls: Int = 500
     private var customMetadata: Map<String, Any>? = null
-    @OptIn(ExperimentalLiveApi::class) private var live: LiveRunConfig = LiveRunConfig()
+    private var live: LiveRunConfig = LiveRunConfig()
     private var toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL
 
     fun streamingMode(streamingMode: StreamingMode): Builder = apply {

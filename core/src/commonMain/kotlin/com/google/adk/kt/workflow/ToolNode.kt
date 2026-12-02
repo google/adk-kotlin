@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 @file:JvmName("ToolNodes")
 
 package com.google.adk.kt.workflow
@@ -22,7 +22,6 @@ package com.google.adk.kt.workflow
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.DEFAULT_TOOL_RUNNER
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
@@ -95,7 +94,6 @@ import kotlinx.coroutines.flow.flow
  *   no `/`, `@` or `.`.
  * @param config the node's retry policy and execution timeout.
  */
-@ExperimentalWorkflowApi
 @JvmOverloads
 fun BaseTool.asNode(name: String = this.name, config: NodeConfig = NodeConfig()): Node =
   ToolNode(this, name, config)

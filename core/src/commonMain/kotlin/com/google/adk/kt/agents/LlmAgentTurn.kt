@@ -14,12 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.runAfterModelCallbacksPipeline
@@ -1556,7 +1552,7 @@ internal class LlmAgentTurn(
    * turn, or the caller's answers to long-running calls this turn's workflow node waits on, which a
    * resume or retry reads as answered. Empty when [pending] adds no turn to the session.
    */
-  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  @OptIn(FrameworkInternalApi::class)
   private fun turnPartsToStore(pending: PendingSend): List<Part> {
     val input = pending.request.input as? ContentInput ?: return emptyList()
     if (input.partial) return emptyList()
@@ -1580,7 +1576,7 @@ internal class LlmAgentTurn(
     )
 
   /** The path of the workflow node this turn runs in, whose node runner stores what it emits. */
-  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  @OptIn(FrameworkInternalApi::class)
   private fun nodePath(): String? = context.frameworkData.nodeContext?.nodePath
 
   /**
@@ -1750,7 +1746,7 @@ internal class LlmAgentTurn(
    * for them. If [byCaller], the node also stops waiting on those calls; the agent's own answers
    * leave it waiting.
    */
-  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  @OptIn(FrameworkInternalApi::class)
   private fun recordSentAnswers(answers: Content, byCaller: Boolean) {
     val node = context.frameworkData.nodeContext ?: return
     val ids = answers.parts.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }

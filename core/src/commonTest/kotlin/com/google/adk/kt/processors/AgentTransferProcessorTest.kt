@@ -22,7 +22,6 @@ import com.google.adk.kt.agents.LoopAgent
 import com.google.adk.kt.agents.ParallelAgent
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.openLiveRun
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.testInvocationContext
@@ -139,7 +138,6 @@ class AgentTransferProcessorTest {
     assertEquals(expectedInstruction, instructionText)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun processRequest_onALiveRun_offersTransfer() = runBlocking {
     val context =
@@ -165,7 +163,6 @@ class AgentTransferProcessorTest {
     )
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun processRequest_onALiveRun_offersASequentialAgentButNotLoopOrParallel() = runBlocking {
     // A live run offers only the agent types that run live: an LlmAgent or a SequentialAgent.
@@ -209,7 +206,6 @@ class AgentTransferProcessorTest {
     assertTrue("parallel" !in instructions, "a ParallelAgent must not be offered on a live run")
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun processRequest_onALiveRun_doesNotOfferALoopParent() = runBlocking {
     // A LoopAgent parent cannot run live; the sub-agent is there so instructions are built at all.
@@ -235,7 +231,6 @@ class AgentTransferProcessorTest {
     )
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun processRequest_onALiveRun_stepOfASequence_isOfferedNeitherItsSequenceNorItsPeers() =
     runBlocking {
@@ -264,7 +259,6 @@ class AgentTransferProcessorTest {
       assertTrue("transfer to your parent agent" !in instructions)
     }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun processRequest_onALiveRun_stepWithDuplicateSubAgentNames_throws() = runBlocking {
     val step =

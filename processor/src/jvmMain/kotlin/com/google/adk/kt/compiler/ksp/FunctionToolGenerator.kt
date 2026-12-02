@@ -135,13 +135,6 @@ internal class FunctionToolGenerator(
 
     val superclass = FunctionTool::class.asClassName()
     val typeBuilder = TypeSpec.classBuilder(className).superclass(superclass)
-    if (publisherParameters.isNotEmpty()) {
-      typeBuilder.addAnnotation(
-        AnnotationSpec.builder(ClassName("kotlin", "OptIn"))
-          .addMember("%T::class", ClassName("com.google.adk.kt.annotations", "ExperimentalLiveApi"))
-          .build()
-      )
-    }
 
     val toolAnnotation = function.findAnnotation(TOOL_ANNOTATION_QUALIFIED_NAME)
     val isLongRunning =
@@ -202,14 +195,6 @@ internal class FunctionToolGenerator(
       val behaviorClass = ClassName("com.google.adk.kt.types", "Behavior")
       typeBuilder.addProperty(
         PropertySpec.builder("behavior", behaviorClass.copy(nullable = true), KModifier.OVERRIDE)
-          .addAnnotation(
-            AnnotationSpec.builder(ClassName("kotlin", "OptIn"))
-              .addMember(
-                "%T::class",
-                ClassName("com.google.adk.kt.annotations", "ExperimentalLiveApi"),
-              )
-              .build()
-          )
           .initializer("%T.%L", behaviorClass, behaviorName)
           .build()
       )
@@ -224,14 +209,6 @@ internal class FunctionToolGenerator(
             "responseScheduling",
             schedulingClass.copy(nullable = true),
             KModifier.OVERRIDE,
-          )
-          .addAnnotation(
-            AnnotationSpec.builder(ClassName("kotlin", "OptIn"))
-              .addMember(
-                "%T::class",
-                ClassName("com.google.adk.kt.annotations", "ExperimentalLiveApi"),
-              )
-              .build()
           )
           .initializer("%T.%L", schedulingClass, schedulingName)
           .build()

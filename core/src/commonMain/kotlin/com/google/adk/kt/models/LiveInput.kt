@@ -13,17 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(ExperimentalLiveApi::class)
 
 package com.google.adk.kt.models
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import kotlin.jvm.JvmOverloads
 
 /** What one live request sends to the model: a [ContentInput] turn or a [RealtimeInput]. */
-@ExperimentalLiveApi sealed interface LiveInput
+sealed interface LiveInput
 
 /**
  * A user turn, or the function responses that answer the model's calls.
@@ -35,7 +33,6 @@ import kotlin.jvm.JvmOverloads
  * @property partial Whether more of the same turn follows, so the model waits instead of answering;
  *   not allowed with function responses.
  */
-@ExperimentalLiveApi
 data class ContentInput
 @JvmOverloads
 constructor(val content: Content, val partial: Boolean = false) : LiveInput {
@@ -62,13 +59,12 @@ constructor(val content: Content, val partial: Boolean = false) : LiveInput {
  * [Audio] and [Video] are separate arms because the Kotlin GenAI SDK has no combined media
  * parameter, so the caller chooses which it is sending.
  */
-@ExperimentalLiveApi
 sealed interface RealtimeInput : LiveInput {
   /** A chunk of audio, conventionally 16-bit mono PCM at 16kHz (`audio/pcm;rate=16000`). */
-  @ExperimentalLiveApi data class Audio(val blob: Blob) : RealtimeInput
+  data class Audio(val blob: Blob) : RealtimeInput
 
   /** A frame of video, conventionally a JPEG image. */
-  @ExperimentalLiveApi data class Video(val blob: Blob) : RealtimeInput
+  data class Video(val blob: Blob) : RealtimeInput
 
   /**
    * Marks the start of user activity.
@@ -76,17 +72,17 @@ sealed interface RealtimeInput : LiveInput {
    * Only valid when automatic activity detection is disabled via
    * [com.google.adk.kt.types.AutomaticActivityDetection.disabled].
    */
-  @ExperimentalLiveApi data object ActivityStart : RealtimeInput
+  data object ActivityStart : RealtimeInput
 
   /** Marks the end of user activity, under the same condition as [ActivityStart]. */
-  @ExperimentalLiveApi data object ActivityEnd : RealtimeInput
+  data object ActivityEnd : RealtimeInput
 
   /**
    * Marks the end of the audio stream, forcing the model to flush what it has.
    *
    * Used when activity detection is enabled and the caller knows the audio has stopped.
    */
-  @ExperimentalLiveApi data object AudioStreamEnd : RealtimeInput
+  data object AudioStreamEnd : RealtimeInput
 }
 
 /**

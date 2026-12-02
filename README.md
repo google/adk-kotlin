@@ -168,7 +168,7 @@ with `CompletableFuture` and Reactive Streams `Publisher`:
 -   **`PublisherRunner`** wraps a runner and streams events as a
     `Publisher<Event>`, which adapts in one line to RxJava
     (`Flowable.fromPublisher(...)`), Reactor (`Flux.from(...)`), or Spring
-    WebFlux; `runLive` (experimental) does the same for a live conversation,
+    WebFlux; `runLive` does the same for a live conversation,
     which ends when its `LiveRequestQueue` is closed or the model ends the
     session. Both run on `Dispatchers.IO` plus what you pass as
     `coroutineContext`. For example, `MDCContext()` from
@@ -183,13 +183,13 @@ with `CompletableFuture` and Reactive Streams `Publisher`:
     `BaseFuturePlugin`, `BasePublisherModel`**, and the `BaseFuture*` session,
     memory, and artifact services let you implement ADK extension points in
     Java by overriding `CompletableFuture`- or `Publisher`-returning methods.
--   **`BaseFutureLiveConnection`** (experimental) lets a Java model support live
+-   **`BaseFutureLiveConnection`** lets a Java model support live
     connections: subclass it and return an instance in a `CompletableFuture`
     from the model's `BasePublisherModel.connectAsync` override. Its sends and
     close return `CompletableFuture`s, and each model turn is a `Publisher`.
 -   **`InteropContextView`** lets Java code call a `Context`'s suspending
-    methods, such as `loadArtifact`, `addSessionToMemory` and the experimental
-    `runNode`, each of which returns a `CompletableFuture`.
+    methods, such as `loadArtifact`, `addSessionToMemory` and `runNode`, each of
+    which returns a `CompletableFuture`.
 -   **`@Tool` / `@Param`** annotations work from Java:
     `ReflectiveTools.fromMethod(...)` turns an annotated plain method into a tool
     for `javac`-only modules, or KSP can process `@Tool` directly when you build

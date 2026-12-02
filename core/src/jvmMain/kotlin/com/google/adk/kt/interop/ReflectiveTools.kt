@@ -14,14 +14,11 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.interop
 
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.LiveRequest
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.Param
 import com.google.adk.kt.annotations.Requiredness
@@ -54,11 +51,11 @@ import org.reactivestreams.Publisher
  * `.java` sources too. It reads the same [Tool]/[Param] annotations, including
  * [Tool.requireConfirmation], relying on [Param.name]/[Param.required] because Java retains neither
  * parameter names nor nullability; every parameter needs [Param] except one [Context] or
- * [ToolContext] and one experimental `Publisher<LiveRequest>` (or `Publisher<? extends
- * LiveRequest>`), which carries [ToolContext.liveRequests]. Like a KSP tool, the method runs in the
- * calling coroutine and keeps its context (such as MDC), so run blocking methods on a dispatcher
- * meant for blocking work, such as [PublisherRunner.runAsync]'s default; a returned Reactive
- * Streams [Publisher] acts as a returned Flow does (see [BaseTool.run]).
+ * [ToolContext] and one `Publisher<LiveRequest>` (or `Publisher<? extends LiveRequest>`), which
+ * carries [ToolContext.liveRequests]. Like a KSP tool, the method runs in the calling coroutine and
+ * keeps its context (such as MDC), so run blocking methods on a dispatcher meant for blocking work,
+ * such as [PublisherRunner.runAsync]'s default; a returned Reactive Streams [Publisher] acts as a
+ * returned Flow does (see [BaseTool.run]).
  */
 @AdkJavaInteropApi
 object ReflectiveTools {

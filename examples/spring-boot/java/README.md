@@ -183,6 +183,5 @@ data:{"type":"reply","text":"Your order 1042 is currently out for delivery and w
     wins. The `io.spring.dependency-management` plugin would instead force the
     BOM's versions, such as an older `kotlinx-coroutines` than the ADK needs.
 
-The workflow API is experimental (`@ExperimentalWorkflowApi`) and may change.
 The endpoints have no authentication, so the service binds loopback; put
 authentication in front of it before setting `server.address` to expose it.

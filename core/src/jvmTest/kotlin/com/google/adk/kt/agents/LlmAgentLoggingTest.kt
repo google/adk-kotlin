@@ -14,12 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
@@ -108,7 +104,6 @@ class LlmAgentLoggingTest {
     assertEquals(listOf(OUTPUT_SCHEMA_WARNING), warnings)
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun runLive_taskNodeWithOutputSchema_doesNotWarn() {
     // A task agent reports its structured output through finish_task, which works live too.

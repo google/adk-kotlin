@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.tools
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.testing.testToolContext
@@ -44,7 +43,7 @@ class BaseToolTest {
     override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = Unit
   }
 
-  @OptIn(ExperimentalLiveApi::class, FrameworkInternalApi::class)
+  @OptIn(FrameworkInternalApi::class)
   @Test
   fun tool_defaultTool_hasDefaultProperties() {
     val tool = DefaultTool()

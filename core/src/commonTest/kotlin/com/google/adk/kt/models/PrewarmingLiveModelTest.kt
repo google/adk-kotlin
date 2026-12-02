@@ -13,11 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(
-  ExperimentalLiveApi::class,
-  ExperimentalPrewarmingApi::class,
-  ExperimentalAtomicApi::class,
-)
+@file:OptIn(ExperimentalPrewarmingApi::class, ExperimentalAtomicApi::class)
 
 package com.google.adk.kt.models
 
@@ -27,7 +23,6 @@ import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.ExperimentalPrewarmingApi
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.testing.modelMessage

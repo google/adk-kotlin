@@ -14,14 +14,13 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.types.Schema
@@ -55,7 +54,6 @@ import kotlinx.coroutines.flow.flow
  * @property stateSchema Declares the state keys the workflow and its nodes use; keys containing a
  *   colon are not checked.
  */
-@ExperimentalWorkflowApi
 class Workflow(
   name: String,
   val edges: List<Edge> = emptyList(),

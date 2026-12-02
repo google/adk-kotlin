@@ -13,14 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(ExperimentalAtomicApi::class, ExperimentalLiveApi::class)
+@file:OptIn(ExperimentalAtomicApi::class)
 
 package com.google.adk.kt.models
 
 import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.ExperimentalPrewarmingApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.processors.forAgent
@@ -114,7 +113,6 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   is ignored, so only [close] ends the pool's work; because [close] blocks until that work
  *   finishes, this context must not be confined to the thread calling [close].
  */
-@ExperimentalLiveApi
 @ExperimentalPrewarmingApi
 class PrewarmingLiveModel(
   internal val model: Model,
@@ -514,7 +512,6 @@ class PrewarmingLiveModel(
    * left unset falls back to the same default as the constructor.
    */
   @AdkJavaInteropApi
-  @ExperimentalLiveApi
   @ExperimentalPrewarmingApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
@@ -634,11 +631,7 @@ class PrewarmingLiveModel(
     private val DEFAULT_MIN_LIFETIME_FOR_REPLACEMENT = 1.minutes
     private val DEFAULT_MAX_SPARE_AGE = 5.minutes
 
-    @AdkJavaInteropApi
-    @ExperimentalLiveApi
-    @ExperimentalPrewarmingApi
-    @JvmStatic
-    fun builder(): Builder = Builder()
+    @AdkJavaInteropApi @ExperimentalPrewarmingApi @JvmStatic fun builder(): Builder = Builder()
 
     private suspend fun LiveConnection.closeQuietly() {
       try {

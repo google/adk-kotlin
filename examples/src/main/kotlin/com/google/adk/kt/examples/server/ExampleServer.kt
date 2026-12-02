@@ -24,7 +24,6 @@ import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.int
 import com.google.adk.kt.agents.BaseAgent
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.examples.hello.HelloAgent
@@ -133,7 +132,6 @@ private const val MODEL_NAME = "gemini-3.8-flash"
 private fun appOf(agent: BaseAgent): App = App(appName = agent.name, rootAgent = agent)
 
 /** The workflow ports as apps named after adk-python's sample directories, using [model]. */
-@OptIn(ExperimentalWorkflowApi::class)
 private fun workflowApps(model: Model): Array<App> =
   arrayOf(
     App(appName = "agent_in_workflow", rootNode = AgentInWorkflow.create(model)),

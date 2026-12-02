@@ -17,8 +17,8 @@
 package com.google.adk.kt.annotations
 
 /**
- * Marks the graph-workflow API, which is experimental and expected to change without notice. Opt in
- * with `@OptIn(ExperimentalWorkflowApi::class)`.
+ * Formerly marked the graph-workflow API. No ADK API carries it anymore, so existing opt-ins
+ * compile but have no effect; a later release removes it.
  */
 @MustBeDocumented
 @RequiresOptIn(

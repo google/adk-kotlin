@@ -17,7 +17,6 @@
 package com.google.adk.kt.interop
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
@@ -74,11 +73,9 @@ abstract class BasePublisherModel(final override val name: String) : Model {
    * cancels the future; if your handshake opens a connection after that cancel, close it through
    * your transport, not the blocking [LiveConnection.close].
    */
-  @ExperimentalLiveApi
   protected open fun connectAsync(request: LlmRequest): CompletableFuture<out LiveConnection> =
     throw liveConnectionsUnsupported()
 
-  @OptIn(ExperimentalLiveApi::class)
   final override suspend fun connect(request: LlmRequest): LiveConnection {
     val callerContext = currentCoroutineContext().minusKey(Job)
     val future = connectAsync(request)
@@ -105,7 +102,6 @@ abstract class BasePublisherModel(final override val name: String) : Model {
  * Closes what [future] delivers after its caller was cancelled, rather than leak it: cancelling a
  * [CompletableFuture] doesn't stop the connect behind it. Nothing cancels this coroutine.
  */
-@OptIn(ExperimentalLiveApi::class)
 private suspend fun closeLateConnection(future: CompletableFuture<out LiveConnection>) {
   // At the deadline the plain await() cancels the future, which may complete just before that.
   val awaited =

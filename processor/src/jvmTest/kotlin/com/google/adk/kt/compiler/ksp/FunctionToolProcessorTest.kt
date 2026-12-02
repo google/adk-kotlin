@@ -24,7 +24,6 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.Param as AdkParam
 import com.google.adk.kt.annotations.Param
@@ -517,7 +516,6 @@ class FunctionToolProcessorTest {
     assertThat(declaration.description).isEqualTo("Custom description")
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun generate_aliasedAnnotationImports_honorsTheirArguments() {
     runBlocking {
@@ -592,7 +590,6 @@ class FunctionToolProcessorTest {
     }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_generatedToolReturningAFlow_streamsItsValues() {
     runBlocking {
@@ -791,7 +788,6 @@ class FunctionToolProcessorTest {
     assertThat(NamedParamToolTool().isStreaming).isFalse()
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun generate_toolWithABehavior_overridesIt() {
     assertThat(SlowTaskTool().behavior).isEqualTo(Behavior.NON_BLOCKING)
@@ -799,7 +795,6 @@ class FunctionToolProcessorTest {
     assertThat(NamedParamToolTool().behavior).isNull()
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_generatedToolWithABehavior_isDeclaredWithIt() {
     runBlocking {
@@ -828,7 +823,6 @@ class FunctionToolProcessorTest {
     }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun generate_toolWithAResponseScheduling_overridesIt() {
     assertThat(SilentTaskTool().responseScheduling).isEqualTo(FunctionResponseScheduling.SILENT)
@@ -837,7 +831,6 @@ class FunctionToolProcessorTest {
     assertThat(NamedParamToolTool().responseScheduling).isNull()
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_generatedToolWithAResponseScheduling_isDeclaredNonBlockingUnlessItsBehaviorIsSet() {
     runBlocking {
@@ -862,7 +855,6 @@ class FunctionToolProcessorTest {
     }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_generatedToolWithAResponseScheduling_answersWithIt() {
     runBlocking {
@@ -884,7 +876,6 @@ class FunctionToolProcessorTest {
     }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_generatedStreamingToolWithAResponseScheduling_streamsEachValueWithIt() {
     runBlocking {
@@ -905,7 +896,6 @@ class FunctionToolProcessorTest {
     }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_generatedToolReturningAStream_isDeclaredNonBlocking() {
     runBlocking {
@@ -961,7 +951,6 @@ class FunctionToolProcessorTest {
      * Matches a message that answers call [id] with exactly [response], and with [scheduling] when
      * one is given.
      */
-    @OptIn(ExperimentalLiveApi::class)
     private fun answers(
       id: String,
       response: Map<String, Any?>,
@@ -976,7 +965,6 @@ class FunctionToolProcessorTest {
     }
 
     /** Runs [agent] live and closes [queue] at the model's first complete turn, ending the run. */
-    @OptIn(ExperimentalLiveApi::class)
     private suspend fun runLiveUntilTurnComplete(agent: LlmAgent, queue: LiveRequestQueue) {
       InMemoryRunner(agent = agent)
         .runLive("u", "s", queue, RunConfig(streamingMode = StreamingMode.BIDI))
@@ -1272,12 +1260,10 @@ internal class KeyedPublisher<K>(vararg values: String) :
 
 @Tool internal fun keyedPublisher(): KeyedPublisher<Int> = KeyedPublisher("a", "b")
 
-@OptIn(ExperimentalLiveApi::class)
 @Tool
 internal fun echoLiveInput(input: Publisher<LiveRequest>): Flow<String> =
   input.asFlow().map { "heard" }
 
-@OptIn(ExperimentalLiveApi::class)
 @Tool
 internal fun echoOutLiveInput(input: Publisher<out LiveRequest>): Flow<String> =
   input.asFlow().map { "heard" }

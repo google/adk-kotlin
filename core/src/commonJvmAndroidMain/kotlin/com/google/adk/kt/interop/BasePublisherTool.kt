@@ -32,9 +32,8 @@ import org.reactivestreams.Publisher
  * anywhere else the call fails, as [BaseTool.run] describes for a Flow. A live run declares the
  * tool non-blocking on its own, so the model can keep the conversation going while results arrive.
  *
- * A live tool can read the experimental `context.getLiveRequests()` through
- * `AsyncJavaHelpers.asPublisher`, whose signals can arrive on the engine's send thread, so do slow
- * work on another thread.
+ * A live tool can read `context.getLiveRequests()` through `AsyncJavaHelpers.asPublisher`, whose
+ * signals can arrive on the engine's send thread, so do slow work on another thread.
  */
 @AdkJavaInteropApi
 abstract class BasePublisherTool

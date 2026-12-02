@@ -17,7 +17,6 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.interop.JavaClass
 import com.google.adk.kt.interop.toJavaClass
 import com.google.adk.kt.interop.toKClass
@@ -49,7 +48,6 @@ import kotlin.time.Duration.Companion.milliseconds
  *   both are null. A [WorkflowConfigurationException], or the `WorkflowInvariantException` of a
  *   replay that timed out, is never retried, even when matched by a listed class.
  */
-@ExperimentalWorkflowApi
 data class RetryConfig(
   val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
   val initialDelay: Duration = DEFAULT_INITIAL_DELAY,

@@ -32,6 +32,6 @@ With `subAgents`, the model can call `transfer_to_agent` to hand the conversatio
 
 An agent instance can have only one parent; build a new instance for each place in the tree.
 
-## Graph workflows (experimental)
+## Graph workflows
 
-The `workflow` package has an experimental graph engine behind `@OptIn(ExperimentalWorkflowApi::class)`. It is expected to change without notice. Use it only when asked to, and learn it from the KDoc starting at `Workflow.kt` and from the tests. `examples/.../workflow/` contains runnable graphs built with `workflow { }`, including ports of adk-python's workflow samples and of a graph example from the ADK docs. Otherwise use the containers above, and for custom orchestration read `BaseAgent` and the existing containers first, since the agent base classes are changing along with the graph engine.
+The `workflow` package has a graph engine. Learn it from the KDoc starting at `Workflow.kt` and from the tests. `examples/.../workflow/` contains runnable graphs built with `workflow { }`, including ports of adk-python's workflow samples and of a graph example from the ADK docs. For custom orchestration, read `BaseAgent` and the existing containers first.

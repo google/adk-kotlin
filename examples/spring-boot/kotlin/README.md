@@ -191,6 +191,5 @@ data:{"type":"reply","text":"Your order #1042 was last scanned in Brooklyn, NY a
     wins. The `io.spring.dependency-management` plugin would instead force the
     BOM's versions, such as an older `kotlinx-coroutines` than the ADK needs.
 
-The workflow API is experimental (`@ExperimentalWorkflowApi`) and may change.
 The endpoints have no authentication, so the service binds loopback; put
 authentication in front of it before setting `server.address` to expose it.

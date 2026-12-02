@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(AdkJavaInteropApi::class, ExperimentalWorkflowApi::class)
+@file:OptIn(AdkJavaInteropApi::class)
 
 package com.google.adk.kt.workflow
 
@@ -29,7 +29,6 @@ import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event

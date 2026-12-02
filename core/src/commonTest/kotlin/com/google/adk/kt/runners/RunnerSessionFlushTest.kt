@@ -20,7 +20,6 @@ import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.ResumabilityConfig
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
@@ -290,7 +289,6 @@ class RunnerSessionFlushTest {
   private fun runner(agent: BaseAgent, plugins: List<Plugin> = emptyList()): InMemoryRunner =
     InMemoryRunner(agent = agent, appName = APP, sessionService = sessionService, plugins = plugins)
 
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun runnerWithRootNode(rootNode: Node): InMemoryRunner =
     InMemoryRunner(app = App(appName = APP, rootNode = rootNode), sessionService = sessionService)
 
@@ -368,7 +366,6 @@ class RunnerSessionFlushTest {
   }
 
   /** A workflow node that fails as soon as it runs. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private class FailingNode : Node {
     override val name: String = "failing_node"
 

@@ -14,14 +14,11 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
-
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.findAgent
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.processors.isTransferTarget
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -39,7 +36,6 @@ internal data class TransferTarget(val agent: BaseAgent, val parent: Context?)
  * one that fails, pauses, or finishes without a transfer. [runHop] runs each target under the
  * context it resolved to, or at the top of the invocation for null.
  */
-@ExperimentalWorkflowApi
 internal suspend fun followHandoffs(
   node: Node,
   first: Context,

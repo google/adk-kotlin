@@ -14,13 +14,10 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.webserver.routes
 
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.AvatarConfig
 import com.google.adk.kt.types.Modality
 import com.google.adk.kt.types.ProactivityConfig

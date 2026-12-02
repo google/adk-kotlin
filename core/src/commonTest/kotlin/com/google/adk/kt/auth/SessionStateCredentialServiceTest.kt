@@ -17,7 +17,6 @@
 package com.google.adk.kt.auth
 
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.apps.App
@@ -111,7 +110,6 @@ class SessionStateCredentialServiceTest {
   }
 
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun saveCredential_underToolNodeStateSchema_savesAndRemovesCredentials() = runBlocking {
     val customKeyConfig = API_KEY_CONFIG.copy(credentialKey = CredentialKey("custom_key"))
     var action: suspend (ToolContext) -> Unit = { context ->

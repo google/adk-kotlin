@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.logging.Level
 import com.google.adk.kt.logging.SafeLogger
@@ -55,7 +54,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /** Covers the recording that `LiveRunConfig.saveLiveBlob` turns on. */
-@OptIn(ExperimentalLiveApi::class, ExperimentalAtomicApi::class)
+@OptIn(ExperimentalAtomicApi::class)
 class AudioCacheManagerTest {
 
   private val artifacts = InMemoryArtifactService()
