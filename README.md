@@ -448,6 +448,21 @@ Then pick `tool_callbacks_agent` in the dev UI, click the microphone button, and
 ask for the weather in London and in `classified`, or to divide 10 by 0. The
 server's console shows each callback as it runs.
 
+`LiveToolsAgent` serves an agent whose two tools keep streaming updates to the
+model during the conversation: one reports a stock's price as it changes, and
+the other counts the people in your camera's view and reports when the number
+changes. The model stops either one by calling `stopStreaming`. To start it, or
+its Java port `LiveToolsAgentJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveToolsAgent
+./gradlew :google-adk-kotlin-examples-java:runLiveToolsAgentJava
+```
+
+Then pick `tools_agent` in the dev UI, click the microphone button, and ask it
+to monitor the price of a stock. To try the video monitor, also click the camera
+button and ask it to watch how many people are in the video.
+
 ## 📂 Examples
 
 The agent snippet above is the short version. Every runnable example lives under
