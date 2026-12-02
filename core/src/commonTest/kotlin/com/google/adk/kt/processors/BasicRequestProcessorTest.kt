@@ -24,7 +24,6 @@ import com.google.adk.kt.agents.LoopAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.openLiveRun
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
@@ -144,7 +143,6 @@ class BasicRequestProcessorTest {
     assertNull(request.config.responseMimeType)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_withOutputSchemaAndSubAgents_gemini2ModelOnALiveRun_doesNotSetResponseSchema() =
     runBlocking {
@@ -167,7 +165,6 @@ class BasicRequestProcessorTest {
       assertNull(request.config.responseMimeType)
     }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_withOutputSchemaAndAWorkflowSubAgentOnALiveRun_setsResponseSchema() = runBlocking {
     // A LoopAgent has no live run, so it is not offered and the schema applies directly.
@@ -195,7 +192,6 @@ class BasicRequestProcessorTest {
     assertEquals("application/json", request.config.responseMimeType)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_withOutputSchemaOnALiveSequentialStep_doesNotSetResponseSchema() = runBlocking {
     // A live step is offered task_completed, which Gemini 2.x can't combine with a response schema.
@@ -244,7 +240,6 @@ class BasicRequestProcessorTest {
     assertEquals(AudioTranscriptionConfig(), request.liveConnectConfig.inputAudioTranscription)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_withPopulatedRunConfig_copiesEveryLiveField() = runBlocking {
     val settings =
@@ -283,7 +278,6 @@ class BasicRequestProcessorTest {
     assertEquals(settings.avatarConfig, live.avatarConfig)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_withAnyLiveModel_passesRequestedResponseModalitiesThrough() = runBlocking {
     // As in ADK Python: the list is passed through on every model, so a model that cannot answer in
@@ -307,7 +301,6 @@ class BasicRequestProcessorTest {
     assertEquals(LiveConnectConfig(), request.liveConnectConfig)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun run_withAnyLiveModel_leavesEmptyResponseModalitiesUnset() = runBlocking {
     // Empty means no preference, so it stays unset; the server's audio default applies.

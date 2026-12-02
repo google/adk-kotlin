@@ -100,9 +100,8 @@ Mark the tool long-running (`isLongRunning = true` or `@Tool(isLongRunning = tru
 ## Non-blocking live tools
 
 In a live run, `@Tool(behavior = Behavior.NON_BLOCKING)`, or overriding
-`behavior` on a hand-written tool (which needs
-`@OptIn(ExperimentalLiveApi::class)`), lets the model keep the conversation
-going while a call is pending; `Behavior.BLOCKING` makes it wait for the
+`behavior` on a hand-written tool, lets the model keep the conversation going
+while a call is pending; `Behavior.BLOCKING` makes it wait for the
 response. A tool that returns a `Flow` is always declared non-blocking, and a
 tool that doesn't stream still runs to completion before the live run reads the
 model's next message. `@Tool(responseScheduling = ...)`, or overriding

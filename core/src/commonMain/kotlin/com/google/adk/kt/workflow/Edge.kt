@@ -17,7 +17,6 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.Context
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import kotlin.jvm.JvmOverloads
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -34,7 +33,6 @@ import kotlinx.coroutines.flow.emptyFlow
  * @property routes The routes that select this edge. An empty list makes the edge unconditional, so
  *   it fires whenever [from] completes.
  */
-@ExperimentalWorkflowApi
 data class Edge
 @JvmOverloads
 constructor(val from: Node, val to: Node, val routes: List<Route> = emptyList()) {
@@ -53,7 +51,6 @@ constructor(val from: Node, val to: Node, val routes: List<Route> = emptyList())
 }
 
 /** Marks where a graph starts. Never runs: the scheduler seeds its successors directly. */
-@ExperimentalWorkflowApi
 object Start : Node {
   override val name: String = START_NODE_NAME
 

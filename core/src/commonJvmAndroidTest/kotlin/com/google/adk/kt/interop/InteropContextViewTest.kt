@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(AdkJavaInteropApi::class, ExperimentalAuthApi::class, ExperimentalWorkflowApi::class)
+@file:OptIn(AdkJavaInteropApi::class, ExperimentalAuthApi::class)
 
 package com.google.adk.kt.interop
 
@@ -22,7 +22,6 @@ import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.auth.AuthConfig

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 @file:JvmName("ParallelWorkers")
 
 package com.google.adk.kt.workflow
@@ -22,7 +22,6 @@ package com.google.adk.kt.workflow
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.agents.Context
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Schema
@@ -58,7 +57,6 @@ import kotlinx.coroutines.sync.Semaphore
  * @throws WorkflowConfigurationException if [node] is [Start] or [maxParallelWorkers] is less
  *   than 1.
  */
-@ExperimentalWorkflowApi
 @JvmOverloads
 fun parallelNode(node: Node, maxParallelWorkers: Int? = null): Node {
   if (node === Start) {

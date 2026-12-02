@@ -17,7 +17,6 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.ActivityHandling
 import com.google.adk.kt.types.AudioTranscriptionConfig
 import com.google.adk.kt.types.AvatarConfig
@@ -31,8 +30,8 @@ import com.google.adk.kt.types.TranslationConfig
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.Test
 
-// Opts in to the Java-interop builders under test and to the experimental live settings.
-@OptIn(AdkJavaInteropApi::class, ExperimentalLiveApi::class)
+// Opts in to the Java-interop builders under test.
+@OptIn(AdkJavaInteropApi::class)
 class LiveRunConfigTest {
 
   @Test

@@ -33,10 +33,9 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * which goes to the caller; anywhere else, the call fails (see
  * [com.google.adk.kt.tools.BaseTool.run]), so return a value instead.
  *
- * A streaming tool may take one experimental `Publisher<LiveRequest>` for the run's input. The
- * input is set only while the returned stream runs, so subscribe to it from inside that stream;
- * outside it, the input is empty. A `Publisher` return or input needs `kotlinx-coroutines-reactive`
- * on the classpath.
+ * A streaming tool may take one `Publisher<LiveRequest>` for the run's input. The input is set only
+ * while the returned stream runs, so subscribe to it from inside that stream; outside it, the input
+ * is empty. A `Publisher` return or input needs `kotlinx-coroutines-reactive` on the classpath.
  *
  * Note: this annotation shares its simple name with [com.google.adk.kt.types.Tool], the GenAI tool
  * definition data class. Files that need to reference both should use an import alias.

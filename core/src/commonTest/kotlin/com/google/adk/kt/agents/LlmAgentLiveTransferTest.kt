@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback

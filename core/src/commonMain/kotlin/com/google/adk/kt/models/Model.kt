@@ -15,7 +15,6 @@
  */
 package com.google.adk.kt.models
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import kotlinx.coroutines.flow.Flow
 
 /** Interface that provides a common interface for interacting with different LLMs. */
@@ -51,7 +50,6 @@ interface Model {
    *   configure the session.
    * @throws UnsupportedOperationException if this model does not support live connections.
    */
-  @ExperimentalLiveApi
   suspend fun connect(request: LlmRequest): LiveConnection = throw liveConnectionsUnsupported()
 }
 

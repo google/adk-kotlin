@@ -19,8 +19,6 @@ package com.google.adk.kt.agents
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.auth.AuthConfig
@@ -137,7 +135,6 @@ open class Context(
    * @param childRunIds Per-name run-ID counters for this node's children.
    * @param childRuns Runs of this node's children, shared by concurrent calls and later attempts.
    */
-  @ExperimentalWorkflowApi
   @OptIn(FrameworkInternalApi::class)
   internal constructor(
     invocationContext: InvocationContext,
@@ -189,7 +186,6 @@ open class Context(
   }
 
   /** The context of the node that scheduled this one, or null at the root or off-graph. */
-  @ExperimentalWorkflowApi
   var parent: Context? = null
     private set
 
@@ -197,12 +193,10 @@ open class Context(
    * This activation's id within its node, counting from "1". It is a string because it forms the
    * `name@runId` segment of a node path. "1" off-graph.
    */
-  @ExperimentalWorkflowApi
   var runId: String = "1"
     private set
 
   /** 1-based attempt number, which a retry increments. 1 off-graph. */
-  @ExperimentalWorkflowApi
   var attemptCount: Int = 1
     private set
 
@@ -211,7 +205,6 @@ open class Context(
    * by a tool node, which gets the node's answers so the rerun tool can read the answer to its own
    * request.
    */
-  @ExperimentalWorkflowApi
   var resumeInputs: Map<String, Any?> = emptyMap()
     internal set
 
@@ -371,7 +364,6 @@ open class Context(
    * The state schema in force here: this node's own [Node.stateSchema], or the nearest ancestor's.
    * Off-graph it is [toolNodeStateSchema], so a callback or a model-called tool validates nothing.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   internal val effectiveStateSchema: Schema?
     get() {
       val ns = nodeState ?: return toolNodeStateSchema
@@ -407,14 +399,12 @@ open class Context(
    * @throws IllegalStateException if an output was already produced, or if called from a `node {}`
    *   body, whose return value is its output.
    */
-  @ExperimentalWorkflowApi
   // typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
   @Suppress("KotlinReflectNeeded")
   inline fun <reified T : Any> setOutput(value: T) {
     setEncodedOutput(value, typeOf<T>())
   }
 
-  @ExperimentalWorkflowApi
   @PublishedApi
   internal fun setEncodedOutput(value: Any, kType: KType) {
     val ns = requireNodeState()
@@ -625,22 +615,18 @@ open class Context(
    * stopped. It is empty unless collected while the [Flow] a streaming tool returns in a live run
    * is running, so callbacks and workflow nodes always see it empty.
    */
-  @ExperimentalLiveApi
   val liveRequests: Flow<LiveRequest>
     get() = flow { liveInputSource?.let { emitAll(it.requests(this@Context)) } }
 
   /** The node this context is an activation of. */
-  @ExperimentalWorkflowApi
   val node: Node
     get() = requireNodeState().node
 
   /** This activation's path: `name@runId` segments joined by `/`, rooted at the outermost node. */
-  @ExperimentalWorkflowApi
   val nodePath: String
     get() = requireNodeState().nodePath
 
   /** The author stamped on events this node emits. */
-  @ExperimentalWorkflowApi
   var eventAuthor: String
     get() = requireNodeState().eventAuthor
     set(value) {
@@ -653,7 +639,6 @@ open class Context(
    * a custom node by emitting one or calling [setOutput], and either can hand it to a child with
    * [runNode]'s `useAsOutput`.
    */
-  @ExperimentalWorkflowApi
   var output: Any?
     get() = requireNodeState().output
     internal set(value) {
@@ -661,12 +646,10 @@ open class Context(
     }
 
   /** Whether an output has been produced, by this node or by a `useAsOutput` delegate. */
-  @ExperimentalWorkflowApi
   val hasProducedOutput: Boolean
     get() = requireNodeState().hasProducedOutput
 
   /** The routes this node selected, read by the scheduler to pick the outgoing edges. */
-  @ExperimentalWorkflowApi
   var routes: List<Route>?
     get() = requireNodeState().selectedRoutes
     set(value) {
@@ -674,7 +657,6 @@ open class Context(
     }
 
   /** Interrupt IDs this node activation is waiting on. */
-  @ExperimentalWorkflowApi
   val interruptIds: Set<String>
     get() = requireNodeState().interruptIds.toSet()
 
@@ -682,7 +664,6 @@ open class Context(
    * The scope that limits which session events an agent in this activation sees, or null when
    * unscoped. Inherited from the parent unless the node was started with an override.
    */
-  @ExperimentalWorkflowApi
   internal val isolationScope: String?
     get() = requireNodeState().isolationScope
 
@@ -740,7 +721,6 @@ open class Context(
    *   if, on resume, [node] waits over 15 seconds for nodes or children recorded ahead of it.
    */
   @CanIgnoreReturnValue
-  @ExperimentalWorkflowApi
   suspend fun runNode(
     node: Node,
     nodeInput: Any? = null,
@@ -779,7 +759,6 @@ open class Context(
    * validated for path safety.
    */
   @CanIgnoreReturnValue
-  @ExperimentalWorkflowApi
   internal suspend fun runNodeUnchecked(
     node: Node,
     nodeInput: Any? = null,
@@ -848,7 +827,6 @@ open class Context(
    * handoff, other than a single-turn agent's, instead. Calls with the same run ID share one run,
    * handoffs included.
    */
-  @ExperimentalWorkflowApi
   internal suspend fun runNodeForContext(
     node: Node,
     nodeInput: Any? = null,
@@ -930,7 +908,6 @@ open class Context(
    * of [node] with a recorded transfer: [node] does not run again, and the loop starts from that
    * transfer. [node] validates its own input.
    */
-  @ExperimentalWorkflowApi
   internal suspend fun runGraphNode(
     node: Node,
     nodeInput: Any?,
@@ -974,7 +951,6 @@ open class Context(
    * Fails a live run when the graph node [node], other than a single-turn agent, hands off in
    * [hop], since a graph node's transfer target can't run live yet.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun rejectLiveTransfer(node: Node, hop: Context) {
     if (invocationContext.liveRun == null || hop.actions.transferToAgent == null) return
     // A non-agent's transfer fails in the transfer loop instead.
@@ -993,7 +969,6 @@ open class Context(
    * Follows the `transfer_to_agent` handoffs that [first], a run of [node] under this activation,
    * requests, and returns the context of the agent that ends the loop.
    */
-  @ExperimentalWorkflowApi
   private suspend fun followTransfers(
     node: Node,
     first: Context,
@@ -1040,7 +1015,6 @@ open class Context(
    * Runs the dispatched child [node] under this activation, or replays it when history shows it
    * finished or waits. Its caller already validated [input].
    */
-  @ExperimentalWorkflowApi
   private suspend fun runDispatchedChild(
     node: Node,
     input: Any?,
@@ -1095,7 +1069,6 @@ open class Context(
    * Runs [node] under this activation with [resumeInputs], keeping its [openInterrupts] if it ends
    * without a result. With [validateInput], as for a graph node, [node] validates [input] itself.
    */
-  @ExperimentalWorkflowApi
   private suspend fun runChild(
     node: Node,
     input: Any?,
@@ -1134,7 +1107,6 @@ open class Context(
    * Whether this finished child's run stays shared: a failed child runs again, and so does a
    * [Node.waitForOutput] child that left no output, route, transfer or interrupt.
    */
-  @ExperimentalWorkflowApi
   private fun Context.keepsItsRun(): Boolean {
     val state = requireNodeState()
     if (state.failure != null) return false
@@ -1146,7 +1118,6 @@ open class Context(
   }
 
   /** Whether this activation's child [childKey] (`name@runId`) was cancelled mid-run this turn. */
-  @ExperimentalWorkflowApi
   internal fun isCancelledMidRun(childKey: String): Boolean =
     BranchPath.childNodePath(nodePath, childKey) in
       invocationContext.frameworkData.cancelledNodePaths
@@ -1155,7 +1126,6 @@ open class Context(
    * Returns the order this node's replayed children are released in, kept across its attempts. A
    * workflow's scheduler sets it for each attempt; any other node orders its direct children.
    */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun replaySequence(): ReplaySequence =
     requireNodeState().childRuns.getOrPutReplaySequence {
       ReplaySequence.of(recoveredChildren, direct = true)
@@ -1195,7 +1165,7 @@ open class Context(
 }
 
 /** Mutable execution state for a single node activation. */
-@OptIn(ExperimentalAtomicApi::class, ExperimentalWorkflowApi::class)
+@OptIn(ExperimentalAtomicApi::class)
 internal class NodeExecutionState(
   val node: Node,
   val eventSink: EventSink,

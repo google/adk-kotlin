@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.workflow
 
@@ -27,7 +27,6 @@ import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.failedLiveCallIds
 import com.google.adk.kt.agents.withoutLiveRun
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions

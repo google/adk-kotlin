@@ -18,8 +18,8 @@ package com.google.adk.kt.annotations
 
 /**
  * Marks experimental live-connection prewarming ([com.google.adk.kt.models.PrewarmingLiveModel]),
- * which is expected to change without notice. Because it builds on the live API, opt in to both
- * with `@OptIn(ExperimentalLiveApi::class, ExperimentalPrewarmingApi::class)`.
+ * which is expected to change without notice. Opt in with
+ * `@OptIn(ExperimentalPrewarmingApi::class)`.
  */
 @MustBeDocumented
 @RequiresOptIn(

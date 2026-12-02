@@ -22,7 +22,6 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.modeOverrideFor
 import com.google.adk.kt.agents.runsAsTool
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.tools.TransferToAgentTool
@@ -59,7 +58,6 @@ internal class AgentTransferProcessor : LlmRequestProcessor {
   }
 
   /** Whether the agent of [context] runs as a task or single-turn agent. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun runsDelegated(context: InvocationContext): Boolean {
     val agent = context.agent
     val mode = context.frameworkData.modeOverrideFor(agent) ?: (agent as? LlmAgent)?.mode
@@ -171,5 +169,4 @@ internal fun liveTransferTargets(agent: BaseAgent): List<BaseAgent> {
 }
 
 /** Whether this agent is reached by transfer, which a task or single-turn agent is not. */
-@OptIn(ExperimentalWorkflowApi::class)
 internal fun BaseAgent.isTransferTarget(): Boolean = !(this as? LlmAgent)?.mode.runsAsTool

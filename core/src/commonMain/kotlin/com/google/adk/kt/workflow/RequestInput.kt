@@ -14,12 +14,11 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.ids.Uuid
@@ -52,7 +51,6 @@ import kotlinx.serialization.json.encodeToJsonElement
  *   string. The answer is checked and saved with the same rules as a node input; a null answer
  *   fails unless the schema admits null.
  */
-@ExperimentalWorkflowApi
 data class RequestInput(
   val interruptId: String = Uuid.random(),
   val message: String? = null,
@@ -128,7 +126,6 @@ data class RequestInput(
  *
  * A Java body uses [NodeBody.requestInput].
  */
-@ExperimentalWorkflowApi
 @JvmSynthetic
 fun FlowCollector<Nothing>.requestInput(
   interruptId: String = Uuid.random(),
@@ -143,7 +140,6 @@ fun FlowCollector<Nothing>.requestInput(
  *
  * @throws IllegalArgumentException if [P] has no serializer or [payload] has no JSON form.
  */
-@ExperimentalWorkflowApi
 @JvmSynthetic
 // typeOf<P>() is a compiler intrinsic and does not require kotlin-reflect.
 @Suppress("KotlinReflectNeeded")

@@ -19,7 +19,6 @@ package com.google.adk.kt.workflow
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.ExperimentalAuthApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.auth.adkSecretRevealingJson
@@ -81,7 +80,7 @@ internal interface PortCodec<T> {
  * value decodes from its JSON form, converting only a quoted literal of a scalar's type and a whole
  * number for an integer; a message is read as text or JSON.
  */
-@OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@OptIn(FrameworkInternalApi::class)
 internal class ValueCodec<T>(val kType: KType) : PortCodec<T> {
   override val classifier = kType.classifier as? KClass<*>
 
@@ -312,7 +311,6 @@ private fun String.isAdkTypeName(): Boolean = startsWith(ADK_TYPES_PREFIX)
 private val strictJson: Json = Json(adkJson) { ignoreUnknownKeys = false }
 
 /** The codecs of a map type's key and value, or null when [kType] has no such argument. */
-@OptIn(ExperimentalWorkflowApi::class)
 private class MapCodecs(kType: KType) {
   private val arguments = kType.arguments.takeIf { it.size == 2 }
 

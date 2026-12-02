@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.tools
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.types.Behavior
@@ -61,7 +60,7 @@ abstract class BaseTool(
    * next message. A [com.google.adk.kt.annotations.Tool] function returning a Flow, or a
    * `BasePublisherTool`, is declared non-blocking without it.
    */
-  @ExperimentalLiveApi open val behavior: Behavior? = null
+  open val behavior: Behavior? = null
 
   /**
    * When a live model reacts to this tool's responses: [FunctionResponseScheduling.SILENT] only
@@ -71,7 +70,7 @@ abstract class BaseTool(
    * `scheduling`. With a `null` [behavior], a tool that sets it is declared non-blocking in a live
    * run.
    */
-  @ExperimentalLiveApi open val responseScheduling: FunctionResponseScheduling? = null
+  open val responseScheduling: FunctionResponseScheduling? = null
 
   /** Returns the underlying function declaration. */
   abstract fun declaration(): FunctionDeclaration?

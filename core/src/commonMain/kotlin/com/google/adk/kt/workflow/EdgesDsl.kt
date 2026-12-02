@@ -19,7 +19,6 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.errorprone.annotations.CanIgnoreReturnValue
 import kotlin.jvm.JvmName
 import kotlin.jvm.JvmSynthetic
@@ -53,7 +52,6 @@ import kotlin.jvm.JvmSynthetic
  *   [Route.DEFAULT_ROUTE_SENTINEL].
  * @throws IllegalStateException if an `on` was never completed with `then`.
  */
-@ExperimentalWorkflowApi
 fun edges(graphDefinition: EdgesDslBlock<EdgesBuilder>): List<Edge> {
   val builder = EdgesBuilder()
   with(graphDefinition) { builder.declare() }
@@ -65,7 +63,6 @@ fun edges(graphDefinition: EdgesDslBlock<EdgesBuilder>): List<Edge> {
  * [workflow] block. A node is identified by its instance, so create each node once and reuse it. To
  * add a tool as a step, convert it once with [asNode] and reuse that node.
  */
-@ExperimentalWorkflowApi
 @EdgesDslMarker
 class EdgesBuilder internal constructor() {
 
@@ -285,20 +282,18 @@ class EdgesBuilder internal constructor() {
  * An edge started by [EdgesBuilder.on], which has a source and its routes but no target yet.
  * [EdgesBuilder.then] completes it.
  */
-@ExperimentalWorkflowApi
 class PendingEdge internal constructor(internal val from: Node, internal val routes: List<Route>)
 
 /**
  * Nodes grouped by `nodes(...)` or a fan-out `then`, which [EdgesBuilder.joinTo] connects to a
  * [JoinNode].
  */
-@ExperimentalWorkflowApi class NodeGroup internal constructor(internal val nodes: List<Node>)
+class NodeGroup internal constructor(internal val nodes: List<Node>)
 
 /**
  * Routes that select a single edge, which fires once when its source emits any of them. Separate
  * edges to the same target would fire once each. Build one with `anyOf(...)` in the workflow DSL.
  */
-@ExperimentalWorkflowApi
 class RouteSet internal constructor(routes: List<Route>) {
   internal val routes: List<Route> = routes.distinct()
 }
@@ -308,7 +303,6 @@ class RouteSet internal constructor(routes: List<Route>) {
  * a target node, written `on("billing") then billing` or `"billing" then billing`. Mapping one
  * route to several nodes fans out on that route.
  */
-@ExperimentalWorkflowApi
 @EdgesDslMarker
 class RouteMapBuilder internal constructor(private val from: Node) {
 
@@ -479,7 +473,6 @@ class RouteMapBuilder internal constructor(private val from: Node) {
  * A routing-map entry started by [RouteMapBuilder.on] whose routes have no target yet. [then]
  * completes it.
  */
-@ExperimentalWorkflowApi
 class RouteMapEntry
 internal constructor(private val routeMap: RouteMapBuilder, internal val routes: List<Route>) {
 
@@ -502,7 +495,6 @@ internal constructor(private val routeMap: RouteMapBuilder, internal val routes:
  * as its receiver. In Java, pass a lambda that takes the builder as an argument, with no `Unit` to
  * return.
  */
-@ExperimentalWorkflowApi
 fun interface EdgesDslBlock<in T> {
   /** Declares edges or routes on this builder. */
   fun T.declare()
@@ -514,7 +506,6 @@ fun interface EdgesDslBlock<in T> {
  * target.
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 class EdgeChain internal constructor(private val builder: EdgesBuilder, private val node: Node) {
 
   /** Connects the current node to [next] and continues from [next]. */
@@ -597,7 +588,6 @@ class EdgeChain internal constructor(private val builder: EdgesBuilder, private 
  * completes it.
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 class PendingEdgeChain
 internal constructor(private val builder: EdgesBuilder, private val edge: PendingEdge) {
 
@@ -611,7 +601,6 @@ internal constructor(private val builder: EdgesBuilder, private val edge: Pendin
  * [EdgesBuilder.from].
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 class NodeGroupChain
 internal constructor(private val builder: EdgesBuilder, private val group: NodeGroup) {
 

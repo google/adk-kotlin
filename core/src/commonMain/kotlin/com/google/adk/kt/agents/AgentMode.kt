@@ -16,26 +16,20 @@
 
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
-
-/**
- * How an [LlmAgent] converses when it runs as a workflow node or a delegated sub-agent. The modes
- * are part of the experimental workflow API.
- */
+/** How an [LlmAgent] converses when it runs as a workflow node or a delegated sub-agent. */
 enum class AgentMode {
   /** Answers one input with one response, without conversing with the user. */
-  @ExperimentalWorkflowApi SINGLE_TURN,
+  SINGLE_TURN,
 
   /** Holds a multi-turn conversation with the user over the shared session history. */
-  @ExperimentalWorkflowApi CHAT,
+  CHAT,
 
   /** Works on a delegated task in its own isolated history until it calls `finish_task`. */
-  @ExperimentalWorkflowApi TASK,
+  TASK,
 }
 
 /**
  * Whether an agent in this mode is offered to its parent as a tool rather than reached by transfer.
  */
-@OptIn(ExperimentalWorkflowApi::class)
 internal val AgentMode?.runsAsTool: Boolean
   get() = this == AgentMode.TASK || this == AgentMode.SINGLE_TURN

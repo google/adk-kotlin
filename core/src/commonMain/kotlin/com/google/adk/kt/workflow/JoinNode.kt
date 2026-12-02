@@ -14,12 +14,11 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.Context
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.types.Schema
 import kotlin.jvm.JvmOverloads
@@ -35,7 +34,6 @@ import kotlinx.coroutines.flow.flow
  * all predecessors have completed, whether or not they routed here: a predecessor that routed
  * elsewhere still contributes its output, or, if it finishes last, the join never fires.
  */
-@ExperimentalWorkflowApi
 class JoinNode
 @JvmOverloads
 constructor(

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.processors
 
@@ -22,7 +22,6 @@ import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.AgentModeOverride
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.testing.DummyAgent

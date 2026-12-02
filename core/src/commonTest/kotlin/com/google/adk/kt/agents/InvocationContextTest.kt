@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.BeforeToolCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -153,7 +152,6 @@ class InvocationContextTest {
     assertThrows(LlmCallsLimitExceededException::class.java) { context.incrementLlmCallsCount() }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun liveRun_isSharedAcrossDerivedContexts() {
     // Every context a live run derives shares the run's request queue and audio caches.
@@ -169,7 +167,6 @@ class InvocationContextTest {
     }
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun openLiveRun_whenTheContextAlreadyHasOne_throws() {
     val context = testInvocationContext()
@@ -362,7 +359,6 @@ class InvocationContextTest {
     runBlocking {
       val scheduled =
         object : BaseTool("scheduled", "A tool.") {
-          @OptIn(ExperimentalLiveApi::class)
           override val responseScheduling = FunctionResponseScheduling.SILENT
 
           override fun declaration() = null

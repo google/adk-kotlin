@@ -14,18 +14,13 @@
  * limitations under the License.
  */
 
-@file:OptIn(
-  ExperimentalClassifierApi::class,
-  ExperimentalWorkflowApi::class,
-  FrameworkInternalApi::class,
-)
+@file:OptIn(ExperimentalClassifierApi::class, FrameworkInternalApi::class)
 
 package com.google.adk.kt.classifiers
 
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalClassifierApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
@@ -76,7 +71,6 @@ import kotlinx.serialization.json.jsonObject
  *   1]`.
  */
 @ExperimentalClassifierApi
-@ExperimentalWorkflowApi
 class ClassifierNode
 @JvmOverloads
 constructor(

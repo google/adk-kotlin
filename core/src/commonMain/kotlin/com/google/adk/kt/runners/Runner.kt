@@ -20,7 +20,6 @@ import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.RunConfig
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.memory.MemoryService
@@ -123,7 +122,6 @@ interface Runner : AutoCloseable {
    * @throws IllegalStateException from the flow if another live connection is reading
    *   [liveRequestQueue], or if a live node of the run starts while another one is connected.
    */
-  @ExperimentalLiveApi
   fun runLive(
     userId: String,
     sessionId: String,

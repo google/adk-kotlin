@@ -18,7 +18,6 @@ package com.google.adk.kt.webserver
 
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.InvocationContext
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.sessions.SessionKey
@@ -1133,7 +1132,6 @@ class RequestGuardsTest {
       )
     }
 
-    @OptIn(ExperimentalLiveApi::class)
     override fun runLiveImpl(context: InvocationContext): Flow<Event> = runAsyncImpl(context)
   }
 

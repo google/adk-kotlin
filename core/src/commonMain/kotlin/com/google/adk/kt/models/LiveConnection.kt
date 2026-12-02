@@ -13,11 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(ExperimentalLiveApi::class)
 
 package com.google.adk.kt.models
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Tool
 import kotlinx.coroutines.Job
@@ -36,7 +34,6 @@ import kotlinx.coroutines.sync.Mutex
  * Send methods are called by one writer at a time, but [closeSession] must be safe to call while a
  * send is in flight.
  */
-@ExperimentalLiveApi
 interface LiveConnection : AutoCloseable {
   /**
    * Seeds the session with prior conversation; [Model.connect] does not call it, so the caller

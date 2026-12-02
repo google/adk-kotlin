@@ -23,7 +23,6 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ForwardingArtifactService
 import com.google.adk.kt.events.Event
@@ -207,16 +206,13 @@ open class AgentTool(
     }
 
   /** Whether [agent] is a single-turn [LlmAgent]. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun isSingleTurn(agent: BaseAgent): Boolean =
     (agent as? LlmAgent)?.mode == AgentMode.SINGLE_TURN
 
   /** Whether [agent] is a task-mode [LlmAgent]. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun isTask(agent: BaseAgent): Boolean = (agent as? LlmAgent)?.mode == AgentMode.TASK
 
   /** Whether [agent] or any agent below it sets an agent mode. */
-  @OptIn(ExperimentalWorkflowApi::class)
   private fun setsMode(agent: BaseAgent): Boolean =
     (agent as? LlmAgent)?.mode != null || agent.subAgents.any(::setsMode)
 

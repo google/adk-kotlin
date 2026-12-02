@@ -22,7 +22,6 @@ import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.NodeExecutionState
 import com.google.adk.kt.agents.TypedData
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.types.Content
@@ -34,7 +33,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
 
 /** One run of one workflow's scheduling loop. Discarded when the run ends. */
-@ExperimentalWorkflowApi
 internal class Scheduler(
   private val workflow: Workflow,
   private val graph: Graph,

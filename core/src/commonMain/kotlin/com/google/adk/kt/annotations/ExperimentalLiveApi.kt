@@ -17,8 +17,8 @@
 package com.google.adk.kt.annotations
 
 /**
- * Marks the live (bidirectional streaming) API, which is experimental and expected to change
- * without notice. Opt in with `@OptIn(ExperimentalLiveApi::class)`.
+ * Formerly marked the live (bidirectional streaming) API. No ADK API carries it anymore, so
+ * existing opt-ins compile but have no effect; a later release removes it.
  */
 @MustBeDocumented
 @RequiresOptIn(

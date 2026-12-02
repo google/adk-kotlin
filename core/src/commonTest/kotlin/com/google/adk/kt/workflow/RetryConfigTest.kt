@@ -14,12 +14,11 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class, AdkJavaInteropApi::class)
+@file:OptIn(AdkJavaInteropApi::class)
 
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import kotlin.random.Random
 import kotlin.reflect.KClass
 import kotlin.test.Test

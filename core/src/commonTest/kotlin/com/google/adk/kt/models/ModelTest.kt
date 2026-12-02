@@ -13,11 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-@file:OptIn(ExperimentalLiveApi::class)
 
 package com.google.adk.kt.models
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.types.Content
 import kotlin.test.Test

@@ -14,14 +14,10 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
-
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.AfterModelCallback
@@ -198,7 +194,7 @@ class LlmAgent(
   val onToolErrorCallbacks: List<OnToolErrorCallback> = emptyList(),
   includeContents: IncludeContents? = null,
   val maxSteps: Int? = null,
-  @property:ExperimentalWorkflowApi val mode: AgentMode? = null,
+  val mode: AgentMode? = null,
 ) :
   BaseAgent(
     name = name,
@@ -240,12 +236,10 @@ class LlmAgent(
   internal val delegatesToTasks: Boolean = this.tools.any { it is TaskAgentTool }
 
   /** Always true, so a resumed agent node shows its model the answers to its long-running calls. */
-  @ExperimentalWorkflowApi
   override val rerunOnResume: Boolean
     get() = true
 
   // Chat and task nodes stay open across turns until they produce an output.
-  @ExperimentalWorkflowApi
   override val waitForOutput: Boolean
     get() = defaultMode() != AgentMode.SINGLE_TURN
 
@@ -350,7 +344,6 @@ class LlmAgent(
    * [runAsyncImpl], it saves a non-partial final text to [outputKey]; its after-model callbacks see
    * only the output transcription so far, and any change they make restarts the session.
    */
-  @OptIn(ExperimentalLiveApi::class)
   override fun runLiveImpl(context: InvocationContext): Flow<Event> =
     LlmAgentTurn(this, context, liveBeforeTurnProcessors, systemAfterTurnProcessors)
       .executeLive()
@@ -374,7 +367,6 @@ class LlmAgent(
    * Runs this agent as a graph node in its [AgentMode]: a single turn on the node input, a chat
    * that runs its task sub-agents, or a task that ends with `finish_task`.
    */
-  @ExperimentalWorkflowApi
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> =
     when (nodeMode(context.invocationContext)) {
       AgentMode.SINGLE_TURN -> runSingleTurn(context, nodeInput)
@@ -489,7 +481,6 @@ class LlmAgent(
    * start the next round. A `transfer_to_agent` beside delegations waits for their answers, then
    * ends the run, and the dispatch loop runs its target as a node.
    */
-  @OptIn(ExperimentalLiveApi::class)
   @Suppress("SuspendInFinally") // The record runs under NonCancellable.
   private fun runWithDelegations(
     context: Context,
@@ -1675,7 +1666,7 @@ class LlmAgent(
 
     fun maxSteps(maxSteps: Int?): Builder = apply { this.maxSteps = maxSteps }
 
-    @ExperimentalWorkflowApi fun mode(mode: AgentMode?): Builder = apply { this.mode = mode }
+    fun mode(mode: AgentMode?): Builder = apply { this.mode = mode }
 
     fun build(): LlmAgent =
       LlmAgent(

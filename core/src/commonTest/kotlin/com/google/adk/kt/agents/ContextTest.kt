@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.agents
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.testInvocationContext
@@ -169,7 +168,6 @@ class ContextTest {
 
   // A node context writes a temp: key to actions.stateDelta and state, like any other context.
   @Test
-  @OptIn(ExperimentalWorkflowApi::class)
   fun updateState_tempKeyOnNodeContext_writesToActionsAndState() {
     val node =
       object : Node {

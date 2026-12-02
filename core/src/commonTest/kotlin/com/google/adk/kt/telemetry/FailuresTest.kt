@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
-
 package com.google.adk.kt.telemetry
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.testing.DummySpan
 import com.google.adk.kt.testing.DummyTracer
 import com.google.adk.kt.workflow.NodeInterruptedException

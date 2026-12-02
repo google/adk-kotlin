@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.workflow
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.types.Schema
 
 /**
@@ -39,7 +38,6 @@ import com.google.adk.kt.types.Schema
  *   entry; most graph errors throw its subtype [GraphValidationException].
  * @throws IllegalStateException if an `on` was never completed with `then`.
  */
-@ExperimentalWorkflowApi
 fun workflow(
   name: String,
   description: String = "",

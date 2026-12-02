@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.webserver.dev
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.workflow.Route
 import com.google.adk.kt.workflow.Start
 import kotlinx.serialization.json.JsonArray
@@ -160,7 +159,7 @@ private val ICONS =
     TOOL_NODE_TYPE to Icon("🔧", "#6B7280"),
   )
 
-@OptIn(ExperimentalWorkflowApi::class) private val START_NODE_NAME: String = Start.name
+private val START_NODE_NAME: String = Start.name
 
 private const val END_NODE_NAME = "__END__"
 

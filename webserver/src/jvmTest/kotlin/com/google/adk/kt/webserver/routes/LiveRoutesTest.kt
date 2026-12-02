@@ -14,14 +14,13 @@
  * limitations under the License.
  */
 
-@file:OptIn(FrameworkInternalApi::class, ExperimentalLiveApi::class)
+@file:OptIn(FrameworkInternalApi::class)
 
 package com.google.adk.kt.webserver.routes
 
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.LiveRequest
 import com.google.adk.kt.agents.LlmAgent
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.callbacks.AfterAgentCallback

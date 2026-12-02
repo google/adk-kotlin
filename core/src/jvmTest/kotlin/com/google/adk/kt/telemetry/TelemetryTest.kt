@@ -21,8 +21,6 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.interop.FunctionNodes
@@ -238,7 +236,6 @@ class TelemetryTest {
     assertThat(invocation.parentSpanContext.spanId).isEqualTo(host.spanId)
   }
 
-  @OptIn(ExperimentalLiveApi::class)
   @Test
   fun runLive_capturesCallerSpanEagerly_soAgentSpanNestsUnderIt() {
     lateinit var host: SpanContext
@@ -260,7 +257,7 @@ class TelemetryTest {
     assertThat(agent.parentSpanContext.spanId).isEqualTo(host.spanId)
   }
 
-  @OptIn(AdkJavaInteropApi::class, ExperimentalWorkflowApi::class)
+  @OptIn(AdkJavaInteropApi::class)
   @Test
   fun runNodeBlocking_spanTheBodyMadeCurrent_parentsASpanTheChildStarts() {
     val exported = withOtelTracer { provider ->
@@ -302,7 +299,7 @@ class TelemetryTest {
     assertThat(childWork.parentSpanContext.spanId).isEqualTo(callerWork.spanContext.spanId)
   }
 
-  @OptIn(AdkJavaInteropApi::class, ExperimentalWorkflowApi::class)
+  @OptIn(AdkJavaInteropApi::class)
   @Test
   fun runNodeBlocking_calledFromHelperThreads_childrenStayUnderTheNodesSpan() {
     val childBaggage = ConcurrentHashMap<Any, String>()
@@ -1045,7 +1042,6 @@ class TelemetryTest {
   private class LiveNoopAgent : BaseAgent(name = "liveNoopAgent") {
     override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
 
-    @OptIn(ExperimentalLiveApi::class)
     override fun runLiveImpl(context: InvocationContext): Flow<Event> = flow {}
   }
 

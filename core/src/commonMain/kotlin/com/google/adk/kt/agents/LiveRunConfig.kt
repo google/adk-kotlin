@@ -17,7 +17,6 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.types.AudioTranscriptionConfig
 import com.google.adk.kt.types.AvatarConfig
 import com.google.adk.kt.types.ContextWindowCompressionConfig
@@ -31,8 +30,7 @@ import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 
 /**
- * Settings of a live run, held in [RunConfig.live]. They belong to the experimental live API, the
- * only code that reads them, and may change without notice.
+ * Settings of a live run, held in [RunConfig.live]. Only live runs read them.
  *
  * Every property but [saveLiveBlob] configures the live connection, set once when it opens and not
  * changed per turn; [saveLiveBlob] instead tells ADK to record the conversation's audio and never
@@ -63,7 +61,6 @@ import kotlin.jvm.JvmStatic
  * @property avatarConfig The avatar the model renders its replies as.
  */
 data class LiveRunConfig
-@ExperimentalLiveApi
 @JvmOverloads
 constructor(
   val responseModalities: List<Modality> = emptyList(),
@@ -80,14 +77,11 @@ constructor(
   val saveLiveBlob: Boolean = false,
   val avatarConfig: AvatarConfig? = null,
 ) {
-  // Only the constructor and builders need the opt-in (not `copy`), so RunConfig can hold one.
-
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
    * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
    * changes whenever a property is added.
    */
-  @ExperimentalLiveApi
   @AdkJavaInteropApi
   fun toBuilder(): Builder =
     Builder()
@@ -111,7 +105,7 @@ constructor(
    */
   @AdkJavaInteropApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
-  class Builder @ExperimentalLiveApi constructor() {
+  class Builder {
     private var responseModalities: List<Modality> = emptyList()
     private var speechConfig: SpeechConfig? = null
     private var outputAudioTranscription: AudioTranscriptionConfig? = AudioTranscriptionConfig()
@@ -178,7 +172,6 @@ constructor(
       this.avatarConfig = avatarConfig
     }
 
-    @OptIn(ExperimentalLiveApi::class)
     fun build(): LiveRunConfig =
       LiveRunConfig(
         responseModalities = responseModalities,
@@ -198,6 +191,6 @@ constructor(
   }
 
   companion object {
-    @ExperimentalLiveApi @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+    @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
   }
 }

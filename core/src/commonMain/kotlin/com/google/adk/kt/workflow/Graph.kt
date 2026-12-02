@@ -16,14 +16,12 @@
 
 package com.google.adk.kt.workflow
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.logging.LoggerFactory
 
 /**
  * A validated workflow graph. Nodes are derived from the edges, deduplicated by identity and kept
  * in the order they first appear, so scheduling is deterministic.
  */
-@ExperimentalWorkflowApi
 internal class Graph private constructor(val nodes: List<Node>, val edges: List<Edge>) {
 
   /** Names of the nodes with no outgoing edge; their outputs are the graph's own. */

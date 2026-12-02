@@ -17,13 +17,12 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
-// Opts in to the Java-interop builders under test and to the experimental live settings.
-@OptIn(AdkJavaInteropApi::class, ExperimentalLiveApi::class)
+// Opts in to the Java-interop builders under test.
+@OptIn(AdkJavaInteropApi::class)
 class RunConfigTest {
 
   @Test

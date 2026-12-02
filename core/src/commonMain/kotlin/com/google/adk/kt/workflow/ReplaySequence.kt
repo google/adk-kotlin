@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.workflow
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -27,7 +26,6 @@ import kotlinx.coroutines.withTimeoutOrNull
  * [order], as ADK Python's replay sequence barrier does. [pending] are the keys an interrupt placed
  * rather than a result. Safe to call from concurrent coroutines.
  */
-@OptIn(ExperimentalWorkflowApi::class)
 internal class ReplaySequence(
   order: List<String>,
   private val pending: Set<String> = emptySet(),

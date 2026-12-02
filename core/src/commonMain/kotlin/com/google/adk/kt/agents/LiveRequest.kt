@@ -14,12 +14,9 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalLiveApi::class)
-
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.LiveInput
 import kotlin.jvm.JvmStatic
 
@@ -35,7 +32,6 @@ import kotlin.jvm.JvmStatic
  * @property stateDelta State changes intended for the session, which may accompany any request and
  *   are applied by whatever consumes the queue; empty when none were set.
  */
-@ExperimentalLiveApi
 data class LiveRequest(
   val input: LiveInput? = null,
   val close: Boolean = false,

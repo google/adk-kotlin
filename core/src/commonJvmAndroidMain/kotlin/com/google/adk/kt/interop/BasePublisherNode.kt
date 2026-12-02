@@ -20,7 +20,6 @@ package com.google.adk.kt.interop
 
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.workflow.BaseNode
@@ -42,7 +41,6 @@ import org.reactivestreams.Publisher
  * pass `rerunOnResume = true` and use [InteropContextView.runNode].
  */
 @AdkJavaInteropApi
-@ExperimentalWorkflowApi
 abstract class BasePublisherNode
 @JvmOverloads
 constructor(

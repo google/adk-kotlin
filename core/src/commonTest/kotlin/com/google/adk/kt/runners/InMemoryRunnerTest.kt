@@ -25,7 +25,6 @@ import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.agents.TypedData
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
@@ -268,7 +267,6 @@ class InMemoryRunnerTest {
     assertThat(nestedTool.closeCount).isEqualTo(1)
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun close_llmAgentInWorkflowRoot_closesItsToolsAndToolsets() {
     // Arrange
@@ -295,7 +293,6 @@ class InMemoryRunnerTest {
     assertThat(subAgentTool.closeCount).isEqualTo(1)
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun close_toolNodeInWorkflowRoot_closesItsTool() {
     // Arrange
@@ -310,7 +307,6 @@ class InMemoryRunnerTest {
     assertThat(tool.closeCount).isEqualTo(1)
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun close_nestedWorkflow_closesToolsInTheInnerGraph() {
     // Arrange
@@ -326,7 +322,6 @@ class InMemoryRunnerTest {
     assertThat(tool.closeCount).isEqualTo(1)
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun close_toolReachedThroughAgentAndToolNode_closesItOnce() {
     // Arrange
@@ -956,7 +951,6 @@ class InMemoryRunnerTest {
       assertThat(requests).isEmpty()
     }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun runAsync_nodeRootedWithAutoCreateSessionOff_missingSession_throws(): Unit = runBlocking {
     val requests = mutableListOf<LlmRequest>()

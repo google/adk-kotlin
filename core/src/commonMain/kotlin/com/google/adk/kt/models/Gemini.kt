@@ -16,7 +16,6 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.serialization.Json
@@ -242,7 +241,6 @@ internal constructor(
    * Reconnection is not handled here, though a Vertex AI resume with `transparent` unset asks for
    * transparent resumption.
    */
-  @ExperimentalLiveApi
   override suspend fun connect(request: LlmRequest): LiveConnection {
     val modelName = request.model?.name ?: name
     logger.debug { "Opening live connection to $modelName." }

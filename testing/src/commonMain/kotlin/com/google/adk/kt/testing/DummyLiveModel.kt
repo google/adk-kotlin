@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.testing
 
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
@@ -39,7 +38,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** One scripted step that a [DummyLiveConnection] runs when `receive()` is collected. */
-@ExperimentalLiveApi
 sealed interface DummyLiveStep {
   /**
    * Emits [response] from `receive()`. If `response.turnComplete` is true, `receive()` finishes so
@@ -70,7 +68,6 @@ sealed interface DummyLiveStep {
  *
  * Use [perConnection] to give each connection its own steps, for example to script a reconnect.
  */
-@ExperimentalLiveApi
 class DummyLiveModel
 @JvmOverloads
 constructor(
@@ -174,7 +171,6 @@ constructor(
  * [DummyLiveStep.EndStream], `receive()` waits up to 5 seconds for [closeSession] and then fails
  * the test.
  */
-@ExperimentalLiveApi
 class DummyLiveConnection
 internal constructor(private val steps: List<DummyLiveStep>, private val timeout: Duration) :
   LiveConnection {
@@ -370,7 +366,6 @@ internal constructor(private val steps: List<DummyLiveStep>, private val timeout
    *   parts removes it.
    * @property tools The new tools, or null to keep the current ones; an empty list removes them.
    */
-  @ExperimentalLiveApi
   data class ContextUpdate
   @JvmOverloads
   constructor(val systemInstruction: Content? = null, val tools: List<Tool>? = null)

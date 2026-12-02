@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.tools
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.Schema
@@ -31,7 +30,6 @@ import com.google.adk.kt.workflow.RequestInput
  * the caller injects a matching `FunctionResponse`; the tool is not re-run on resume. The call name
  * `adk_request_input` matches Python ADK's `request_input` for cross-language interop.
  */
-@OptIn(ExperimentalWorkflowApi::class)
 class RequestInputTool :
   BaseTool(
     name = FunctionCall.REQUEST_INPUT_FUNCTION_CALL_NAME,

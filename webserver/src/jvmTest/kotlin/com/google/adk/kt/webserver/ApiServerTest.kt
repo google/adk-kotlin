@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
 @file:Suppress("DEPRECATION") // Covers the AgentLoader path kept until 2.0.
 
 package com.google.adk.kt.webserver
@@ -24,8 +23,6 @@ import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
-import com.google.adk.kt.annotations.ExperimentalLiveApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -804,7 +801,6 @@ class ApiServerTest {
   }
 
   /** Serves a live app answering "hi" with these plugins and returns its first frame. */
-  @OptIn(ExperimentalLiveApi::class)
   private suspend fun ApplicationTestBuilder.firstLiveFrame(
     appPlugins: List<Plugin> = emptyList(),
     serverPlugins: List<Plugin> = emptyList(),

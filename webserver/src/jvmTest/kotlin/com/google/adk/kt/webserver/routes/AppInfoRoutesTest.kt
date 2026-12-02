@@ -21,7 +21,6 @@ import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ReadonlyContext
 import com.google.adk.kt.agents.SequentialAgent
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.models.LlmRequest
@@ -344,7 +343,6 @@ class AppInfoRoutesTest {
     assertThat(client.get(APP_INFO_URL).status).isEqualTo(HttpStatusCode.NotFound)
   }
 
-  @OptIn(ExperimentalWorkflowApi::class)
   @Test
   fun appInfo_nodeGraphRoot_returnsBadRequest() = testApplication {
     // Arrange

@@ -22,7 +22,6 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.genAiSystemName
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalContextCachingFeature
-import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.annotations.ExperimentalPrewarmingApi
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.testing.DummyTool
@@ -130,7 +129,7 @@ class GeminiJvmTest {
       .isEqualTo("vertex_ai")
   }
 
-  @OptIn(ExperimentalLiveApi::class, ExperimentalPrewarmingApi::class)
+  @OptIn(ExperimentalPrewarmingApi::class)
   @Test
   fun genAiSystemName_prewarmingPool_reportsTheBackendOfTheModelItWraps() {
     val vertex = Gemini(name = "gemini-test", vertexCredentials = fakeVertexCredentials())
@@ -360,7 +359,6 @@ class GeminiJvmTest {
   }
 
   @Test
-  @OptIn(ExperimentalLiveApi::class)
   fun connect_callerSuppliedClient_sendsTrackingHeadersOnTheWire() {
     mockServer.enqueue(MockResponse.Builder().webSocketUpgrade(AnswerLiveSetup).build())
 
@@ -376,7 +374,6 @@ class GeminiJvmTest {
   }
 
   @Test
-  @OptIn(ExperimentalLiveApi::class)
   fun connect_vertexAi_leavesPartMetadataOutOfClientContent() {
     val server = RecordingLiveServer()
     mockServer.enqueue(MockResponse.Builder().webSocketUpgrade(server).build())
@@ -398,7 +395,6 @@ class GeminiJvmTest {
   }
 
   @Test
-  @OptIn(ExperimentalLiveApi::class)
   fun connect_adkBuiltClient_sendsTrackingHeadersOnTheWire() {
     mockServer.enqueue(MockResponse.Builder().webSocketUpgrade(AnswerLiveSetup).build())
 
@@ -496,7 +492,6 @@ class GeminiJvmTest {
   }
 
   @Test
-  @OptIn(ExperimentalLiveApi::class)
   fun connect_callerClientOnDefaultVersion_opensSessionOnV1beta() {
     mockServer.enqueue(MockResponse.Builder().webSocketUpgrade(AnswerLiveSetup).build())
 

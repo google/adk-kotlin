@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalWorkflowApi::class)
-
 package com.google.adk.kt.telemetry
 
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.genai.kotlin.GenAiApiException
 import kotlinx.coroutines.CancellationException

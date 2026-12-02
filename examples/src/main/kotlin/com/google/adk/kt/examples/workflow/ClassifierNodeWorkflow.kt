@@ -14,14 +14,13 @@
  * limitations under the License.
  */
 
-@file:OptIn(ExperimentalClassifierApi::class, ExperimentalWorkflowApi::class)
+@file:OptIn(ExperimentalClassifierApi::class)
 
 package com.google.adk.kt.examples.workflow
 
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.annotations.ExperimentalClassifierApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.classifiers.Binary
 import com.google.adk.kt.classifiers.Choice

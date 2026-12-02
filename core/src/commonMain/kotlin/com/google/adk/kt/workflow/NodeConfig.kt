@@ -17,7 +17,6 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
-import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import kotlin.jvm.JvmStatic
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -31,7 +30,6 @@ import kotlin.time.Duration.Companion.milliseconds
  * @property timeout How long an attempt may run before it is cancelled and treated as a failure.
  *   Must be positive; null imposes no limit.
  */
-@ExperimentalWorkflowApi
 data class NodeConfig(val retryConfig: RetryConfig? = null, val timeout: Duration? = null) {
   init {
     // A non-positive timeout is meaningless -- it fires at once or never -- so it is rejected here,
