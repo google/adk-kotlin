@@ -17,12 +17,14 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.auth.generateRequestCredentialEvent
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.runAfterModelCallbacksPipeline
 import com.google.adk.kt.callbacks.runBeforeModelCallbacksPipeline
 import com.google.adk.kt.callbacks.runOnModelErrorCallbacksPipeline
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.events.generateRequestConfirmationEvent
 import com.google.adk.kt.events.getLongRunningFunctionIds
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.logging.LoggerFactory
@@ -38,8 +40,6 @@ import com.google.adk.kt.processors.LlmResponseProcessor
 import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.processors.createFinalModelResponseEvent
 import com.google.adk.kt.processors.findTransferTargets
-import com.google.adk.kt.processors.generateRequestConfirmationEvent
-import com.google.adk.kt.processors.generateRequestCredentialEvent
 import com.google.adk.kt.processors.getStructuredModelResponse
 import com.google.adk.kt.processors.liveTransferTargets
 import com.google.adk.kt.processors.offersTaskCompletedTool

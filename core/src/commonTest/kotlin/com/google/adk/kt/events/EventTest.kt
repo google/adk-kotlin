@@ -25,7 +25,6 @@ import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.RequestCredentialArgs
 import com.google.adk.kt.auth.SignInRequest
 import com.google.adk.kt.models.CacheMetadata
-import com.google.adk.kt.processors.generateRequestConfirmationEvent
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.SessionKey

@@ -26,6 +26,7 @@ import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.auth.AuthScheme
 import com.google.adk.kt.auth.RequestCredentialArgs
+import com.google.adk.kt.auth.generateRequestCredentialEvent
 import com.google.adk.kt.auth.signInConfig
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions

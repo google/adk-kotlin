@@ -25,19 +25,14 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.auth.AuthConfigSerializer
 import com.google.adk.kt.auth.CredentialKey
-import com.google.adk.kt.auth.RequestCredentialArgs
 import com.google.adk.kt.auth.StoreSignInResponseOutcome
 import com.google.adk.kt.auth.adkSecretRevealingJson
 import com.google.adk.kt.auth.findCredentialRequest
 import com.google.adk.kt.auth.latestSignInResponses
 import com.google.adk.kt.auth.storeSignInResponse
 import com.google.adk.kt.events.Event
-import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
-import com.google.adk.kt.types.Content
-import com.google.adk.kt.types.FunctionCall
-import com.google.adk.kt.types.Part
 
 /**
  * Before each model call, stores the credentials the app sent back for this agent's credential
@@ -130,45 +125,4 @@ private fun List<Event>.callIdsToRerun(
       .filter { configs -> requestingCallIds.any(configs::containsKey) }
       .flatMap { configs -> configs.filterValues { it.credentialKey in storedKeys }.keys }
   return requestingCallIds + sameMapCallIds
-}
-
-/**
- * Returns the event asking the app for the credentials in [functionResponseEvent]'s
- * `requestedAuthConfigs`, or null if no tool asked. It holds one `adk_request_credential` call per
- * credential key, the first tool call's config winning, so the user signs in once for tools that
- * share a credential. The calls are long-running so that a resumable app pauses, and the event
- * carries the requested configs so a response matches its request even if the app stops reading
- * here.
- */
-internal fun generateRequestCredentialEvent(
-  invocationContext: InvocationContext,
-  functionResponseEvent: Event,
-): Event? {
-  val requested = functionResponseEvent.actions.requestedAuthConfigs
-  val calls =
-    // Call order first, since the map keeps no order, then any other key.
-    (functionResponseEvent.functionResponses().mapNotNull { it.id } + requested.keys)
-      .filter(requested::containsKey)
-      .distinctBy { requested.getValue(it).credentialKey }
-      .map { functionCallId ->
-        FunctionCall(
-          name = FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME,
-          args = RequestCredentialArgs(functionCallId, requested.getValue(functionCallId)).toMap(),
-          id = FunctionCall.generateId(),
-        )
-      }
-  if (calls.isEmpty()) return null
-  return Event(
-    invocationId = invocationContext.invocationId,
-    author = invocationContext.agent.name,
-    branch = invocationContext.branch,
-    content =
-      Content(
-        role = functionResponseEvent.content?.role,
-        parts = calls.map { Part(functionCall = it) },
-      ),
-    longRunningToolIds = calls.mapNotNullTo(mutableSetOf()) { it.id },
-    // The requested configs only; the response's actions would apply its state delta twice.
-    actions = EventActions().apply { requestedAuthConfigs.putAll(requested) },
-  )
 }
