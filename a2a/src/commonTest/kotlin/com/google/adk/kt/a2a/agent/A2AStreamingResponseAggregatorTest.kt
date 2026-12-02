@@ -18,10 +18,14 @@ package com.google.adk.kt.a2a.agent
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FileData
+import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.UsageMetadata
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class A2AStreamingResponseAggregatorTest {
 
@@ -779,4 +783,273 @@ class A2AStreamingResponseAggregatorTest {
     assertEquals("Part 1Part 2", result[1].content?.parts?.get(0)?.text)
     assertEquals("parallel.remote", result[1].branch)
   }
+
+  @Test
+  fun processEvent_partialLastChunkFlushesBuffer_keepsLatestMetadata() {
+    bufferChunk(
+      "Part 1",
+      groundingMetadata = GroundingMetadata(webSearchQueries = listOf("old")),
+      usageMetadata = UsageMetadata(totalTokenCount = 3),
+      errorCode = "OLD",
+      customMetadata = mapOf("topic" to "weather", "step" to "1"),
+    )
+
+    val result =
+      aggregator.processEvent(
+        chunk(
+          "Part 2",
+          groundingMetadata = GroundingMetadata(webSearchQueries = listOf("new")),
+          usageMetadata = UsageMetadata(totalTokenCount = 7),
+          errorCode = "MAX_TOKENS",
+          customMetadata = mapOf("step" to "2"),
+        ),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+        isLastChunk = true,
+      )
+
+    val aggregated = result[1]
+    assertEquals(listOf("new"), aggregated.groundingMetadata?.webSearchQueries)
+    assertEquals(7, aggregated.usageMetadata?.totalTokenCount)
+    assertEquals("MAX_TOKENS", aggregated.errorCode)
+    assertEquals("weather", aggregated.customMetadata?.get("topic"))
+    assertEquals("2", aggregated.customMetadata?.get("step"))
+  }
+
+  @Test
+  fun processEvent_lastChunkWithoutMetadata_keepsEarlierChunksMetadata() {
+    bufferChunk(
+      "Part 1",
+      groundingMetadata = GroundingMetadata(webSearchQueries = listOf("weather")),
+      usageMetadata = UsageMetadata(totalTokenCount = 7),
+      errorCode = "MAX_TOKENS",
+    )
+
+    val result =
+      aggregator.processEvent(
+        chunk("Part 2"),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+        isLastChunk = true,
+      )
+
+    val aggregated = result[1]
+    assertEquals(listOf("weather"), aggregated.groundingMetadata?.webSearchQueries)
+    assertEquals(7, aggregated.usageMetadata?.totalTokenCount)
+    assertEquals("MAX_TOKENS", aggregated.errorCode)
+  }
+
+  @Test
+  fun processEvent_lastChunkWithoutText_keepsItsMetadataOnMergedEvent() {
+    bufferChunk("Hi", usageMetadata = UsageMetadata(totalTokenCount = 3))
+
+    // An appended last chunk holding only a file adds nothing to the buffered text.
+    val result =
+      aggregator.processEvent(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          partial = true,
+          content =
+            Content(
+              role = Role.MODEL,
+              parts = listOf(Part(fileData = FileData(fileUri = "gs://bucket/report.pdf"))),
+            ),
+          usageMetadata = UsageMetadata(totalTokenCount = 9),
+          errorCode = "MAX_TOKENS",
+        ),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+        isLastChunk = true,
+      )
+
+    assertEquals(9, result[1].usageMetadata?.totalTokenCount)
+    assertEquals("MAX_TOKENS", result[1].errorCode)
+  }
+
+  @Test
+  fun processEvent_nonPartialFlushesBuffer_prefersFlushingEventsRemoteIds() {
+    bufferChunk("Part 1", customMetadata = mapOf("a2a:task_id" to "old-task", "topic" to "weather"))
+
+    val result =
+      aggregator.processEvent(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          content = modelMessage("Part 2"),
+          customMetadata = mapOf("a2a:task_id" to "task-1"),
+        ),
+        isCompleted = false,
+        shouldBuffer = false,
+        shouldResetBuffer = false,
+      )
+
+    assertEquals("task-1", result[0].customMetadata?.get("a2a:task_id"))
+    assertEquals("weather", result[0].customMetadata?.get("topic"))
+  }
+
+  @Test
+  fun processEvent_nonPartialWithoutRemoteIdsFlushesBuffer_dropsChunksRemoteIds() {
+    bufferChunk(
+      "Part 1",
+      customMetadata = mapOf("a2a:task_id" to "chunk-task", "topic" to "weather"),
+    )
+
+    val result =
+      aggregator.processEvent(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          content = modelMessage("Part 2"),
+          customMetadata = mapOf("a2a:context_id" to "context-1"),
+        ),
+        isCompleted = false,
+        shouldBuffer = false,
+        shouldResetBuffer = false,
+      )
+
+    assertNull(result[0].customMetadata?.get("a2a:task_id"))
+    assertEquals("context-1", result[0].customMetadata?.get("a2a:context_id"))
+    assertEquals("weather", result[0].customMetadata?.get("topic"))
+  }
+
+  @Test
+  fun processEvent_completedAndBufferNotEmpty_keepsBufferedMetadata() {
+    bufferChunk(
+      "Hello",
+      groundingMetadata = GroundingMetadata(webSearchQueries = listOf("weather")),
+      usageMetadata = UsageMetadata(totalTokenCount = 7),
+      errorCode = "MAX_TOKENS",
+      customMetadata = mapOf("topic" to "weather"),
+    )
+
+    val result = completeTurn(Event(author = agentName, invocationId = invocationId))
+
+    val merged = result.single()
+    assertEquals(listOf("weather"), merged.groundingMetadata?.webSearchQueries)
+    assertEquals(7, merged.usageMetadata?.totalTokenCount)
+    assertEquals("MAX_TOKENS", merged.errorCode)
+    assertEquals("weather", merged.customMetadata?.get("topic"))
+  }
+
+  @Test
+  fun processEvent_completedWithoutRemoteIds_dropsChunksRemoteIds() {
+    bufferChunk(
+      "Hello",
+      customMetadata = mapOf("a2a:task_id" to "chunk-task", "topic" to "weather"),
+    )
+
+    val result =
+      completeTurn(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          customMetadata = mapOf("a2a:context_id" to "context-1"),
+        )
+      )
+
+    val merged = result.single()
+    assertNull(merged.customMetadata?.get("a2a:task_id"))
+    assertEquals("context-1", merged.customMetadata?.get("a2a:context_id"))
+    assertEquals("weather", merged.customMetadata?.get("topic"))
+  }
+
+  @Test
+  fun processEvent_completedAndBufferNotEmpty_prefersCompletedEventsMetadata() {
+    bufferChunk(
+      "Hello",
+      usageMetadata = UsageMetadata(totalTokenCount = 7),
+      errorCode = "MAX_TOKENS",
+      customMetadata = mapOf("step" to "chunk"),
+    )
+
+    val result =
+      completeTurn(
+        Event(
+          author = agentName,
+          invocationId = invocationId,
+          usageMetadata = UsageMetadata(totalTokenCount = 9),
+          errorCode = "SAFETY",
+          customMetadata = mapOf("step" to "completed"),
+        )
+      )
+
+    val merged = result.single()
+    assertEquals(9, merged.usageMetadata?.totalTokenCount)
+    assertEquals("SAFETY", merged.errorCode)
+    assertEquals("completed", merged.customMetadata?.get("step"))
+  }
+
+  @Test
+  fun processEvent_resetBuffer_dropsBufferedMetadata() {
+    bufferChunk(
+      "Old",
+      groundingMetadata = GroundingMetadata(webSearchQueries = listOf("old")),
+      usageMetadata = UsageMetadata(totalTokenCount = 7),
+      errorCode = "MAX_TOKENS",
+      customMetadata = mapOf("topic" to "old"),
+    )
+    val unused =
+      aggregator.processEvent(
+        chunk("New"),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = true,
+      )
+
+    val merged = completeTurn(Event(author = agentName, invocationId = invocationId)).single()
+
+    assertEquals("New", merged.content?.parts?.single()?.text)
+    assertNull(merged.groundingMetadata)
+    assertNull(merged.usageMetadata)
+    assertNull(merged.errorCode)
+    assertNull(merged.customMetadata?.get("topic"))
+  }
+
+  private fun chunk(
+    text: String,
+    groundingMetadata: GroundingMetadata? = null,
+    usageMetadata: UsageMetadata? = null,
+    errorCode: String? = null,
+    customMetadata: Map<String, Any?>? = null,
+  ) =
+    Event(
+      author = agentName,
+      invocationId = invocationId,
+      partial = true,
+      content = modelMessage(text),
+      groundingMetadata = groundingMetadata,
+      usageMetadata = usageMetadata,
+      errorCode = errorCode,
+      customMetadata = customMetadata,
+    )
+
+  /** Buffers a partial text chunk with the given metadata. */
+  private fun bufferChunk(
+    text: String,
+    groundingMetadata: GroundingMetadata? = null,
+    usageMetadata: UsageMetadata? = null,
+    errorCode: String? = null,
+    customMetadata: Map<String, Any?>? = null,
+  ) {
+    val unused =
+      aggregator.processEvent(
+        chunk(text, groundingMetadata, usageMetadata, errorCode, customMetadata),
+        isCompleted = false,
+        shouldBuffer = true,
+        shouldResetBuffer = false,
+      )
+  }
+
+  /** Sends [event] as the turn's completing event with no content of its own. */
+  private fun completeTurn(event: Event): List<Event> =
+    aggregator.processEvent(
+      event.copy(turnComplete = true),
+      isCompleted = true,
+      shouldBuffer = false,
+      shouldResetBuffer = false,
+    )
 }

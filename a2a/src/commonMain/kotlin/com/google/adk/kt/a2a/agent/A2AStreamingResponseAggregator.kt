@@ -18,8 +18,10 @@ package com.google.adk.kt.a2a.agent
 import com.google.adk.kt.a2a.converters.RemoteIdKeys
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.UsageMetadata
 
 internal const val A2A_METADATA_AGGREGATED = "a2a:aggregated"
 
@@ -33,6 +35,11 @@ internal class A2AStreamingResponseAggregator(
   private val agentName: String,
 ) {
   private val aggregatedParts = mutableListOf<Part>()
+  // Metadata of the chunks in aggregatedParts: the latest of each field, custom metadata merged.
+  private var bufferedGrounding: GroundingMetadata? = null
+  private var bufferedUsage: UsageMetadata? = null
+  private var bufferedErrorCode: String? = null
+  private val bufferedCustomMetadata = mutableMapOf<String, Any?>()
 
   fun processEvent(
     adkEvent: Event,
@@ -60,7 +67,13 @@ internal class A2AStreamingResponseAggregator(
       add(
         adkEvent.copy(
           content = Content(role = Role.MODEL, parts = aggregatedParts.toList()),
-          customMetadata = adkEvent.customMetadata.orEmpty() + (A2A_METADATA_AGGREGATED to "true"),
+          groundingMetadata = adkEvent.groundingMetadata ?: bufferedGrounding,
+          usageMetadata = adkEvent.usageMetadata ?: bufferedUsage,
+          errorCode = adkEvent.errorCode ?: bufferedErrorCode,
+          customMetadata =
+            bufferedCustomMetadata +
+              adkEvent.customMetadata.orEmpty() +
+              (A2A_METADATA_AGGREGATED to "true"),
         )
       )
       clearBuffer()
@@ -72,7 +85,9 @@ internal class A2AStreamingResponseAggregator(
       val addedToBuffer = bufferContent(adkEvent, shouldBuffer)
 
       if (isLastChunk && hasBufferedContent) {
-        // Emit partial last chunk and follow by the non-partial aggregated event.
+        // Emit the partial last chunk, then the merged event. A partial last chunk with no text
+        // still adds its metadata.
+        if (!addedToBuffer) bufferMetadata(adkEvent)
         add(adkEvent)
         add(createAggregatedEvent(flushedBy = adkEvent))
         return@buildList
@@ -110,25 +125,46 @@ internal class A2AStreamingResponseAggregator(
         updated = true
       }
     }
+    if (updated) bufferMetadata(event)
     return updated
+  }
+
+  private fun bufferMetadata(event: Event) {
+    event.groundingMetadata?.let { bufferedGrounding = it }
+    // Usage is cumulative, so the latest chunk's is the total.
+    event.usageMetadata?.let { bufferedUsage = it }
+    event.errorCode?.let { bufferedErrorCode = it }
+    // Task and context IDs come from the event that ends the merge, not from the chunks.
+    bufferedCustomMetadata.putAll(event.customMetadata.orEmpty() - RemoteIdKeys.ALL)
   }
 
   private fun clearBuffer() {
     aggregatedParts.clear()
+    bufferedGrounding = null
+    bufferedUsage = null
+    bufferedErrorCode = null
+    bufferedCustomMetadata.clear()
   }
 
-  /** Merges the buffered text into one event in the branch, task and context of [flushedBy]. */
+  /**
+   * Merges the buffered text and metadata into one event in the branch, task and context of
+   * [flushedBy].
+   */
   private fun createAggregatedEvent(flushedBy: Event): Event {
-    val parts = aggregatedParts.toList()
-    clearBuffer()
     val ids = flushedBy.customMetadata.orEmpty().filterKeys { it in RemoteIdKeys.ALL }
-    return Event(
-      invocationId = invocationId,
-      author = agentName,
-      branch = flushedBy.branch,
-      content = Content(role = Role.MODEL, parts = parts),
-      turnComplete = false,
-      customMetadata = ids + (A2A_METADATA_AGGREGATED to "true"),
-    )
+    val event =
+      Event(
+        invocationId = invocationId,
+        author = agentName,
+        branch = flushedBy.branch,
+        content = Content(role = Role.MODEL, parts = aggregatedParts.toList()),
+        turnComplete = false,
+        groundingMetadata = bufferedGrounding,
+        usageMetadata = bufferedUsage,
+        errorCode = bufferedErrorCode,
+        customMetadata = bufferedCustomMetadata + ids + (A2A_METADATA_AGGREGATED to "true"),
+      )
+    clearBuffer()
+    return event
   }
 }
