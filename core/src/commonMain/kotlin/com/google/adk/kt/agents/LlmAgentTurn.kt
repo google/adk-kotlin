@@ -91,6 +91,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -444,12 +445,23 @@ internal class LlmAgentTurn(
       context.liveRequestQueue?.let { queue ->
         LiveStreamingTools(queue, agent.name, context.invocationId, currentCoroutineContext())
       }
+    // Set once the caller throws, since a flow must not emit to it after that.
+    var callerThrew = false
+    val caller =
+      FlowCollector<Event> { event ->
+        try {
+          this@flow.emit(event)
+        } catch (e: Throwable) {
+          callerThrew = true
+          throw e
+        }
+      }
     var turn = LlmAgentTurn(agent, context, requestProcessors, responseProcessors, tools)
     var firstSession = true
     var failure: Throwable? = null
     try {
       // Restarting in a loop keeps repeated restarts from nesting flows.
-      while (turn.runLiveSession(this, firstSession) && !turn.context.isEndOfInvocation) {
+      while (turn.runLiveSession(caller, firstSession) && !turn.context.isEndOfInvocation) {
         if (tools?.isPaused == true) break
         firstSession = false
         turn = turn.restartedTurn()
@@ -470,39 +482,58 @@ internal class LlmAgentTurn(
           context.liveRequestQueue?.discardAnswersTo(handover.backgroundCallIds)
         }
       }
-      finishLiveRun(tools, failure)
+      finishLiveRun(tools, failure, callerThrew)
     }
   }
 
   /**
-   * Stops the run's streaming [tools] however the run ended, recording each call it stops. After a
-   * normal end, with no [failure], it first waits up to [LiveRunConfig.toolFinishTimeout] for the
-   * running background calls and hands the caller what the tools sent, without any transfer; after
-   * a tool's pause it drains what was already sent. Unless a failure or a cancellation ended the
-   * run, a tool's pause then pauses it.
+   * Stops the run's streaming [tools] however the run ended, recording each call it stops, after
+   * handing the caller what the tools sent (without any transfer) unless [callerThrew] or a
+   * cancellation ended the run. Only a normal end, with no [failure], first waits up to
+   * [LiveRunConfig.toolFinishTimeout] for the running background calls. Unless a failure or a
+   * cancellation ended the run, a tool's pause then pauses it.
    */
   // close and the record run under NonCancellable; a recorded pause throws without suspending.
   @Suppress("SuspendInFinally")
   private suspend fun FlowCollector<Event>.finishLiveRun(
     tools: LiveStreamingTools?,
     failure: Throwable?,
+    callerThrew: Boolean,
   ) {
     if (tools == null) return
     var end = failure
     try {
-      // Not a pause the caller threw: emitting to it again would break the flow's contract.
-      val paused = tools.isToolPause(failure) && currentCoroutineContext().isActive
-      if (failure == null || paused) {
+      if (failure == null) {
         val timeout = toolFinishTimeout()
         // Emitted first, so the session stores them before the `finally` records the answers.
-        if (failure == null && timeout > Duration.ZERO) {
+        if (timeout > Duration.ZERO) {
           tools.awaitRunningCalls(timeout) { next ->
             emit(next.event.withoutTransfer())
             true
           }
         }
+      }
+      // A tool pause or non-caller failure still keeps what finished; a caller throw or
+      // cancellation takes no more.
+      val deliversToolEvents =
+        failure == null ||
+          (!callerThrew && failure !is CancellationException && currentCoroutineContext().isActive)
+      if (deliversToolEvents) {
         tools.stopRunning()
-        for (event in tools.drainEvents()) emit(event.withoutTransfer())
+        try {
+          for (event in tools.drainEvents()) emit(event.withoutTransfer())
+        } catch (e: Throwable) {
+          val abort = e is CancellationException && currentCoroutineContext().isActive
+          if (
+            failure == null ||
+              (!abort && (e is CancellationException || failure is NodeInterruptedException))
+          ) {
+            throw e
+          }
+          // The run still fails if the caller stops or throws at one of them, as a node round can.
+          failure.addSuppressed(e)
+          throw failure
+        }
       }
     } catch (e: Throwable) {
       end = e
@@ -603,7 +634,7 @@ internal class LlmAgentTurn(
       }
 
       // Transfer before the drop rethrow, so a drop during the handover still hands over.
-      if (applyHandover(collector)) return false
+      if (applyHandover(collector, writeFailed = result.writeFailed.isCompleted)) return false
 
       // Without a handle a drop fails the run; a go-away continues in a fresh session below.
       if (droppedBy != null && !goAway && resumptionHandle.load() == null) {
@@ -784,7 +815,10 @@ internal class LlmAgentTurn(
    *
    * @return whether there was a handover, which ends this agent's session.
    */
-  private suspend fun applyHandover(collector: FlowCollector<Event>): Boolean {
+  private suspend fun applyHandover(
+    collector: FlowCollector<Event>,
+    writeFailed: Boolean,
+  ): Boolean {
     val handover = pendingHandover.exchange(null) ?: return false
     // A drop may have cut its emit short; the caller still sees it before the handover.
     if (!handover.delivered) collector.emit(handover.event)
@@ -796,9 +830,10 @@ internal class LlmAgentTurn(
       // After the lost handover event, which may hold the pending answers these supersede.
       recordFinalAnswers(liveTools.stopAll())
     }
-    // An answer the parent never wrote must not reach the next agent, which never made the call.
+    // Drop an unwritten background answer, and any handover answer whose write failed.
     if (!handover.written.isCompleted) {
-      liveRun().requestQueue.discardAnswersTo(handover.backgroundCallIds)
+      val toDiscard = if (writeFailed) handover.answerCallIds else handover.backgroundCallIds
+      liveRun().requestQueue.discardAnswersTo(toDiscard)
     }
     // A stream that paused while the handover stopped it pauses the run before the target runs.
     liveTools?.throwIfPaused()
@@ -1024,6 +1059,8 @@ internal class LlmAgentTurn(
             writeRequest(request, connection, pending, deliver)
             return true
           } catch (e: LiveWriteFailure) {
+            // Nothing more is written here, so a handover waiting for its answer goes on now.
+            val unused = result.writeFailed.complete(Unit)
             if (liveTools?.isPaused == true) return false
             // A turn the session already stored must reach the model, or the run fails with it.
             if (pendingRequest.load()?.storedTurn == true) result.writeFailure = e.cause
@@ -1037,6 +1074,7 @@ internal class LlmAgentTurn(
             // A transport drop would otherwise cancel the scope and its saves. Keep it, stop the
             // receiver, and let the saves finish below; it is rethrown like a receive-side drop.
             if (e is CancellationException || !e.isLiveTransportDrop()) throw e
+            val unused = result.writeFailed.complete(Unit)
             sendDrop = e
             receiver.cancel()
             return false
@@ -1122,11 +1160,11 @@ internal class LlmAgentTurn(
           if (!close()) receiver.cancel()
         }
 
-        // Whether the connection ended under the reading, so nothing written to it arrives.
+        // Whether the connection ended, or a go-away retired it, so no write to it is worth a wait.
         val connectionEnded =
           try {
             receiver.await()
-            result.end == LiveTurnsEnd.CLOSED
+            result.end == LiveTurnsEnd.CLOSED || result.end == LiveTurnsEnd.GO_AWAY
           } catch (e: CancellationException) {
             // Only the sender, a drain, a background handover or a pause cancels it; else, rethrow.
             ensureActive()
@@ -1135,7 +1173,9 @@ internal class LlmAgentTurn(
             false
           }
         deadline.cancel()
-        // An ended connection takes no more writes, so the caller's input stays queued.
+        // A close before now may leave input for the next agent; one after is a hang-up.
+        val closedBefore = queue.isClosed
+        // An ended or retired connection gets no more writes, so the caller's input stays queued.
         if (connectionEnded) sender.cancelAndJoin()
         // Like the model's own handover: wait for the answer's write, then pause.
         val handover = pendingHandover.load()
@@ -1146,7 +1186,7 @@ internal class LlmAgentTurn(
             // A drain or a tool's pause is closing this connection anyway, so skip the settle
             // pause.
             if (!drain.isDraining && liveTools?.isPaused != true) {
-              val writing = launch { awaitHandoverAnswer(handover, queue) }
+              val writing = launch { awaitHandoverAnswer(handover, queue, result.writeFailed) }
               // Like the receiver's cancel on the model path, the sender's end cuts the wait short.
               select {
                 writing.onJoin {}
@@ -1156,6 +1196,8 @@ internal class LlmAgentTurn(
               pauseBeforeHandover(handover, queue)
               // With the sender gone, the answer could only reach the next agent.
               if (sender.isCompleted) queue.discardAnswersTo(handover.backgroundCallIds)
+              // The sender may be gone, so it cannot record the hang-up itself.
+              if (!closedBefore && queue.isClosed) result.closedByCaller = true
             }
           }
         }
@@ -1309,8 +1351,10 @@ internal class LlmAgentTurn(
       if (handover != null) {
         emitEvent(handover.event)
         liveTools?.stopRunning(keepUnfinished = true)
-        // A drain or a stream's pause is closing this connection anyway, so skip the settle pause.
-        if (!drain.isDraining && liveTools?.isPaused != true) handOverConnection(handover, queue)
+        // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
+        if (!drain.isDraining && liveTools?.isPaused != true) {
+          handOverConnection(handover, queue, result.writeFailed)
+        }
         return LiveTurnsEnd.TRANSFER
       }
       return null
@@ -1385,7 +1429,9 @@ internal class LlmAgentTurn(
       if (!handover.inBackground) {
         stoppingCallsAround(handover) {
           // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
-          if (!drain.isDraining && liveTools?.isPaused != true) handOverConnection(handover, queue)
+          if (!drain.isDraining && liveTools?.isPaused != true) {
+            handOverConnection(handover, queue, result.writeFailed)
+          }
         }
       }
       return handover.end
@@ -1635,23 +1681,33 @@ internal class LlmAgentTurn(
    * Gives the model's turn time to finish before a transfer or `task_completed` hands the
    * connection over: waits for [handover]'s answer to be written to this connection, then pauses.
    */
-  private suspend fun handOverConnection(handover: PendingHandover, queue: LiveRequestQueue) {
-    awaitHandoverAnswer(handover, queue)
+  private suspend fun handOverConnection(
+    handover: PendingHandover,
+    queue: LiveRequestQueue,
+    writeFailed: Deferred<Unit>,
+  ) {
+    awaitHandoverAnswer(handover, queue, writeFailed)
     pauseBeforeHandover(handover, queue)
   }
 
   /**
    * Waits up to [TRANSFER_ANSWER_TIMEOUT] for the sender to write [handover]'s answer, if it has
-   * one, or until the caller hangs up.
+   * one. Stops early once the caller hangs up or a write fails ([writeFailed]), after which the
+   * sender writes nothing more.
    */
   // The queue is only ever awaited here, never written, so the cross-coroutine read is safe.
   @Suppress("UnsafeCoroutineCrossing")
-  private suspend fun awaitHandoverAnswer(handover: PendingHandover, queue: LiveRequestQueue) {
+  private suspend fun awaitHandoverAnswer(
+    handover: PendingHandover,
+    queue: LiveRequestQueue,
+    writeFailed: Deferred<Unit>,
+  ) {
     if (handover.answer == null) return
     val wrote =
       withTimeoutOrNull(TRANSFER_ANSWER_TIMEOUT) {
         select {
           handover.written.onAwait { true }
+          writeFailed.onAwait { false }
           queue.closed.onAwait { false }
         }
       }
@@ -1889,7 +1945,10 @@ internal class LlmAgentTurn(
     // A sender cancelled mid-append stops here, so the request replays on the next connection.
     currentCoroutineContext().ensureActive()
     when (input) {
-      is RealtimeInput -> sendingToConnection { connection.sendRealtime(input) }
+      is RealtimeInput -> {
+        if (input is RealtimeInput.ActivityStart) nodePath()?.let(liveRun()::recordTurnBoundary)
+        sendingToConnection { connection.sendRealtime(input) }
+      }
       is ContentInput -> {
         val sent = input.contentWithRole()
         val toSend =
@@ -1917,6 +1976,7 @@ internal class LlmAgentTurn(
                 }
               }
           }
+        if (!input.partial && !input.answersTools) nodePath()?.let(liveRun()::recordTurnBoundary)
         sendingToConnection { connection.sendContent(toSend, input.partial) }
         // Only once written, so a write replayed after a drop does not count as answered early. A
         // reply that overtakes this record can still reach the round first, as speech before it.
@@ -1974,21 +2034,28 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Answers a tool call by queuing its response like the caller's input, as ADK Python does.
-   *
-   * A live model may hold the turn open until the answer arrives. Once the caller has closed the
-   * queue the answer is dropped, as it is in ADK Python.
+   * Queues [event]'s tool responses like caller input, since a live model may hold the turn open
+   * until they arrive, or drops them once the queue is closed. A terminal `finish_task` answer is
+   * left out so it does not prompt another turn while sibling calls finish.
    */
+  @OptIn(FrameworkInternalApi::class)
   private suspend fun sendToolResponse(queue: LiveRequestQueue, event: Event) {
     val content = event.content ?: return
-    if (content.parts.none { it.functionResponse != null }) return
+    val dropsFinish =
+      context.frameworkData.modeOverrideFor(agent) == AgentMode.TASK &&
+        FinishTaskTool.isTerminalResponse(event)
+    val parts =
+      if (!dropsFinish) content.parts
+      else content.parts.filterNot { it.functionResponse?.name == FinishTaskTool.NAME }
+    if (parts.none { it.functionResponse != null }) return
+    val toSend = if (parts.size == content.parts.size) content else content.copy(parts = parts)
     // Once a stream paused the node, the closing connection needs no answer and starts no stream.
     if (liveTools?.isPaused == true) {
-      liveTools.onAnswersQueued(content)
+      liveTools.onAnswersQueued(toSend)
       return
     }
-    queue.sendOwnAnswer(content)
-    liveTools?.onAnswersQueued(content)
+    queue.sendOwnAnswer(toSend)
+    liveTools?.onAnswersQueued(toSend)
   }
 
   /**
@@ -2707,14 +2774,17 @@ private enum class LiveTurnsEnd {
  *   go-away's drain has started.
  * @property completedATurn whether the connection delivered at least one turn-complete, which marks
  *   a healthy session and resets the reconnect budget.
- * @property closedByCaller whether the sender drained the caller's closed queue, after which
- *   nothing is resumed.
+ * @property closedByCaller whether the sender drained the caller's closed queue, or the caller hung
+ *   up during a background handover's settle after the connection ended, after which nothing is
+ *   resumed.
  * @property writeFailure the error of a failed write of a turn already stored in the session, or of
  *   any write the connection outlived; it fails the run wherever the run would end, but not where
  *   it resumes, restarts or continues after a go-away.
  * @property outlivedWriteFailure whether the receive loop was still running
  *   [CONNECTION_TEARDOWN_TIMEOUT] after the failed write, so the write failed on its own.
  * @property droppedBy the transport drop that ended the connection, which the run may resume.
+ * @property writeFailed completed once a write fails, after which the sender writes nothing more to
+ *   the connection.
  */
 private class LiveAttemptResult {
   @Volatile var end: LiveTurnsEnd = LiveTurnsEnd.CLOSED
@@ -2723,6 +2793,7 @@ private class LiveAttemptResult {
   @Volatile var closedByCaller: Boolean = false
   @Volatile var writeFailure: Throwable? = null
   @Volatile var outlivedWriteFailure: Boolean = false
+  val writeFailed = CompletableDeferred<Unit>()
 }
 
 /** A connection write failure other than cancellation or a recoverable transport drop. */
@@ -2888,11 +2959,16 @@ private class PendingHandover(
 ) {
   val written = CompletableDeferred<Unit>()
 
+  /**
+   * The calls [answer] answers, dropped if unwritten on a background handover or after a write
+   * failure.
+   */
+  val answerCallIds: Set<String> =
+    answer?.parts?.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }.orEmpty()
+
   /** The background call whose queued [answer] must outlast the handover's stop of the calls. */
   val backgroundCallIds: Set<String>
-    get() =
-      if (!inBackground) emptySet()
-      else answer?.parts?.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }.orEmpty()
+    get() = if (inBackground) answerCallIds else emptySet()
 
   /** How the reading stops for this handover. */
   val end: LiveTurnsEnd
@@ -2914,9 +2990,10 @@ private class PendingHandover(
  * How long a handover waits for its `transfer_to_agent` or `task_completed` answer to reach this
  * connection.
  *
- * The answer queues behind the caller's earlier input, so a backlog of audio can delay it; past the
- * bound the handover goes ahead anyway, and the answer goes to the next connection unless it is a
- * background call's, which is dropped. ADK Python never waits for the answer.
+ * The answer queues behind the caller's earlier input, so a backlog of audio can delay it. Past the
+ * bound on an open connection, the handover goes ahead and a model-requested answer still goes to
+ * the next connection; an unwritten background answer, or any handover answer after a write
+ * failure, is dropped.
  */
 private val TRANSFER_ANSWER_TIMEOUT = 5.seconds
 

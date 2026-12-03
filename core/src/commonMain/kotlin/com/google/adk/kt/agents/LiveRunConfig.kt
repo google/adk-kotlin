@@ -63,7 +63,9 @@ import kotlin.time.Duration.Companion.seconds
  *   anything but short sessions.
  * @property avatarConfig The avatar the model renders its replies as.
  * @property toolFinishTimeout How long a live run ending normally waits for running background tool
- *   calls to answer before stopping them, 10 seconds by default. [Duration.ZERO] skips the wait and
+ *   calls to answer, and how long a live task's successful `finish_task` waits for the other calls
+ *   of its turn received before or with it, before stopping them (10 seconds by default). Calls
+ *   arriving after `finish_task` end the wait without running. [Duration.ZERO] skips the wait and
  *   stops them immediately; must not be negative.
  */
 data class LiveRunConfig

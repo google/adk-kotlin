@@ -182,6 +182,23 @@ internal class LiveRun(
     }
   }
 
+  /** Nodes whose live caller input ended the model's current turn; see [recordTurnBoundary]. */
+  private val turnBoundaries = AtomicReference(emptySet<String>())
+
+  /** Records that caller input ended the model turn at [nodePath]. */
+  fun recordTurnBoundary(nodePath: String) {
+    turnBoundaries.mutate { it + nodePath }
+  }
+
+  /** Whether [recordTurnBoundary] marked a turn end for [nodePath] since the last check. */
+  fun takeTurnBoundary(nodePath: String): Boolean {
+    while (true) {
+      val marked = turnBoundaries.load()
+      if (nodePath !in marked) return false
+      if (turnBoundaries.compareAndSet(marked, marked - nodePath)) return true
+    }
+  }
+
   /**
    * Leaves [saves], which a turn of the live node at [nodePath] left running when its round ended
    * it, for that round to wait for, emit and cancel.
