@@ -21,6 +21,7 @@ import com.google.adk.kt.events.Event
 import com.google.adk.kt.memory.MemoryService
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.types.Content
+import kotlin.reflect.typeOf
 
 /** A readonly view of the invocation context. */
 interface ReadonlyContext {
@@ -69,6 +70,16 @@ interface ReadonlyContext {
     currentBranch: Boolean = false,
   ): List<Event>
 }
+
+/**
+ * Read-only counterpart to [Context.readStateTyped]. Declared as an extension rather than a member
+ * of [ReadonlyContext] because a reified [T] requires an inline function, and Kotlin does not allow
+ * public inline interface members since they are open.
+ */
+// typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
+@Suppress("KotlinReflectNeeded")
+inline fun <reified T> ReadonlyContext.readStateTyped(key: String): T? =
+  decodeStateValue(state[key], key, typeOf<T>()) as T?
 
 /** Extension function to convert an [InvocationContext] to a [ReadonlyContext]. */
 internal fun InvocationContext.toReadonlyContext(): ReadonlyContext = ReadonlyContextImpl(this)

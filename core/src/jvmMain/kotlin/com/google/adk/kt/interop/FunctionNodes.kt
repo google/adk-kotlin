@@ -538,7 +538,7 @@ private class IndexedValueDeserializer(
 }
 
 /** Port classes that keep the codec of the matching Kotlin port type. */
-private val KOTLIN_CODEC_TYPES: Map<Class<*>, KType> =
+internal val KOTLIN_CODEC_TYPES: Map<Class<*>, KType> =
   mapOf(
     Any::class.java to typeOf<Any?>(),
     Content::class.java to typeOf<Content?>(),
@@ -550,12 +550,12 @@ private val KOTLIN_CODEC_TYPES: Map<Class<*>, KType> =
 private val KOTLIN_OUTPUT_CODEC_TYPES: Map<Class<*>, KType> =
   KOTLIN_CODEC_TYPES + (String::class.java to typeOf<String>())
 
-private fun javaType(type: Class<*>): JavaType =
+internal fun javaType(type: Class<*>): JavaType =
   MAPPER.typeFactory.constructType(type.kotlin.javaObjectType)
 
-private fun javaType(type: TypeReference<*>): JavaType = MAPPER.typeFactory.constructType(type)
+internal fun javaType(type: TypeReference<*>): JavaType = MAPPER.typeFactory.constructType(type)
 
-private fun <T> portCodec(
+internal fun <T> portCodec(
   type: JavaType,
   what: String,
   kotlinTypes: Map<Class<*>, KType>,
@@ -575,7 +575,7 @@ private fun requireRoundTrip(type: JavaType, what: String) {
 }
 
 /** Throws [WorkflowConfigurationException] unless Jackson can create a [type] from JSON. */
-private fun requireReadable(type: JavaType, what: String) {
+internal fun requireReadable(type: JavaType, what: String) {
   if (type.rawClass == Any::class.java) return
   if (type.isContainerType) {
     type.keyType?.let { requireKeyReadable(it, "a key of $what") }
@@ -675,7 +675,7 @@ internal fun deserializationContext(): DefaultDeserializationContext =
   )
 
 /** Throws [WorkflowConfigurationException] unless Jackson can write a [type] as JSON. */
-private fun requireWritable(type: JavaType, what: String) {
+internal fun requireWritable(type: JavaType, what: String) {
   if (type.rawClass == Any::class.java) return
   if (type.isContainerType) {
     requireWritable(type.contentType, "an element of $what")
@@ -783,7 +783,7 @@ private fun hasType(value: Any, type: JavaType): Boolean =
   }
 
 /** The value of [node] in the forms nodes output: maps, lists, `Long`, `Double`, and scalars. */
-private fun jsonNative(node: JsonNode): Any? =
+internal fun jsonNative(node: JsonNode): Any? =
   when {
     node.isObject ->
       node.properties().associateTo(LinkedHashMap()) { (key, value) -> key to jsonNative(value) }

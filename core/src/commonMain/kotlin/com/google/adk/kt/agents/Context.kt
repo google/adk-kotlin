@@ -288,6 +288,11 @@ open class Context(
    * key; the checked value is stored in the JSON form a reloaded session reads back, and a typed
    * credential stays typed.
    *
+   * Prefer [updateStateTyped] and [readStateTyped]. Outside a state schema, this method stores
+   * [value] as is without converting it to its JSON form, so after a persistent session service
+   * reloads the session, the value can be read back as a different type, such as a `Long` for an
+   * `Int` or a `Map` for a class.
+   *
    * @throws IllegalArgumentException under a state schema, if [key] is not declared, or [value]
    *   does not fit, has no JSON form or holds a non-finite number.
    */
@@ -295,6 +300,45 @@ open class Context(
     val stored = effectiveStateSchema?.let { validateStateEntry(it, key, value) } ?: value
     actions = actions.copy(stateDelta = (actions.stateDelta + (key to stored)).toMutableMap())
   }
+
+  /**
+   * Stores [value] under [key] in the JSON form of [T]'s serializer, so [readStateTyped] reads it
+   * back as a [T], live and after a persistent session service reloads the session. [State.REMOVED]
+   * removes [key]. Credentials are not stored here: save one with a `CredentialService`, and read
+   * one the app sent back with [getAuthResponse]. From Java, use `TypedStates.update`.
+   *
+   * @throws IllegalArgumentException if [T] has no serializer, [value] has no JSON form, holds a
+   *   non-finite number, or is or holds a typed [AuthCredential], [AuthConfig] or [Secret] (inside
+   *   a class, one that carries a secret), or as [updateState] does under a state schema.
+   */
+  // typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
+  @Suppress("KotlinReflectNeeded")
+  inline fun <reified T : Any> updateStateTyped(key: String, value: T) {
+    updateState(key, encodeStateValue(value, key, typeOf<T>()))
+  }
+
+  /**
+   * Returns the state value under [key] read as a [T], or `null` if there is none. It reads what
+   * [updateStateTyped] stored and plain values such as maps, converting as a workflow node input
+   * does, so it returns the same [T] live and after a persistent session service reloads the
+   * session. From Java, use `TypedStates.read`. Only typed credential objects are rejected: a
+   * credential that a persistent session service reloaded as plain JSON reads like any other map.
+   *
+   * @throws IllegalArgumentException if [T] is a credential type, or a value is stored and does not
+   *   convert to [T], including when [T] has no serializer or the value holds a typed credential.
+   */
+  // typeOf<T>() is a compiler intrinsic and does not require kotlin-reflect.
+  @Suppress("KotlinReflectNeeded")
+  inline fun <reified T> readStateTyped(key: String): T? =
+    decodeStateValue(rawStateValue(key), key, typeOf<T>()) as T?
+
+  /**
+   * The pending write under [key], else the committed value, read without merging the whole state;
+   * can be [State.REMOVED].
+   */
+  @PublishedApi
+  internal fun rawStateValue(key: String): Any? =
+    actions.stateDelta[key] ?: invocationContext.session.state[key]
 
   /**
    * Checks every entry of [delta] against the state schema in force here, if there is one. Returns
