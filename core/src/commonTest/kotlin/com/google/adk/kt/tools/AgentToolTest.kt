@@ -66,10 +66,13 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 
 class AgentToolTest {
@@ -538,6 +541,138 @@ class AgentToolTest {
     val unused = tool.run(context, mapOf("request" to "Hello"))
 
     assertEquals(true, context.actions.skipSummarization)
+  }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarization_endsTheTurnWithTheResultAsText(): Unit =
+    runBlocking {
+      // adk-python test_agent_tool_skip_summarization_has_text_output.
+      val events = runSkippingSummarization(skippingAgentTool(modelMessage("tool_response_text")))
+
+      val last = events.last()
+      assertTrue(last.isFinalResponse)
+      assertEquals(listOf("inner-agent"), last.functionResponses().map { it.name })
+      assertEquals(listOf("tool_response_text"), last.textParts())
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationUnderAnOutputKey_savesTheAnswer(): Unit =
+    runBlocking {
+      // As in ADK Python, the answer text is the parent's final text, so its outputKey saves it.
+      val tool = skippingAgentTool(modelMessage("tool_response_text"))
+
+      val events = runSkippingSummarization(tool, outputKey = "answer")
+
+      assertEquals("tool_response_text", events.last().actions.stateDelta["answer"])
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationWithJsonText_keepsTheTextVerbatim(): Unit =
+    runBlocking {
+      // adk-python test_agent_tool_skip_summarization_preserves_json_string_output.
+      val events =
+        runSkippingSummarization(skippingAgentTool(modelMessage("""{"field": "value"}""")))
+
+      assertEquals(listOf("""{"field": "value"}"""), events.last().textParts())
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationWithOutputSchema_addsTheAgentsJson(): Unit =
+    runBlocking {
+      // adk-python test_agent_tool_skip_summarization_handles_non_string_result; Kotlin's AgentTool
+      // returns the agent's JSON text where Python returns a dict.
+      val outputSchema =
+        Schema(type = Type.OBJECT, properties = mapOf("value" to Schema(type = Type.INTEGER)))
+      val tool = skippingAgentTool(modelMessage("""{"value": 123}"""), outputSchema)
+
+      val events = runSkippingSummarization(tool)
+
+      assertEquals(listOf("""{"value": 123}"""), events.last().textParts())
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationWithEmptyResult_addsNoText(): Unit = runBlocking {
+    val events = runSkippingSummarization(skippingAgentTool(thoughtMessage("thinking")))
+
+    val last = events.last()
+    assertEquals(mapOf<String, Any?>("result" to ""), last.functionResponses().single().response)
+    assertEquals(emptyList(), last.textParts())
+  }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationAfterACallbackRewrite_addsTheRewriteAsJson():
+    Unit = runBlocking {
+    // As in ADK Python, a callback's map shows as JSON, even when it holds only a result.
+    val rewrite = AfterToolCallback { _, _, _, _ -> mapOf("result" to "rewritten") }
+
+    val events = runSkippingSummarization(skippingAgentTool(modelMessage("original")), rewrite)
+
+    val text = events.last().textParts().single()
+    assertEquals(mapOf<String, Any?>("result" to "rewritten"), Json.fromJsonToMap(text))
+  }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationAfterACallbackReturnsNull_addsNoText(): Unit =
+    runBlocking {
+      val rewrite = AfterToolCallback { _, _, _, _ -> mapOf("result" to null) }
+
+      val events = runSkippingSummarization(skippingAgentTool(modelMessage("original")), rewrite)
+
+      assertEquals(emptyList(), events.last().textParts())
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationWithAResultWithoutJson_answersWithoutText(): Unit =
+    runBlocking {
+      val opaque = Any()
+      val rewrite = AfterToolCallback { _, _, _, _ -> mapOf("value" to opaque) }
+
+      val events = runSkippingSummarization(skippingAgentTool(modelMessage("original")), rewrite)
+
+      val last = events.last()
+      assertEquals(
+        mapOf<String, Any?>("value" to opaque),
+        last.functionResponses().single().response,
+      )
+      assertEquals(emptyList(), last.textParts())
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_skipSummarizationWithAnErrorResult_addsNoText(): Unit =
+    runBlocking {
+      val fail = AfterToolCallback { _, _, _, _ -> mapOf("error" to "failed") }
+
+      val events = runSkippingSummarization(skippingAgentTool(modelMessage("original")), fail)
+
+      val last = events.last()
+      assertEquals(
+        mapOf<String, Any?>("error" to "failed"),
+        last.functionResponses().single().response,
+      )
+      assertEquals(emptyList(), last.textParts())
+    }
+
+  @Test
+  fun run_throughInMemoryRunner_otherToolSkippingSummarization_addsNoText(): Unit = runBlocking {
+    // adk-python test_skip_summarization_non_agent_tool_appends_no_text_part: a widget's
+    // acknowledgement is not an answer.
+    for (result in listOf<Any>("widget_rendered_ack", mapOf("status" to "ok"))) {
+      val widget =
+        DummyTool(
+          "render_widget",
+          onRun = { context, _ ->
+            context.actions.skipSummarization = true
+            result
+          },
+        )
+
+      val events = runSkippingSummarization(widget)
+
+      val last = events.last()
+      assertTrue(last.isFinalResponse)
+      assertEquals(listOf("render_widget"), last.functionResponses().map { it.name })
+      assertEquals(emptyList(), last.textParts())
+    }
   }
 
   @Test
@@ -1094,8 +1229,8 @@ class AgentToolTest {
     }
 
   /**
-   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records none
-   * of it, and the caller's own `temp:` value is unchanged. Mirrors Python
+   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records
+   * none of it, and the caller's own `temp:` value is unchanged. Mirrors Python
    * `test_agent_tool_temp_state_is_not_copied_back_to_caller`, except that the wrapped agent writes
    * new `temp:` keys rather than editing the caller's, since Kotlin does not pass the caller's
    * `temp:` state to it.
@@ -1369,6 +1504,49 @@ class AgentToolTest {
     runWithEvents(
       Event(author = "inner-agent", content = Content(role = Role.MODEL, parts = parts.toList()))
     )
+
+  /** An [AgentTool] that skips summarization, wrapping an agent that answers with [answer]. */
+  private fun skippingAgentTool(answer: Content, outputSchema: Schema? = null) =
+    AgentTool(
+      LlmAgent(
+        name = "inner-agent",
+        model = DummyModel("inner-model") { flowOf(LlmResponse(content = answer)) },
+        outputSchema = outputSchema,
+      ),
+      skipSummarization = true,
+    )
+
+  /** Runs a parent agent whose model calls [tool] once and would summarize its result after. */
+  private suspend fun runSkippingSummarization(
+    tool: BaseTool,
+    vararg afterToolCallbacks: AfterToolCallback,
+    outputKey: String? = null,
+  ): List<Event> {
+    val mainModel =
+      DummyModel(
+        name = "main-model",
+        flows =
+          listOf(
+            flowOf(modelFunctionCallResponse(name = tool.name, args = mapOf("request" to "start"))),
+            flowOf(LlmResponse(content = modelMessage("summary that must not be reached"))),
+          ),
+      )
+    val mainAgent =
+      LlmAgent(
+        name = "main-agent",
+        model = mainModel,
+        tools = listOf(tool),
+        afterToolCallbacks = afterToolCallbacks.toList(),
+        outputKey = outputKey,
+      )
+    return withTimeout(10.seconds) {
+      InMemoryRunner(agent = mainAgent)
+        .runAsync(userId = "user1", sessionId = "session1", newMessage = userMessage("start"))
+        .toList()
+    }
+  }
+
+  private fun Event.textParts(): List<String> = content?.parts.orEmpty().mapNotNull { it.text }
 
   private fun thoughtMessage(text: String) =
     Content(role = Role.MODEL, parts = listOf(Part(text = text, thought = true)))

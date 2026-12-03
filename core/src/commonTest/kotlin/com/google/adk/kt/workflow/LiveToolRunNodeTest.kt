@@ -341,6 +341,24 @@ class LiveToolRunNodeTest {
   }
 
   @Test
+  fun nodeTool_skippingSummarizationInALiveRun_answersWithTheFunctionResponseOnly() {
+    // Arrange: a live answer may hold only function responses, so no answer text is added.
+    val tool =
+      NodeTool(
+        node<Unit, String>("get_constant") { context, _ ->
+          context.actions.skipSummarization = true
+          "constant_val"
+        }
+      )
+
+    // Act
+    val run = runLiveUntilAnswered(tool) { liveAgent(it, tool) }
+
+    // Assert
+    assertEquals(listOf<Map<String, Any?>?>(mapOf("result" to "constant_val")), run.answers)
+  }
+
+  @Test
   fun runNode_inStreamOfLiveAgentRoot_callerHangsUpWhileTheChildRuns_cancelsTheChild(): Unit =
     runBlocking {
       // Arrange

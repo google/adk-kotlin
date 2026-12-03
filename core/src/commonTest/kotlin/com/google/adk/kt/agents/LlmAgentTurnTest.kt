@@ -82,6 +82,7 @@ import com.google.adk.kt.testing.transferToAgentCallPart
 import com.google.adk.kt.testing.turnComplete
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.tools.AgentTool
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.GoogleSearchTool
@@ -1584,6 +1585,43 @@ class LlmAgentTurnTest {
       events.flatMap { it.functionResponses() }.mapNotNull { it.name },
     )
   }
+
+  @Test
+  fun runLive_agentToolSkippingSummarization_answersWithTheFunctionResponseOnly(): Unit =
+    runBlocking {
+      val inner =
+        LlmAgent(
+          name = "my_function",
+          model =
+            DummyModel("inner-model") { flowOf(LlmResponse(content = modelMessage("answer"))) },
+        )
+      val call = FunctionCall("my_function", mapOf("request" to "hi"), id = "c1")
+      val connection =
+        RecordingLiveConnection(
+          listOf(
+            LlmResponse(content = Content(Role.MODEL, listOf(Part(functionCall = call)))),
+            turnComplete(),
+          )
+        )
+      val agent =
+        LlmAgent(
+          name = "LiveAgent",
+          model = RecordingLiveModel(connection),
+          tools = listOf(AgentTool(inner, skipSummarization = true)),
+        )
+
+      val events = withTimeout(10.seconds) { agent.runLive(liveContextFor(agent)).toList() }
+
+      // A live answer goes to the model, which takes only function responses, so no text is added.
+      val answer = events.single { it.functionResponses().isNotEmpty() }
+      assertEquals(listOf("my_function"), answer.content?.parts?.map { it.functionResponse?.name })
+      assertEquals(
+        listOf<Any?>("answer"),
+        connection.sentContent
+          .flatMap { it.parts }
+          .map { it.functionResponse?.response?.get("result") },
+      )
+    }
 
   @Test
   fun runLive_toolRunsOnlyAfterTheCallerHasHandledTheCallEvent() = runBlocking {
