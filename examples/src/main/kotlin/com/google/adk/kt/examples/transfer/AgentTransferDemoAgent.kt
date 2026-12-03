@@ -32,7 +32,7 @@ object AgentTransferDemoAgent {
         "The International Space Station. A veteran outpost, continuously occupied since 2000. Handles questions about long-term space living, microgravity experiments, and space station maintenance.",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =
@@ -55,7 +55,7 @@ object AgentTransferDemoAgent {
         "The planned space station in orbit around the Moon. Handles questions about the Artemis program, lunar orbit, and deep space exploration preparation.",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =
@@ -79,7 +79,7 @@ object AgentTransferDemoAgent {
         "The Chinese Space Station. Handles questions about its modular design, robotic arm, and its own science experiments.",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =
@@ -103,7 +103,7 @@ object AgentTransferDemoAgent {
       subAgents = listOf(issAgent, gatewayAgent, tiangongAgent),
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =

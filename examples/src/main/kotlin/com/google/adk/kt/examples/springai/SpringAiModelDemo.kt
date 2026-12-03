@@ -31,7 +31,7 @@ import org.springframework.ai.google.genai.GoogleGenAiChatOptions
  * Anthropic, or Ollama, build that provider's `ChatModel` instead and pass it to [SpringAiModel].
  */
 object SpringAiModelDemo {
-  private const val MODEL = "gemini-3.8-flash"
+  private const val MODEL = "gemini-4-hydrogen"
 
   private val chatModel: GoogleGenAiChatModel =
     GoogleGenAiChatModel.builder()

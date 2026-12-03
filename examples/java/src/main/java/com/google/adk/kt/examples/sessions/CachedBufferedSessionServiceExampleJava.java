@@ -85,7 +85,7 @@ import org.reactivestreams.Publisher;
  */
 public final class CachedBufferedSessionServiceExampleJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
   private static final String APP_NAME = "travel-app";
   private static final String USER_ID = "demo-user";
 

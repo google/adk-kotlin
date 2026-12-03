@@ -125,7 +125,7 @@ public final class ReportGeneratorAgentJava {
           .name("report_generator")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               "You are a report generating assistant. When asked to write a report, gather the"
                   + " necessary info, format it perfectly, save it using the `save_report` tool,"

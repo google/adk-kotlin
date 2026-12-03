@@ -36,7 +36,7 @@ import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlinx.coroutines.runBlocking
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /**
  * A port of adk-python's `task_sub_agent` sample: a food-delivery coordinator delegates to two task

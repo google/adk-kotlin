@@ -45,7 +45,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /**
  * A port of adk-python's `agent_in_workflow` workflow sample, a medical lab intake. A task agent

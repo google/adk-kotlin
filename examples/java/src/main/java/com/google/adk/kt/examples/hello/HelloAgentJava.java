@@ -34,7 +34,7 @@ public final class HelloAgentJava {
           .name("hello_agent")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           // The instruction defines the agent's persona and primary behavior.
           .instruction("You always greet the user with \"Hello\" and try to solve math problems.")
           .build();

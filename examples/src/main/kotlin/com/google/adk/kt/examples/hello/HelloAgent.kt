@@ -38,7 +38,7 @@ object HelloAgent {
       name = "hello_agent",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       // The instruction defines the agent's persona and primary behavior.

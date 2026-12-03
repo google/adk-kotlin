@@ -48,7 +48,7 @@ object SkillsDemoAgent {
       name = "wizard_apprentice",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       // The `instruction` determines the agent's persona.

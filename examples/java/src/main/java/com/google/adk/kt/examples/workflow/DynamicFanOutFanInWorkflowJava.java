@@ -44,7 +44,7 @@ import reactor.core.publisher.Mono;
  */
 public final class DynamicFanOutFanInWorkflowJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
 
   /** Builds the workflow, with the agent on {@code model}. */
   public static Workflow create(Model model) {

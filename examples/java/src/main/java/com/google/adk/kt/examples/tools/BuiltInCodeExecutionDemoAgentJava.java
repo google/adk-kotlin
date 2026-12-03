@@ -33,7 +33,7 @@ public final class BuiltInCodeExecutionDemoAgentJava {
           .name("code_execution_example")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               "You are a data assistant. When a question needs computation, write and run code with"
                   + " the code execution tool, then answer using the result rather than doing"

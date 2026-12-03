@@ -29,7 +29,7 @@ import com.google.adk.kt.types.HttpOptions
  */
 object ChatCompletionsApiKeyDemo {
   private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-  private const val GEMINI_MODEL = "gemini-3.1-flash-lite"
+  private const val GEMINI_MODEL = "gemini-4-hydrogen"
 
   private val baseUrl: String? = System.getenv("CHAT_COMPLETIONS_BASE_URL")
 

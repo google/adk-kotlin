@@ -40,7 +40,7 @@ import reactor.core.publisher.Flux;
  */
 public final class InputOutputSchemaDemoJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
 
   /**
    * Builds the weather concierge, with both agents on {@code model}. Run it as a node, with {@code

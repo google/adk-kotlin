@@ -30,7 +30,7 @@ public final class GoogleSearchExampleJava {
           .name("google_search_example")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               "You are a helpful assistant. Use the google_search tool to answer factual or"
                   + " time-sensitive questions.")

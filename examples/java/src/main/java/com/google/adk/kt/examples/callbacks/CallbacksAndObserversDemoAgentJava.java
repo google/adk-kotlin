@@ -92,7 +92,7 @@ public final class CallbacksAndObserversDemoAgentJava {
           .name("alice")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are Alice, exploring a very strange and nonsensical digital Wonderland.

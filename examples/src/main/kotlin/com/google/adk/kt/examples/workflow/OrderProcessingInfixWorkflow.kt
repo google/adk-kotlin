@@ -23,7 +23,7 @@ import com.google.adk.kt.workflow.Start
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.workflow
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /**
  * The order-processing workflow from [OrderProcessingWorkflow], with edges declared using the

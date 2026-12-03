@@ -35,7 +35,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /** Token count that triggers compaction, and how many recent events are kept raw. */
 private const val TOKEN_THRESHOLD = 50

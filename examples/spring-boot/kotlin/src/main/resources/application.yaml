@@ -18,7 +18,7 @@ server:
 
 adk:
   # Any Gemini model works, such as gemini-3.8-flash.
-  model: gemini-4-argon
+  model: gemini-4-hydrogen
   vertex:
     # With a project, calls Vertex AI; without one, calls the Gemini API with GOOGLE_API_KEY.
     project: ${GOOGLE_CLOUD_PROJECT:}

@@ -55,7 +55,7 @@ import reactor.core.publisher.Flux;
  */
 public final class AgentInWorkflowJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
 
   /** Builds the workflow, with both agents on {@code model}. */
   public static Workflow create(Model model) {

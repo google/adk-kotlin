@@ -39,7 +39,7 @@ import com.google.adk.kt.workflow.requestInput
 import com.google.adk.kt.workflow.workflow
 import kotlinx.coroutines.runBlocking
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /**
  * A port of adk-python's `request_input` workflow sample: an agent drafts a reply to a customer

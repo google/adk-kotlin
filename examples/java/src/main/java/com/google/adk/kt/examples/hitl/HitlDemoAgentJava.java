@@ -69,7 +69,7 @@ public final class HitlDemoAgentJava {
           .name("ship_computer")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are the AI computer of an interstellar exploration vessel.

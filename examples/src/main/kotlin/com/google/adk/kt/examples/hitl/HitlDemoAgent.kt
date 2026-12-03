@@ -78,7 +78,7 @@ object HitlDemoAgent {
       name = "ship_computer",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =

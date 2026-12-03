@@ -45,7 +45,7 @@ public final class CustomSkillSourceDemoAgentJava {
           .name("field_guide")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are a friendly field guide who helps identify things in nature.

@@ -99,7 +99,7 @@ public final class LiveToolsAgentJava {
     Model model =
         new Gemini("gemini-3.8-live", VertexCredentials.builder().location("us-central1").build());
     Model visionModel =
-        new Gemini("gemini-3.8-flash", VertexCredentials.builder().location("global").build());
+        new Gemini("gemini-4-hydrogen", VertexCredentials.builder().location("global").build());
     App app = App.builder().appName("tools_agent").rootAgent(create(model, visionModel)).build();
     System.out.println("Serving " + app.getAppName() + " at http://localhost:" + port + "/dev-ui");
     new AdkDevServer(AdkServerConfig.inMemory(app, port)).start(/* wait= */ true);

@@ -40,7 +40,7 @@ public final class LocalEnvironmentDemoAgentJava {
           .name("local_environment_agent")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are a command-line assistant with a scratch workspace directory.

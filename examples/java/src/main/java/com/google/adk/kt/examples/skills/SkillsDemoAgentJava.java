@@ -52,7 +52,7 @@ public final class SkillsDemoAgentJava {
           .name("wizard_apprentice")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           // The instruction determines the agent's persona.
           .instruction(
               """

@@ -96,7 +96,7 @@ public final class TelemetryDemoAgentJava {
     return LlmAgent.builder()
         .name("telemetry-agent")
         .model(
-            new Gemini("gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+            new Gemini("gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
         .instruction(
             """
             You are a helpful assistant that demonstrates telemetry.

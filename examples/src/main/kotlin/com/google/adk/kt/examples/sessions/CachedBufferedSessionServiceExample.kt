@@ -36,7 +36,7 @@ import kotlin.time.measureTimedValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 private const val APP_NAME = "travel-app"
 private const val USER_ID = "demo-user"
 

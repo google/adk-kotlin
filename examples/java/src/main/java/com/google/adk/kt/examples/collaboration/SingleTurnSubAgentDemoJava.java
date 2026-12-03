@@ -45,8 +45,7 @@ import reactor.core.publisher.Flux;
  */
 public final class SingleTurnSubAgentDemoJava {
 
-  // Avoid gemini-3.8-flash, which often keeps calling check_phone_price instead of answering.
-  private static final String MODEL_NAME = "gemini-4-argon";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
 
   /**
    * Builds the sales assistant, with both agents on {@code model}. Run it as a node, with {@code

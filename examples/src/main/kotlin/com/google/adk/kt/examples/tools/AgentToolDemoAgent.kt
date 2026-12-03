@@ -47,7 +47,7 @@ object AgentToolDemoAgent {
         "The Chief Engineer of the USS Enterprise. Handles technical, warp drive, and theoretical engineering problems.",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =
@@ -74,7 +74,7 @@ object AgentToolDemoAgent {
       name = "captain_kirk",
       model =
         Gemini(
-          name = "gemini-3.8-flash",
+          name = "gemini-4-hydrogen",
           vertexCredentials = VertexCredentials(location = "global"),
         ),
       instruction =

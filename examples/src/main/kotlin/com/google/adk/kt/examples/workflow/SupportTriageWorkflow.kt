@@ -37,7 +37,7 @@ import com.google.adk.kt.workflow.workflow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /**
  * A support-triage workflow built with the workflow DSL. A classifier labels the request, a routing

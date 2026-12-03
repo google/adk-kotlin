@@ -36,7 +36,7 @@ public final class HitlHelperToolsDemoAgentJava {
           .name("trip_planner")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are a travel-planning assistant.

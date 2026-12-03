@@ -55,7 +55,7 @@ import reactor.core.publisher.Flux;
  */
 public final class TokenThresholdCompactionDemoAgentJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
   private static final String APP_NAME = "token_threshold_compaction_demo";
   private static final String USER_ID = "demo-user";
   private static final String SESSION_ID = "demo-session";

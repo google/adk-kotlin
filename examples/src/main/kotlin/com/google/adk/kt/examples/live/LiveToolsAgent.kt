@@ -104,7 +104,7 @@ private class LiveToolsAgentCommand : CliktCommand(name = "live-tools-agent") {
         vertexCredentials = VertexCredentials(location = "us-central1"),
       )
     val visionModel =
-      Gemini(name = "gemini-3.8-flash", vertexCredentials = VertexCredentials(location = "global"))
+      Gemini(name = "gemini-4-hydrogen", vertexCredentials = VertexCredentials(location = "global"))
     val app = App(appName = "tools_agent", rootAgent = LiveToolsAgent.create(model, visionModel))
     println("Serving ${app.appName} at http://localhost:$port/dev-ui")
     AdkDevServer(AdkServerConfig.inMemory(app, port)).start(wait = true)

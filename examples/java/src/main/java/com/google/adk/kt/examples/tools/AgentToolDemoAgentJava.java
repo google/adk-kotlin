@@ -37,7 +37,7 @@ public final class AgentToolDemoAgentJava {
                   + " theoretical engineering problems.")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are Montgomery "Scotty" Scott, the Chief Engineer of the USS Enterprise.
@@ -52,7 +52,7 @@ public final class AgentToolDemoAgentJava {
           .name("captain_kirk")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are Captain James T. Kirk of the USS Enterprise.

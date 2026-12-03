@@ -121,7 +121,7 @@ val rootAgent = LlmAgent(
     name = "search_assistant",
     description = "An assistant that can search the web.",
     model = Gemini(
-        name = "gemini-3.8-flash",
+        name = "gemini-4-hydrogen",
         vertexCredentials = VertexCredentials(location = "global"),
     ),
     instruction = Instruction("You are a helpful assistant. Answer user questions using Google Search when needed."),
@@ -154,7 +154,7 @@ BaseAgent rootAgent =
         .name("search_assistant")
         .description("An assistant that can search the web.")
         .model(
-            new Gemini("gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+            new Gemini("gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
         .instruction(
             "You are a helpful assistant. Answer user questions using Google Search when needed.")
         .tools(GoogleSearchTool.builder().build())

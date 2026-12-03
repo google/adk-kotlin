@@ -68,7 +68,7 @@ import java.util.List;
  */
 public final class ExampleServerJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
 
   @ExperimentalAppInfoFeature
   public static void main(String[] args) {

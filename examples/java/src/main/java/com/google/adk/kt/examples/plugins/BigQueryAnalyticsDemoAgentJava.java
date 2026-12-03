@@ -48,7 +48,7 @@ public final class BigQueryAnalyticsDemoAgentJava {
           .name("analytics_assistant")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               "You are a helpful research assistant. Your interactions and events are logged to"
                   + " BigQuery for analytics.")

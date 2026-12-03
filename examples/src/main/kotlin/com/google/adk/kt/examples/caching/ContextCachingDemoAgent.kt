@@ -34,6 +34,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 
+// Not gemini-4-hydrogen, which does not support explicit context caching.
 private const val MODEL_NAME = "gemini-3.8-flash"
 
 // The shortest TTL Vertex AI accepts, so the demo can force an expiry and observe re-creation.

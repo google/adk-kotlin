@@ -32,8 +32,7 @@ import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlinx.coroutines.runBlocking
 
-// Avoid gemini-3.8-flash, which often keeps calling check_phone_price instead of answering.
-private const val MODEL_NAME = "gemini-4-argon"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /**
  * A port of adk-python's `single_turn_sub_agent` sample: a phone sales assistant turns the user's

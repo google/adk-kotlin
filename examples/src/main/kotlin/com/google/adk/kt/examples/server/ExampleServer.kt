@@ -127,7 +127,7 @@ private class ExampleServerCommand : CliktCommand(name = "example-server") {
 
 fun main(args: Array<String>) = ExampleServerCommand().main(args)
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 
 /** Serves [agent] as an app named after it. */
 private fun appOf(agent: BaseAgent): App = App(appName = agent.name, rootAgent = agent)

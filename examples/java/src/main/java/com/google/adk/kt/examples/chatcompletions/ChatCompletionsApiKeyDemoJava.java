@@ -30,7 +30,7 @@ public final class ChatCompletionsApiKeyDemoJava {
 
   private static final String GEMINI_BASE_URL =
       "https://generativelanguage.googleapis.com/v1beta/openai";
-  private static final String GEMINI_MODEL = "gemini-3.1-flash-lite";
+  private static final String GEMINI_MODEL = "gemini-4-hydrogen";
 
   public static final BaseAgent rootAgent =
       TravelToolsJava.travelAgent("chat_completions_api_key_demo", model());

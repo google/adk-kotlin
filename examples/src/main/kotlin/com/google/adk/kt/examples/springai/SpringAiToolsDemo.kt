@@ -58,7 +58,7 @@ import org.springframework.ai.tool.metadata.ToolMetadata
  *   ./gradlew :google-adk-kotlin-examples:runSpringAiToolsDemo
  * ```
  */
-private const val MODEL = "gemini-3.8-flash"
+private const val MODEL = "gemini-4-hydrogen"
 
 fun main() =
   runBlocking<Unit> {

@@ -66,7 +66,7 @@ public final class McpToolDemoAgentJava {
     return LlmAgent.builder()
         .name("mcp_assistant")
         .model(
-            new Gemini("gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+            new Gemini("gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
         .instruction(INSTRUCTION)
         .toolsets(toolset)
         .build();

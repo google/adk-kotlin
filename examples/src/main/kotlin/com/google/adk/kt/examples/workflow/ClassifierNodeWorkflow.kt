@@ -43,7 +43,7 @@ import java.text.NumberFormat
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
 
-private const val MODEL_NAME = "gemini-3.8-flash"
+private const val MODEL_NAME = "gemini-4-hydrogen"
 private const val URGENCY_KEY = "urgency_answer"
 
 /**

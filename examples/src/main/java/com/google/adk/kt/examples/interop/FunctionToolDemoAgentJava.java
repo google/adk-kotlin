@@ -147,7 +147,7 @@ public final class FunctionToolDemoAgentJava {
           .name("hitchhikers_guide_bot")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are a helpful assistant themed around "The Hitchhiker's Guide to the Galaxy".

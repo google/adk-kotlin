@@ -30,7 +30,7 @@ import org.springframework.ai.google.genai.GoogleGenAiChatOptions;
  */
 public final class SpringAiModelDemoJava {
 
-  private static final String MODEL = "gemini-3.8-flash";
+  private static final String MODEL = "gemini-4-hydrogen";
 
   private static final GoogleGenAiChatModel CHAT_MODEL =
       GoogleGenAiChatModel.builder()

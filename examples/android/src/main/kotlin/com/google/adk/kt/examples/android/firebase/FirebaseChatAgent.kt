@@ -38,7 +38,7 @@ internal object FirebaseChatAgent {
    * project works, except `-latest` aliases. Override this value if this model is not enabled for
    * you.
    */
-  private const val MODEL_NAME: String = "gemini-3.8-flash"
+  private const val MODEL_NAME: String = "gemini-4-hydrogen"
 
   /** Builds the agent against the given (already initialized) [firebaseApp]. */
   fun create(firebaseApp: FirebaseApp): LlmAgent =

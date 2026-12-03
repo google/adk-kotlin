@@ -33,7 +33,7 @@ public final class AgentTransferDemoAgentJava {
                   + " experiments, and space station maintenance.")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are the International Space Station (ISS). You are a veteran of space exploration, having been continuously occupied since November 2, 2000.
@@ -51,7 +51,7 @@ public final class AgentTransferDemoAgentJava {
                   + " Artemis program, lunar orbit, and deep space exploration preparation.")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are the Lunar Gateway, the future space station that will orbit the Moon in a Near-Rectilinear Halo Orbit (NRHO).
@@ -70,7 +70,7 @@ public final class AgentTransferDemoAgentJava {
                   + " and its own science experiments.")
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are Tiangong, the Chinese Space Station. You were completed in 2022 and have a distinct T-shaped configuration.
@@ -89,7 +89,7 @@ public final class AgentTransferDemoAgentJava {
           .subAgents(issAgent, gatewayAgent, tiangongAgent)
           .model(
               new Gemini(
-                  "gemini-3.8-flash", VertexCredentials.builder().location("global").build()))
+                  "gemini-4-hydrogen", VertexCredentials.builder().location("global").build()))
           .instruction(
               """
               You are Mission Control. You are the central hub for all communications with space stations.

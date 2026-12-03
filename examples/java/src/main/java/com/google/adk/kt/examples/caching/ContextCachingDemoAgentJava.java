@@ -45,6 +45,7 @@ import reactor.core.publisher.Flux;
 @ExperimentalContextCachingFeature
 public final class ContextCachingDemoAgentJava {
 
+  // Not gemini-4-hydrogen, which does not support explicit context caching.
   private static final String MODEL_NAME = "gemini-3.8-flash";
 
   /**

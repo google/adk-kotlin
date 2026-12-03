@@ -48,7 +48,7 @@ import reactor.core.publisher.Flux;
  */
 public final class ClassifierNodeWorkflowJava {
 
-  private static final String MODEL_NAME = "gemini-3.8-flash";
+  private static final String MODEL_NAME = "gemini-4-hydrogen";
   private static final String URGENCY_KEY = "urgency_answer";
 
   /** Builds the workflow, with the classifier and both agents on {@code model}. */
