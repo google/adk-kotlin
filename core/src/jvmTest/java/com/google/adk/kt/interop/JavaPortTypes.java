@@ -142,6 +142,9 @@ final class JavaPortTypes {
 
   record Unit(String id) {}
 
+  /** A record of big and abstract numbers. */
+  record BigNumbers(BigDecimal amount, BigInteger units, Number count) {}
+
   /** A record whose class-level NON_DEFAULT omits a zero count but still writes a nested record. */
   @JsonInclude(JsonInclude.Include.NON_DEFAULT)
   record Packed(int count, Unit unit) {}

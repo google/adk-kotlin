@@ -80,18 +80,20 @@ import kotlinx.coroutines.CoroutineDispatcher
  * Creates [FunctionNode]s from Java with a type per port. Jackson reads each input into its
  * declared type and writes each output as JSON, so records and POJOs work as ports, and a port
  * typed this way infers the schema of that JSON form, or none for a type with no fixed shape or an
- * input Jackson reads as another class through `@JsonDeserialize(as = ...)` or a builder;
- * `Object.class` leaves a port untyped, a `Content` or `Event` port passes values unchanged, and a
- * `String` port reads a message as its text, passes null through, rejects any other non-text value,
- * and infers a string schema. An edge into a typed port must fit its schema as between Kotlin
- * ports: the source may write only keys the port type reads, or keys the port type itself writes,
- * with a JSON type that fits (an integer also fits a number), and null only where the port type
- * takes it, such as into a `String` port or a field marked `@Nullable`. So a bean fits its own
- * input, even one whose getter and setter names differ by a typo, which then reads null; a creator
- * property that a type never writes fails its own edge, as its reader would get null. A port writes
- * a value as its own class, so a subclass value may write keys its declared type does not; a typed
- * successor skips them, but an explicit input schema with `additionalProperties: false` rejects
- * them at run time. To run a node on each item of a list, wrap it with [FunctionNode.parallelOf].
+ * input Jackson reads as another class through `@JsonDeserialize(as = ...)` or a builder. A
+ * `BigInteger` port or field infers an integer, a `BigDecimal` one reads an integer or a number and
+ * writes a number, and a `Number` field reads and writes either. `Object.class` leaves a port
+ * untyped, a `Content` or `Event` port passes values unchanged, and a `String` port reads a message
+ * as its text, passes null through, rejects any other non-text value, and infers a string schema.
+ * An edge into a typed port must fit its schema as between Kotlin ports: the source may write only
+ * keys the port type reads, or keys the port type itself writes, with a JSON type that fits (an
+ * integer does not fit a number), and null only where the port type takes it, such as into a
+ * `String` port or a field marked `@Nullable`. So a bean fits its own input, even one whose getter
+ * and setter names differ by a typo, which then reads null; a creator property that a type never
+ * writes fails its own edge, as its reader would get null. A port writes a value as its own class,
+ * so a subclass value may write keys its declared type does not; a typed successor skips them, but
+ * an explicit input schema with `additionalProperties: false` rejects them at run time. To run a
+ * node on each item of a list, wrap it with [FunctionNode.parallelOf].
  *
  * Numbers, booleans, chars, enums, and text inside a record, also as primitive array elements and
  * map keys, follow the coercion rules of Kotlin ports: a value of the JSON type, the same literal

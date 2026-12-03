@@ -1035,7 +1035,7 @@ class SchemaUtilsTest {
     // Each source maps to the targets it fits.
     val expected =
       mapOf(
-        "integer" to setOf("integer", "number", "untyped", "integer or string", "nullable integer"),
+        "integer" to setOf("integer", "untyped", "integer or string", "nullable integer"),
         "number" to setOf("number", "untyped"),
         "untyped" to shapes.keys,
         "integer or string" to setOf("untyped", "integer or string"),
@@ -1056,8 +1056,9 @@ class SchemaUtilsTest {
   }
 
   @Test
-  fun fitsInto_numbers_integerWidensToNumberOnly() {
-    assertTrue(integer.fitsInto(Schema(type = Type.NUMBER)))
+  fun fitsInto_numbers_integerAndNumberDoNotFitEachOther() {
+    // Types must match, as in ADK Python and Go: INTEGER and NUMBER do not fit each other.
+    assertFalse(integer.fitsInto(Schema(type = Type.NUMBER)))
     assertFalse(Schema(type = Type.NUMBER).fitsInto(integer))
   }
 
@@ -1155,7 +1156,7 @@ class SchemaUtilsTest {
       Schema(type = Type.OBJECT, additionalProperties = string)
         .fitsInto(Schema(type = Type.OBJECT, additionalProperties = integer))
     )
-    assertTrue(
+    assertFalse(
       Schema(type = Type.OBJECT, additionalProperties = integer)
         .fitsInto(Schema(type = Type.OBJECT, additionalProperties = Schema(type = Type.NUMBER)))
     )

@@ -675,7 +675,7 @@ object SchemaUtils {
  * Returns whether an output of this schema can be wired into an input expecting [target].
  *
  * Examples that fit:
- * - Same type (`STRING` -> `STRING`), or `INTEGER` widening to `NUMBER`.
+ * - Same type (`STRING` -> `STRING`).
  * - A narrower enum into a wider one (`["red"]` -> `["red", "blue"]` or `STRING`).
  * - An object with at least the target's required properties (`{id, note}` -> `{id}`).
  * - A single type into an `anyOf` that includes it (`INTEGER` -> `anyOf[INTEGER, STRING]`).
@@ -683,7 +683,7 @@ object SchemaUtils {
  *   an `ARRAY` with no `items`), which passes static validation and is checked at runtime.
  *
  * Examples that do not fit:
- * - Incompatible types (`STRING` -> `INTEGER`, or `NUMBER` narrowing to `INTEGER`).
+ * - Different types (`STRING` -> `INTEGER`, `NUMBER` -> `INTEGER` or `INTEGER` -> `NUMBER`).
  * - Nullable source into a non-nullable target (`INTEGER?` -> `INTEGER`).
  * - Object missing a property that [target] requires, or carrying a property that violates
  *   `target.additionalProperties = false`.
@@ -722,14 +722,8 @@ internal fun Schema.fitsInto(target: Schema): Boolean {
   // 9. Target restricts values to an `enum`: source must declare an `enum` within `target.enum`.
   if (target.enum != null && (enum == null || !target.enum.containsAll(enum))) return false
 
-  // 10. Both schemas declare a type: they must match (or widen `INTEGER` -> `NUMBER`).
-  if (
-    target.declaredType != null &&
-      target.type != type &&
-      !(type == Type.INTEGER && target.type == Type.NUMBER)
-  ) {
-    return false
-  }
+  // 10. Both schemas declare a type. Types must match, as in ADK Python and Go.
+  if (target.declaredType != null && target.type != type) return false
 
   // 11. For arrays and objects, recursively check element and property schemas.
   return when (type) {

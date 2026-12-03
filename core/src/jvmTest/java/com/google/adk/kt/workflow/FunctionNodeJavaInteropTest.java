@@ -73,6 +73,8 @@ import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.context.Scope;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -624,12 +626,98 @@ public final class FunctionNodeJavaInteropTest {
   }
 
   @Test
-  public void of_integerOutputIntoDoublePort_buildsAndReadsTheNumber() {
-    // Act
-    Object half = runEdge(Integer.class, 3, Double.class, n -> n / 2);
+  public void of_numberTypesOnEdges_mustMatch() {
+    // Act: a Double port reads a whole number as a Double, so an integer edge into it fails.
+    String longIntoDouble =
+        assertThrows(
+                GraphValidationException.class,
+                () -> runEdge(Long.class, 3L, Double.class, n -> n / 2))
+            .getMessage();
+    String integerIntoDouble =
+        assertThrows(
+                GraphValidationException.class,
+                () -> runEdge(Integer.class, 3, Double.class, n -> n / 2))
+            .getMessage();
+    String doubleIntoInteger =
+        assertThrows(
+                GraphValidationException.class,
+                () -> runEdge(Double.class, 1.5, Integer.class, n -> n))
+            .getMessage();
+    Object integerIntoLong =
+        runEdge(Integer.class, 3, Long.class, n -> n.getClass().getSimpleName() + ":" + n);
 
     // Assert
-    assertEquals(1.5, half);
+    for (String error : List.of(longIntoDouble, integerIntoDouble, doubleIntoInteger)) {
+      assertTrue(error, error.contains("Schema mismatch on edge a -> b"));
+    }
+    assertEquals("Long:3", integerIntoLong);
+  }
+
+  @Test
+  public void of_integerOutputIntoBigDecimalPort_buildsAndReadsTheExactValue() {
+    // Act: a BigDecimal port holds every whole number exactly, so these edges build.
+    Object longIntoBigDecimal =
+        runEdge(Long.class, 9007199254740993L, BigDecimal.class, BigDecimal::toPlainString);
+    Object bigIntegerIntoBigDecimal =
+        runEdge(
+            BigInteger.class,
+            BigInteger.valueOf(Long.MAX_VALUE),
+            BigDecimal.class,
+            BigDecimal::toPlainString);
+
+    // Assert
+    assertEquals("9007199254740993", longIntoBigDecimal);
+    assertEquals("9223372036854775807", bigIntegerIntoBigDecimal);
+  }
+
+  @Test
+  public void of_bigNumberEdges_matchTheirJsonTypes() {
+    // Act: a BigDecimal port reads an integer or a number but writes a number, and a BigInteger
+    // port reads and writes an integer.
+    Object doubleIntoBigDecimal =
+        runEdge(Double.class, 1.5, BigDecimal.class, BigDecimal::toPlainString);
+    Object bigDecimalIntoDouble =
+        runEdge(BigDecimal.class, new BigDecimal("9007199254740993"), Double.class, d -> d);
+    Object bigIntegerIntoInteger =
+        runEdge(
+            BigInteger.class,
+            BigInteger.valueOf(3),
+            Integer.class,
+            n -> n.getClass().getSimpleName() + ":" + n);
+    String bigIntegerPastIntRange =
+        assertThrows(
+                NodeInputValidationException.class,
+                () -> runEdge(BigInteger.class, BigInteger.TWO.pow(31), Integer.class, n -> n))
+            .getMessage();
+    List<String> errors =
+        List.of(
+            assertThrows(
+                    GraphValidationException.class,
+                    () -> runEdge(BigInteger.class, BigInteger.ONE, Double.class, d -> d))
+                .getMessage(),
+            assertThrows(
+                    GraphValidationException.class,
+                    () -> runEdge(BigDecimal.class, BigDecimal.ONE, Integer.class, n -> n))
+                .getMessage(),
+            assertThrows(
+                    GraphValidationException.class,
+                    () -> runEdge(BigDecimal.class, BigDecimal.ONE, Long.class, n -> n))
+                .getMessage(),
+            assertThrows(
+                    GraphValidationException.class,
+                    () -> runEdge(String.class, "1", BigDecimal.class, n -> n))
+                .getMessage());
+
+    // Assert: a Double port rounds a BigDecimal to the nearest double.
+    assertEquals("1.5", doubleIntoBigDecimal);
+    assertEquals(9007199254740992.0, bigDecimalIntoDouble);
+    assertEquals("Integer:3", bigIntegerIntoInteger);
+    assertTrue(
+        bigIntegerPastIntRange,
+        bigIntegerPastIntRange.contains("does not match java.lang.Integer"));
+    for (String error : errors) {
+      assertTrue(error, error.contains("Schema mismatch on edge a -> b"));
+    }
   }
 
   @Test

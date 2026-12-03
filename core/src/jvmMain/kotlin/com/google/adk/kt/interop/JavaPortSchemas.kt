@@ -75,8 +75,9 @@ private val INTEGERS =
   listOf(Int::class, Long::class, Short::class, Byte::class, BigInteger::class).map {
     it.javaObjectType
   }
-private val NUMBERS =
-  listOf(Float::class, Double::class, BigDecimal::class, Number::class).map { it.javaObjectType }
+private val NUMBERS = listOf(Float::class, Double::class).map { it.javaObjectType }
+private val INTEGER_OR_NUMBER =
+  Schema(anyOf = listOf(Schema(type = Type.INTEGER), Schema(type = Type.NUMBER)))
 private val CONFIG = MAPPER.serializationConfig
 private val ANNOTATIONS = CONFIG.annotationIntrospector
 
@@ -97,6 +98,10 @@ private class JavaPortSchemas(
       raw == Boolean::class.javaObjectType -> Schema(type = Type.BOOLEAN)
       raw in INTEGERS -> Schema(type = Type.INTEGER)
       raw in NUMBERS -> Schema(type = Type.NUMBER)
+      // A BigDecimal reads an integer exactly and writes a number; a Number may hold either.
+      raw == BigDecimal::class.java ->
+        if (forOutput) Schema(type = Type.NUMBER) else INTEGER_OR_NUMBER
+      raw == Number::class.java -> INTEGER_OR_NUMBER
       raw.isEnum -> describeEnum(type)
       type.isReferenceType ->
         describe(type.contentType, elementAnnotatedTypes(annotatedTypes))?.copy(nullable = true)

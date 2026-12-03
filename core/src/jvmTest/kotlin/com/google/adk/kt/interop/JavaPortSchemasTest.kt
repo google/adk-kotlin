@@ -25,6 +25,7 @@ import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.interop.JavaPortTypes.BigNumbers
 import com.google.adk.kt.interop.JavaPortTypes.Box
 import com.google.adk.kt.interop.JavaPortTypes.Catchall
 import com.google.adk.kt.interop.JavaPortTypes.Chain
@@ -94,6 +95,8 @@ import com.google.adk.kt.workflow.RequestInput
 import com.google.adk.kt.workflow.Start
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.node
+import java.math.BigDecimal
+import java.math.BigInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -284,6 +287,35 @@ class JavaPortSchemasTest {
     assertEquals(closed(mapOf("text" to STRING), listOf("text")), labelOut)
     assertNull(moneyIn)
     assertEquals(closed(mapOf("amount" to Schema(type = Type.NUMBER)), listOf("amount")), moneyOut)
+  }
+
+  @Test
+  fun bigNumbers_readAndWriteTheirExactJsonTypes() {
+    // Act
+    val ports =
+      listOf(BigInteger::class.java, BigDecimal::class.java).flatMap { type ->
+        listOf(false, true).map { inferred(type, forOutput = it) }
+      }
+    val bigIn = inferred(BigNumbers::class.java, forOutput = false)
+    val bigOut = inferred(BigNumbers::class.java, forOutput = true)
+
+    // Assert: a BigDecimal reads an integer exactly but writes a number; a Number holds either.
+    val integer = Schema(type = Type.INTEGER)
+    val number = Schema(type = Type.NUMBER)
+    val integerOrNumber = Schema(anyOf = listOf(integer, number))
+    val fields = listOf("amount", "units", "count")
+    assertEquals(listOf<Schema?>(integer, integer, integerOrNumber, number), ports)
+    assertEquals(
+      closed(
+        mapOf("amount" to integerOrNumber, "units" to integer, "count" to integerOrNumber),
+        fields,
+      ),
+      bigIn,
+    )
+    assertEquals(
+      closed(mapOf("amount" to number, "units" to integer, "count" to integerOrNumber), fields),
+      bigOut,
+    )
   }
 
   @Test

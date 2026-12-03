@@ -698,7 +698,10 @@ class GraphValidationTest {
     assertEquals(setOf("consume"), graph.terminalNodeNames)
   }
 
-  /** Accepts an edge when every value the producer's type admits fits the consumer's type. */
+  /**
+   * Accepts an edge when every value the producer's type admits fits the consumer's type; number
+   * types must match, so an `Int` does not fit a `Double`.
+   */
   @Test
   fun validateGraph_typedEdge_isAcceptedWhenEveryProducedValueFits() {
     // Arrange
@@ -733,8 +736,8 @@ class GraphValidationTest {
     assertEquals(
       mapOf(
         "Int -> Int?" to true,
-        "Int -> Double" to true,
-        "List<Int> -> List<Double>" to true,
+        "Int -> Double" to false,
+        "List<Int> -> List<Double>" to false,
         "subset -> optional note" to true,
         "Int? -> Int" to false,
         "String -> Int" to false,

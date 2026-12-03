@@ -320,6 +320,29 @@ class FunctionNodeTest {
     assertNull(echoEvent.outputSchema)
   }
 
+  /** The edge check takes number types strictly: an `Int` fits a `Long`, not a `Double`. */
+  @Test
+  fun workflow_intIntoDoublePort_failsAtBuildButIntoLongPortRuns() {
+    // Arrange
+    val count = node<Any?, Int>("count") { _, _ -> 3 }
+    val half = node("half") { _, n: Double -> n / 2 }
+    val next = node("next") { _, n: Long -> "${n::class.simpleName}:$n" }
+
+    // Act
+    val error =
+      assertFailsWith<GraphValidationException> {
+        Workflow(name = "wf", edges = listOf(Edge(Start, count), Edge(count, half))).graph
+      }
+    val events =
+      runWorkflowThroughRunner(
+        Workflow(name = "wf", edges = listOf(Edge(Start, count), Edge(count, next)))
+      )
+
+    // Assert
+    assertContains(error.message.orEmpty(), "Schema mismatch on edge count -> half")
+    assertEquals("Long:3", events.last { it.output != null }.output)
+  }
+
   /** The edge check rejects a class whose properties a closed `Content` schema does not declare. */
   @Test
   fun workflow_objectIntoContentPort_failsAtBuild() {

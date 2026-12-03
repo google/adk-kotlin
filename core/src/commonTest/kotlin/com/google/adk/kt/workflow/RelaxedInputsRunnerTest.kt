@@ -78,8 +78,6 @@ private data class RelaxedOptionalNoteOrder(
   val note: String? = null,
 )
 
-@Serializable private data class RelaxedDecimalOrder(val item: String, val quantity: Double)
-
 @Serializable
 private enum class RelaxedPriority {
   LOW,
@@ -708,18 +706,11 @@ class RelaxedInputsRunnerTest {
       listOf<Pair<Workflow, Any?>>(
         // a class fits its nullable form.
         chain(order, node("maybe_order") { _, o: RelaxedOrder? -> o?.item }) to "pen",
-        // a Long, even one beyond Int's range, fits a Double.
-        chain(
-          node<Any?, Long>("long") { _, _ -> 3_000_000_000L },
-          node("fraction") { _, d: Double -> d / 4_000_000_000 },
-        ) to 0.75,
         // an enum fits a String.
         chain(
           node<Any?, RelaxedPriority>("priority") { _, _ -> RelaxedPriority.HIGH },
           node("label") { _, s: String -> s },
         ) to "HIGH",
-        // a class field widens from Int to Double.
-        chain(order, node("quarter") { _, o: RelaxedDecimalOrder -> o.quantity / 4 }) to 0.5,
         // a Map<String, Any?> takes every field.
         chain(order, node("fields") { _, m: Map<String, Any?> -> m }) to
           mapOf("item" to "pen", "quantity" to 2L),
