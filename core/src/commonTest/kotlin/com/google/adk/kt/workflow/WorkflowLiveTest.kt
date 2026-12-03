@@ -496,6 +496,24 @@ private fun assertHandsOverAfterTheTask(events: List<Event>, log: List<String>) 
   assertTrue(answered in 0 until ended)
 }
 
+/** Retries once with no delay so tests never wait on backoff. */
+private val RETRY_ONCE = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+
+/**
+ * A live model whose first connect fails, simulating an unavailable endpoint; later connects go to
+ * [model].
+ */
+private class FailsFirstConnect(private val model: Model) : Model by model {
+  var connects = 0
+    private set
+
+  override suspend fun connect(request: LlmRequest): LiveConnection {
+    connects++
+    if (connects == 1) throw IllegalStateException("unavailable")
+    return model.connect(request)
+  }
+}
+
 /** Covers agent nodes of a live workflow run: which run live, and how they share the input. */
 class WorkflowLiveTest {
 
@@ -4812,6 +4830,140 @@ class WorkflowLiveTest {
       events.mapNotNull { it.output },
     )
     assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+  }
+
+  @Test
+  fun taskNode_overrunningItsTimeoutLive_failsNamingTheAgentAndClosesItsConnection() = runTest {
+    // Arrange: the model never answers; under virtual time the timeout fires once the node waits.
+    val log = mutableListOf<String>()
+    val model = LiveNodeModel("writer", listOf(emptyList()), log)
+    val writer =
+      LlmAgent(
+        name = "writer",
+        model = model,
+        mode = AgentMode.TASK,
+        nodeConfig = NodeConfig(timeout = 200.milliseconds),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    // Act
+    val error =
+      assertFailsWith<NodeTimeoutException> {
+        runLiveWorkflow(writerCaptureWorkflow(writer), queue)
+      }
+
+    // Assert
+    assertEquals("writer", error.nodeName)
+    assertEquals(listOf("writer connect", "writer close"), log)
+  }
+
+  @Test
+  fun agentRootingALiveRun_ignoresItsNodeConfigTimeout() = runTest {
+    // Arrange: a live run's root agent runs as an agent, not as a node.
+    val log = mutableListOf<String>()
+    val model = LiveNodeModel("writer", listOf(emptyList()), log)
+    val writer =
+      LlmAgent(name = "writer", model = model, nodeConfig = NodeConfig(timeout = 50.milliseconds))
+    val runner = InMemoryRunner(app = App(appName = "app", rootNode = writer))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    // Act: the caller hangs up long after the node timeout would have fired.
+    val events = coroutineScope {
+      launch {
+        delay(1.seconds)
+        queue.close()
+      }
+      runner.runLive("user", "live", queue).toList()
+    }
+
+    // Assert: the connection stayed open until the caller hung up.
+    assertEquals(emptyList(), events.mapNotNull { it.errorCode })
+    assertEquals(listOf("writer connect", "writer close"), log)
+    assertEquals(1000, testScheduler.currentTime)
+  }
+
+  @Test
+  fun taskNode_startedByRunNodeTimingOutLiveWithARetryConfig_reconnectsAndHandsItsOutputOn() =
+    runBlocking {
+      // Arrange: the first connection never answers; the retry connection finishes the task.
+      val log = mutableListOf<String>()
+      val model =
+        LiveNodeModel("writer", listOf(emptyList(), listOf(finishTask("result" to "memo"))), log)
+      val writer =
+        LlmAgent(
+          name = "writer",
+          model = model,
+          mode = AgentMode.TASK,
+          nodeConfig = NodeConfig(retryConfig = RETRY_ONCE, timeout = 2.seconds),
+        )
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+
+      // Act
+      val events = runLiveWorkflow(writerCaptureWorkflow(started(writer)), queue)
+
+      // Assert: the retry connection gets the request again, and the output reaches capture.
+      assertEquals(listOf("writer connect", "writer close", "writer connect", "writer close"), log)
+      assertContains(model.connections[1].receivedTexts(), "write")
+      assertContains(
+        events.mapNotNull { it.output },
+        mapOf("received" to mapOf("result" to "memo")),
+      )
+    }
+
+  @Test
+  fun chatNode_failingToConnectLiveWithARetryConfig_connectsAgainAndTalks() = runBlocking {
+    // Arrange: the first connect fails; the retry's connection greets the caller.
+    val model =
+      FailsFirstConnect(LiveNodeModel("planner", listOf(listOf(modelMessage("Hi, planner here.")))))
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = model,
+        mode = AgentMode.CHAT,
+        nodeConfig = NodeConfig(retryConfig = RETRY_ONCE),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("plan a trip"))
+
+    // Act
+    val events =
+      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, planner))), queue) { event ->
+        if (event.contentText() == "Hi, planner here.") queue.close()
+      }
+
+    // Assert
+    assertEquals(2, model.connects)
+    assertEquals(listOf("IllegalStateException"), events.mapNotNull { it.errorCode })
+    assertContains(events.replies(), "Hi, planner here.")
+  }
+
+  @Test
+  fun singleTurnNode_inALiveRunWithARetryConfig_retriesItsFailedModelCall() = runBlocking {
+    // Arrange: in the live run the single-turn node runs turn-based, and its first call fails.
+    var calls = 0
+    val model =
+      DummyModel("summarizer") {
+        calls++
+        if (calls == 1) flow { throw IllegalStateException("unavailable") }
+        else flowOf(LlmResponse(content = modelMessage("summary")))
+      }
+    val summarizer =
+      LlmAgent(
+        name = "summarizer",
+        model = model,
+        mode = AgentMode.SINGLE_TURN,
+        nodeConfig = NodeConfig(retryConfig = RETRY_ONCE),
+      )
+
+    // Act
+    val events = runLiveWorkflow(writerCaptureWorkflow(summarizer), LiveRequestQueue())
+
+    // Assert
+    assertEquals(2, calls)
+    assertContains(events.mapNotNull { it.output }, mapOf("received" to "summary"))
   }
 }
 

@@ -47,7 +47,10 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
+import com.google.adk.kt.workflow.NodeConfig
+import com.google.adk.kt.workflow.RetryConfig
 import com.google.common.truth.Truth.assertThat
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -93,6 +96,16 @@ class LlmAgentTest {
     assertEquals(IncludeContents.DEFAULT, unset.includeContents)
     assertFalse(unset.includeContentsExplicit)
     assertTrue(set.includeContentsExplicit)
+  }
+
+  @Test
+  @OptIn(AdkJavaInteropApi::class)
+  fun builder_nodeConfig_setsTheNodeConfig() {
+    val config = NodeConfig(retryConfig = RetryConfig(maxAttempts = 3), timeout = 5.seconds)
+
+    val agent = LlmAgent.builder().name("a").model(testModel).nodeConfig(config).build()
+
+    assertEquals(config, agent.config)
   }
 
   @Test

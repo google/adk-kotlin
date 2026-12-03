@@ -59,6 +59,7 @@ import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
+import com.google.adk.kt.workflow.NodeConfig
 import com.google.adk.kt.workflow.NodeInfo
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.adk.kt.workflow.ResumeScan
@@ -96,9 +97,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  * @property toolsets Toolsets available to this agent.
  * @property generateContentConfig The additional content generation configurations.
  * @property instruction Instruction guiding the agent's behavior. Use one of:
- *     - `Instruction("text")` for a literal string (the most common case),
- *     - `Instruction(content)` for a pre-built, possibly multimodal [Content], or
- *     - `Instruction { ctx -> ... }` for a [Instruction.Provider] resolved per turn.
+ *         - `Instruction("text")` for a literal string (the most common case),
+ *         - `Instruction(content)` for a pre-built, possibly multimodal [Content], or
+ *         - `Instruction { ctx -> ... }` for a [Instruction.Provider] resolved per turn.
  *
  * For convenience, the resolved instruction can contain placeholders like `{variable_name}` that
  * will be resolved at runtime using session state and context.
@@ -168,6 +169,28 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Note: this cap is enforced with local, in-process state that is not persisted, so it resets if
  * the runtime restarts mid-invocation. "Max steps" is experimental and may evolve in the future
  * (e.g. to support persistence).
+ *
+ * @param nodeConfig Retry policy and timeout for each run of this agent as a workflow node. A
+ *   timeout cuts the attempt short and fails it. A retry reruns the agent on the same session with
+ *   a fresh [maxSteps] budget, keeping the failed attempt's events, state changes, and tool side
+ *   effects. Set [RetryConfig.exceptions][com.google.adk.kt.workflow.RetryConfig.exceptions] or
+ *   [RetryConfig.exceptionClasses][com.google.adk.kt.workflow.RetryConfig.exceptionClasses] to
+ *   retry only transient errors. Behavior by run type and mode:
+ *     - `runAsync`, [AgentMode.SINGLE_TURN]: timeout limits the turn on the node input (including
+ *       its model and tool calls); retry reruns that turn.
+ *     - `runAsync`, [AgentMode.TASK]: timeout limits each turn's work on the task (including
+ *       delegated tasks), but not the wait for the user's next message; retry reruns that turn.
+ *     - `runAsync`, [AgentMode.CHAT]: timeout limits each reply (including delegated tasks); retry
+ *       reruns that reply.
+ *     - `runLive`, [AgentMode.SINGLE_TURN]: runs turn-based, so both apply as in `runAsync`.
+ *     - `runLive`, [AgentMode.TASK]: timeout limits the task's entire live connection until
+ *       `finish_task`, including time waiting for the user; retry opens a new connection.
+ *     - `runLive`, [AgentMode.CHAT]: timeout limits the entire live conversation, not each reply;
+ *       retry opens a new connection.
+ *
+ *   Applies when set as `App(rootNode = agent)` in `runAsync`. Ignored as the root of a live run,
+ *   under `App(rootAgent = ...)`, or as a child of a [SequentialAgent], [ParallelAgent], or
+ *   [LoopAgent].
  */
 class LlmAgent(
   name: String,
@@ -195,6 +218,7 @@ class LlmAgent(
   includeContents: IncludeContents? = null,
   val maxSteps: Int? = null,
   val mode: AgentMode? = null,
+  nodeConfig: NodeConfig = NodeConfig(),
 ) :
   BaseAgent(
     name = name,
@@ -205,6 +229,8 @@ class LlmAgent(
     disallowTransferToParent = disallowTransferToParent,
     disallowTransferToPeers = disallowTransferToPeers,
   ) {
+  override val config: NodeConfig = nodeConfig
+
   /**
    * How prior history reaches the model. Reads [IncludeContents.DEFAULT] when unset, though a
    * single-turn workflow node then runs with [IncludeContents.NONE].
@@ -1579,6 +1605,7 @@ class LlmAgent(
     private var includeContents: IncludeContents? = null
     private var maxSteps: Int? = null
     private var mode: AgentMode? = null
+    private var nodeConfig: NodeConfig = NodeConfig()
 
     fun name(name: String): Builder = apply { this.name = name }
 
@@ -1668,6 +1695,8 @@ class LlmAgent(
 
     fun mode(mode: AgentMode?): Builder = apply { this.mode = mode }
 
+    fun nodeConfig(nodeConfig: NodeConfig): Builder = apply { this.nodeConfig = nodeConfig }
+
     fun build(): LlmAgent =
       LlmAgent(
         name = checkNotNull(name) { "LlmAgent.Builder requires name to be set." },
@@ -1695,6 +1724,7 @@ class LlmAgent(
         includeContents = includeContents,
         maxSteps = maxSteps,
         mode = mode,
+        nodeConfig = nodeConfig,
       )
   }
 

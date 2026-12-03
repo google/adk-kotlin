@@ -50,9 +50,13 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
@@ -60,6 +64,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 
 /** A model that records the request contents it receives, so a test can see what the agent saw. */
 private class RecordingModel(
@@ -264,6 +270,44 @@ private fun orderedWorker(
         }
       ),
   )
+
+/**
+ * Runs [firstCall] on the first request to simulate a failure or stall, and replies with [answer]
+ * on later requests.
+ */
+private class FlakyFirstCallModel(
+  private val firstCall: Flow<LlmResponse>,
+  private val answer: Content,
+) : Model {
+  override val name = "flaky"
+  var calls = 0
+    private set
+
+  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
+    calls++
+    return if (calls == 1) firstCall else flowOf(LlmResponse(content = answer))
+  }
+}
+
+/** A model call that fails, simulating an unavailable backend. */
+private fun failingCall(): Flow<LlmResponse> = flow { throw IllegalStateException("unavailable") }
+
+/** A model call that never answers, simulating a hung backend. */
+private fun stalledCall(): Flow<LlmResponse> = flow { awaitCancellation() }
+
+/** Retries once with no delay so tests never wait on backoff. */
+private val RETRY_ONCE = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+
+/**
+ * Runs a workflow of [edges] as the app root with the user message "go" and returns its events.
+ * Fails if the run never finishes.
+ */
+private suspend fun runInApp(vararg edges: Edge): List<Event> =
+  withTimeout(10.seconds) {
+    InMemoryRunner(app = App("app", rootNode = Workflow("wf", edges.toList())))
+      .runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go"))
+      .toList()
+  }
 
 class LlmAgentAsNodeTest {
 
@@ -1370,6 +1414,105 @@ class LlmAgentAsNodeTest {
         "useSubBranch=$useSubBranch",
       )
     }
+  }
+
+  @Test
+  fun runAsync_singleTurnNodeWithARetryConfig_retriesAFailedModelCall() = runBlocking {
+    // Arrange: the model fails its first call and answers its second.
+    val model = FlakyFirstCallModel(failingCall(), Content.fromText(Role.MODEL, "recovered"))
+    val agent =
+      LlmAgent(name = "worker", model = model, nodeConfig = NodeConfig(retryConfig = RETRY_ONCE))
+    val capture = CaptureNode("capture")
+
+    // Act
+    val events = runInApp(Edge(Start, agent), Edge(agent, capture))
+
+    // Assert: the failed attempt is reported and the node outputs the retry's answer.
+    assertEquals(2, model.calls)
+    assertEquals(listOf("IllegalStateException"), events.mapNotNull { it.errorCode })
+    assertEquals("recovered", capture.captured)
+  }
+
+  @Test
+  fun runAsync_taskNodeWithARetryConfig_retriesAFailedModelCall() = runBlocking {
+    // Arrange: the model fails its first call and finishes the task on its second.
+    val finish =
+      Content(
+        role = Role.MODEL,
+        parts = listOf(Part(functionCall = FunctionCall("finish_task", mapOf("result" to "memo")))),
+      )
+    val model = FlakyFirstCallModel(failingCall(), finish)
+    val agent =
+      LlmAgent(
+        name = "writer",
+        model = model,
+        mode = AgentMode.TASK,
+        nodeConfig = NodeConfig(retryConfig = RETRY_ONCE),
+      )
+    val capture = CaptureNode("capture")
+
+    // Act
+    val unused = runInApp(Edge(Start, agent), Edge(agent, capture))
+
+    // Assert
+    assertEquals(2, model.calls)
+    assertEquals(mapOf("result" to "memo"), capture.captured)
+  }
+
+  @Test
+  fun runAsync_chatNodeWithARetryConfig_retriesAFailedModelCall() = runBlocking {
+    // Arrange: the model fails its first call and answers its second.
+    val model = FlakyFirstCallModel(failingCall(), Content.fromText(Role.MODEL, "Hi there."))
+    val agent =
+      LlmAgent(
+        name = "chat",
+        model = model,
+        mode = AgentMode.CHAT,
+        nodeConfig = NodeConfig(retryConfig = RETRY_ONCE),
+      )
+
+    // Act
+    val events = runInApp(Edge(Start, agent))
+
+    // Assert
+    assertEquals(2, model.calls)
+    assertEquals(listOf("IllegalStateException"), events.mapNotNull { it.errorCode })
+    assertTrue(events.any { it.author == "chat" && it.contentText() == "Hi there." })
+  }
+
+  @Test
+  fun runAsync_nodeOverrunningItsTimeout_failsNamingTheAgent() = runTest {
+    // Arrange: under virtual time, the timeout fires only once the node waits in the stalled call.
+    val model = FlakyFirstCallModel(stalledCall(), Content.fromText(Role.MODEL, "never sent"))
+    val agent =
+      LlmAgent(name = "worker", model = model, nodeConfig = NodeConfig(timeout = 50.milliseconds))
+
+    // Act
+    val error = assertFailsWith<NodeTimeoutException> { runInApp(Edge(Start, agent)) }
+
+    // Assert
+    assertEquals("worker", error.nodeName)
+    assertEquals(1, model.calls)
+  }
+
+  @Test
+  fun runAsync_timedOutNodeWithARetryConfig_runsAgainAndHandsItsAnswerOn() = runBlocking {
+    // Arrange: the model hangs on its first call and answers its second.
+    val model = FlakyFirstCallModel(stalledCall(), Content.fromText(Role.MODEL, "recovered"))
+    val agent =
+      LlmAgent(
+        name = "worker",
+        model = model,
+        nodeConfig = NodeConfig(retryConfig = RETRY_ONCE, timeout = 2.seconds),
+      )
+    val capture = CaptureNode("capture")
+
+    // Act
+    val events = runInApp(Edge(Start, agent), Edge(agent, capture))
+
+    // Assert
+    assertEquals(listOf("NodeTimeoutException"), events.mapNotNull { it.errorCode })
+    assertEquals("recovered", capture.captured)
   }
 }
 
