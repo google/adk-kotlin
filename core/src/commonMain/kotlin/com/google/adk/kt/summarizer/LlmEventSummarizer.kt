@@ -25,6 +25,7 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.Role
 import kotlinx.coroutines.flow.firstOrNull
 
@@ -68,6 +69,13 @@ class LlmEventSummarizer(val model: Model, val promptTemplate: String = DEFAULT_
      * rendered.
      */
     const val MAX_TOOL_CONTENT_CHARS = 2000
+
+    /**
+     * Finish reasons that mean the summary is complete. A missing reason is accepted too, for
+     * custom models that omit it. Unknown Gemini and JSON wire values deserialize to
+     * [FinishReason.OTHER], so they are rejected.
+     */
+    val COMPLETE_FINISH_REASONS = setOf(FinishReason.STOP, FinishReason.FINISH_REASON_UNSPECIFIED)
   }
 
   init {
@@ -91,12 +99,23 @@ class LlmEventSummarizer(val model: Model, val promptTemplate: String = DEFAULT_
       logger.warn { "Summarization produced no result: model returned no responses." }
       return null
     }
+    // An unusable summary must not hide the history it was meant to replace.
+    val finishReason = response.finishReason
+    if (finishReason != null && finishReason !in COMPLETE_FINISH_REASONS) {
+      logger.warn {
+        "Summarization produced no result: response did not finish (finishReason=$finishReason)."
+      }
+      return null
+    }
     val summary: Content? = response.content
     if (summary == null) {
       logger.warn {
-        "Summarization produced no result: response had no content " +
-          "(finishReason=${response.finishReason})."
+        "Summarization produced no result: response had no content (finishReason=$finishReason)."
       }
+      return null
+    }
+    if (summary.parts.none { it.thought != true && !it.text.isNullOrBlank() }) {
+      logger.warn { "Summarization produced no result: response had no summary text." }
       return null
     }
 

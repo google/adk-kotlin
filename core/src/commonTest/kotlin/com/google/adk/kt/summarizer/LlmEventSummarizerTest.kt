@@ -27,6 +27,7 @@ import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.userEvent
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -38,6 +39,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
 class LlmEventSummarizerTest {
@@ -73,6 +75,85 @@ class LlmEventSummarizerTest {
     val result = summarizer.summarizeEvents(listOf(userEvent("Hello", timestamp = 1L)))
 
     assertNull(result)
+  }
+
+  @Test
+  fun summarizeEvents_responseWithoutSummaryText_returnsNull() = runBlocking {
+    val unusableContents =
+      listOf(
+        Content(parts = emptyList()),
+        Content(parts = listOf(Part(text = ""))),
+        Content(parts = listOf(Part(text = "   \n"))),
+        Content(parts = listOf(Part(text = "Thinking it over...", thought = true))),
+        Content(
+          parts = listOf(Part(text = "Thinking it over...", thought = true), Part(text = "  "))
+        ),
+        modelFunctionCall(name = "tool", args = mapOf("k" to "v")),
+      )
+    for ((index, content) in unusableContents.withIndex()) {
+      for (finishReason in listOf(null, FinishReason.STOP)) {
+        val summarizer =
+          LlmEventSummarizer(
+            model =
+              DummyModel("test-model") {
+                flowOf(LlmResponse(content = content, finishReason = finishReason))
+              }
+          )
+
+        val result = summarizer.summarizeEvents(listOf(userEvent("Hello", timestamp = 1L)))
+
+        assertNull(result, "Expected no compaction for unusableContents[$index] with $finishReason")
+      }
+    }
+  }
+
+  @Test
+  fun summarizeEvents_unfinishedSummaryWithText_returnsNull() = runBlocking {
+    val incompleteFinishReasons =
+      FinishReason.entries - setOf(FinishReason.STOP, FinishReason.FINISH_REASON_UNSPECIFIED)
+    for (finishReason in incompleteFinishReasons) {
+      val summarizer =
+        LlmEventSummarizer(
+          model =
+            DummyModel("test-model") {
+              flowOf(
+                LlmResponse(
+                  content = Content(parts = listOf(Part(text = "Partial summ"))),
+                  finishReason = finishReason,
+                )
+              )
+            }
+        )
+
+      val result = summarizer.summarizeEvents(listOf(userEvent("Hello", timestamp = 1L)))
+
+      assertNull(result, "Expected no compaction for $finishReason")
+    }
+  }
+
+  @Test
+  fun summarizeEvents_completeOrMissingFinishReason_keepsAllSummaryParts() = runBlocking {
+    val parts =
+      listOf(
+        Part(text = "Reasoning about the history.", thought = true),
+        Part(text = "summary", thought = false),
+      )
+    for (finishReason in listOf(null, FinishReason.STOP, FinishReason.FINISH_REASON_UNSPECIFIED)) {
+      val summarizer =
+        LlmEventSummarizer(
+          model =
+            DummyModel("test-model") {
+              flowOf(LlmResponse(content = Content(parts = parts), finishReason = finishReason))
+            }
+        )
+
+      val result = summarizer.summarizeEvents(listOf(userEvent("Hello", timestamp = 1L)))
+
+      val compaction =
+        assertNotNull(result, "Expected compaction for $finishReason").actions.compaction
+      assertNotNull(compaction)
+      assertEquals(parts, compaction.compactedContent.parts)
+    }
   }
 
   @Test
