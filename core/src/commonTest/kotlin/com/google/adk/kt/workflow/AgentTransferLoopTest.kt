@@ -172,6 +172,36 @@ private class SequentialSameRunIdDriverNode(private val target: Node) : Node {
   }
 }
 
+/** Dispatches [target] with `raiseOnWait` and emits what it returned, or "null" for `null`. */
+private class RaiseOnWaitDriverNode(private val target: Node) : Node {
+  override val name = "driver"
+  override val rerunOnResume = true
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    emit(context.runNode(target, raiseOnWait = true) ?: "null")
+  }
+}
+
+/** An agent that finishes without an output, and counts its runs. */
+private class SilentAgent(name: String, override val waitForOutput: Boolean = false) :
+  BaseAgent(name = name) {
+  var runs = 0
+    private set
+
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow { runs++ }
+}
+
+/** A non-waiting agent whose node run requests a handoff to [target]. */
+private class TransferringAgent(name: String, private val target: String) : BaseAgent(name = name) {
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {}
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    emit(Event(author = name, actions = EventActions(transferToAgent = target)))
+  }
+}
+
 private fun transferResponse(target: String) =
   modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to target))
 
@@ -825,6 +855,105 @@ class AgentTransferLoopTest {
 
     // Assert: as in Python, the second call reuses the first one's run of the handoff.
     assertEquals(listOf(1, 1), listOf(firstModel.calls, secondModel.calls))
+  }
+
+  @Test
+  fun runNode_raiseOnWaitAndAHandoffToAWaitingAgent_abortsTheCaller() = runBlocking {
+    // Arrange: `first` hands off to `second`, which waits for an output but gives none.
+    val second = SilentAgent("second", waitForOutput = true)
+    val first = chatAgent("first", transferModel("second"))
+    val unusedRoot = chatAgent("root", replyModel("unused"), subAgents = listOf(first, second))
+
+    // Act
+    val events = runRaiseOnWaitDriver(first)
+
+    // Assert: as in Python, the agent that ran last decides, so the driver stops without output.
+    assertEquals(1, second.runs)
+    assertTrue(events.none { it.nodeInfo?.path == "wf@1/driver@1" && it.output != null })
+  }
+
+  @Test
+  fun runNode_raiseOnWaitAndNonWaitingHandoffToWaitingAgent_abortsTheCaller() = runBlocking {
+    // Arrange: non-waiting `first` hands off to waiting `second`, which finishes without output.
+    val second = SilentAgent("second", waitForOutput = true)
+    val first = TransferringAgent("first", "second")
+    val unusedRoot = chatAgent("root", replyModel("unused"), subAgents = listOf(first, second))
+
+    // Act
+    val events = runRaiseOnWaitDriver(first)
+
+    // Assert: `second` decides even though `first` does not wait.
+    assertEquals(1, second.runs)
+    assertTrue(events.none { it.nodeInfo?.path == "wf@1/driver@1" && it.output != null })
+  }
+
+  @Test
+  fun runNode_raiseOnWaitAndChatHandoffToNonWaitingAgent_returnsNull() = runBlocking {
+    // Arrange: waiting `first` hands off to non-waiting `second`, which finishes without output.
+    val second = SilentAgent("second", waitForOutput = false)
+    val first = chatAgent("first", transferModel("second"))
+    val unusedRoot = chatAgent("root", replyModel("unused"), subAgents = listOf(first, second))
+
+    // Act
+    val events = runRaiseOnWaitDriver(first)
+
+    // Assert: `second` decides, so the driver gets null even though `first` waits.
+    assertEquals(1, second.runs)
+    assertEquals("null", events.single { it.nodeInfo?.path == "wf@1/driver@1" }.output)
+  }
+
+  @Test
+  fun runNode_raiseOnWaitAndAHandoffToAChatAgent_returnsNull() = runBlocking {
+    // Arrange: `second` replies without an output, as a chat agent does.
+    val secondModel = CountingReplyModel("from second")
+    val first = chatAgent("first", transferModel("second"))
+    val unusedRoot =
+      chatAgent(
+        "root",
+        replyModel("unused"),
+        subAgents = listOf(first, chatAgent("second", secondModel)),
+      )
+
+    // Act
+    val events = runRaiseOnWaitDriver(first)
+
+    // Assert: a chat target does not count as waiting, as in Python, where it does not wait.
+    assertEquals(1, secondModel.calls)
+    assertEquals("null", events.single { it.nodeInfo?.path == "wf@1/driver@1" }.output)
+  }
+
+  @Test
+  fun runNode_raiseOnWaitAndASingleTurnHandoffToAWaitingAgent_returnsNull() = runBlocking {
+    // Arrange: a single-turn router hands off to `helper`, which waits but gives no output.
+    val helper = SilentAgent("helper", waitForOutput = true)
+    val router =
+      LlmAgent(
+        "router",
+        transferModel("helper"),
+        subAgents = listOf(helper),
+        mode = AgentMode.SINGLE_TURN,
+      )
+
+    // Act
+    val events = runRaiseOnWaitDriver(router)
+
+    // Assert: the target replies for the router, as in Python, so the router decides.
+    assertEquals(1, helper.runs)
+    assertEquals("null", events.single { it.nodeInfo?.path == "wf@1/driver@1" }.output)
+  }
+
+  /** Runs a workflow whose only node dispatches [target] with `raiseOnWait`, for one turn. */
+  private suspend fun runRaiseOnWaitDriver(target: Node): List<Event> {
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            appName = "app",
+            rootNode =
+              Workflow(name = "wf", edges = listOf(Edge(Start, RaiseOnWaitDriverNode(target)))),
+          )
+      )
+    return runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
   }
 
   @Test
