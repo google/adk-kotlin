@@ -21,7 +21,6 @@ package com.google.adk.kt.annotations
  * [Secret.reveal][com.google.adk.kt.auth.Secret.reveal]. Opt in with `@OptIn(SecretAccess::class)`,
  * which makes each place that handles a raw credential visible in review.
  */
-@ExperimentalAuthApi
 @MustBeDocumented
 @RequiresOptIn(message = "Reveals a secret value.", level = RequiresOptIn.Level.ERROR)
 @Retention(AnnotationRetention.BINARY)
