@@ -20,7 +20,6 @@ import android.content.Context
 import android.database.sqlite.SQLiteConstraintException
 import androidx.room.Room
 import androidx.room.withTransaction
-import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.ids.Uuid
@@ -119,7 +118,6 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
     }
   }
 
-  @OptIn(ExperimentalAuthApi::class)
   override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? {
     val id = requireNotNull(key.id) { "SessionKey.id must not be null for getSession" }
     // Wrap reads in a transaction so the returned Session is a consistent snapshot across
@@ -186,7 +184,6 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
     // Events cascade via FK ON DELETE CASCADE.
   }
 
-  @OptIn(ExperimentalAuthApi::class)
   override suspend fun listEvents(key: SessionKey): ListEventsResponse {
     val id = requireNotNull(key.id) { "SessionKey.id must not be null for listEvents" }
     val rows = dao.listEvents(key.appName, key.userId, id)
@@ -203,7 +200,7 @@ class RoomSessionService internal constructor(private val database: AdkSessionsD
     database.close()
   }
 
-  @OptIn(ExperimentalAuthApi::class, SecretAccess::class)
+  @OptIn(SecretAccess::class)
   override suspend fun appendEvent(session: Session, event: Event): Event {
     // Partial (streaming) events are superseded by the final aggregated event, so skip them.
     if (event.partial) return event

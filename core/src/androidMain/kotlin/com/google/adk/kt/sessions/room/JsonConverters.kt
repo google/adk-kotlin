@@ -17,7 +17,6 @@
 package com.google.adk.kt.sessions.room
 
 import androidx.room.TypeConverter
-import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.sessions.SessionJson
 
@@ -25,7 +24,7 @@ import com.google.adk.kt.sessions.SessionJson
  * Room `@TypeConverter`s for the state maps stored in TEXT columns, written with [SessionJson] so
  * that they keep credential secrets.
  */
-@OptIn(ExperimentalAuthApi::class, SecretAccess::class)
+@OptIn(SecretAccess::class)
 internal object JsonConverters {
 
   /** Reads a state map, dropping any keys whose JSON value is explicitly `null`. */

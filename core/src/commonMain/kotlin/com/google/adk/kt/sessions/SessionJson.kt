@@ -16,7 +16,6 @@
 
 package com.google.adk.kt.sessions
 
-import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.SecretAccess
 import com.google.adk.kt.auth.adkSecretRevealingJson
 import com.google.adk.kt.auth.decodeFromSecretJson
@@ -36,7 +35,6 @@ import kotlinx.serialization.builtins.serializer
  * sign-in after a reload. Use it only for storage, and never send its output to a client, log or
  * trace.
  */
-@ExperimentalAuthApi
 object SessionJson {
 
   private val stateSerializer = MapSerializer(String.serializer(), AnySerializer)
