@@ -22,7 +22,7 @@ import com.google.adk.kt.annotations.ExperimentalAuthApi
 /**
  * Stores the credentials tools obtain, such as a user's OAuth2 tokens, so that later invocations
  * can reuse them instead of asking the user to sign in again. A failure of the underlying store
- * propagates as an exception.
+ * propagates as an exception. A store that writes credentials as JSON uses [CredentialJson].
  */
 @ExperimentalAuthApi
 interface CredentialService {

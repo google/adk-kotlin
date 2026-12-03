@@ -22,7 +22,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
-/** Builds auth types from Java through the overloads {@code @JvmOverloads} generates. */
+/** Exercises the Java-facing surface of the auth types. */
 @RunWith(JUnit4.class)
 public final class AuthJavaInteropTest {
 
@@ -56,5 +56,25 @@ public final class AuthJavaInteropTest {
 
     // Assert
     assertThat(credential).isEqualTo(AuthCredential.OAuth2.builder().clientId("cid").build());
+  }
+
+  @Test
+  public void credentialJson_encodeAndDecode_callableStaticallyWithSecretsPreserved() {
+    // Arrange
+    AuthCredential.OAuth2 credential =
+        AuthCredential.OAuth2.builder()
+            .clientId("cid")
+            .clientSecret("java-client-secret")
+            .accessToken("java-access-token")
+            .build();
+
+    // Act
+    String json = CredentialJson.encode(credential);
+    AuthCredential decoded = CredentialJson.decode(json);
+
+    // Assert
+    assertThat(json).contains("java-client-secret");
+    assertThat(json).contains("java-access-token");
+    assertThat(decoded).isEqualTo(credential);
   }
 }

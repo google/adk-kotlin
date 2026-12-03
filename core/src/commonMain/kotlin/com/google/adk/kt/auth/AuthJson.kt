@@ -39,9 +39,9 @@ internal fun Encoder.revealsSecrets(): Boolean =
   serializersModule.getContextual(RevealsSecrets::class) != null
 
 /**
- * [adkJson] that writes credential secrets in clear, for session storage, credential keys and
- * internal round trips. [adkJson] leaves them out, so ADK writes one only through this instance or
- * a `Json` built from it.
+ * [adkJson] that writes credential secrets in clear, for session and credential storage, credential
+ * keys and internal round trips. [adkJson] leaves them out, so ADK writes one only through this
+ * instance or a `Json` built from it.
  */
 @SecretAccess
 @OptIn(ExperimentalAuthApi::class, FrameworkInternalApi::class)

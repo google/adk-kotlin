@@ -384,8 +384,9 @@ private inline fun <T> asSerializationError(message: String, parse: () -> T): T 
  * The shared `kotlinx.serialization` [Json] instance for ADK's types, such as the
  * [Event][com.google.adk.kt.events.Event] graph. It leaves credential secrets out of what it
  * writes; a session store writes them with [SessionJson][com.google.adk.kt.sessions.SessionJson]
- * instead. Defaults are omitted to keep payloads small, unknown keys are ignored for
- * forward-compatibility, and [AnySerializer] is registered contextually for free-form `Any` values.
+ * and a credential store with [CredentialJson][com.google.adk.kt.auth.CredentialJson] instead.
+ * Defaults are omitted to keep payloads small, unknown keys are ignored for forward-compatibility,
+ * and [AnySerializer] is registered contextually for free-form `Any` values.
  */
 @FrameworkInternalApi
 val adkJson: Json = Json {
