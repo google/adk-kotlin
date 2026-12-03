@@ -2762,8 +2762,274 @@ class DynamicDispatchTest {
     assertContains(run.failure?.message.orEmpty(), "cannot follow handoffs yet")
   }
 
+  @Test
+  fun runNode_fromRetriedToolNodeChildEndsWithoutOutputUnderRaiseOnWait_endsTheNodeWithoutOutput() {
+    // Arrange: the abort ends the tool node's run like a pause, so its retry skips it.
+    var runs = 0
+    val tool = childRunningTool { context ->
+      runs++
+      context.runNode(WaitingChild("waits"), raiseOnWait = true)
+    }
+    val retry = RetryConfig(maxAttempts = 3, initialDelay = Duration.ZERO, jitter = 0.0)
+    val workflow = toolNodeWorkflow(tool.asNode(config = NodeConfig(retry)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertEquals(1, runs)
+    assertNull(run.failure)
+    assertTrue(
+      run.session.events.none { it.nodeInfo?.path == "wf@1/run_child@1" && it.output != null }
+    )
+  }
+
+  @Test
+  fun runNode_fromToolNodeInRetriedWorkflow_rerunsAnInnerStepCancelledMidRun() {
+    // Arrange: `flaky` fails while `slow` runs, which cancels `slow` and retries the outer
+    // workflow.
+    var slowRuns = 0
+    val inner = workflowWithCancellableSibling(onSlowRun = { ++slowRuns })
+    val tool = childRunningTool { context -> context.runNode(inner) }
+    val source = Emitter("source", null)
+    val workflow =
+      Workflow(
+        name = "outer",
+        edges = listOf(Edge(Start, source), Edge(source, tool.asNode())),
+        config = NodeConfig(RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO)),
+      )
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: the retry runs the cancelled step again instead of replaying its progress.
+    assertEquals(2, slowRuns)
+    assertEquals(
+      mapOf("result" to "slow_done+flaky_done"),
+      session.events.last { it.nodeInfo?.path == "outer@1/run_child@1" }.output,
+    )
+  }
+
+  @Test
+  fun runNode_fromToolNodeChildRequestsTransfer_followsTheHandoffUnderTheNode() {
+    // Arrange
+    var helperRan = false
+    val helper =
+      LlmAgent(
+        name = "helper",
+        model =
+          DummyModel("model") {
+            helperRan = true
+            flowOf(LlmResponse(content = modelMessage("Helper.")))
+          },
+        mode = AgentMode.CHAT,
+      )
+    var childModelCalls = 0
+    val child =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel("model") {
+            childModelCalls++
+            flowOf(modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "helper")))
+          },
+        subAgents = listOf(helper),
+        mode = AgentMode.CHAT,
+      )
+    val tool = childRunningTool { context -> context.runNode(child) }
+    val workflow = toolNodeWorkflow(tool.asNode())
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert: as from a node body, a transfer to a sub-agent runs it under the agent.
+    assertNull(run.failure)
+    assertEquals(1, childModelCalls)
+    assertTrue(helperRan)
+    assertEquals(
+      listOf("wf@1/run_child@1/child@1/helper@1"),
+      run.session.events.mapNotNull { it.nodeInfo?.path }.filter { "helper" in it }.distinct(),
+    )
+  }
+
+  @Test
+  fun runNode_fromToolNodeWithoutRunIds_numbersTheChildrenUnderTheNode() {
+    // Arrange: as in ADK Python, the tool runs in the tool node's activation.
+    val tool = childRunningTool { context ->
+      listOf(context.runNode(Emitter("leaf", "a")), context.runNode(Emitter("leaf", "b")))
+    }
+    val workflow = toolNodeWorkflow(tool.asNode())
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert
+    assertEquals(
+      "a",
+      session.events.single { it.nodeInfo?.path == "wf@1/run_child@1/leaf@1" }.output,
+    )
+    assertEquals(
+      "b",
+      session.events.single { it.nodeInfo?.path == "wf@1/run_child@1/leaf@2" }.output,
+    )
+    assertEquals(
+      mapOf("result" to listOf("a", "b")),
+      session.events.last { it.nodeInfo?.path == "wf@1/run_child@1" }.output,
+    )
+  }
+
+  @Test
+  fun runNode_fromToolNodeWithAllDigitRunId_failsTheNode() {
+    // Arrange
+    val tool = childRunningTool { context -> context.runNode(Emitter("leaf", "a"), runId = "7") }
+    val workflow = toolNodeWorkflow(tool.asNode())
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertContains(run.failure?.message.orEmpty(), "must contain a non-digit character")
+  }
+
+  @Test
+  fun runNode_fromToolNodeChildAsksForInput_pausesTheNodeAndReplaysFinishedChildrenOnResume() {
+    // Arrange
+    var firstRuns = 0
+    var toolRuns = 0
+    val first =
+      node<Any?, String>("first") { _, _ ->
+        firstRuns++
+        "A"
+      }
+    val tool = childRunningTool { context ->
+      toolRuns++
+      context.updateState("tool_ran", "yes")
+      listOf(
+        context.runNode(first),
+        context.runNode(Emitter("asks", RequestInput(interruptId = "ask", message = "Why?"))),
+      )
+    }
+    val turn = resumableSession(toolNodeWorkflow(tool.asNode()))
+
+    // Act
+    val asked = turn(userMessage("go"))
+    val answered =
+      turn(userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, "ask", mapOf("v" to 1L)))
+
+    // Assert: the pause keeps the tool's state change, and the rerun replays `first`.
+    assertTrue(asked.none { it.errorCode != null })
+    assertTrue(asked.any { event -> event.functionCalls().any { it.id == "ask" } })
+    assertTrue(asked.any { it.actions.stateDelta["tool_ran"] == "yes" })
+    assertEquals(2, toolRuns)
+    assertEquals(1, firstRuns)
+    assertEquals(
+      mapOf("result" to listOf("A", mapOf("v" to 1L))),
+      answered.last { it.nodeInfo?.path == "wf@1/run_child@1" }.output,
+    )
+  }
+
+  @Test
+  fun runNode_fromToolNodeThatWrapsAChildsPause_stillPausesTheNode() {
+    // Arrange: a Java tool that blocks on the child with `join()` gets the pause wrapped.
+    val tool = childRunningTool { context ->
+      try {
+        context.runNode(Emitter("asks", RequestInput(interruptId = "ask", message = "Why?")))
+      } catch (t: Throwable) {
+        throw IllegalStateException("wrapped", t)
+      }
+    }
+    val turn = resumableSession(toolNodeWorkflow(tool.asNode()))
+
+    // Act
+    val asked = turn(userMessage("go"))
+    val answered =
+      turn(userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, "ask", mapOf("v" to 1L)))
+
+    // Assert
+    assertTrue(asked.none { it.errorCode != null })
+    assertEquals(
+      mapOf("result" to mapOf("v" to 1L)),
+      answered.last { it.nodeInfo?.path == "wf@1/run_child@1" }.output,
+    )
+  }
+
+  @Test
+  fun runNode_fromRetriedToolNode_childrenContinueRunNumbering() {
+    // Arrange: as for a node body, the retry's child is a new run, not a replay.
+    val seenAttempts = mutableListOf<Int>()
+    val tool = childRunningTool { context ->
+      seenAttempts += context.attemptCount
+      val output = context.runNode(Emitter("first", "A"))
+      if (seenAttempts.size == 1) throw TestNodeException("flaky")
+      output
+    }
+    val retry = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+    val toolNode = tool.asNode(config = NodeConfig(retry))
+    val workflow = toolNodeWorkflow(toolNode)
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert
+    assertEquals(listOf(1, 2), seenAttempts)
+    assertEquals(
+      listOf("wf@1/run_child@1/first@1", "wf@1/run_child@1/first@2"),
+      session.events.mapNotNull { it.nodeInfo?.path }.filter { "/first@" in it },
+    )
+    assertEquals(
+      mapOf("result" to "A"),
+      session.events.last { it.nodeInfo?.path == "wf@1/run_child@1" }.output,
+    )
+  }
+
+  @Test
+  fun runNode_fromToolNodeChildWritesUndeclaredState_failsUnderTheWorkflowStateSchema() {
+    // Arrange: the child is the tool node's child, so the workflow's state schema covers it.
+    val child =
+      node<Any?, String>("child") { context, _ ->
+        context.updateState("undeclared", "x")
+        "C"
+      }
+    val tool = childRunningTool { context -> context.runNode(child) }
+    val source = Emitter("source", null)
+    val workflow =
+      Workflow(
+        name = "wf",
+        edges = listOf(Edge(Start, source), Edge(source, tool.asNode())),
+        stateSchema =
+          Schema(type = Type.OBJECT, properties = mapOf("declared" to Schema(type = Type.STRING))),
+      )
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertContains(run.failure?.message.orEmpty(), "not declared in the state schema")
+  }
+
   private fun Session.singleFunctionResponse(): Map<String, Any?>? =
     events.single { it.functionResponses().isNotEmpty() }.functionResponses().single().response
+
+  /**
+   * A workflow `wf` that runs [toolNode] after a step that outputs nothing, so it gets no input.
+   */
+  private fun toolNodeWorkflow(toolNode: Node): Workflow {
+    val source = Emitter("source", null)
+    return Workflow(name = "wf", edges = listOf(Edge(Start, source), Edge(source, toolNode)))
+  }
+
+  /** Returns a function that runs one turn of a resumable app whose root is [root]. */
+  private fun resumableSession(root: Node): (Content) -> List<Event> {
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "app",
+          rootNode = root,
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+        )
+      )
+    return { message -> runBlocking { runner.runAsync("u", "s", newMessage = message).toList() } }
+  }
 
   /**
    * A workflow whose `flaky` step fails on its first run while `slow` is still running, so the

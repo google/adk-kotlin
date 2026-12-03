@@ -60,12 +60,10 @@ class GraphValidationException(message: String) : IllegalArgumentException(messa
 class WorkflowConfigurationException(message: String) : IllegalArgumentException(message)
 
 /**
- * Thrown when a node run outside a node activation, such as under a tool, does what such a run
- * can't support yet: it pauses for input or is left waiting on the user, a `raiseOnWait` child ends
- * without an output, or it requests a `transfer_to_agent` handoff or hands off out of the run. Also
- * thrown when a tool that a tool node runs calls
- * [Context.runNode][com.google.adk.kt.agents.Context.runNode]. Like
- * [WorkflowConfigurationException], it is never retried.
+ * Thrown when a node run outside a node activation, such as under a tool a model calls, does what
+ * such a run can't support yet: it pauses for input or is left waiting on the user, a `raiseOnWait`
+ * child ends without an output, or it requests a `transfer_to_agent` handoff or hands off out of
+ * the run. Like [WorkflowConfigurationException], it is never retried.
  */
 internal class UnsupportedWorkflowException(message: String) : IllegalStateException(message)
 

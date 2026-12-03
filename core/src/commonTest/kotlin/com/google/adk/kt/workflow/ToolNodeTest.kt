@@ -671,25 +671,130 @@ class ToolNodeTest {
   }
 
   @Test
-  fun run_toolRunsNode_failsWithoutRetry() {
-    // Arrange: a tool node's tool can't run a child yet, so a retry can't help.
-    var calls = 0
+  fun run_toolRunsWorkflow_childEventsAreSentBeforeTheToolOutput() {
+    // Arrange: the tool runs a two-step workflow.
+    val step1 = Emitter("step_1", "C")
+    val inner =
+      Workflow(
+        name = "inner_wf",
+        edges = listOf(Edge(Start, step1), Edge(step1, CaptureInput("step_2"))),
+      )
     val tool =
-      DummyTool(name = "run_child") { context, _ ->
-        calls++
-        mapOf("r" to context.runNode(Emitter("leaf", "L")))
-      }
-    val retry = RetryConfig(maxAttempts = 3, initialDelay = Duration.ZERO, jitter = 0.0)
+      DummyTool(name = "run_child") { context, _ -> mapOf("child" to context.runNode(inner)) }
 
     // Act
-    val error =
-      assertFailsWith<UnsupportedWorkflowException> {
-        runToolAfter(null, tool.asNode(config = NodeConfig(retry)))
+    val events = runToolAfter(null, tool.asNode())
+
+    // Assert: the child runs under the tool node, and its output stays its own.
+    val paths = events.map { it.nodeInfo?.path }
+    val step1Index = paths.indexOf("wf@1/run_child@1/inner_wf@1/step_1@1")
+    val step2Index = paths.indexOf("wf@1/run_child@1/inner_wf@1/step_2@1")
+    val toolIndex = paths.indexOf("wf@1/run_child@1")
+    assertTrue(step1Index in 0..<step2Index)
+    assertTrue(step2Index < toolIndex)
+    assertEquals(mapOf("received" to "C"), events[step2Index].output)
+    assertEquals(mapOf("child" to mapOf("received" to "C")), events[toolIndex].output)
+  }
+
+  @Test
+  fun run_scopedToolRunsNode_childKeepsTheToolNodesScope() {
+    // Arrange: the tool node runs in a scope its caller picked.
+    val tool =
+      DummyTool(name = "run_child") { context, _ ->
+        mapOf("r" to context.runNode(Emitter("leaf", "L")))
+      }
+    val inner = Workflow(name = "inner", edges = listOf(Edge(Start, tool.asNode())))
+    val caller =
+      node<Any?, Any?>("caller", rerunOnResume = true) { context, _ ->
+        context.runNode(inner, overrideIsolationScope = "scope_a")
       }
 
+    // Act
+    val events = runWorkflow(Workflow(name = "outer", edges = listOf(Edge(Start, caller))))
+
     // Assert
-    assertEquals(1, calls)
-    assertEquals("runNode can't run a child from a tool node yet.", error.message)
+    val leaf = events.single { it.nodeInfo?.path == "outer@1/caller@1/inner@1/run_child@1/leaf@1" }
+    assertEquals("scope_a", leaf.isolationScope)
+  }
+
+  @Test
+  fun run_toolNodeRunWithRunId_toolSeesTheNodesRunId() {
+    // Arrange: the tool shares the node's activation, so it sees the run ID its caller picked.
+    var seenRunId: String? = null
+    val tool =
+      DummyTool(name = "t") { context, _ ->
+        seenRunId = context.runId
+        "ok"
+      }
+    val caller =
+      node<Any?, Any?>("caller", rerunOnResume = true) { context, _ ->
+        context.runNode(tool.asNode(), runId = "custom")
+      }
+
+    // Act
+    val unused = runWorkflow(Workflow(name = "wf", edges = listOf(Edge(Start, caller))))
+
+    // Assert
+    assertEquals("custom", seenRunId)
+  }
+
+  @Test
+  fun run_toolWrapsChildFailure_nodeRetriesWithTheToolsException() {
+    // Arrange: as for a node body, the tool's own exception is the failure, not the child's.
+    var toolRuns = 0
+    val child = ThrowingNode("broken") { TestNodeException("downstream 500") }
+    val tool =
+      DummyTool(name = "wrapper") { context, _ ->
+        toolRuns++
+        context.updateState("note", "tried")
+        try {
+          mapOf("r" to context.runNode(child))
+        } catch (e: DynamicNodeFailedException) {
+          throw IllegalStateException("wrapped", e)
+        }
+      }
+    val retry = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
+    val source = Emitter("source", null)
+    val toolNode = tool.asNode(config = NodeConfig(retry))
+    val workflow =
+      Workflow(name = "wf", edges = listOf(Edge(Start, source), Edge(source, toolNode)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertEquals(2, toolRuns)
+    assertEquals("wrapped", run.failure?.message)
+    assertEquals("tried", run.session.state["note"])
+  }
+
+  @Test
+  fun run_toolEndsInvocation_laterAgentStepDoesNotCallItsModel() {
+    // Arrange: the tool shares the node's invocation context, so its end flag reaches the agent.
+    var modelCalls = 0
+    val agent =
+      LlmAgent(
+        name = "after",
+        model =
+          DummyModel("model") {
+            modelCalls++
+            flowOf(LlmResponse(content = Content.fromText(Role.MODEL, "Hi.")))
+          },
+      )
+    val tool =
+      DummyTool(name = "ender") { context, _ ->
+        context.endInvocation()
+        "ended"
+      }
+    val toolNode = tool.asNode()
+    val workflow =
+      Workflow(name = "wf", edges = listOf(Edge(Start, toolNode), Edge(toolNode, agent)))
+
+    // Act
+    val unused = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(0, modelCalls)
   }
 
   @Test

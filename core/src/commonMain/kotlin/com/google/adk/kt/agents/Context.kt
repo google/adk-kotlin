@@ -38,6 +38,7 @@ import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.telemetry.TelemetryContextElement
 import com.google.adk.kt.tools.ReadonlyToolContext
+import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
@@ -94,13 +95,15 @@ import kotlinx.coroutines.withContext
  * deltas, artifacts, and control-flow signals. Tool-specific operations such as
  * [requestConfirmation] require a [functionCallId], which is only populated during a tool call. The
  * node-only members (such as [output] and [routes]) throw [IllegalStateException] unless this
- * context was created for a workflow node; a callback, model-callback, or tool context is not a
- * node activation and so has none of them.
+ * context was created for a workflow node or is the context of the tool a tool node runs, which
+ * shares the node's activation; any other callback, model-callback, or tool context is not a node
+ * activation and so has none of them.
  *
  * A context is created in one of two ways: the public constructor is used for callbacks and tools,
- * while the internal constructor is used for workflow node activations. Only the internal
- * constructor populates node execution state (such as [node] and [parent]); contexts created with
- * the public constructor leave that state empty, causing node-only members to throw.
+ * while the internal constructor is used for workflow node activations. A context from the public
+ * constructor has no node execution state (such as [node] and [parent]), so its node-only members
+ * throw. The internal constructor sets that state, and a tool node copies it onto its tool's
+ * context.
  *
  * [CallbackContext] and [com.google.adk.kt.tools.ToolContext] are thin subclasses kept for backward
  * compatibility. Prefer [Context] in new code.
@@ -203,12 +206,11 @@ open class Context(
     private set
 
   /**
-   * Answers to this node's interrupts, keyed by interrupt id. Empty off-graph, except in a tool run
-   * by a tool node, which gets the node's answers so the rerun tool can read the answer to its own
-   * request.
+   * Answers to this node's interrupts, keyed by interrupt id. Empty off-graph. The tool a tool node
+   * runs gets the node's answers, so the rerun tool can read the answer to its own request.
    */
   var resumeInputs: Map<String, Any?> = emptyMap()
-    internal set
+    private set
 
   // Delegate ReadonlyContext members explicitly rather than using `by`, because Kotlin generates
   // delegated interface members as `open` and every member of this class must remain `final`.
@@ -408,16 +410,13 @@ open class Context(
 
   /**
    * The state schema in force here: this node's own [Node.stateSchema], or the nearest ancestor's.
-   * Off-graph it is [toolNodeStateSchema], so a callback or a model-called tool validates nothing.
+   * Off-graph it is null, so a callback or a model-called tool validates nothing.
    */
   internal val effectiveStateSchema: Schema?
     get() {
-      val ns = nodeState ?: return toolNodeStateSchema
+      val ns = nodeState ?: return null
       return ns.node.stateSchema ?: parent?.effectiveStateSchema
     }
-
-  /** The state schema of the tool node running this tool context's tool, checked at each write. */
-  internal var toolNodeStateSchema: Schema? = null
 
   /**
    * Merges the given event actions into the current event actions, replacing [actions] with the
@@ -714,6 +713,31 @@ open class Context(
     get() = requireNodeState().isolationScope
 
   /**
+   * Returns the context for the tool that a tool node runs in this activation. As in ADK Python,
+   * the tool shares the activation, so its [runNode] children are this node's children, and the
+   * invocation context, so its [endInvocation] ends the invocation; it keeps its own [actions], so
+   * the node can pick which of them to keep.
+   */
+  internal fun toolContextForNode(
+    functionCallId: String,
+    toolConfirmation: ToolConfirmation?,
+  ): ToolContext {
+    val toolContext =
+      ToolContext(
+        invocationContext,
+        functionCallId = functionCallId,
+        toolConfirmation = toolConfirmation,
+      )
+    val shared: Context = toolContext
+    shared.nodeState = requireNodeState()
+    shared.parent = parent
+    shared.runId = runId
+    shared.attemptCount = attemptCount
+    shared.resumeInputs = resumeInputs
+    return toolContext
+  }
+
+  /**
    * Executes [node] under the caller's node path and returns its output. In a node activation, when
    * [node] is an agent that hands off with `transfer_to_agent`, the handoffs are followed and the
    * last agent's output is returned.
@@ -722,12 +746,12 @@ open class Context(
    * call throws [DynamicNodeFailedException], which fails a calling node unless caught. If [node]
    * pauses for input in a node activation, this call throws an internal [Throwable] that is not an
    * [Exception], so the runtime can mark this node as waiting; do not catch it with `runCatching`
-   * or `catch (t: Throwable)`. Outside a node activation, as from a tool, a pause fails the call
-   * instead: a request for input, such as a long-running tool call, throws
+   * or `catch (t: Throwable)`. Outside a node activation, as from a tool a model calls, a pause
+   * fails the call instead: a request for input, such as a long-running tool call, throws
    * [DynamicNodeFailedException] whose `error` is an [IllegalStateException], and a child left
    * waiting, such as a task agent that asks the user something, throws [IllegalStateException]. A
    * [Workflow] child whose task step waits on the user still returns, without an output, until
-   * tools can pause.
+   * tools can pause. A tool that a tool node runs is in that node's activation.
    *
    * Java callers use `InteropContextView.of(context).runNode`, which returns a `CompletableFuture`,
    * or `runNodeBlocking` in a Java `FunctionNode` body.
@@ -761,9 +785,8 @@ open class Context(
    * @throws IllegalStateException if this node does not set `rerunOnResume = true`, if this node
    *   already produced or delegated its output and [useAsOutput] is `true`, or, outside a node
    *   activation, if the invocation is not on the node path, which needs an [LlmAgent] run as
-   *   `App(rootNode = agent)` or inside a [Workflow], if it runs live, if this is the context of a
-   *   tool that a tool node runs, if [node] requests a handoff, if [node] is left waiting, or if
-   *   [raiseOnWait] aborts.
+   *   `App(rootNode = agent)` or inside a [Workflow], if it runs live, if [node] requests a
+   *   handoff, if [node] is left waiting, or if [raiseOnWait] aborts.
    * @throws IllegalArgumentException if [node]'s name or [runId] is invalid, if [nodeInput] fails
    *   [node]'s input schema, or if a handoff can't be followed: a node that is not an agent
    *   requests one, or an agent requests one to itself, to an agent its transfer flags forbid, to a
@@ -1220,12 +1243,6 @@ open class Context(
     get() = nodeState?.javaInteropHooks?.load()
 
   /**
-   * Set on the context of a tool that a tool node runs: [runNode] there would run the child outside
-   * the node's activation, so it throws instead.
-   */
-  internal var rejectsRunNode: Boolean = false
-
-  /**
    * Runs [node] outside a node activation, as from a tool or a callback, under the caller's node
    * path, on the invocation's event sink, and returns its output. Such a run can't pause or follow
    * a handoff yet, so either fails the call.
@@ -1242,9 +1259,6 @@ open class Context(
   ): Any? {
     // A dispatched child is not in the static graph that Workflow validates, so check it here.
     validateNodeName(node.name)
-    if (rejectsRunNode) {
-      throw UnsupportedWorkflowException("runNode can't run a child from a tool node yet.")
-    }
     check(invocationContext.liveRun == null) { "runNode can't run a child from a live run yet." }
     val sink =
       checkNotNull(invocationContext.frameworkData.eventSink) {
