@@ -72,6 +72,7 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
 import com.google.adk.kt.workflow.BranchPath
+import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.errorprone.annotations.CanIgnoreReturnValue
 import com.google.genai.kotlin.GenAiApiException
 import kotlin.concurrent.atomics.AtomicBoolean
@@ -445,8 +446,7 @@ internal class LlmAgentTurn(
       }
     var turn = LlmAgentTurn(agent, context, requestProcessors, responseProcessors, tools)
     var firstSession = true
-    var ended = false
-    var failed = false
+    var failure: Throwable? = null
     try {
       // Restarting in a loop keeps repeated restarts from nesting flows.
       while (turn.runLiveSession(this, firstSession) && !turn.context.isEndOfInvocation) {
@@ -455,34 +455,53 @@ internal class LlmAgentTurn(
       }
       // Each restart runs on a copy, so an invocation one of them ended has to end here too.
       if (turn.context.isEndOfInvocation) context.isEndOfInvocation = true
-      ended = true
     } catch (e: Throwable) {
-      failed = e !is CancellationException
+      failure = e
       throw e
     } finally {
-      if (!failed) turn.recordPendingCallerAnswer()
-      finishLiveRun(tools, ended)
+      if (
+        failure == null || failure is CancellationException || failure is NodeInterruptedException
+      ) {
+        turn.recordPendingCallerAnswer()
+      }
+      turn.pendingHandover.load()?.let { handover ->
+        if (!handover.written.isCompleted) {
+          context.liveRequestQueue?.discardAnswersTo(handover.backgroundCallIds)
+        }
+      }
+      finishLiveRun(tools, failure)
     }
   }
 
   /**
    * Stops the run's streaming [tools] however the run ended, recording each call it stops. After a
-   * normal end ([ended]), it first hands the caller what the tools sent.
+   * normal end, with no [failure], or a stream's pause, it first hands the caller what the tools
+   * sent. Unless a failure or a cancellation ended the run, a stream's pause then pauses it.
    */
-  @Suppress("SuspendInFinally") // close and the record run under NonCancellable.
+  // close and the record run under NonCancellable; a recorded pause throws without suspending.
+  @Suppress("SuspendInFinally")
   private suspend fun FlowCollector<Event>.finishLiveRun(
     tools: LiveStreamingTools?,
-    ended: Boolean,
+    failure: Throwable?,
   ) {
     if (tools == null) return
+    var end = failure
     try {
-      if (ended) {
+      // Not a pause the caller threw: emitting to it again would break the flow's contract.
+      val paused = tools.isToolPause(failure) && currentCoroutineContext().isActive
+      if (failure == null || paused) {
         tools.stopRunning()
         // Emitted first, so the session stores them before the `finally` records the answers.
         for (event in tools.drainEvents()) emit(event)
       }
+    } catch (e: Throwable) {
+      end = e
+      throw e
     } finally {
       recordFinalAnswers(tools.close())
+      // A caller that stops reading, as a node round does at a step's end, does not cancel the run.
+      if (end == null || end is CancellationException) tools.throwIfPaused()
+      else if (end is NodeInterruptedException) tools.rethrowWithPauseRequests(end)
     }
   }
 
@@ -523,6 +542,8 @@ internal class LlmAgentTurn(
     }
     var attempt = 0
     while (true) {
+      // A stream that paused between connections pauses the run before another one opens.
+      liveTools?.throwIfPaused()
       liveTools?.onBeforeConnect()
       // A timeout at the last connection's end says nothing about this connection's saves.
       storeTimedOut = false
@@ -534,6 +555,8 @@ internal class LlmAgentTurn(
       val failure = droppedBy ?: result.writeFailure
       // Deliver any blocked reply the sender could not finish emitting before branching.
       pendingBlockedReply.exchange(null)?.let { collector.emit(it) }
+      // A stream that paused as the connection closed pauses the run before it goes on or ends.
+      liveTools?.throwIfPaused()
 
       // A blocked turn starts a fresh session; it is not a drop. A recorded handover wins.
       if (result.end == LiveTurnsEnd.BLOCKED && pendingHandover.load() == null) {
@@ -718,6 +741,7 @@ internal class LlmAgentTurn(
       speech.isNotEmpty() &&
         emitAsFinishedInput(request, speech, LlmResponse(), queue, collector::emit)
     ) {
+      liveTools?.throwIfPaused()
       return true
     }
     releaseHeldTransfer()
@@ -746,6 +770,8 @@ internal class LlmAgentTurn(
     if (!handover.written.isCompleted) {
       liveRun().requestQueue.discardAnswersTo(handover.backgroundCallIds)
     }
+    // A stream that paused while the handover stopped it pauses the run before the target runs.
+    liveTools?.throwIfPaused()
     val agentName = handover.transferTo
     if (agentName == null) {
       // Any other handover is a task_completed, which ends its run (in a sequence, the step).
@@ -867,7 +893,7 @@ internal class LlmAgentTurn(
           } catch (e: Throwable) {
             // A handover stops its streams first, keeping a background transfer's answer queued.
             pendingHandover.load()?.let {
-              liveTools?.stopRunning(keepAnswersTo = it.backgroundCallIds)
+              liveTools?.stopRunning(keepAnswersTo = it.backgroundCallIds, keepUnfinished = true)
             }
             // A drop or error cancels this scope; let running saves deliver their recordings first.
             if (e !is CancellationException && !saves.finish()) storeTimedOut = true
@@ -891,7 +917,8 @@ internal class LlmAgentTurn(
               } catch (e: CancellationException) {
                 // A stopped or failed attempt still stores the turn, unless the caller left an
                 // answer untaken: that answer is not stored, and the turn must not go before it.
-                if (!this@channelFlow.isActive && answerTaken.load()?.isCompleted != false) {
+                val ended = !this@channelFlow.isActive || liveTools?.isPaused == true
+                if (ended && answerTaken.load()?.isCompleted != false) {
                   storeQuietly(pending)
                 }
                 throw e
@@ -900,6 +927,7 @@ internal class LlmAgentTurn(
             writeRequest(request, connection, pending, deliver)
             return true
           } catch (e: LiveWriteFailure) {
+            if (liveTools?.isPaused == true) return false
             // A turn the session already stored must reach the model, or the run fails with it.
             if (pendingRequest.load()?.storedTurn == true) result.writeFailure = e.cause
             if (withTimeoutOrNull(CONNECTION_TEARDOWN_TIMEOUT) { receiver.join() } == null) {
@@ -926,7 +954,7 @@ internal class LlmAgentTurn(
           pendingRequest.store(null)
           while (true) {
             // Left in the queue, so a restart, transfer or block after the drain still gets it.
-            if (drain.isDraining) return@launch
+            if (drain.isDraining || liveTools?.isPaused == true) return@launch
             val queued = liveRun().receiveQueued(agent.name) ?: break
             // Held until the write returns, so a cancellation in between re-sends it.
             val pending =
@@ -958,7 +986,14 @@ internal class LlmAgentTurn(
           } else {
             launch {
               while (true) {
-                val next = liveTools.nextEvent()
+                val next =
+                  try {
+                    liveTools.nextEvent()
+                  } catch (_: NodeInterruptedException) {
+                    // Closing lets a response being handled finish its tool calls first.
+                    if (!close()) receiver.cancel()
+                    break
+                  }
                 val delivery = Delivery(next)
                 try {
                   send(delivery)
@@ -993,7 +1028,7 @@ internal class LlmAgentTurn(
         try {
           receiver.await()
         } catch (e: CancellationException) {
-          // Only the sender, a drain or a background transfer cancels the receiver; else, rethrow.
+          // Only the sender, a drain, a background transfer or a pause cancels it; else, rethrow.
           ensureActive()
           // A receiver stopped that way never saw whether a call followed, so the words go out.
           releaseHeldOutput(request, queue, deliver)
@@ -1003,9 +1038,10 @@ internal class LlmAgentTurn(
         val handover = pendingHandover.load()
         if (handover?.inBackground == true) {
           toolEvents?.join()
-          liveTools?.stopRunning(keepAnswersTo = handover.backgroundCallIds)
-          // A drain has stopped the writes, so the handover goes at once.
-          if (!drain.isDraining) {
+          liveTools?.stopRunning(keepAnswersTo = handover.backgroundCallIds, keepUnfinished = true)
+          // A drain or a stream's pause is closing this connection anyway, so skip the settle
+          // pause.
+          if (!drain.isDraining && liveTools?.isPaused != true) {
             val settling = launch { handOverConnection(handover, queue) }
             // Like the receiver's cancel on the model path, the sender's end cuts the wait short.
             select {
@@ -1078,6 +1114,7 @@ internal class LlmAgentTurn(
       connection
         .receive()
         .takeWhile { response ->
+          if (liveTools?.isPaused == true) return@takeWhile false
           // Store any handle update as-is, so a withdrawn handle clears it, as ADK Python does.
           response.liveSessionResumptionUpdate?.let {
             resumptionHandle.store(it.newHandle?.takeIf { h -> h.isNotEmpty() })
@@ -1105,7 +1142,10 @@ internal class LlmAgentTurn(
         // Words held for a call that never came are stored once the reading ends, drop or not; a
         // collection that ends at an in-progress turn's end is not the reading's end.
         .onCompletion { cause ->
-          if (cause !is CancellationException && (cause != null || end != null || !sawResponse)) {
+          if (
+            cause !is CancellationException &&
+              (cause != null || end != null || !sawResponse || liveTools?.isPaused == true)
+          ) {
             releaseHeldOutput(request, queue, emitEvent)
           }
         }
@@ -1114,6 +1154,7 @@ internal class LlmAgentTurn(
         result.end = it
         return
       }
+      if (liveTools?.isPaused == true) return
       // An empty collection is the connection's end, per `LiveConnection.receive`.
       if (!sawResponse) {
         logger.info { "The live connection produced no further responses." }
@@ -1158,9 +1199,9 @@ internal class LlmAgentTurn(
       val handover = releaseHeldTransfer()
       if (handover != null) {
         emitEvent(handover.event)
-        liveTools?.stopRunning()
-        // A drain is closing this connection anyway, so it skips the settle pause.
-        if (!drain.isDraining) handOverConnection(handover, queue)
+        liveTools?.stopRunning(keepUnfinished = true)
+        // A drain or a stream's pause is closing this connection anyway, so skip the settle pause.
+        if (!drain.isDraining && liveTools?.isPaused != true) handOverConnection(handover, queue)
         return LiveTurnsEnd.TRANSFER
       }
       return null
@@ -1234,9 +1275,9 @@ internal class LlmAgentTurn(
       // A background answer's handover runs once the reading has stopped; see collectLiveTurns.
       if (!handover.inBackground) {
         // Stopped before the handover, so this agent's streams reach no other agent.
-        liveTools?.stopRunning()
-        // A drain is closing this connection anyway, so it skips the settle pause.
-        if (!drain.isDraining) handOverConnection(handover, queue)
+        liveTools?.stopRunning(keepUnfinished = true)
+        // A drain or a stream's pause is closing this connection anyway, so skip the settle pause.
+        if (!drain.isDraining && liveTools?.isPaused != true) handOverConnection(handover, queue)
       }
       return if (handover.transferTo != null) LiveTurnsEnd.TRANSFER else LiveTurnsEnd.TASK_COMPLETED
     }
@@ -1804,6 +1845,11 @@ internal class LlmAgentTurn(
   private suspend fun sendToolResponse(queue: LiveRequestQueue, event: Event) {
     val content = event.content ?: return
     if (content.parts.none { it.functionResponse != null }) return
+    // Once a stream paused the node, the closing connection needs no answer and starts no stream.
+    if (liveTools?.isPaused == true) {
+      liveTools.onAnswersQueued(content)
+      return
+    }
     queue.sendOwnAnswer(content)
     liveTools?.onAnswersQueued(content)
   }

@@ -60,12 +60,14 @@ class GraphValidationException(message: String) : IllegalArgumentException(messa
 class WorkflowConfigurationException(message: String) : IllegalArgumentException(message)
 
 /**
- * Ends a node's run while it waits for input: thrown by [requestInput] with its [request], or when
+ * Ends a node's run while it waits for input: thrown by [requestInput] with its [requests], or when
  * a dispatched child pauses. Extends [Throwable] rather than [Exception] so `catch (Exception)` in
  * user code does not swallow it.
  */
-internal class NodeInterruptedException(val request: RequestInput? = null) :
-  Throwable("Node interrupted.")
+internal class NodeInterruptedException(val requests: List<RequestInput> = emptyList()) :
+  Throwable("Node interrupted.") {
+  constructor(request: RequestInput) : this(listOf(request))
+}
 
 /**
  * Thrown by [com.google.adk.kt.agents.Context.runNode] when the dispatched child fails: [error] is

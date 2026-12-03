@@ -31,6 +31,9 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.types.Content
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -150,9 +153,8 @@ private constructor(
     while (true) {
       val activation = Activation(newContext(attempt))
       // Only the targets of a single-turn node's handoff read its input, not the nodes they start.
-      val context =
-        if (handoffOutputOf != null) activation.run(nodeInput, validateInput)
-        else withContext(HandoffInput.NONE) { activation.run(nodeInput, validateInput) }
+      val handoff = if (handoffOutputOf != null) EmptyCoroutineContext else HandoffInput.NONE
+      val context = withContext(InNodeRun + handoff) { activation.run(nodeInput, validateInput) }
       // A workflow reports a child's failure by setting it on the context and returning, not by
       // raising, so both thrown exceptions and child failures run through the retry policy here.
       val failure = context.requireNodeState().failure
@@ -278,7 +280,9 @@ private constructor(
           runWithinTimeout(nodeInput, validateInput)
         } catch (e: NodeInterruptedException) {
           // The node asked for input; a request that fails to send fails this node.
-          dispatch((e.request ?: throw e).toEvent())
+          val requests = e.requests
+          if (requests.isEmpty()) throw e
+          for (request in requests) dispatch(request.toEvent())
         }
       }
       if (tracesWholeRun) return attempt()
@@ -703,4 +707,9 @@ internal fun scheduledInvocationContext(
     overrideBranch != null -> parent.copy(branch = overrideBranch)
     else -> parent
   }
+}
+
+/** Marks the coroutine scope of a [NodeRunner] activation, the only caller that catches pauses. */
+internal object InNodeRun : AbstractCoroutineContextElement(Key) {
+  object Key : CoroutineContext.Key<InNodeRun>
 }

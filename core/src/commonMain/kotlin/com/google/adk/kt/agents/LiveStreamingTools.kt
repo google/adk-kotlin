@@ -28,6 +28,9 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.InNodeRun
+import com.google.adk.kt.workflow.NodeInterruptedException
+import com.google.adk.kt.workflow.RequestInput
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -55,6 +58,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -152,6 +156,9 @@ internal class LiveStreamingTools(
   // Each call leaves the list when its job completes, however it ends, started or not.
   private val active = AtomicReference<List<StreamingCall>>(emptyList())
 
+  // Jobs that outlived an earlier stopRunning; stopAll awaits them once the connection closes.
+  private val lingering = AtomicReference<List<Job>>(emptyList())
+
   // Calls that finished since the last stop, whose last values may still be queued.
   private val finished = AtomicReference<List<String>>(emptyList())
 
@@ -169,6 +176,15 @@ internal class LiveStreamingTools(
 
   // Calls whose stream failed, so their final answer says so.
   private val failed = AtomicReference<Set<String>>(emptySet())
+
+  // Calls whose stream paused its node, which stopped them as a run's end does.
+  private val paused = AtomicReference<Set<String>>(emptySet())
+
+  // The first pause a stream's node raised; requests from every pausing stream accumulate below.
+  private val pauseInterrupt = CompletableDeferred<NodeInterruptedException>()
+  private val pauseRequests = AtomicReference<List<RequestInput>>(emptyList())
+  // The last pause this object threw, so finishLiveRun knows it did not come from the caller.
+  private val thrownPause = AtomicReference<NodeInterruptedException?>(null)
 
   // An event whose hand-off was cancelled after it left the channel; taken first next time.
   private val undelivered = AtomicReference<ToolEvent?>(null)
@@ -357,14 +373,14 @@ internal class LiveStreamingTools(
   /**
    * Starts the streams whose pending answers [content] carries, now that those answers are queued
    * ahead of anything the streams send. Cancels them instead when the queue is closed, since nobody
-   * would hear them, or while the run is [handingOver].
+   * would hear them, or while the run is [handingOver] or paused.
    */
   fun onAnswersQueued(content: Content) {
     val ids = content.parts.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }
     for (call in active.load()) {
       // A background call delivering its own answer is not a stream to start or stop.
       if (call.inBackground || call.callId !in ids) continue
-      if (!handingOver() && !queue.isClosed) {
+      if (!handingOver() && !isPaused && !queue.isClosed) {
         call.job.start()
       } else {
         call.job.cancel()
@@ -399,8 +415,48 @@ internal class LiveStreamingTools(
   fun backgroundCallIds(): Set<String> =
     backgroundIds.load() + queuedAnswers.load().flatMap { it.callIds() }
 
-  /** Waits for the next event a tool sent the caller, taking an undelivered one first. */
-  suspend fun nextEvent(): ToolEvent = undelivered.exchange(null) ?: events.receive()
+  /**
+   * Waits for the next event a tool sent the caller, taking an undelivered one first. Once a tool
+   * has paused its node, throws that pause instead, after the events sent before.
+   */
+  suspend fun nextEvent(): ToolEvent =
+    undelivered.exchange(null)
+      ?: select {
+        // Listed first so a buffered event goes out before the pause if both are ready.
+        events.onReceive { it }
+        pauseInterrupt.onAwait { throw pauseToThrow(it) }
+      }
+
+  /** Throws the pause of a tool that paused its node, unless this coroutine is cancelled. */
+  suspend fun throwIfPaused() {
+    if (pauseInterrupt.isCompleted) {
+      currentCoroutineContext().ensureActive()
+      throw pauseToThrow(pauseInterrupt.await())
+    }
+  }
+
+  /** Whether a tool has paused its node. */
+  val isPaused: Boolean
+    get() = pauseInterrupt.isCompleted
+
+  /** Whether [e] is a pause this object threw, rather than one thrown elsewhere. */
+  fun isToolPause(e: Throwable?): Boolean = e != null && thrownPause.load() === e
+
+  /**
+   * If pausing tools recorded requests absent from [target], throws a combined pause with all of
+   * them; otherwise returns so [target] keeps propagating.
+   */
+  fun rethrowWithPauseRequests(target: NodeInterruptedException) {
+    val missing = pauseRequests.load().filter { it !in target.requests }
+    if (missing.isNotEmpty()) throw NodeInterruptedException(target.requests + missing)
+  }
+
+  private fun pauseToThrow(first: NodeInterruptedException): NodeInterruptedException {
+    val all = pauseRequests.load()
+    val result = if (all == first.requests) first else NodeInterruptedException(all)
+    thrownPause.store(result)
+    return result
+  }
 
   /** Puts back an event whose hand-off to the caller never reached it. */
   fun putBack(event: ToolEvent) {
@@ -433,17 +489,26 @@ internal class LiveStreamingTools(
 
   /**
    * Cancels every running call and waits for them as [stopAll] does, keeping their final answers
-   * for the next [stopAll]. The queued answers to [keepAnswersTo] still reach the model.
+   * for the next [stopAll]. The queued answers to [keepAnswersTo] still reach the model. With
+   * [keepUnfinished], calls that outlive the wait are awaited again by [stopAll] once closed.
    */
-  suspend fun stopRunning(keepAnswersTo: Set<String> = emptySet()): Unit =
+  suspend fun stopRunning(
+    keepAnswersTo: Set<String> = emptySet(),
+    keepUnfinished: Boolean = false,
+  ): Unit =
     withContext(NonCancellable) {
       val running = active.exchange(emptyList())
       // Before cancelling: a replaced call, or one stop_streaming ended, needs no stopped answer.
-      val ended = running.filter { !it.job.isCancelled }
-      owed.mutate { calls -> calls + ended }
-      // A call that ignores cancellation is already warned about and left behind.
+      owed.mutate { calls -> calls + running.filter { !it.job.isCancelled } }
+      val extras =
+        if (keepUnfinished) emptyList()
+        else lingering.exchange(emptyList()).filter { !it.isCompleted }
       if (running.isNotEmpty()) {
-        val unused = cancelAndAwait(running)
+        if (!cancelAndAwait(running, extras) && keepUnfinished) {
+          lingering.mutate { jobs -> jobs + running.map { it.job }.filter { !it.isCompleted } }
+        }
+      } else if (extras.isNotEmpty()) {
+        withTimeoutOrNull(STOP_TIMEOUT) { extras.joinAll() }
       }
       // Their values may still be queued, behind an answer whose write dropped the connection.
       val discarded =
@@ -483,11 +548,14 @@ internal class LiveStreamingTools(
     }
   }
 
-  /** Why [call] ended: a background call was stopped; a stream was stopped, finished, or failed. */
+  /**
+   * Why [call] ended: a background call was stopped; a stream was stopped by the run or its node's
+   * pause, finished, or failed.
+   */
   private fun finalStatus(call: StreamingCall): String =
     when {
       call.inBackground -> backgroundStoppedStatus(call.toolName)
-      call.job.isCancelled -> stoppedStatus(call.toolName)
+      call.job.isCancelled || call.callId in paused.load() -> stoppedStatus(call.toolName)
       call.callId in failed.load() -> failedStatus(call.toolName)
       else -> finishedStatus(call.toolName)
     }
@@ -574,12 +642,20 @@ internal class LiveStreamingTools(
         }
       }
     } catch (e: Throwable) {
-      // Exceptions and TODO()'s NotImplementedError reach the model unless stopped.
-      if (e is Error && e !is NotImplementedError) throw e
-      val error = failureAnswer(tool, callId, e)
-      failed.mutate { ids -> ids + callId }
-      // Queued as an own answer with no event, so a long-running call stays waiting on the caller.
-      queue.sendOwnAnswer(error)
+      if (e is NodeInterruptedException && currentCoroutineContext()[InNodeRun.Key] != null) {
+        paused.mutate { ids -> ids + callId }
+        if (e.requests.isNotEmpty()) pauseRequests.mutate { it + e.requests }
+        // Kept even for a stream being stopped, since its node already records the pause.
+        pauseInterrupt.complete(e)
+      } else {
+        // Exceptions and TODO()'s NotImplementedError reach the model unless stopped.
+        if (e is Error && e !is NotImplementedError) throw e
+        val error = failureAnswer(tool, callId, e)
+        failed.mutate { ids -> ids + callId }
+        // Queued as an own answer with no event, so a long-running call stays waiting on the
+        // caller.
+        queue.sendOwnAnswer(error)
+      }
     } finally {
       context.liveInputSource = null
       closeInputOf(context)
@@ -612,7 +688,7 @@ internal class LiveStreamingTools(
     delivered.handled.invokeOnCompletion { cause ->
       enqueuing.store(true)
       try {
-        if (cause != null || !job.isActive) return@invokeOnCompletion
+        if (cause != null || !job.isActive || isPaused) return@invokeOnCompletion
         // Tracked before it is queued, so the sender taking it always finds the entry.
         val queuedAnswer = QueuedAnswer(answer.id, request)
         queuedAnswers.mutate { answers -> answers + queuedAnswer }
@@ -715,11 +791,15 @@ internal class LiveStreamingTools(
    *
    * @return whether all of them stopped in time.
    */
-  private suspend fun cancelAndAwait(calls: List<StreamingCall>): Boolean {
+  private suspend fun cancelAndAwait(
+    calls: List<StreamingCall>,
+    extras: List<Job> = emptyList(),
+  ): Boolean {
     for (call in calls) {
       call.job.cancel()
     }
-    val stopped = withTimeoutOrNull(STOP_TIMEOUT) { calls.map { it.job }.joinAll() } != null
+    val stopped =
+      withTimeoutOrNull(STOP_TIMEOUT) { (calls.map { it.job } + extras).joinAll() } != null
     for (call in calls) {
       if (!call.job.isCompleted) {
         logger.warn { "Live tool ${call.toolName} ignored cancellation." }

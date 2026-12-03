@@ -32,9 +32,13 @@ import com.google.adk.kt.types.FunctionResponseScheduling.SILENT
 import com.google.adk.kt.types.FunctionResponseScheduling.WHEN_IDLE
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.InNodeRun
+import com.google.adk.kt.workflow.NodeInterruptedException
+import com.google.adk.kt.workflow.RequestInput
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.coroutines.CoroutineContext
+import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -405,6 +409,61 @@ class LiveStreamingToolsTest {
             mapOf(
               "status" to "ticker stopped streaming after an error; no more updates will arrive."
             )
+        )
+    }
+  }
+
+  @Test
+  fun nextEvent_streamPausesItsNode_throwsThePauseAfterTheEventSentBefore() {
+    runBlocking(InNodeRun) {
+      val queue = LiveRequestQueue()
+      val tools = LiveStreamingTools(queue, "agent", "invocation", coroutineContext)
+      val streamReq = RequestInput("r2", "Second?")
+      val pause = NodeInterruptedException(streamReq)
+      val sending = CompletableDeferred<Unit>()
+      val paused = CompletableDeferred<Unit>()
+      val message = Event(content = Content(Role.MODEL, listOf(Part(text = "checking"))))
+      val monitor =
+        DummyTool(name = "monitor") { _, _ ->
+          flow {
+            sending.complete(Unit)
+            emit(message)
+          }
+        }
+      val approve =
+        DummyTool(name = "approve") { _, _ ->
+          flow<String> {
+            try {
+              throw pause
+            } finally {
+              paused.complete(Unit)
+            }
+          }
+        }
+      tools.startStream(monitor, "c1")
+      tools.startStream(approve, "c2")
+      // On this single-threaded loop, both streams have run by now: one sent, one paused.
+      sending.await()
+      paused.await()
+
+      // Assert: the model gets nothing for the pause, and the caller gets the message first.
+      queue.close()
+      assertWithMessage("a paused stream sent an answer").that(queue.receiveRequest()).isNull()
+      assertThat(tools.nextEvent().event.content?.text()).isEqualTo("checking")
+      val thrown =
+        assertFailsWith<NodeInterruptedException> { withTimeout(5.seconds) { tools.nextEvent() } }
+      assertThat(thrown).isSameInstanceAs(pause)
+      val inlineReq = RequestInput("r1", "First?")
+      val combined =
+        assertFailsWith<NodeInterruptedException> {
+          tools.rethrowWithPauseRequests(NodeInterruptedException(inlineReq))
+        }
+      assertThat(combined.requests).containsExactly(inlineReq, streamReq).inOrder()
+      val closed = tools.close().streams.flatMap { it.parts }.mapNotNull { it.functionResponse }
+      assertThat(closed.single { it.id == "c2" }.response)
+        .containsExactly(
+          "status",
+          "approve stopped streaming when its live session ended; no more updates will arrive.",
         )
     }
   }

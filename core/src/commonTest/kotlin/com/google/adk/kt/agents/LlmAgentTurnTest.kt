@@ -106,6 +106,8 @@ import com.google.adk.kt.types.TurnCompleteReason
 import com.google.adk.kt.types.UsageMetadata
 import com.google.adk.kt.types.VoiceActivity
 import com.google.adk.kt.types.VoiceActivityType
+import com.google.adk.kt.workflow.InNodeRun
+import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import com.google.genai.kotlin.GenAiApiException
@@ -116,13 +118,16 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -2080,6 +2085,459 @@ class LlmAgentTurnTest {
       assertFailsWith<ScriptedTurnFailure> { agent.runLive(liveContextFor(agent)).toList() }
 
     assertEquals("the turn failed", error.message)
+  }
+
+  private fun runInNode(block: suspend CoroutineScope.() -> Unit): Unit =
+    runBlocking(InNodeRun, block)
+
+  private fun pausingMonitor(
+    paused: CompletableDeferred<Unit>? = null,
+    beforePause: suspend () -> Unit,
+  ) =
+    DummyTool("monitor") { _, _ ->
+      flow<String> {
+        try {
+          beforePause()
+          throw NodeInterruptedException()
+        } finally {
+          paused?.complete(Unit)
+        }
+      }
+    }
+
+  private fun notifierOnClose(conn: ScriptedConn, sent: CompletableDeferred<Unit>) =
+    DummyTool("notifier") { _, _ ->
+      flow {
+        conn.closed.await()
+        sent.complete(Unit)
+        emit(Event(content = modelMessage("checking")))
+      }
+    }
+
+  private fun functionCallsResponse(vararg names: String): LlmResponse {
+    val parts = names.mapIndexed { i, n -> Part(functionCall = FunctionCall(n, id = "c${i + 1}")) }
+    return LlmResponse(content = Content(Role.MODEL, parts))
+  }
+
+  private fun pausingOnCancelMonitor(started: CompletableDeferred<Unit>) =
+    DummyTool("monitor") { _, _ ->
+      flow<String> {
+        try {
+          started.complete(Unit)
+          awaitCancellation()
+        } finally {
+          throw NodeInterruptedException()
+        }
+      }
+    }
+
+  private fun agentOn(conn: LiveConnection, vararg tools: DummyTool) =
+    LlmAgent("LiveAgent", model = RecordingLiveModel(conn), tools = tools.toList())
+
+  private fun transferParent(conn: LiveConnection, child: Model, vararg tools: BaseTool) =
+    LlmAgent(
+      "parent",
+      model = RecordingLiveModel(conn),
+      subAgents = listOf(LlmAgent("child", description = "c", model = child)),
+      tools = tools.toList(),
+    )
+
+  private fun transferringParentConn(streaming: CompletableDeferred<Unit>) =
+    ScriptedConn("parent") {
+      emit(modelFunctionCallResponse("monitor", id = "c1"))
+      streaming.await()
+      emit(modelTransferToAgentResponse("child"))
+      it.closed.await()
+    }
+
+  private suspend fun assertRunPauses(
+    agent: LlmAgent,
+    queue: LiveRequestQueue = LiveRequestQueue(),
+  ) {
+    assertFailsWith<NodeInterruptedException> {
+      agent.runLive(liveContextFor(agent, queue)).toList()
+    }
+  }
+
+  private suspend fun assertCancelledAt(
+    agent: LlmAgent,
+    at: CompletableDeferred<Unit>,
+    afterCancel: () -> Unit = {},
+  ): Unit = coroutineScope {
+    var outcome: Result<List<Event>>? = null
+    val collecting = launch {
+      outcome = runCatching { agent.runLive(liveContextFor(agent)).toList() }
+    }
+    at.await()
+    collecting.cancel()
+    afterCancel()
+    collecting.join()
+    assertIs<CancellationException>(outcome?.exceptionOrNull())
+  }
+
+  private fun answeredConn(
+    answered: CompletableDeferred<Unit> = CompletableDeferred(),
+    onClose: (suspend () -> Unit)? = null,
+    script: suspend FlowCollector<LlmResponse>.(ScriptedConn, CompletableDeferred<Unit>) -> Unit,
+  ): ScriptedConn =
+    ScriptedConn("c") { script(it, answered) }
+      .apply {
+        onSendContent = { c ->
+          if (c.parts.any { it.functionResponse != null }) answered.complete(Unit)
+        }
+        if (onClose != null) this.onClose = onClose
+      }
+
+  private fun resumableDropConn(
+    paused: CompletableDeferred<Unit>,
+    vararg calls: String = arrayOf("monitor"),
+    afterPaused: () -> Unit = {},
+  ): ScriptedConn =
+    answeredConn(
+      onClose = {
+        paused.await()
+        afterPaused()
+      }
+    ) { _, answered ->
+      emit(handleUpdate("h-1"))
+      emit(functionCallsResponse(*calls))
+      answered.await()
+      throw connectionDrop()
+    }
+
+  @Test
+  fun runLive_streamPausingItsNodeAfterTheTurnFailed_keepsTheTurnsFailure() = runInNode {
+    val conn = answeredConn { _, answered ->
+      emit(modelFunctionCallResponse("monitor", id = "c1"))
+      answered.await()
+      throw ScriptedTurnFailure()
+    }
+    val agent =
+      agentOn(conn, pausingMonitor { withContext(NonCancellable) { conn.closed.await() } })
+    assertFailsWith<ScriptedTurnFailure> { agent.runLive(liveContextFor(agent)).toList() }
+  }
+
+  @Test
+  fun runLive_streamPausingItsNodeBeforeAReconnect_pausesWithoutReconnecting() = runInNode {
+    val paused = CompletableDeferred<Unit>()
+    val conn = resumableDropConn(paused)
+    val agent = agentOn(conn, pausingMonitor(paused) { conn.closed.await() })
+    assertRunPauses(agent)
+    assertEquals(1, (agent.model as RecordingLiveModel).connectCalls)
+  }
+
+  @Test
+  fun runLive_streamPauseAndASendSideDropInOneAttempt_pausesTheRun() = runInNode {
+    val writing = CompletableDeferred<Unit>()
+    val stopped = CompletableDeferred<Unit>()
+    val conn =
+      ScriptedConn("c") {
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        try {
+          it.closed.await()
+        } finally {
+          stopped.complete(Unit)
+        }
+      }
+    conn.onSendContent = { content ->
+      if (content.parts.any { it.functionResponse != null }) {
+        writing.complete(Unit)
+        withContext(NonCancellable) { stopped.await() }
+        throw connectionDrop()
+      }
+    }
+    assertRunPauses(agentOn(conn, pausingMonitor { writing.await() }))
+  }
+
+  @Test
+  fun runLive_callerFailsOnADrainedToolEventAfterAPause_getsItsOwnFailure() = runInNode {
+    val sent = CompletableDeferred<Unit>()
+    val started = CompletableDeferred<Unit>()
+    val conn =
+      answeredConn(onClose = { sent.await() }) { _, answered ->
+        emit(functionCallsResponse("notifier", "monitor"))
+        answered.await()
+        started.await()
+      }
+    val agent = agentOn(conn, notifierOnClose(conn, sent), pausingOnCancelMonitor(started))
+
+    val failure =
+      assertFailsWith<IllegalStateException> {
+        agent.runLive(liveContextFor(agent)).collect { event ->
+          if (event.content?.parts?.any { it.text == "checking" } == true) error("caller failed")
+        }
+      }
+    assertEquals("caller failed", failure.message)
+  }
+
+  @Test
+  fun runLive_typedTurnTakenAsAStreamPauses_storesTheTurn() = runInNode {
+    val sessions = InMemorySessionService()
+    val key = SessionKey("app", "user", "paused-turn")
+    val queue = LiveRequestQueue()
+    val answered = CompletableDeferred<Unit>()
+    val conn =
+      answeredConn(answered) { it, _ ->
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        try {
+          it.closed.await()
+        } finally {
+          queue.sendContent(userMessage("follow up"))
+        }
+      }
+    val agent = agentOn(conn, pausingMonitor { answered.await() })
+    val ctx =
+      liveContextFor(agent, queue, session = sessions.createSession(key), sessionService = sessions)
+
+    assertFailsWith<NodeInterruptedException> { agent.runLive(ctx).toList() }
+
+    val userTexts =
+      checkNotNull(sessions.getSession(key))
+        .events
+        .filter { it.author == Role.USER }
+        .mapNotNull { it.content?.parts?.singleOrNull()?.text }
+    assertEquals(listOf("follow up"), userTexts)
+  }
+
+  @Test
+  fun runLive_streamPausingBetweenConnections_firstDeliversWhatAnotherStreamSent() = runInNode {
+    val sent = CompletableDeferred<Unit>()
+    val paused = CompletableDeferred<Unit>()
+    val conn = resumableDropConn(paused, "notifier", "monitor")
+    val agent = agentOn(conn, notifierOnClose(conn, sent), pausingMonitor(paused) { sent.await() })
+
+    val texts = mutableListOf<String>()
+    assertFailsWith<NodeInterruptedException> {
+      agent.runLive(liveContextFor(agent)).collect { event ->
+        event.content?.parts?.mapNotNullTo(texts) { it.text }
+      }
+    }
+    assertTrue("checking" in texts)
+  }
+
+  @Test
+  fun runLive_callerPausingWhileAToolMessageWaits_endsWithItsOwnPause() = runInNode {
+    val sent = CompletableDeferred<Unit>()
+    val conn =
+      answeredConn(onClose = { sent.await() }) { it, answered ->
+        emit(modelFunctionCallResponse("notifier", id = "c1"))
+        answered.await()
+        emit(LlmResponse(content = modelMessage("go"), turnComplete = true))
+        it.closed.await()
+      }
+    val agent = agentOn(conn, notifierOnClose(conn, sent))
+    val pause = NodeInterruptedException()
+    val thrown =
+      assertFailsWith<NodeInterruptedException> {
+        agent.runLive(liveContextFor(agent)).collect { event ->
+          if (event.content?.parts?.any { it.text == "go" } == true) throw pause
+        }
+      }
+    assertSame(pause, thrown)
+  }
+
+  @Test
+  fun runLive_streamPausingAsTheCallerHangsUpAfterADrop_pausesTheRun() = runInNode {
+    val queue = LiveRequestQueue()
+    val paused = CompletableDeferred<Unit>()
+    val conn = resumableDropConn(paused) { queue.close() }
+    assertRunPauses(agentOn(conn, pausingMonitor(paused) { conn.closed.await() }), queue)
+  }
+
+  @Test
+  fun runLive_streamPausingAsTheRunStopsIt_pausesTheRun() = runInNode {
+    val streaming = CompletableDeferred<Unit>()
+    val conn =
+      ScriptedConn("c") {
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        streaming.await()
+      }
+    assertRunPauses(agentOn(conn, pausingOnCancelMonitor(streaming)))
+  }
+
+  @Test
+  fun runLive_cancelledAsAStreamPauses_endsWithTheCancellation() = runInNode {
+    val streaming = CompletableDeferred<Unit>()
+    val paused = CompletableDeferred<Unit>()
+    val conn =
+      ScriptedConn("c") {
+          emit(modelFunctionCallResponse("monitor", id = "c1"))
+          it.closed.await()
+        }
+        .apply { onClose = { paused.await() } }
+    val monitor =
+      pausingMonitor(paused) {
+        streaming.complete(Unit)
+        conn.closed.await()
+      }
+    assertCancelledAt(agentOn(conn, monitor), streaming)
+  }
+
+  @Test
+  fun runLive_streamWaitingUnderNonCancellablePausesOnTransferClose_pausesBeforeTargetRuns() =
+    runInNode {
+      val streaming = CompletableDeferred<Unit>()
+      val parentConn = transferringParentConn(streaming)
+      val monitor = pausingMonitor {
+        streaming.complete(Unit)
+        withContext(NonCancellable) { parentConn.closed.await() }
+      }
+      val childModel = RecordingLiveModel(ScriptedConn("child") {})
+      val parent = transferParent(parentConn, childModel, monitor)
+      assertRunPauses(parent)
+      assertEquals(0, childModel.connectCalls)
+    }
+
+  @Test
+  fun runLive_streamPausedDuringInFlightTransfer_skipsHandoverWaitAndTarget() = runInNode {
+    val goPause = CompletableDeferred<Unit>()
+    val paused = CompletableDeferred<Unit>()
+    val transfer = modelTransferToAgentResponse("child").content!!.parts
+    val calls = listOf(Part(functionCall = FunctionCall("gate", id = "g1"))) + transfer
+    val parentConn =
+      ScriptedConn("parent") {
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        emit(LlmResponse(content = Content(Role.MODEL, calls)))
+        it.closed.await()
+      }
+    val gate =
+      DummyTool("gate") { _, _ ->
+        goPause.complete(Unit)
+        paused.await()
+        "ok"
+      }
+    val childModel = RecordingLiveModel(ScriptedConn("child") {})
+    val parent =
+      transferParent(parentConn, childModel, pausingMonitor(paused) { goPause.await() }, gate)
+
+    assertFailsWith<NodeInterruptedException> {
+      withTimeout(2.seconds) { parent.runLive(liveContextFor(parent)).toList() }
+    }
+    assertEquals(0, childModel.connectCalls)
+  }
+
+  @Test
+  fun runLive_streamPausingWhileQueuedEventsDrain_runsNoLaterToolCall() = runInNode {
+    val started = List(3) { CompletableDeferred<Unit>() }
+    val go = List(3) { CompletableDeferred<Unit>() }
+    val paused = CompletableDeferred<Unit>()
+    val allowLookup = CompletableDeferred<Unit>()
+    var afterPauseRan = false
+    fun notifier(i: Int, text: String) =
+      DummyTool("n$i") { _, _ ->
+        flow {
+          started[i].complete(Unit)
+          go[i].await()
+          emit(Event(content = modelMessage(text)))
+        }
+      }
+    val conn =
+      ScriptedConn("c") {
+        emit(functionCallsResponse("n0", "n1", "monitor"))
+        started.forEach { it.await() }
+        emit(modelFunctionCallResponse("lookup", id = "c4"))
+        emit(modelFunctionCallResponse("afterPause", id = "c5"))
+        it.closed.await()
+      }
+    val monitor =
+      pausingMonitor(paused) {
+        started[2].complete(Unit)
+        go[2].await()
+      }
+    val lookup =
+      DummyTool("lookup") { _, _ ->
+        go[0].complete(Unit)
+        allowLookup.await()
+        "found"
+      }
+    val afterPause = DummyTool("afterPause") { _, _ -> afterPauseRan = true }
+    val agent = agentOn(conn, notifier(0, "msg1"), notifier(1, "msg2"), monitor, lookup, afterPause)
+
+    val texts = mutableListOf<String>()
+    assertFailsWith<NodeInterruptedException> {
+      agent.runLive(liveContextFor(agent)).collect { event ->
+        event.content?.parts?.mapNotNullTo(texts) { it.text }
+        if (event.content?.parts?.any { it.text == "msg1" } == true) {
+          go[1].complete(Unit)
+          go[2].complete(Unit)
+          paused.await()
+          allowLookup.complete(Unit)
+          yield()
+          yield()
+        }
+      }
+    }
+    assertFalse(afterPauseRan)
+    assertTrue("msg2" in texts)
+  }
+
+  @Test
+  fun runLive_streamPausingBeforeARestartedSessionConnects_pausesWithoutReconnecting() = runInNode {
+    val goPause = CompletableDeferred<Unit>()
+    val paused = CompletableDeferred<Unit>()
+    val first =
+      ScriptedConn("first") {
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        emit(goAway())
+        it.closed.await()
+      }
+    var prepares = 0
+    val pauseOnRestart = Instruction { _ ->
+      if (++prepares == 2) {
+        goPause.complete(Unit)
+        paused.await()
+      }
+      null
+    }
+    val model = RecordingLiveModel(first, ScriptedConn("second") {})
+    val tools = listOf(pausingMonitor(paused) { goPause.await() })
+    val agent = LlmAgent("LiveAgent", model = model, tools = tools, instruction = pauseOnRestart)
+
+    assertRunPauses(agent)
+    assertEquals(1, model.connectCalls)
+  }
+
+  @Test
+  fun runLive_streamPausingDuringABackgroundTransfer_discardsTheTransferAnswer() =
+    runBlocking(InNodeRun + BackgroundToolCalls) {
+      val queue = LiveRequestQueue()
+      val started = CompletableDeferred<Unit>()
+      val route =
+        nonBlockingTool("route", transferTo = "child") {
+          started.await()
+          "routed"
+        }
+      val conn =
+        ScriptedConn("parent") {
+            emit(functionCallsResponse("monitor", "route"))
+            it.closed.await()
+          }
+          .apply { onSendContent = { awaitCancellation() } }
+      val childModel = RecordingLiveModel(ScriptedConn("child") {})
+      val parent = transferParent(conn, childModel, pausingOnCancelMonitor(started), route)
+
+      assertRunPauses(parent, queue)
+      queue.close()
+      assertEquals(0, childModel.connectCalls)
+      assertEquals(null, queue.receiveRequest())
+    }
+
+  @Test
+  fun runLive_cancelledDuringApplyHandoverStop_endsWithCancellation() = runInNode {
+    val streaming = CompletableDeferred<Unit>()
+    val inStopAll = CompletableDeferred<Unit>()
+    val releasePause = CompletableDeferred<Unit>()
+    val parentConn = transferringParentConn(streaming)
+    val monitor = pausingMonitor {
+      streaming.complete(Unit)
+      withContext(NonCancellable) {
+        parentConn.closed.await()
+        inStopAll.complete(Unit)
+        releasePause.await()
+      }
+    }
+    val parent = transferParent(parentConn, RecordingLiveModel(ScriptedConn("child") {}), monitor)
+    assertCancelledAt(parent, inStopAll) { releasePause.complete(Unit) }
   }
 
   @Test
@@ -5263,6 +5721,28 @@ class LlmAgentTurnTest {
 
     assertEquals(1 to 1, connects)
     assertEquals(listOf("stopped", "child"), order)
+  }
+
+  @Test
+  fun runLive_streamPausingAsAHeldTransferStopsIt_pausesBeforeTheChildConnects() = runInNode {
+    val started = CompletableDeferred<Unit>()
+    var childConnected = false
+    val conn =
+      ScriptedConn("parent") {
+        emit(modelFunctionCallResponse("monitor", id = "c1"))
+        started.await()
+        emit(inputTranscription("hi", finished = false))
+        emit(LlmResponse(content = modelMessage("ok"), outputTranscription = Transcription("ok")))
+        throw connectionDrop()
+      }
+
+    val tools = listOf(pausingOnCancelMonitor(started))
+    assertFailsWith<NodeInterruptedException> {
+      runTransferringParent(LiveRequestQueue(), conn, listOf(slowScreening()), tools) {
+        childConnected = true
+      }
+    }
+    assertFalse(childConnected)
   }
 
   @Test

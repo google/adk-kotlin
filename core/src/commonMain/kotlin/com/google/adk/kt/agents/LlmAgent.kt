@@ -568,12 +568,11 @@ class LlmAgent(
         }
       } catch (e: NodeInterruptedException) {
         round.paused = true
-        // A paused tool ends the round with its connection closed; the round's recordings and held
-        // events go out first, so the caller gets them and the pause keeps the call that opened it.
-        if (liveRun != null) {
-          emitRecordings(context, agentContext, liveRun, round)
-          emitHeldEvents(context, liveRun, round)
-        }
+        // A paused tool ends the round with its connection closed; flush its recordings, output and
+        // held events first, so the caller gets them and the pause keeps the call that opened it.
+        if (liveRun != null) emitRecordings(context, agentContext, liveRun, round)
+        round.finishOutput?.let { context.updateState(checkNotNull(outputKey), it) }
+        if (liveRun != null) emitHeldEvents(context, liveRun, round)
         throw e
       } finally {
         // A round that failed, or whose caller stopped collecting, emits nothing more.
