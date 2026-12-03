@@ -32,6 +32,8 @@ import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.AfterToolCallback
+import com.google.adk.kt.callbacks.CallbackChoice
+import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
@@ -57,6 +59,7 @@ import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -102,8 +105,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A live-only model whose connections each answer their inputs with the turns of their own script,
- * in connect order, completing each turn only if [completesTurns]. Connects and closes go to [log],
- * and on its first connection a send of the text [stallOn] never completes.
+ * in connect order, completing each turn only if [completesTurns], and ending cleanly after their
+ * last turn if [endsAfterItsTurns]. Connects and closes go to [log], and on its first connection a
+ * send of the text [stallOn] never completes.
  */
 private class LiveNodeModel(
   override val name: String,
@@ -115,6 +119,7 @@ private class LiveNodeModel(
   private val failSendOnce: ((Content) -> Boolean)? = null,
   private val stallAfterSend: ((Content) -> Boolean)? = null,
   private val beforeSend: suspend (Content) -> Unit = {},
+  private val endsAfterItsTurns: Boolean = false,
   private val beforeResponse: suspend (Content) -> Unit = {},
 ) : Model {
   val connections = mutableListOf<LiveNodeConnection>()
@@ -148,6 +153,7 @@ private class LiveNodeModel(
         shouldFailSend,
         stallAfterSend ?: { false },
         beforeSend,
+        endsAfterItsTurns,
         beforeResponse,
       )
       .also {
@@ -176,6 +182,7 @@ private class LiveNodeConnection(
   private val shouldFailSend: (Content) -> Boolean = { false },
   private val stallAfterSend: (Content) -> Boolean = { false },
   private val beforeSend: suspend (Content) -> Unit = {},
+  private val endsAfterItsTurns: Boolean = false,
   private val beforeResponse: suspend (Content) -> Unit = {},
 ) : SingleCollectorLiveConnection() {
   val received = mutableListOf<Content>()
@@ -251,6 +258,8 @@ private class LiveNodeConnection(
     } while (
       turn.role == Role.USER || turns.getOrNull(next).let { it === GO_AWAY || it === SIGNAL }
     )
+    // The reading then finds the connection ended, as after a server's clean close.
+    if (endsAfterItsTurns && next == turns.size) replies.close()
   }
 }
 
@@ -386,6 +395,32 @@ private fun pausingHelper() =
     model = DummyModel("helper") { flowOf(modelFunctionCallResponse("approve", id = "a1")) },
     tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
   )
+
+/**
+ * [tool] declared non-blocking, so a live run calls it in the background; [around] runs its body.
+ */
+private fun nonBlocking(
+  tool: BaseTool,
+  onPrepare: suspend () -> Unit = {},
+  around: suspend (body: suspend () -> Any) -> Any = { body -> body() },
+): BaseTool =
+  object : BaseTool(tool.name, tool.description) {
+    override val behavior = Behavior.NON_BLOCKING
+
+    override fun declaration() = tool.declaration()
+
+    override suspend fun processLlmRequest(
+      toolContext: ToolContext,
+      llmRequest: LlmRequest,
+    ): LlmRequest {
+      onPrepare()
+      return super.processLlmRequest(toolContext, llmRequest)
+    }
+
+    override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = around {
+      tool.run(context, args)
+    }
+  }
 
 /**
  * A node that starts [task] with runNode on its own input, the task's output standing as its own,
@@ -1970,6 +2005,100 @@ class WorkflowLiveTest {
       assertEquals(0L, testScheduler.currentTime)
     }
   }
+
+  @Test
+  fun taskNode_startedByRunNode_backgroundAnswerToTaskCompleted_endsTheTaskByItself() =
+    runTest(BackgroundToolCalls) {
+      // Arrange: the live task's own task_completed tool answers in the background.
+      val log = mutableListOf<String>()
+      val routerModel =
+        LiveNodeModel(
+          "router",
+          listOf(listOf(modelFunctionCall("task_completed", emptyMap()), modelMessage("late"))),
+          log = log,
+        )
+      val router =
+        LlmAgent(
+          name = "router",
+          model = routerModel,
+          tools = listOf(nonBlockingTool("task_completed") { "done" }),
+          mode = AgentMode.TASK,
+        )
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("help me"))
+
+      // Act: a task that talks on after the answer gets hung up on.
+      val events =
+        runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(router)))), queue) { event ->
+          if (event.contentText() == "late") queue.close()
+        }
+
+      // Assert: the answer reached the model and ended the task after its pause, before "late".
+      assertEquals(listOf("router connect", "router close"), log)
+      assertEquals(
+        listOf("task_completed"),
+        routerModel.connections.single().receivedResponses().map { it.name },
+      )
+      assertFalse("late" in events.replies())
+      assertFalse(queue.isClosed)
+      assertTrue(testScheduler.currentTime >= 1_000L)
+    }
+
+  @Test
+  fun taskNode_startedByRunNode_callFinishingDuringTheTaskCompletedPause_storesItsAnswer() =
+    runTest(BackgroundToolCalls) {
+      // Arrange: the task's background lookup finishes halfway through task_completed's pause.
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          taskCompletedSeen.await()
+          delay(500.milliseconds)
+          "found"
+        }
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("lookup", emptyMap())),
+          Part(functionCall = FunctionCall("task_completed", emptyMap())),
+        )
+      val routerModel = LiveNodeModel("router", listOf(listOf(turn)))
+      val taskCompleted = DummyTool("task_completed", onRun = { _, _ -> "done" })
+      val router =
+        LlmAgent(
+          name = "router",
+          model = routerModel,
+          tools = listOf(lookup, taskCompleted),
+          mode = AgentMode.TASK,
+        )
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("help me"))
+
+      val unused =
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, started(router)))),
+          queue,
+          sessionService = sessions,
+        ) { event ->
+          if (event.functionResponses().any { it.name == "task_completed" }) {
+            taskCompletedSeen.complete(Unit)
+          }
+        }
+
+      // Assert: the answer is stored in the task's scope, where its call is, and no model hears it.
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      val call = stored.single { event -> event.functionCalls().any { it.name == "lookup" } }
+      val answers = stored.filter { event -> event.functionResponses().any { it.name == "lookup" } }
+      assertEquals(
+        listOf(mapOf("result" to "found")),
+        answers.flatMap { it.functionResponses() }.map { it.response },
+      )
+      assertNotNull(call.isolationScope)
+      assertEquals(listOf(call.isolationScope), answers.map { it.isolationScope })
+      assertEquals(
+        listOf("task_completed"),
+        routerModel.connections.single().receivedResponses().map { it.name },
+      )
+    }
 
   @Test
   fun taskNodes_startedByRunNode_firstFinishesBeforeSendingATakenInput_dropsIt() = runBlocking {
@@ -4464,6 +4593,462 @@ class WorkflowLiveTest {
 
     assertEquals(listOf<Any?>("ask-w"), session.events.requestIds())
     assertEquals(listOf("call approve"), session.events.functionSteps("helper"))
+  }
+
+  /** What a paused chat run stored and logged: its own and its helper's calls and answers. */
+  private data class PausedRun(
+    val planner: List<String>,
+    val helper: List<String>,
+    val log: List<String>,
+    val toolErrors: List<String>,
+  )
+
+  /** Runs [planner] in a live workflow with [initialPrompt] and returns the stored events. */
+  private suspend fun runStoredChat(
+    planner: LlmAgent,
+    initialPrompt: String = "check and book",
+    runConfig: RunConfig? = null,
+    onEvent: (Event, LiveRequestQueue) -> Unit = { _, _ -> },
+  ): List<Event> {
+    val sessions = InMemorySessionService()
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage(initialPrompt))
+    val unused =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, planner))),
+        queue,
+        runConfig = runConfig,
+        sessionService = sessions,
+      ) {
+        onEvent(it, queue)
+        if (it.contentText() == "Booked.") queue.close()
+      }
+    return checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+  }
+
+  /**
+   * Runs a chat whose turn calls a pausing single-turn helper beside a booking task: in its turn,
+   * or with [inBackground] in the background. A run that does not pause runs the task and talks on.
+   */
+  private suspend fun runChatWhoseHelperPauses(inBackground: Boolean): PausedRun {
+    val log = mutableListOf<String>()
+    val toolErrors = mutableListOf<String>()
+    val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+    val turn =
+      modelMessage(
+        Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+        Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+      )
+    val chatModel =
+      LiveNodeModel("planner", listOf(listOf(turn), listOf(modelMessage("Booked."))), log)
+    val helper = pausingHelper()
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = chatModel,
+        subAgents = listOfNotNull(booker(taskModel), helper.takeUnless { inBackground }),
+        tools = listOfNotNull(nonBlocking(SingleTurnAgentTool(helper)).takeIf { inBackground }),
+        onToolErrorCallbacks =
+          listOf(
+            OnToolErrorCallback { _, tool, _, _ ->
+              toolErrors += tool.name
+              CallbackChoice.Continue(Unit)
+            }
+          ),
+        mode = AgentMode.CHAT,
+      )
+    val stored = runStoredChat(planner)
+    return PausedRun(
+      stored.functionSteps("planner"),
+      stored.functionSteps("helper"),
+      log,
+      toolErrors,
+    )
+  }
+
+  @Test
+  fun chatNode_liveTurnWhoseBackgroundToolPausesBesideATask_pausesAsWhenTheToolRunsInItsTurn() {
+    val inline = runBlocking { runChatWhoseHelperPauses(inBackground = false) }
+    val background =
+      runBlocking(BackgroundToolCalls) { runChatWhoseHelperPauses(inBackground = true) }
+
+    // Assert: no answer or error callback for the pause, and the task waits for a resume.
+    assertEquals(
+      PausedRun(
+        planner = listOf("call helper", "call booker"),
+        helper = listOf("call approve"),
+        log = listOf("planner connect", "planner close"),
+        toolErrors = emptyList(),
+      ),
+      background,
+    )
+    assertEquals(inline, background)
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingBesideAFailingOne_answersOnlyTheFailure() =
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: beside a task, a background lookup fails and then a background helper pauses.
+      val log = mutableListOf<String>()
+      val lookupAnswered = CompletableDeferred<Unit>()
+      val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("lookup", emptyMap())),
+          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+          Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+        )
+      // The chat speaks once it hears the lookup's answer, which shows the caller that answer.
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(listOf(turn, roleLessAudio()), listOf(modelMessage("Booked."))),
+          log,
+        )
+      val helper =
+        nonBlocking(SingleTurnAgentTool(pausingHelper())) { body ->
+          lookupAnswered.await()
+          body()
+        }
+      val lookup = nonBlockingTool("lookup") { error("lookup failed") }
+      val planner = planner(chatModel, booker(taskModel), tools = listOf(lookup, helper))
+
+      val stored =
+        runStoredChat(planner) { event, _ ->
+          if (event.functionResponses().any { it.name == "lookup" }) lookupAnswered.complete(Unit)
+        }
+
+      // Assert: the failure's error answer is stored, the pause gets none, and the run pauses.
+      assertEquals(
+        listOf("call lookup", "call helper", "call booker", "answer lookup"),
+        stored.functionSteps("planner"),
+      )
+      val lookupAnswer = stored.flatMap { it.functionResponses() }.single { it.name == "lookup" }
+      assertEquals(listOf("error"), lookupAnswer.response.keys.toList())
+      assertEquals(listOf("planner connect", "planner close"), log)
+    }
+
+  /**
+   * Runs a chat whose helper pauses as the connection closes and asserts the pause wins over the
+   * close or later delegation so the task never runs.
+   */
+  private suspend fun assertChatPausesWhenHelperPausesOnClose(
+    turns: List<Content>,
+    initialPrompt: String,
+    endsAfterItsTurns: Boolean = false,
+    onEvent: (Event, LiveRequestQueue) -> Unit = { _, _ -> },
+  ) {
+    val log = mutableListOf<String>()
+    val taskModel = bookingTask(log)
+    val scripts = listOf(turns, listOf(modelMessage("Booked.")))
+    val chatModel = LiveNodeModel("planner", scripts, log, endsAfterItsTurns = endsAfterItsTurns)
+    val helper = pausingOnClose(chatModel)
+    val stored =
+      runStoredChat(
+        planner(chatModel, booker(taskModel), tools = listOf(helper)),
+        initialPrompt,
+        onEvent = onEvent,
+      )
+    assertEquals(listOf("call helper", "call booker"), stored.functionSteps("planner"))
+    assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+    assertEquals(listOf("planner connect", "planner close"), log)
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingAsTheConnectionClosesCleanly_stillPausesTheRun() =
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: the connection ends cleanly after the turn, and the helper pauses as it closes.
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+          Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+        )
+      assertChatPausesWhenHelperPausesOnClose(
+        turns = listOf(turn),
+        initialPrompt = "check and book",
+        endsAfterItsTurns = true,
+      )
+    }
+
+  @Test
+  fun chatNode_backgroundToolPausingAsALaterDelegationEndsTheRound_stillPausesTheRun() =
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: a later delegation ends the round; the helper pauses as its connection closes.
+      assertChatPausesWhenHelperPausesOnClose(
+        turns =
+          listOf(
+            modelFunctionCall("helper", mapOf("request" to "check")),
+            modelFunctionCall("booker", mapOf("request" to "book")),
+          ),
+        initialPrompt = "check",
+      ) { event, queue ->
+        if (event.functionCalls().any { it.name == "helper" }) {
+          queue.sendContent(userMessage("book it"))
+        }
+      }
+    }
+
+  /** A non-blocking helper that pauses as [model]'s first connection closes. */
+  private fun pausingOnClose(model: LiveNodeModel): BaseTool =
+    nonBlocking(SingleTurnAgentTool(pausingHelper())) { body ->
+      withContext(NonCancellable) {
+        model.connections.first().closing.await()
+        body()
+      }
+    }
+
+  /** A non-blocking helper that pauses once [trigger] completes, then signals [paused]. */
+  private fun pausingOnTrigger(
+    trigger: CompletableDeferred<Unit>,
+    paused: CompletableDeferred<Unit>,
+    delayBefore: Duration = Duration.ZERO,
+    onPrepare: suspend () -> Unit = {},
+  ): BaseTool =
+    nonBlocking(SingleTurnAgentTool(pausingHelper()), onPrepare) { body ->
+      trigger.await()
+      if (delayBefore > Duration.ZERO) delay(delayBefore)
+      try {
+        body()
+      } finally {
+        paused.complete(Unit)
+      }
+    }
+
+  /** Runs a chat whose first turn calls a background helper and triggers a restart. */
+  private suspend fun assertPausedRestart(
+    firstTurns: List<Content>,
+    pauseOnClose: Boolean,
+    expectedRestartPrepares: Int,
+    afterModel: List<AfterModelCallback> = emptyList(),
+    onEvent: (Event, LiveRequestQueue) -> Unit = { _, _ -> },
+  ) {
+    val log = mutableListOf<String>()
+    val trigger = CompletableDeferred<Unit>()
+    val paused = CompletableDeferred<Unit>()
+    var restartPrepares = 0
+    val base = LiveNodeModel("planner", listOf(firstTurns, listOf(modelMessage("Booked."))), log)
+    val model: Model =
+      if (!pauseOnClose) base
+      else
+        object : Model by base {
+          override suspend fun connect(request: LlmRequest): LiveConnection {
+            val conn = base.connect(request)
+            if (base.connections.size > 1) return conn
+            return object : LiveConnection by conn {
+              override suspend fun closeSession() {
+                conn.closeSession()
+                trigger.complete(Unit)
+                paused.await()
+              }
+            }
+          }
+        }
+    val helper =
+      pausingOnTrigger(trigger, paused) {
+        if (base.connections.firstOrNull()?.closed == true) {
+          restartPrepares++
+          if (!pauseOnClose) {
+            trigger.complete(Unit)
+            paused.await()
+          }
+        }
+      }
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = model,
+        tools = listOf(helper),
+        afterModelCallbacks = afterModel,
+        mode = AgentMode.CHAT,
+      )
+    val stored = runStoredChat(planner, "check", onEvent = onEvent)
+    assertEquals(expectedRestartPrepares, restartPrepares)
+    assertEquals(listOf("planner connect", "planner close"), log)
+    assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingOnABlockedTurn_pausesWithoutRestarting() {
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: a blocked turn closes the connection and pauses the helper before the restart.
+      val block = AfterModelCallback { _, _ -> LlmResponse(content = modelMessage("Blocked.")) }
+      assertPausedRestart(
+        firstTurns = listOf(modelFunctionCall("helper", mapOf("request" to "check")), spoke("bad")),
+        pauseOnClose = true,
+        expectedRestartPrepares = 0,
+        afterModel = listOf(block),
+      ) { event, queue ->
+        if (event.functionCalls().any { it.name == "helper" }) {
+          queue.sendContent(userMessage("next"))
+        }
+      }
+    }
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingDuringRestartPrepare_pausesWithoutReconnecting() {
+    runTest(BackgroundToolCalls) {
+      // Arrange: after a go-away, the helper pauses while the restarted session prepares.
+      assertPausedRestart(
+        firstTurns = listOf(modelFunctionCall("helper", mapOf("request" to "check")), GO_AWAY),
+        pauseOnClose = false,
+        expectedRestartPrepares = 1,
+      )
+    }
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingAtReconnectLimit_pausesInsteadOfFailing() {
+    runTest(BackgroundToolCalls) {
+      // Arrange: at the reconnect limit, a sibling lookup answers and then the helper pauses.
+      val trigger = CompletableDeferred<Unit>()
+      val lookupDone = CompletableDeferred<Unit>()
+      val paused = CompletableDeferred<Unit>()
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("lookup", emptyMap())),
+          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+        )
+      val base =
+        LiveNodeModel(
+          "planner",
+          listOf(listOf(turn)),
+          completesTurns = false,
+          endsAfterItsTurns = true,
+        )
+      var connects = 0
+      lateinit var first: LiveConnection
+      val model =
+        object : Model by base {
+          override suspend fun connect(request: LlmRequest): LiveConnection {
+            if (++connects == 1) return base.connect(request).also { first = it }
+            return object : LiveConnection by first {
+              override fun receive(): Flow<LlmResponse> = flowOf()
+
+              override suspend fun closeSession() {
+                if (connects == 6) {
+                  trigger.complete(Unit)
+                  paused.await()
+                }
+              }
+            }
+          }
+        }
+      val lookup =
+        nonBlockingTool("lookup") {
+          trigger.await()
+          lookupDone.complete(Unit)
+          "found"
+        }
+      val helper = pausingOnTrigger(lookupDone, paused, delayBefore = 1.milliseconds)
+      val planner =
+        LlmAgent("planner", model, tools = listOf(lookup, helper), mode = AgentMode.CHAT)
+      val runConfig =
+        RunConfig(live = LiveRunConfig(sessionResumption = SessionResumptionConfig(handle = "h1")))
+      val stored = runStoredChat(planner, "check", runConfig = runConfig)
+      // Assert: lookup's queued answer drains before the pause.
+      assertEquals(6, connects)
+      assertEquals(
+        listOf("call lookup", "call helper", "answer lookup"),
+        stored.functionSteps("planner"),
+      )
+      assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+    }
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingOnCloseBesideATransfer_pausesWithoutRunningTheTarget() {
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: a transfer ends the round while a background helper pauses on close.
+      val log = mutableListOf<String>()
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+          Part(functionCall = FunctionCall("transfer_to_agent", mapOf("agent_name" to "support"))),
+        )
+      val chatModel = LiveNodeModel("planner", listOf(listOf(turn)), log)
+      val support =
+        LlmAgent(
+          "support",
+          LiveNodeModel("support", listOf(listOf(modelMessage("Hi, support."))), log),
+          "Helps.",
+        )
+      val helper = pausingOnClose(chatModel)
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue().apply { sendContent(userMessage("check")) }
+      val planner = planner(chatModel, support, tools = listOf(helper))
+      val workflow = Workflow("wf", listOf(Edge(Start, started(planner))))
+      val unused =
+        runLiveWorkflow(workflow, queue, sessionService = sessions) { event ->
+          if (event.contentText() == "Hi, support.") queue.close()
+        }
+      // Assert: the pause wins over the handoff, so the transfer target never connects.
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(listOf("planner connect", "planner close"), log)
+      assertEquals(
+        listOf("call helper", "call transfer_to_agent", "answer transfer_to_agent"),
+        stored.functionSteps("planner"),
+      )
+      assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+    }
+  }
+
+  @Test
+  fun chatNode_backgroundToolPausingAlongsideAWriteFailure_pausesInsteadOfFailing() {
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: a second user message fails to write while a background helper pauses mid-session.
+      val trigger = CompletableDeferred<Unit>()
+      val paused = CompletableDeferred<Unit>()
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(listOf(modelFunctionCall("helper", mapOf("request" to "check")))),
+          beforeSend = { content ->
+            if (content.text() == "next") {
+              trigger.complete(Unit)
+              error("write failed")
+            }
+          },
+        )
+      val planner = planner(chatModel, tools = listOf(pausingOnTrigger(trigger, paused)))
+      val stored =
+        runStoredChat(planner, "check") { event, queue ->
+          if (event.functionCalls().any { it.name == "helper" }) {
+            queue.sendContent(userMessage("next"))
+          }
+        }
+      // Assert: the mid-connection pause wins over the write failure.
+      assertEquals(listOf("call helper"), stored.functionSteps("planner"))
+      assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+    }
+  }
+
+  @Test
+  fun taskNode_startedByRunNode_backgroundToolPausingOnCloseBesideFinishTask_stillWritesOutputKey() {
+    runBlocking(BackgroundToolCalls) {
+      // Arrange: finish_task closes a task round while a background helper pauses on close.
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+          Part(functionCall = FunctionCall("finish_task", mapOf("result" to "memo"))),
+        )
+      val model = LiveNodeModel("writer", listOf(listOf(turn)))
+      val helper = pausingOnClose(model)
+      val writer =
+        LlmAgent(
+          "writer",
+          model,
+          tools = listOf(helper),
+          outputKey = "draft",
+          mode = AgentMode.TASK,
+        )
+      val queue = LiveRequestQueue().apply { sendContent(userMessage("write")) }
+      val events = runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(writer)))), queue)
+      // Assert: the held finish_task event carries both its output and the outputKey state write.
+      val finish = events.single { it.functionResponses().any { r -> r.name == "finish_task" } }
+      assertEquals(mapOf("result" to "memo"), finish.output)
+      assertEquals(mapOf("result" to "memo"), finish.actions.stateDelta["draft"])
+    }
   }
 
   @Test

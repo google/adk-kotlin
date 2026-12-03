@@ -629,6 +629,36 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun nextEvent_backgroundCallPausesItsNode_throwsThePauseAfterTheAnswerSentBefore(): Unit =
+    runBlocking(InNodeRun) {
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("b1"))
+      val pause = NodeInterruptedException()
+      val answered = CompletableDeferred<Unit>()
+      val paused = CompletableDeferred<Unit>()
+      tools.runInBackground(DummyTool("lookup"), "b1", answer) {
+        answered.complete(Unit)
+        answer
+      }
+      tools.runInBackground(DummyTool("approve"), "b2", answer) {
+        try {
+          throw pause
+        } finally {
+          paused.complete(Unit)
+        }
+      }
+      // On this single-threaded loop, both calls have run by now: one answered, one paused.
+      answered.await()
+      paused.await()
+
+      // Assert: the earlier answer comes first, then the pause itself, which gets no answer.
+      assertThat(tools.nextEvent().event.functionResponses().map { it.id }).containsExactly("b1")
+      assertThat(assertFailsWith<NodeInterruptedException> { tools.nextEvent() })
+        .isSameInstanceAs(pause)
+      val unused = tools.close()
+    }
+
+  @Test
   fun discardQueuedAnswers_rightAfterTheCallerStoredTheAnswer_dropsIt() {
     runBlocking {
       val queue = LiveRequestQueue()

@@ -5828,6 +5828,92 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun runLive_backgroundTaskCompletedWhileATransferIsHeld_endsTheRunWithoutTheTransfer(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The background answer lands while a callback's transfer waits for the speech to pass.
+      val queue = LiveRequestQueue()
+      val heldTransferSet = CompletableDeferred<Unit>()
+      val answerWritten = CompletableDeferred<Unit>()
+      val taskCompleted =
+        nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+          heldTransferSet.await()
+          "done"
+        }
+      val conn =
+        ScriptedConn("parent") {
+          emit(modelFunctionCallResponse(TASK_COMPLETED_TOOL_NAME, id = "tc1"))
+          emit(inputTranscription("hi", finished = false))
+          emit(LlmResponse(content = modelMessage("ok"), outputTranscription = Transcription("ok")))
+          heldTransferSet.complete(Unit)
+          // The speech passes only after the answer, so a transfer that still went would follow it.
+          answerWritten.await()
+          emit(LlmResponse(inputTranscription = Transcription("hi", finished = true)))
+          emit(turnComplete())
+          it.closed.await()
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse?.name == TASK_COMPLETED_TOOL_NAME }) {
+          answerWritten.complete(Unit)
+        }
+      }
+
+      val (events, connects) =
+        runTransferringParent(queue, conn, listOf(slowScreening()), listOf(taskCompleted))
+
+      assertEquals(1 to 0, connects)
+      assertTrue(events.none { it.actions.transferToAgent != null })
+    }
+
+  @Test
+  fun runLive_receiveDropAfterABackgroundTaskCompleted_storesOneAnswerPerCall(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The drop lands while the caller handles the task_completed answer, so the handover stops
+      // and drains after it; the last call would answer while the caller handles a drained one.
+      val taskCompletedSeen = CompletableDeferred<Unit>()
+      val firstDrained = CompletableDeferred<Unit>()
+      val tools =
+        listOf(
+          nonBlockingTool(TASK_COMPLETED_TOOL_NAME) { "done" },
+          nonBlockingTool("first") {
+            taskCompletedSeen.await()
+            "a"
+          },
+          nonBlockingTool("second") {
+            firstDrained.await()
+            "b"
+          },
+        )
+      val calls = tools.map { Part(functionCall = FunctionCall(it.name, id = it.name)) }
+      val conn =
+        ScriptedConn("agent") {
+          emit(LlmResponse(content = Content(Role.MODEL, calls)))
+          taskCompletedSeen.await()
+          throw connectionDrop()
+        }
+      val agent = LlmAgent(name = "agent", model = RecordingLiveModel(conn), tools = tools)
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused =
+        runner
+          .runLive("u", "s", LiveRequestQueue())
+          .onEach { event ->
+            val names = event.functionResponses().map { it.name }
+            if (TASK_COMPLETED_TOOL_NAME in names) taskCompletedSeen.complete(Unit)
+            if ("first" in names) firstDrained.complete(Unit)
+            if (names.isNotEmpty()) delay(100)
+          }
+          .toList()
+
+      // The handover ends the run despite the drop, and no call is answered twice.
+      val stored = runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))?.events
+      val answers = stored.orEmpty().flatMap { it.functionResponses() }.groupingBy { it.id }
+      assertEquals(
+        mapOf(TASK_COMPLETED_TOOL_NAME to 1, "first" to 1, "second" to 1),
+        answers.eachCount(),
+      )
+    }
+
+  @Test
   fun runLive_taskCompletedWhileATransferIsHeld_transfersOnceTheSpeechPasses() = runTest {
     val queue = LiveRequestQueue()
     val conn =
@@ -9038,10 +9124,10 @@ class LlmAgentTurnTest {
         } == true
       }
       assertTrue(completedAt >= 0, "the task_completed answer never reached the connection")
-      // Streams stop before the step's closing pause, so nothing is sent during it.
+      // Like the step's other calls, its streams run through the closing pause before they stop.
       assertTrue(
-        step1Sent.drop(completedAt + 1).none { it.answers("c1", tick) },
-        "the stream kept sending after task_completed",
+        step1Sent.drop(completedAt + 1).any { it.answers("c1", tick) },
+        "the stream stopped before the step's closing pause",
       )
       assertTrue(
         step2Model.connections

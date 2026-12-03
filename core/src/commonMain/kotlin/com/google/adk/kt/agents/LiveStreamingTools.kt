@@ -180,12 +180,11 @@ internal class LiveStreamingTools(
   // Calls whose stream paused its node, which stopped them as a run's end does.
   private val paused = AtomicReference<Set<String>>(emptySet())
 
-  // The first pause a stream's node raised; requests from every pausing stream accumulate below.
+  // The first pause a tool's node raised; requests from every pausing tool accumulate below.
   private val pauseInterrupt = CompletableDeferred<NodeInterruptedException>()
   private val pauseRequests = AtomicReference<List<RequestInput>>(emptyList())
   // The last pause this object threw, so finishLiveRun knows it did not come from the caller.
   private val thrownPause = AtomicReference<NodeInterruptedException?>(null)
-
   // An event whose hand-off was cancelled after it left the channel; taken first next time.
   private val undelivered = AtomicReference<ToolEvent?>(null)
   private val events =
@@ -327,8 +326,9 @@ internal class LiveStreamingTools(
   /**
    * Runs call [callId] to [tool] in the background, where [execute] runs its tool pipeline. Its
    * answer reaches the caller, then the model; a failure is answered with an error on a copy of
-   * [errorEvent]. A stream it returns starts only if the run is not [handingOver] when the answer
-   * arrives; `stop_streaming` leaves the call itself running.
+   * [errorEvent], and a pause of its node gets no answer but pauses the run. A stream it returns
+   * starts only if the run is not [handingOver] when the answer arrives; `stop_streaming` leaves
+   * the call itself running.
    */
   // Only the launched coroutine reads errorEvent, and the state it shares here is atomic.
   @Suppress("UnsafeCoroutineCrossing")
@@ -345,6 +345,12 @@ internal class LiveStreamingTools(
           try {
             execute()
           } catch (e: Throwable) {
+            if (e is NodeInterruptedException && currentCoroutineContext()[InNodeRun.Key] != null) {
+              if (e.requests.isNotEmpty()) pauseRequests.mutate { it + e.requests }
+              // Kept even for a call being stopped, since its node already records the pause.
+              pauseInterrupt.complete(e)
+              return@launch
+            }
             // An Error is answered too: rethrown, it would only be logged and leave the call open.
             val error = failureAnswer(tool, callId, e)
             dropFailedStream(callId)
