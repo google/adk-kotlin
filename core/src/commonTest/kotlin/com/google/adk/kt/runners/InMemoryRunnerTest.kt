@@ -59,6 +59,7 @@ import com.google.adk.kt.workflow.Edge
 import com.google.adk.kt.workflow.Start
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.asNode
+import com.google.adk.kt.workflow.parallelNode
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.flow.flowOf
@@ -313,6 +314,38 @@ class InMemoryRunnerTest {
     val tool = RecordingTool("tool")
     val inner = Workflow(name = "inner", edges = listOf(Edge(Start, tool.asNode())))
     val outer = Workflow(name = "outer", edges = listOf(Edge(Start, inner)))
+    val runner = InMemoryRunner(app = App(appName = "app", rootNode = outer))
+
+    // Act
+    runner.close()
+
+    // Assert
+    assertThat(tool.closeCount).isEqualTo(1)
+  }
+
+  @Test
+  fun close_parallelNodeInWorkflowRoot_closesItsAgentToolsAndToolsets() {
+    // Arrange
+    val tool = RecordingTool("tool")
+    val toolset = RecordingToolset()
+    val agent = llmAgent(name = "worker", tools = listOf(tool), toolsets = listOf(toolset))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, parallelNode(agent))))
+    val runner = InMemoryRunner(app = App(appName = "app", rootNode = workflow))
+
+    // Act
+    runner.close()
+
+    // Assert
+    assertThat(tool.closeCount).isEqualTo(1)
+    assertThat(toolset.closeCount).isEqualTo(1)
+  }
+
+  @Test
+  fun close_parallelNodeAroundNestedWorkflow_closesToolsInTheInnerGraph() {
+    // Arrange
+    val tool = RecordingTool("tool")
+    val inner = Workflow(name = "inner", edges = listOf(Edge(Start, tool.asNode())))
+    val outer = Workflow(name = "outer", edges = listOf(Edge(Start, parallelNode(inner))))
     val runner = InMemoryRunner(app = App(appName = "app", rootNode = outer))
 
     // Act

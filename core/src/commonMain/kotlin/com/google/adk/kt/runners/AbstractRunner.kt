@@ -71,6 +71,7 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.workflow.Node
 import com.google.adk.kt.workflow.NodeRunner
+import com.google.adk.kt.workflow.ParallelWorkerNode
 import com.google.adk.kt.workflow.ToolNode
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.findUserMessageForInvocation
@@ -408,8 +409,8 @@ abstract class AbstractRunner : Runner {
    * Closes this runner, releasing the resources it owns.
    *
    * Closes, in order, every [Toolset][com.google.adk.kt.tools.Toolset] and [BaseTool] reachable
-   * from the root node or agent (walking sub-agents, workflow graphs, and tool nodes), then the
-   * [pluginManager].
+   * from the root node or agent (walking sub-agents, workflow graphs, parallel nodes, and tool
+   * nodes), then the [pluginManager].
    *
    * Each resource is closed once, even when reached by multiple paths.
    *
@@ -464,7 +465,8 @@ abstract class AbstractRunner : Runner {
 
   /**
    * Collects every [Toolset][com.google.adk.kt.tools.Toolset] and [BaseTool] reachable from
-   * [current] into [into], walking [BaseAgent.subAgents], [Workflow] graphs, and [ToolNode]s.
+   * [current] into [into], walking [BaseAgent.subAgents], [Workflow] graphs, parallel nodes, and
+   * [ToolNode]s.
    */
   private fun collectToolsToClose(current: Node, into: MutableSet<AutoCloseable>) {
     when (current) {
@@ -473,6 +475,7 @@ abstract class AbstractRunner : Runner {
         into.addAll(current.tools)
       }
       is ToolNode -> into.add(current.tool)
+      is ParallelWorkerNode -> collectToolsToClose(current.node, into)
       is Workflow -> current.graph?.nodes?.forEach { collectToolsToClose(it, into) }
     }
     if (current is BaseAgent) {
