@@ -671,6 +671,28 @@ class ToolNodeTest {
   }
 
   @Test
+  fun run_toolRunsNode_failsWithoutRetry() {
+    // Arrange: a tool node's tool can't run a child yet, so a retry can't help.
+    var calls = 0
+    val tool =
+      DummyTool(name = "run_child") { context, _ ->
+        calls++
+        mapOf("r" to context.runNode(Emitter("leaf", "L")))
+      }
+    val retry = RetryConfig(maxAttempts = 3, initialDelay = Duration.ZERO, jitter = 0.0)
+
+    // Act
+    val error =
+      assertFailsWith<UnsupportedWorkflowException> {
+        runToolAfter(null, tool.asNode(config = NodeConfig(retry)))
+      }
+
+    // Assert
+    assertEquals(1, calls)
+    assertEquals("runNode can't run a child from a tool node yet.", error.message)
+  }
+
+  @Test
   fun run_agentTool_runsTheAgentOnTheRequestAndOutputsItsReply() {
     // Arrange
     var modelInput: String? = null

@@ -127,6 +127,7 @@ internal class ToolNode(internal val tool: BaseTool, name: String, config: NodeC
       )
     toolContext.resumeInputs = context.resumeInputs
     toolContext.toolNodeStateSchema = context.effectiveStateSchema
+    toolContext.rejectsRunNode = true
     // As in a turn outside a live run, a returned Flow fails the node. A Java tool that overrides
     // `run` itself can return null.
     val result: Any? =

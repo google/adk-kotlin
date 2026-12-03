@@ -20,12 +20,14 @@ import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.telemetry.Span
 import com.google.adk.kt.telemetry.Telemetry
 import com.google.adk.kt.telemetry.TelemetryAttributes
+import com.google.adk.kt.telemetry.TelemetryContextElement
 import com.google.adk.kt.telemetry.failureDescription
 import com.google.adk.kt.telemetry.isFailure
+import com.google.adk.kt.telemetry.isMarkedInWorkflow
+import com.google.adk.kt.telemetry.markedInWorkflow
 import com.google.adk.kt.telemetry.recordFailure
 import com.google.adk.kt.telemetry.tracedFlow
 import kotlin.coroutines.CoroutineContext
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -67,7 +69,7 @@ internal suspend fun <T> traceNode(
   if (conversationId != null) builder[TelemetryAttributes.GEN_AI_CONVERSATION_ID] = conversationId
   if (isWorkflow) {
     builder[TelemetryAttributes.GEN_AI_WORKFLOW_NAME] = node.name
-    if (nested || currentCoroutineContext()[InWorkflow] != null) {
+    if (nested || inWorkflowSpan()) {
       builder[TelemetryAttributes.GEN_AI_WORKFLOW_NESTED] = true
     }
   }
@@ -76,8 +78,11 @@ internal suspend fun <T> traceNode(
     var outcome: Result<T>? = null
     val result =
       try {
-        val workflowMarker = if (isWorkflow) InWorkflow else EmptyCoroutineContext
-        withContext(Telemetry.tracer.contextWithSpan(span).asContextElement() + workflowMarker) {
+        val spanContext = Telemetry.tracer.contextWithSpan(span)
+        val workflowContext =
+          if (isWorkflow) markedInWorkflow(spanContext).asContextElement() + InWorkflow
+          else spanContext.asContextElement()
+        withContext(workflowContext) {
           val value = block()
           outcome = Result.success(value)
           value
@@ -110,7 +115,7 @@ internal fun <T> Flow<T>.traceWorkflowEntrypoint(
 ): Flow<T> {
   val upstream = this
   return flow {
-    val nested = currentCoroutineContext()[InWorkflow] != null
+    val nested = inWorkflowSpan()
     var collectorFailed = false
     val operation = TelemetryAttributes.OPERATION_INVOKE_WORKFLOW
     val traced =
@@ -124,7 +129,9 @@ internal fun <T> Flow<T>.traceWorkflowEntrypoint(
         },
         isOwnFailure = { !collectorFailed },
       ) { _, spanContext ->
-        upstream.flowOn(spanContext + InWorkflow + WorkflowEntrypoint(workflow)).collect {
+        // The marked telemetry context extends the span's own, so it takes its place.
+        val marked = markedInWorkflow(spanContext.context).asContextElement()
+        upstream.flowOn(marked + InWorkflow + WorkflowEntrypoint(workflow)).collect {
           try {
             emit(it)
           } catch (e: Throwable) {
@@ -179,6 +186,17 @@ private class WorkflowEntrypoint(val workflow: Workflow) : CoroutineContext.Elem
     get() = Key
 
   companion object Key : CoroutineContext.Key<WorkflowEntrypoint>
+}
+
+/**
+ * Whether this coroutine runs in a workflow's span: it carries [InWorkflow], or a telemetry context
+ * that [markedInWorkflow] marked, which a Java caller's coroutine keeps though it drops the
+ * element.
+ */
+private suspend fun inWorkflowSpan(): Boolean {
+  val context = currentCoroutineContext()
+  return context[InWorkflow] != null ||
+    context[TelemetryContextElement]?.let { isMarkedInWorkflow(it.context) } == true
 }
 
 /** Marks code running in a workflow's span, so a workflow started there is flagged nested. */

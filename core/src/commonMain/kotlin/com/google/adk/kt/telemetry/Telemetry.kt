@@ -55,6 +55,16 @@ internal expect fun threadAdkSpanDiffersFrom(context: TelemetryContext): Boolean
  */
 internal expect fun staleThreadContext(element: TelemetryContextElement?): TelemetryContext?
 
+/**
+ * Returns [context] marked as a workflow's span context, so that a workflow started under it, even
+ * from a Java caller whose coroutine carries only its telemetry context, is traced as nested; or
+ * [context] itself where the platform's context can't carry the mark.
+ */
+internal expect fun markedInWorkflow(context: TelemetryContext): TelemetryContext
+
+/** Whether [context] carries the mark that [markedInWorkflow] adds. */
+internal expect fun isMarkedInWorkflow(context: TelemetryContext): Boolean
+
 /** Global entry point for the Telemetry abstraction. */
 object Telemetry {
   // In actual implementation, defaultTracer() provides the platform default

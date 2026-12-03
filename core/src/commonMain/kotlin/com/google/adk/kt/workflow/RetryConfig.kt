@@ -42,11 +42,15 @@ import kotlin.time.Duration.Companion.milliseconds
  *   matched exactly with no subclass matching. A failure is retried when it matches this list or
  *   [exceptionClasses], and any failure is retried when both are null. A
  *   [WorkflowConfigurationException], or the `WorkflowInvariantException` of a replay that timed
- *   out, is never retried, even when listed.
+ *   out, is never retried, even when listed, nor is a pause or a handoff outside a node activation,
+ *   such as under a tool, where neither is supported yet, or a tool node's tool calling
+ *   `Context.runNode`.
  * @property exceptionClasses Failure types to retry on, each also matching its subclasses. A
  *   failure is retried when it matches this list or [exceptions], and any failure is retried when
  *   both are null. A [WorkflowConfigurationException], or the `WorkflowInvariantException` of a
- *   replay that timed out, is never retried, even when matched by a listed class.
+ *   replay that timed out, is never retried, even when matched by a listed class, nor is a pause or
+ *   a handoff outside a node activation, such as under a tool, where neither is supported yet, or a
+ *   tool node's tool calling `Context.runNode`.
  */
 data class RetryConfig(
   val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
@@ -76,6 +80,7 @@ data class RetryConfig(
     // A retry cannot fix a configuration or a replay that no longer follows history.
     if (attemptCount >= maxAttempts) return false
     if (error is WorkflowConfigurationException || error is WorkflowInvariantException) return false
+    if (error is UnsupportedWorkflowException) return false
     if (exceptions == null && exceptionClasses == null) return true
     return errorTypeName(error) in exceptions.orEmpty() ||
       exceptionClasses.orEmpty().any { it.isInstance(error) }

@@ -22,6 +22,7 @@ import com.google.adk.kt.telemetry.otel.OtelTracer.Companion.ADK_SPAN
 import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.api.trace.Span as OpenTelemetrySpan
 import io.opentelemetry.context.Context
+import io.opentelemetry.context.ContextKey
 import java.lang.ThreadLocal
 
 /**
@@ -43,6 +44,17 @@ internal actual fun defaultTracer(): Tracer =
       .setInstrumentationVersion(VERSION)
       .build()
   )
+
+/** The [markedInWorkflow] mark, which derived OpenTelemetry contexts keep. */
+private val IN_WORKFLOW: ContextKey<Boolean> = ContextKey.named("adk-in-workflow")
+
+internal actual fun markedInWorkflow(context: TelemetryContext): TelemetryContext {
+  val otelContext = (context as? OtelTelemetryContext)?.otelContext ?: return context
+  return OtelTelemetryContext(otelContext.with(IN_WORKFLOW, true))
+}
+
+internal actual fun isMarkedInWorkflow(context: TelemetryContext): Boolean =
+  (context as? OtelTelemetryContext)?.otelContext?.get(IN_WORKFLOW) == true
 
 /** Captures the ambient OpenTelemetry [Context] (the host's active span, if any) on this thread. */
 internal actual fun currentTelemetryContext(): TelemetryContext =
@@ -83,8 +95,11 @@ internal fun childTelemetryOrNull(
   if (current == Context.root()) return nodeTelemetry
   val nodeContext = (nodeTelemetry?.context as? OtelTelemetryContext)?.otelContext ?: return null
   val adkSpan = nodeContext.get(ADK_SPAN) ?: return null
-  val withSpan = current.with(OpenTelemetrySpan.fromContext(nodeContext))
-  return OtelTelemetryContext(withSpan.with(ADK_SPAN, adkSpan)).asContextElement()
+  val withSpan = current.with(OpenTelemetrySpan.fromContext(nodeContext)).with(ADK_SPAN, adkSpan)
+  // The node's workflow mark rides along too, so a workflow started there is still nested.
+  val withMark =
+    if (nodeContext.get(IN_WORKFLOW) == true) withSpan.with(IN_WORKFLOW, true) else withSpan
+  return OtelTelemetryContext(withMark).asContextElement()
 }
 
 private val testTracerOverride = ThreadLocal<Tracer>()
