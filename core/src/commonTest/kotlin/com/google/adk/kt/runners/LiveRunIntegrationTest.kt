@@ -788,12 +788,15 @@ class LiveRunIntegrationTest {
   @Test
   fun runLive_runEndsWithToolEventsStillQueued_storesThemBeforeTheStoppedRecords(): Unit = runTest {
     val calls = (1..6).map { FunctionCall(name = "monitor", args = mapOf("n" to it), id = "c$it") }
+    // Each call answers from the background, on a message of its own.
+    val pending = mutableSetOf<String>()
     val script =
       listOf(
         Respond(LlmResponse(content = Content(Role.MODEL, calls.map { Part(functionCall = it) }))),
         AwaitSent("the pending answers") {
-          it is ContentInput &&
-            it.content.parts.count { part -> part.functionResponse != null } == 6
+          if (it is ContentInput)
+            it.content.parts.mapNotNullTo(pending) { p -> p.functionResponse?.id }
+          pending.size == 6
         },
         Respond(LlmResponse(turnComplete = true)),
       )
