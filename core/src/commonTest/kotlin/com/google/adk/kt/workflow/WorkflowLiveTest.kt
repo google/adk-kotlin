@@ -4771,6 +4771,65 @@ class WorkflowLiveTest {
     }
 
   @Test
+  fun chatNode_backgroundToolPausingAfterACleanClose_pausesWithoutWaitingForTheOtherCall() {
+    runTest(BackgroundToolCalls) {
+      // Arrange: after a clean close, the helper pauses at 300 ms while watch never answers.
+      val log = mutableListOf<String>()
+      val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
+          Part(functionCall = FunctionCall("watch")),
+          Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+        )
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(listOf(turn), listOf(modelMessage("Booked."))),
+          log,
+          endsAfterItsTurns = true,
+        )
+      val helper =
+        nonBlocking(SingleTurnAgentTool(pausingHelper())) { body ->
+          chatModel.connections.first().closing.await()
+          delay(300.milliseconds)
+          body()
+        }
+      val watch =
+        nonBlocking(
+          DummyTool(name = "watch", declares = true, onRun = { _, _ -> awaitCancellation() })
+        )
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("check and book"))
+
+      val unused =
+        runLiveWorkflow(
+          Workflow(
+            "wf",
+            listOf(
+              Edge(Start, planner(chatModel, booker(taskModel), tools = listOf(helper, watch)))
+            ),
+          ),
+          queue,
+          sessionService = sessions,
+        ) { event ->
+          if (event.contentText() == "Booked.") queue.close()
+        }
+
+      // Assert: the run waited for the helper and paused at its pause, not after ten seconds.
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(
+        listOf("call helper", "call watch", "call booker"),
+        stored.functionSteps("planner"),
+      )
+      assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+      assertEquals(listOf("planner connect", "planner close"), log)
+      assertTrue(testScheduler.currentTime < 5_000L, "paused at ${testScheduler.currentTime} ms")
+    }
+  }
+
+  @Test
   fun chatNode_backgroundToolPausingAsALaterDelegationEndsTheRound_stillPausesTheRun() =
     runBlocking(BackgroundToolCalls) {
       // Arrange: a later delegation ends the round; the helper pauses as its connection closes.

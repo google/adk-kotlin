@@ -38,15 +38,18 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.jvm.JvmSynthetic
 import kotlin.jvm.Volatile
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -207,6 +210,8 @@ internal class LiveStreamingTools(
     val args: Map<String, Any?>,
     val job: Job,
     val inBackground: Boolean = false,
+    // Completed once a background call's answer waits for the caller, or once its job ends.
+    val answered: CompletableDeferred<Unit> = CompletableDeferred(),
   ) {
     val toolName: String
       get() = tool.name
@@ -338,6 +343,7 @@ internal class LiveStreamingTools(
     errorEvent: Event,
     execute: suspend () -> Event?,
   ) {
+    val answered = CompletableDeferred<Unit>()
     // Lazy, so the call is listed before it can finish and leave the list.
     val job =
       scope.launch(start = CoroutineStart.LAZY) {
@@ -362,9 +368,10 @@ internal class LiveStreamingTools(
                 errorEvent.customMetadata.orEmpty() + (FAILED_LIVE_CALL_IDS_KEY to listOf(callId)),
             )
           }
-        if (answer != null) deliver(answer)
+        if (answer != null) deliver(answer, answered)
       }
-    val call = StreamingCall(tool, callId, emptyMap(), job, inBackground = true)
+    val call =
+      StreamingCall(tool, callId, emptyMap(), job, inBackground = true, answered = answered)
     active.mutate { calls -> calls + call }
     kept.mutate { ids -> ids - callId }
     backgroundIds.mutate { ids -> ids + callId }
@@ -372,6 +379,8 @@ internal class LiveStreamingTools(
       finished.mutate { ids -> ids + callId }
       backgroundIds.mutate { ids -> ids - callId }
       active.mutate { calls -> calls - call }
+      // Last, so a wait that ends on it no longer finds the call running.
+      answered.complete(Unit)
     }
     job.start()
   }
@@ -492,6 +501,55 @@ internal class LiveStreamingTools(
 
   /** Takes every event tools sent the caller that is not delivered yet, oldest first. */
   fun drainEvents(): List<Event> = generateSequence { pollEvent()?.event }.toList()
+
+  /**
+   * Hands [take] the events tools sent the caller, oldest first, until it returns false or the wait
+   * ends: every background call running now has answered, [timeout] has passed, or a call paused.
+   * If [timeout] ended the wait, logs any calls from that snapshot still unanswered afterwards.
+   */
+  // The waiting coroutine only awaits the snapshot's thread-safe `answered` deferreds.
+  @Suppress("UnsafeCoroutineCrossing")
+  suspend fun awaitRunningCalls(timeout: Duration, take: suspend (ToolEvent) -> Boolean) {
+    val running =
+      active.load().filter { it.inBackground && it.job.isActive && !it.answered.isCompleted }
+    // Runs beside the loop, so the timeout never cuts a delivery short.
+    val answeredInTime: Deferred<Boolean> =
+      if (running.isEmpty()) {
+        CompletableDeferred(true)
+      } else {
+        scope.async {
+          withTimeoutOrNull(timeout) { for (call in running) call.answered.await() } != null
+        }
+      }
+    var timedOut = false
+    try {
+      while (true) {
+        val next =
+          undelivered.exchange(null)
+            ?: select {
+              // First, so an answer that is in goes out before the wait ends.
+              events.onReceiveCatching { it.getOrNull() }
+              answeredInTime.onAwait { inTime ->
+                timedOut = !inTime
+                null
+              }
+              pauseInterrupt.onAwait { null }
+            }
+            ?: break
+        if (!take(next)) break
+      }
+    } finally {
+      answeredInTime.cancel()
+    }
+    // A call can still answer after the timeout, while an earlier event is being delivered.
+    val late = running.filter { !it.answered.isCompleted }
+    if (timedOut && late.isNotEmpty()) {
+      logger.warn {
+        "Live tool calls still running after $timeout will be stopped: " +
+          late.joinToString { it.toolName }
+      }
+    }
+  }
 
   /**
    * Cancels every running call and waits for them as [stopAll] does, keeping their final answers
@@ -678,8 +736,11 @@ internal class LiveStreamingTools(
     return internalErrorContent(tool, callId)
   }
 
-  /** Hands a background call's [answer] to the caller and, once the caller has it, to the model. */
-  private suspend fun deliver(answer: Event) {
+  /**
+   * Hands a background call's [answer] to the caller and, once the caller has it, to the model.
+   * Completes [answered] once the answer waits for the caller.
+   */
+  private suspend fun deliver(answer: Event, answered: CompletableDeferred<Unit>) {
     // A stopped call is owed a stopped answer, so its own late one must not reach the caller.
     currentCoroutineContext().ensureActive()
     val content = answer.content ?: return
@@ -714,6 +775,7 @@ internal class LiveStreamingTools(
     }
     // Stored before the model hears it, as an answer in the call's turn would be.
     if (!events.trySend(delivered).isSuccess) return
+    answered.complete(Unit)
     // Waits for the handler too, so a stream the call returned starts after its answer is queued.
     try {
       queued.await()

@@ -476,8 +476,10 @@ internal class LlmAgentTurn(
 
   /**
    * Stops the run's streaming [tools] however the run ended, recording each call it stops. After a
-   * normal end, with no [failure], or a tool's pause, it first hands the caller what the tools
-   * sent. Unless a failure or a cancellation ended the run, a tool's pause then pauses it.
+   * normal end, with no [failure], it first waits up to [LiveRunConfig.toolFinishTimeout] for the
+   * running background calls and hands the caller what the tools sent, without any transfer; after
+   * a tool's pause it drains what was already sent. Unless a failure or a cancellation ended the
+   * run, a tool's pause then pauses it.
    */
   // close and the record run under NonCancellable; a recorded pause throws without suspending.
   @Suppress("SuspendInFinally")
@@ -491,9 +493,16 @@ internal class LlmAgentTurn(
       // Not a pause the caller threw: emitting to it again would break the flow's contract.
       val paused = tools.isToolPause(failure) && currentCoroutineContext().isActive
       if (failure == null || paused) {
-        tools.stopRunning()
+        val timeout = toolFinishTimeout()
         // Emitted first, so the session stores them before the `finally` records the answers.
-        for (event in tools.drainEvents()) emit(event)
+        if (failure == null && timeout > Duration.ZERO) {
+          tools.awaitRunningCalls(timeout) { next ->
+            emit(next.event.withoutTransfer())
+            true
+          }
+        }
+        tools.stopRunning()
+        for (event in tools.drainEvents()) emit(event.withoutTransfer())
       }
     } catch (e: Throwable) {
       end = e
@@ -505,6 +514,9 @@ internal class LlmAgentTurn(
       else if (end is NodeInterruptedException) tools.rethrowWithPauseRequests(end)
     }
   }
+
+  private fun toolFinishTimeout(): Duration =
+    context.runConfig?.live?.toolFinishTimeout ?: LiveRunConfig.DEFAULT_TOOL_FINISH_TIMEOUT
 
   /**
    * Runs one live session, reconnecting it as needed, and emits its events into [collector].
@@ -569,9 +581,9 @@ internal class LlmAgentTurn(
 
       // Before the hang-up check, so a hang-up in the pause skips the handover, as in the turn.
       if (failure == null && result.end == LiveTurnsEnd.CLOSED && !queue.isClosed) {
-        // A clean close that ends the run still delivers buffered tool events, handover included.
+        // Before the close audio save, so a handover answer keeps the audio for applyHandover.
         if (resumptionHandle.load() == null && heldTransfer == null) {
-          deliverBufferedToolEventsOnClose(collector)
+          deliverToolEventsAtClose(queue, collector)
         }
         settleBackgroundHandover(queue)
       }
@@ -812,23 +824,47 @@ internal class LlmAgentTurn(
 
   /**
    * Emits finished background tool answers and streaming tool messages still buffered in
-   * [liveTools] when the server closed the connection cleanly before the receive loop pulled them,
-   * so a transfer or `task_completed` among them still hands over.
+   * [liveTools] when the server closed the connection cleanly, so a transfer or `task_completed`
+   * among them still hands over. Since the run then ends, it also waits up to
+   * [LiveRunConfig.toolFinishTimeout] for the running calls, whose answers can hand over too, and
+   * stops them unless one does.
    */
-  private suspend fun deliverBufferedToolEventsOnClose(collector: FlowCollector<Event>) {
+  private suspend fun deliverToolEventsAtClose(
+    queue: LiveRequestQueue,
+    collector: FlowCollector<Event>,
+  ) {
     val tools = liveTools ?: return
-    // Held until the loop ends, so a stream can't keep it going with new messages.
+    if (pendingHandover.load() != null) return
+    // Held until the wait ends, so a stream can't keep it going with new messages.
     val taken = mutableListOf<LiveStreamingTools.ToolEvent>()
-    while (pendingHandover.load() == null) {
-      val next = tools.pollEvent() ?: break
-      // With no handover pending this takes every event, recording one that hands over.
-      val unused = takesToolEvent(next.event)
-      collector.emit(next.event)
-      pendingHandover.load()?.recordDelivery(next.event)
-      taken += next
+    val take: suspend (LiveStreamingTools.ToolEvent) -> Boolean = { next ->
+      // Once the caller hung up, no handover will run, so the wait keeps going without it.
+      if (queue.isClosed) {
+        collector.emit(next.event.withoutTransfer())
+        true
+      } else {
+        // With no handover pending this takes every event, recording one that hands over.
+        val unused = takesToolEvent(next.event)
+        collector.emit(next.event)
+        pendingHandover.load()?.recordDelivery(next.event)
+        taken += next
+        pendingHandover.load() == null
+      }
     }
-    // Without a handover the run ends now, so no stream may go on.
-    if (pendingHandover.load() == null) return
+    val timeout = toolFinishTimeout()
+    if (timeout > Duration.ZERO) {
+      tools.awaitRunningCalls(timeout, take)
+    } else {
+      while (true) {
+        val next = tools.pollEvent() ?: break
+        if (!take(next)) break
+      }
+    }
+    // Without a handover the run ends now, so no stream may go on, and no call is waited for twice.
+    if (pendingHandover.load() == null) {
+      tools.stopRunning()
+      return
+    }
     // Handled as in the turn, so the streams go on; the stops then drop any queued answer.
     for (event in taken) event.handled.complete(Unit)
   }
