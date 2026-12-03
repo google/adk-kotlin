@@ -17,6 +17,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.callbacks.BeforeToolCallbacksResult
@@ -43,6 +44,8 @@ import com.google.adk.kt.telemetry.capturedJson
 import com.google.adk.kt.telemetry.errorType
 import com.google.adk.kt.telemetry.withSpan
 import com.google.adk.kt.tools.BaseTool
+import com.google.adk.kt.tools.FunctionTool
+import com.google.adk.kt.tools.NodeTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -773,6 +776,7 @@ data class InvocationContext(
       }
 
       // 3. Run after tool callbacks
+      val rawResult = toolResult
       val afterResult = runAfterToolCallbacks(llmAgent, tool, currentArgs, toolContext, toolResult)
       if (afterResult != null) {
         toolResult = afterResult
@@ -786,8 +790,12 @@ data class InvocationContext(
         toTraceJson(toFinalResponseMap(toolResult))
       }
 
-      // Build response event
-      buildResponseEvent(tool, toolResult, toolContext, responseEventId)
+      // The callbacks see the result as a map; what a user sees stays the tool's own output unless
+      // a callback changed it, as in ADK Python.
+      val shownResult =
+        if (afterResult == null || afterResult == toFinalResponseMap(rawResult)) rawResult
+        else afterResult
+      buildResponseEvent(tool, toolResult, toolContext, responseEventId, shownResult)
     }
   }
 
@@ -897,6 +905,7 @@ data class InvocationContext(
     toolResult: Any?,
     toolContext: ToolContext,
     eventId: String,
+    shownResult: Any? = toolResult,
   ): Event {
     return Event(
       id = eventId,
@@ -906,7 +915,7 @@ data class InvocationContext(
         Content(
           role = Role.USER,
           parts =
-            listOf(
+            listOfNotNull(
               Part(
                 functionResponse =
                   FunctionResponse(
@@ -916,12 +925,38 @@ data class InvocationContext(
                     // Stamped outside live runs too, so a tool's answers look the same in history.
                     scheduling = tool.responseScheduling,
                   )
-              )
+              ),
+              skippedSummaryText(tool, toolResult, shownResult, toolContext)?.let {
+                Part(text = it)
+              },
             ),
         ),
       actions = toolContext.actions,
       branch = this.branch,
     )
+  }
+
+  /**
+   * Returns the text ADK Python adds when a [NodeTool] call skips summarization: [shown] itself if
+   * it is a string, else its JSON, so a UI that shows no function responses still shows it. Null
+   * for other calls, errors and empty outputs.
+   */
+  @OptIn(ExperimentalNodeToolApi::class, FrameworkInternalApi::class)
+  private fun skippedSummaryText(
+    tool: BaseTool,
+    result: Any?,
+    shown: Any?,
+    toolContext: ToolContext,
+  ): String? {
+    if (tool !is NodeTool || !toolContext.actions.skipSummarization) return null
+    if (FunctionTool.ERROR_KEY in toFinalResponseMap(result)) return null
+    return when (shown) {
+      null,
+      "",
+      mapOf(BaseTool.RESULT_KEY to null) -> null
+      is String -> shown
+      else -> anyToJsonElement(shown).toString()
+    }
   }
 
   private fun mergeParallelFunctionResponseEvents(events: List<Event>): Event {
