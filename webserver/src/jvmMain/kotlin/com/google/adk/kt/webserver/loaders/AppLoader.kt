@@ -20,8 +20,7 @@ import com.google.adk.kt.apps.App
 
 /**
  * The central interface for loading what the ADK web server serves: apps, agents and workflows,
- * each as an [App] keyed by its app name. Supersedes [AgentLoader]. Implementations must be safe
- * for concurrent calls.
+ * each as an [App] keyed by its app name. Implementations must be safe for concurrent calls.
  */
 interface AppLoader {
 

@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-@file:Suppress("DEPRECATION") // Covers the AgentLoader path kept until 2.0.
-
 package com.google.adk.kt.webserver
 
 import com.google.adk.kt.agents.BaseAgent
@@ -44,10 +42,8 @@ import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
-import com.google.adk.kt.webserver.loaders.AgentLoader
 import com.google.adk.kt.webserver.loaders.AppLoader
 import com.google.adk.kt.webserver.loaders.InMemoryAppLoader
-import com.google.adk.kt.webserver.loaders.SingleAgentLoader
 import com.google.adk.kt.webserver.models.RunResponse
 import com.google.adk.kt.webserver.routes.MAX_LIVE_FRAME_BYTES
 import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
@@ -147,12 +143,6 @@ class FakeAgent(name: String = "mock-agent") : BaseAgent(name = name, descriptio
       )
     )
   }
-}
-
-class FakeAgentLoader : AgentLoader {
-  override fun listAgents() = listOf("mock-agent")
-
-  override fun loadAgent(agentName: String) = if (agentName == "mock-agent") FakeAgent() else null
 }
 
 /** An [AppLoader] serving the agent [newAgent] builds, afresh for each load, as the app [name]. */
@@ -625,21 +615,6 @@ class ApiServerTest {
     assertThat(body).doesNotContain("\"interrupted\"")
   }
 
-  @Test
-  fun runRoute_deprecatedAgentLoaderWithDottedAgentName_runsTheAgent() = testApplication {
-    // Arrange
-    application {
-      adkApiModule(testConfig(agentLoader = SingleAgentLoader(FakeAgent("support.bot"))))
-    }
-
-    // Act
-    val response = client.post("/run") { runBody("support.bot") }
-
-    // Assert
-    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
-    assertThat(response.bodyAsText()).contains("mocked response from Agent mock-agent")
-  }
-
   private fun HttpRequestBuilder.runBody(appName: String) {
     contentType(ContentType.Application.Json)
     setBody(
@@ -842,15 +817,13 @@ class ApiServerTest {
   private fun testConfig(
     plugins: List<Plugin> = emptyList(),
     appLoader: AppLoader = this.appLoader,
-    agentLoader: AgentLoader? = null,
   ) =
     AdkServerConfig(
-      agentLoader = agentLoader,
+      appLoader = appLoader,
       sessionService = sessionService,
       artifactService = artifactService,
       apiServerSpanExporter = ApiServerSpanExporter(),
       plugins = plugins,
-      appLoader = appLoader.takeIf { agentLoader == null },
     )
 
   /** Serves an agent on [model] as the app [COUNTED_APP], keeping its sessions in [sessions]. */

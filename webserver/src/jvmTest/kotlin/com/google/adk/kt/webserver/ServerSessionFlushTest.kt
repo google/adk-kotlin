@@ -347,7 +347,7 @@ class ServerSessionFlushTest {
 
   private fun testConfig(sessionService: SessionService) =
     AdkServerConfig(
-      agentLoader = FakeAgentLoader(),
+      appLoader = FakeAppLoader(),
       sessionService = sessionService,
       artifactService = FakeArtifactService(),
       apiServerSpanExporter = ApiServerSpanExporter(),

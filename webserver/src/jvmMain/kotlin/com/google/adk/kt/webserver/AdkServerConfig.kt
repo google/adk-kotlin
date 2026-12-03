@@ -15,7 +15,6 @@
  */
 
 @file:OptIn(ExperimentalAppInfoFeature::class)
-@file:Suppress("DEPRECATION") // AgentLoader stays until 2.0.
 
 package com.google.adk.kt.webserver
 
@@ -28,22 +27,16 @@ import com.google.adk.kt.plugins.Plugin
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.types.AvatarConfig
-import com.google.adk.kt.webserver.loaders.AgentLoader
-import com.google.adk.kt.webserver.loaders.AgentLoaderApps
 import com.google.adk.kt.webserver.loaders.AppLoader
-import com.google.adk.kt.webserver.loaders.AppLoaderApps
 import com.google.adk.kt.webserver.loaders.InMemoryAppLoader
 import com.google.adk.kt.webserver.loaders.ServedApps
-import com.google.adk.kt.webserver.loaders.SingleAgentLoader
 import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
 
 /**
  * What an [AdkApiServer] or [AdkDevServer][com.google.adk.kt.webserver.dev.AdkDevServer] needs to
  * serve a set of agents over HTTP.
  *
- * @property agentLoader The agents to serve. Deprecated: set [appLoader] instead. Set exactly one
- *   of the two.
- * @property appLoader The apps to serve. Set exactly one of [agentLoader] and this.
+ * @property appLoader The apps to serve.
  * @property captureMessageContent When true the server records prompt and response content, as well
  *   as exception events and messages, into telemetry spans so the Dev UI trace view can display
  *   them. This may capture PII or secrets, so it defaults to false (failed spans record only the
@@ -81,8 +74,7 @@ import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
  *   session without `VIDEO` gets no avatar.
  */
 data class AdkServerConfig(
-  @Deprecated("Use appLoader instead. Scheduled for removal in 2.0.")
-  val agentLoader: AgentLoader? = null,
+  val appLoader: AppLoader,
   val sessionService: SessionService,
   val artifactService: ArtifactService,
   val port: Int = DEFAULT_PORT,
@@ -93,49 +85,12 @@ data class AdkServerConfig(
   val webUiEnabled: Boolean? = null,
   val camelCaseEnforced: Boolean? = null,
   @property:ExperimentalAppInfoFeature val includeAppInfo: Boolean? = null,
-  val appLoader: AppLoader? = null,
   val allowOrigins: List<String> = emptyList(),
   val allowRemoteRequests: Boolean? = null,
   val avatarConfig: AvatarConfig? = null,
 ) {
-  init {
-    require((agentLoader == null) != (appLoader == null)) {
-      "Set exactly one of agentLoader and appLoader."
-    }
-  }
-
-  /** Keeps code compiled against the constructor without [appLoader] linking. */
-  @Deprecated("Binary compatibility only.", level = DeprecationLevel.HIDDEN)
-  constructor(
-    agentLoader: AgentLoader,
-    sessionService: SessionService,
-    artifactService: ArtifactService,
-    port: Int = DEFAULT_PORT,
-    host: String = DEFAULT_HOST,
-    apiServerSpanExporter: ApiServerSpanExporter = ApiServerSpanExporter(),
-    captureMessageContent: Boolean = false,
-    plugins: List<Plugin> = emptyList(),
-    webUiEnabled: Boolean? = null,
-    camelCaseEnforced: Boolean? = null,
-    includeAppInfo: Boolean? = null,
-  ) : this(
-    agentLoader = agentLoader,
-    sessionService = sessionService,
-    artifactService = artifactService,
-    port = port,
-    host = host,
-    apiServerSpanExporter = apiServerSpanExporter,
-    captureMessageContent = captureMessageContent,
-    plugins = plugins,
-    webUiEnabled = webUiEnabled,
-    camelCaseEnforced = camelCaseEnforced,
-    includeAppInfo = includeAppInfo,
-    appLoader = null,
-  )
-
-  /** What the routes serve, chosen once from whichever loader is set. */
-  internal val servedApps: ServedApps =
-    appLoader?.let(::AppLoaderApps) ?: AgentLoaderApps(checkNotNull(agentLoader))
+  /** What the routes serve. */
+  internal val servedApps: ServedApps = ServedApps(appLoader)
 
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -145,7 +100,6 @@ data class AdkServerConfig(
   @AdkJavaInteropApi
   fun toBuilder(): Builder =
     Builder()
-      .agentLoader(agentLoader)
       .appLoader(appLoader)
       .sessionService(sessionService)
       .artifactService(artifactService)
@@ -168,7 +122,7 @@ data class AdkServerConfig(
   @AdkJavaInteropApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
-    private var agentLoader: AgentLoader? = null
+    private var appLoader: AppLoader? = null
     private var sessionService: SessionService? = null
     private var artifactService: ArtifactService? = null
     private var port: Int = DEFAULT_PORT
@@ -179,15 +133,11 @@ data class AdkServerConfig(
     private var webUiEnabled: Boolean? = null
     private var camelCaseEnforced: Boolean? = null
     private var includeAppInfo: Boolean? = null
-    private var appLoader: AppLoader? = null
     private var allowOrigins: List<String> = emptyList()
     private var allowRemoteRequests: Boolean? = null
     private var avatarConfig: AvatarConfig? = null
 
-    @Deprecated("Use appLoader instead. Scheduled for removal in 2.0.")
-    fun agentLoader(agentLoader: AgentLoader?): Builder = apply { this.agentLoader = agentLoader }
-
-    fun appLoader(appLoader: AppLoader?): Builder = apply { this.appLoader = appLoader }
+    fun appLoader(appLoader: AppLoader): Builder = apply { this.appLoader = appLoader }
 
     fun sessionService(sessionService: SessionService): Builder = apply {
       this.sessionService = sessionService
@@ -236,7 +186,7 @@ data class AdkServerConfig(
 
     fun build(): AdkServerConfig =
       AdkServerConfig(
-        agentLoader = agentLoader,
+        appLoader = checkNotNull(appLoader) { "appLoader must be set." },
         sessionService = checkNotNull(sessionService) { "sessionService must be set." },
         artifactService = checkNotNull(artifactService) { "artifactService must be set." },
         port = port,
@@ -247,7 +197,6 @@ data class AdkServerConfig(
         webUiEnabled = webUiEnabled,
         camelCaseEnforced = camelCaseEnforced,
         includeAppInfo = includeAppInfo,
-        appLoader = appLoader,
         allowOrigins = allowOrigins,
         allowRemoteRequests = allowRemoteRequests,
         avatarConfig = avatarConfig,
@@ -262,20 +211,17 @@ data class AdkServerConfig(
     const val DEFAULT_HOST: String = "127.0.0.1"
 
     /**
-     * Config for serving a single [agent], with session and artifact state held in memory.
+     * Config for serving a single [agent] as the app named after it, with session and artifact
+     * state held in memory.
      *
      * That state is lost when the process exits, so this suits a local run or a test rather than a
      * deployment. Serve several agents, or persist state, by building [AdkServerConfig] directly.
+     * Throws [IllegalArgumentException] if the agent's name is not a valid [App.appName].
      */
     @JvmStatic
     @JvmOverloads
     fun inMemory(agent: BaseAgent, port: Int = DEFAULT_PORT): AdkServerConfig =
-      AdkServerConfig(
-        agentLoader = SingleAgentLoader(agent),
-        sessionService = InMemorySessionService(),
-        artifactService = InMemoryArtifactService(),
-        port = port,
-      )
+      inMemory(App(appName = agent.name, rootAgent = agent), port)
 
     /**
      * Config for serving a single [app], such as one rooted on a workflow, with session and

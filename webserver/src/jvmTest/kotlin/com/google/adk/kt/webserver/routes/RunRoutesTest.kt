@@ -118,23 +118,6 @@ class RunRoutesTest {
   }
 
   @Test
-  fun run_agentLoaderServer_unknownSession_answersNotFoundWithoutCreatingIt() {
-    stopServer()
-    startServer(
-      AdkServerConfig.inMemory(
-        LlmAgent(name = APP_NAME, model = model, tools = listOf(WaitForOtherCallTool()))
-      )
-    )
-
-    val response = send(post("/run", RUN_BODY))
-
-    assertThat(response.statusCode()).isEqualTo(404)
-    assertThat(response.body()).isEqualTo("Session not found")
-    assertThat(model.calls.get()).isEqualTo(0)
-    assertThat(send(get(SESSION_PATH)).statusCode()).isEqualTo(404)
-  }
-
-  @Test
   fun runSse_unknownSession_answersNotFoundWithoutCallingTheModel() {
     val response = send(post("/run_sse", RUN_BODY))
 

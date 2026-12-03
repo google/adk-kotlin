@@ -24,8 +24,8 @@ import com.google.adk.kt.models.Model
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.FunctionDeclaration
-import com.google.adk.kt.webserver.loaders.AppLoaderApps
 import com.google.adk.kt.webserver.loaders.InMemoryAppLoader
+import com.google.adk.kt.webserver.loaders.ServedApps
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.flow.Flow
 import org.junit.Test
@@ -43,7 +43,7 @@ class AgentGraphGeneratorTest {
       tools = listOf(FakeTool("tool")),
     )
   private val generator =
-    AgentGraphGenerator(AppLoaderApps(InMemoryAppLoader(App(appName = "root", rootAgent = root))))
+    AgentGraphGenerator(ServedApps(InMemoryAppLoader(App(appName = "root", rootAgent = root))))
 
   @Test
   fun generateGraph_toolCall_highlightsBothNodesAndTheForwardEdge() {

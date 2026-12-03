@@ -45,7 +45,7 @@ import com.google.adk.kt.webserver.FakeArtifactService
 import com.google.adk.kt.webserver.FakeSessionService as SharedFakeSessionService
 import com.google.adk.kt.webserver.liveClient
 import com.google.adk.kt.webserver.loaders.AppLoader
-import com.google.adk.kt.webserver.loaders.AppLoaderApps
+import com.google.adk.kt.webserver.loaders.ServedApps
 import com.google.common.truth.Truth.assertThat
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.webSocket
@@ -212,7 +212,7 @@ private fun ApplicationTestBuilder.installLiveRoutes(
 ) {
   application {
     installLiveWebSockets()
-    routing { liveRoutes(AppLoaderApps(loader), sessionService, FakeArtifactService()) }
+    routing { liveRoutes(ServedApps(loader), sessionService, FakeArtifactService()) }
   }
 }
 
@@ -466,7 +466,7 @@ class LiveRoutesTest {
     application {
       install(WebSockets)
       routing {
-        liveRoutes(AppLoaderApps(FakeAppLoader()), FakeSessionService(), FakeArtifactService())
+        liveRoutes(ServedApps(FakeAppLoader()), FakeSessionService(), FakeArtifactService())
       }
     }
 
@@ -501,7 +501,7 @@ class LiveRoutesTest {
     val server =
       embeddedServer(Netty, port = 0, host = LOOPBACK) {
         installLiveWebSockets()
-        routing { liveRoutes(AppLoaderApps(loader), FakeSessionService(), FakeArtifactService()) }
+        routing { liveRoutes(ServedApps(loader), FakeSessionService(), FakeArtifactService()) }
       }
     server.start(wait = false)
     try {

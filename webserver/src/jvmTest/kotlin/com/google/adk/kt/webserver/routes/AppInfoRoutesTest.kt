@@ -36,8 +36,8 @@ import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.webserver.buildAppInfo
 import com.google.adk.kt.webserver.loaders.AppLoader
-import com.google.adk.kt.webserver.loaders.AppLoaderApps
 import com.google.adk.kt.webserver.loaders.InMemoryAppLoader
+import com.google.adk.kt.webserver.loaders.ServedApps
 import com.google.adk.kt.webserver.models.AppInfo
 import com.google.adk.kt.workflow.Edge
 import com.google.adk.kt.workflow.Start
@@ -337,7 +337,7 @@ class AppInfoRoutesTest {
   fun appInfo_unknownApp_returnsNotFound() = testApplication {
     application {
       install(ContentNegotiation) { json(adkJson) }
-      routing { appInfoRoutes(AppLoaderApps(StubLoader(null))) }
+      routing { appInfoRoutes(ServedApps(StubLoader(null))) }
     }
 
     assertThat(client.get(APP_INFO_URL).status).isEqualTo(HttpStatusCode.NotFound)
@@ -350,7 +350,7 @@ class AppInfoRoutesTest {
     application {
       install(ContentNegotiation) { json(adkJson) }
       routing {
-        appInfoRoutes(AppLoaderApps(InMemoryAppLoader(App(appName = "demo", rootNode = workflow))))
+        appInfoRoutes(ServedApps(InMemoryAppLoader(App(appName = "demo", rootNode = workflow))))
       }
     }
 
@@ -365,7 +365,7 @@ class AppInfoRoutesTest {
   private fun ApplicationTestBuilder.installAppInfo(agent: BaseAgent) {
     application {
       install(ContentNegotiation) { json(adkJson) }
-      routing { appInfoRoutes(AppLoaderApps(StubLoader(agent))) }
+      routing { appInfoRoutes(ServedApps(StubLoader(agent))) }
     }
   }
 

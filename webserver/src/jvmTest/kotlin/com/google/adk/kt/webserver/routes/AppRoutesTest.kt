@@ -20,7 +20,7 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.webserver.loaders.AppLoader
-import com.google.adk.kt.webserver.loaders.AppLoaderApps
+import com.google.adk.kt.webserver.loaders.ServedApps
 import com.google.common.truth.Truth.assertThat
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
@@ -49,7 +49,7 @@ class AppRoutesTest {
     val fakeLoader = FakeAppLoader(appList = listOf("app1", "app2"))
     application {
       install(ContentNegotiation) { json(adkJson) }
-      routing { appRoutes(AppLoaderApps(fakeLoader)) }
+      routing { appRoutes(ServedApps(fakeLoader)) }
     }
 
     val response = client.get("/list-apps")
@@ -65,7 +65,7 @@ class AppRoutesTest {
     val fakeLoader = FakeAppLoader(appList = emptyList())
     application {
       install(ContentNegotiation) { json(adkJson) }
-      routing { appRoutes(AppLoaderApps(fakeLoader)) }
+      routing { appRoutes(ServedApps(fakeLoader)) }
     }
 
     val response = client.get("/list-apps")

@@ -15,7 +15,6 @@
  */
 
 @file:OptIn(ExperimentalAppInfoFeature::class)
-@file:Suppress("DEPRECATION") // Covers the AgentLoader path kept until 2.0.
 
 package com.google.adk.kt.webserver
 
@@ -75,7 +74,6 @@ class AdkServerConfigTest {
   fun inMemory_rejectsARunForAnUnknownAppName() = testApplication {
     application { adkApiModule(AdkServerConfig.inMemory(agent)) }
 
-    // The single-agent loader used to answer with its agent whatever name was asked for.
     val response =
       client.post("/run") {
         header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
@@ -131,37 +129,12 @@ class AdkServerConfigTest {
   }
 
   @Test
-  fun inMemory_agentWithDottedName_servesItUnderThatName() = testApplication {
+  fun inMemory_agentNameNotAValidAppName_throws() {
     // Arrange
     val dotted = FakeAgent("support.bot")
 
-    // Act
-    application { adkApiModule(AdkServerConfig.inMemory(dotted).copy(includeAppInfo = true)) }
-
-    // Assert
-    assertThat(client.get("/list-apps").bodyAsText()).isEqualTo("[\"support.bot\"]")
-    assertThat(client.get("/apps/support.bot/app-info").status).isEqualTo(HttpStatusCode.OK)
-  }
-
-  @Test
-  fun constructor_bothOrNeitherLoader_throws() {
-    // Arrange
-    val sessions = InMemorySessionService()
-    val artifacts = InMemoryArtifactService()
-    val apps = InMemoryAppLoader(App(appName = "demo_app", rootAgent = agent))
-
     // Act + Assert
-    assertThrows(IllegalArgumentException::class.java) {
-      AdkServerConfig(
-        agentLoader = FakeAgentLoader(),
-        sessionService = sessions,
-        artifactService = artifacts,
-        appLoader = apps,
-      )
-    }
-    assertThrows(IllegalArgumentException::class.java) {
-      AdkServerConfig(sessionService = sessions, artifactService = artifacts)
-    }
+    assertThrows(IllegalArgumentException::class.java) { AdkServerConfig.inMemory(dotted) }
   }
 
   @Test
@@ -179,7 +152,6 @@ class AdkServerConfigTest {
 
     // Assert
     assertThat(config.appLoader).isSameInstanceAs(apps)
-    assertThat(config.agentLoader).isNull()
     assertThat(config.toBuilder().build()).isEqualTo(config)
   }
 
@@ -191,8 +163,11 @@ class AdkServerConfigTest {
         .sessionService(InMemorySessionService())
         .artifactService(InMemoryArtifactService())
 
-    // Act + Assert
-    assertThrows(IllegalArgumentException::class.java) { builder.build() }
+    // Act
+    val e = assertThrows(IllegalStateException::class.java) { builder.build() }
+
+    // Assert
+    assertThat(e).hasMessageThat().contains("appLoader")
   }
 
   @Test
@@ -217,14 +192,14 @@ class AdkServerConfigTest {
 
   @Test
   fun builder_appliesEveryProvidedValue() {
-    val loader = FakeAgentLoader()
+    val loader = FakeAppLoader()
     val sessions = InMemorySessionService()
     val artifacts = InMemoryArtifactService()
     val exporter = ApiServerSpanExporter()
 
     val config =
       AdkServerConfig.builder()
-        .agentLoader(loader)
+        .appLoader(loader)
         .sessionService(sessions)
         .artifactService(artifacts)
         .port(9123)
@@ -238,7 +213,7 @@ class AdkServerConfigTest {
         .avatarConfig(AvatarConfig(avatarName = "avatar-1"))
         .build()
 
-    assertThat(config.agentLoader).isSameInstanceAs(loader)
+    assertThat(config.appLoader).isSameInstanceAs(loader)
     assertThat(config.sessionService).isSameInstanceAs(sessions)
     assertThat(config.artifactService).isSameInstanceAs(artifacts)
     assertThat(config.port).isEqualTo(9123)
@@ -254,14 +229,28 @@ class AdkServerConfigTest {
 
   @Test
   fun builder_requiresSessionAndArtifactServices() {
-    assertThrows(IllegalStateException::class.java) { AdkServerConfig.builder().build() }
+    // Arrange
+    val withoutSessions =
+      AdkServerConfig.builder()
+        .appLoader(FakeAppLoader())
+        .artifactService(InMemoryArtifactService())
+    val withoutArtifacts =
+      AdkServerConfig.builder().appLoader(FakeAppLoader()).sessionService(InMemorySessionService())
+
+    // Act
+    val noSessions = assertThrows(IllegalStateException::class.java) { withoutSessions.build() }
+    val noArtifacts = assertThrows(IllegalStateException::class.java) { withoutArtifacts.build() }
+
+    // Assert
+    assertThat(noSessions).hasMessageThat().contains("sessionService")
+    assertThat(noArtifacts).hasMessageThat().contains("artifactService")
   }
 
   @Test
   fun toBuilder_matchesCopy() {
     val config =
       AdkServerConfig(
-        agentLoader = FakeAgentLoader(),
+        appLoader = FakeAppLoader(),
         sessionService = InMemorySessionService(),
         artifactService = InMemoryArtifactService(),
         port = 9123,

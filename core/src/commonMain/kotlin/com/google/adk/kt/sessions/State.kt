@@ -17,7 +17,6 @@
 package com.google.adk.kt.sessions
 
 import kotlin.jvm.JvmField
-import kotlin.jvm.JvmStatic
 
 /**
  * A thread-safe state map that maintains the current value and tracks modifications.
@@ -145,12 +144,6 @@ class State(
 
     /** Sentinel object to mark removed entries in the delta map. */
     @JvmField val REMOVED: Any = RemovedSentinel
-
-    /** Returns [REMOVED], for Java code written before it was a field. */
-    @Deprecated("Read the State.REMOVED field instead.", ReplaceWith("REMOVED"))
-    @JvmStatic
-    @Suppress("FunctionName")
-    fun getREMOVED(): Any = REMOVED
   }
 }
 
