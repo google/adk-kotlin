@@ -629,6 +629,29 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun runInBackground_batch_answersOrStopsEachCallUnderItsOwnId() {
+    runBlocking {
+      val failing = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val stopping = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+      val batch = mapOf("a1" to DummyTool("lookup"), "a2" to DummyTool("notify"))
+
+      failing.runInBackground(batch, errorEvent) { throw AssertionError("secret") }
+      val failed = withTimeout(5.seconds) { failing.nextEvent() }.also { it.handled.complete(Unit) }
+      stopping.runInBackground(batch, errorEvent) { awaitCancellation() }
+      val stopped = stopping.close().background
+      val unused = failing.close()
+
+      assertThat(failed.event.functionResponses().map { it.id to it.response.keys })
+        .containsExactly("a1" to setOf("error"), "a2" to setOf("error"))
+      assertThat(
+          stopped.flatMap { it.parts }.map { it.functionResponse?.id to it.functionResponse?.name }
+        )
+        .containsExactly("a1" to "lookup", "a2" to "notify")
+    }
+  }
+
+  @Test
   fun nextEvent_backgroundCallPausesItsNode_throwsThePauseAfterTheAnswerSentBefore(): Unit =
     runBlocking(InNodeRun) {
       val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
@@ -982,21 +1005,42 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun runInBackground_callFails_errorAnswerCarriesTheToolsScheduling() {
+    runBlocking {
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+
+      val answer =
+        try {
+          tools.runInBackground(ScheduledTool { "done" }, "b1", errorEvent) { error("secret") }
+          tools.nextEvent().event
+        } finally {
+          withContext(NonCancellable) { tools.close() }
+        }
+
+      assertThat(answer.functionResponses().map { it.response.keys to it.scheduling })
+        .containsExactly(setOf("error") to WHEN_IDLE)
+    }
+  }
+
+  @Test
   fun close_finalAnswers_carryTheToolsScheduling() {
     runBlocking {
       val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
       val tool = ScheduledTool { flow<String> { awaitCancellation() } }
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
 
       tools.startStream(tool, "c1")
+      tools.runInBackground(tool, "b1", errorEvent) { awaitCancellation() }
       val closed = tools.close()
 
       assertThat(
-          closed.streams
+          (closed.streams + closed.background)
             .flatMap { it.parts }
             .mapNotNull { it.functionResponse }
             .map { it.id to it.scheduling }
         )
-        .containsExactly("c1" to WHEN_IDLE)
+        .containsExactly("c1" to WHEN_IDLE, "b1" to WHEN_IDLE)
     }
   }
 

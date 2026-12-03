@@ -45,6 +45,7 @@ import com.google.adk.kt.processors.IdentityProcessor
 import com.google.adk.kt.processors.InstructionsProcessor
 import com.google.adk.kt.processors.LlmRequestProcessor
 import com.google.adk.kt.processors.LlmResponseProcessor
+import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.processors.OutputSchemaProcessor
 import com.google.adk.kt.processors.RequestConfirmationProcessor
 import com.google.adk.kt.processors.RequestCredentialProcessor
@@ -57,6 +58,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.GenerateContentConfig
+import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -70,11 +72,14 @@ import com.google.adk.kt.workflow.unsupportedLiveTaskDelegation
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmStatic
 import kotlin.jvm.JvmSynthetic
+import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
@@ -82,6 +87,9 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -533,8 +541,16 @@ class LlmAgent(
     if (resumedTasks && agentContext.liveRequestQueue?.isClosed == true) return@flow
     val finish = finishTool?.let(::FinishState)
     val liveRun = agentContext.liveRun
+    val finishTimeout =
+      agentContext.runConfig?.live?.toolFinishTimeout ?: LiveRunConfig.DEFAULT_TOOL_FINISH_TIMEOUT
     while (true) {
-      val round = DelegationRound(liveRun != null, context.session.events, context.isolationScope)
+      val round =
+        DelegationRound(
+          liveRun != null,
+          context.session.events,
+          context.isolationScope,
+          finishTimeout,
+        )
       try {
         // Claimed before connecting, and held only while the round's connection is open.
         val claim = liveRun?.claimLiveNode(context.nodePath)
@@ -547,14 +563,16 @@ class LlmAgent(
               agentContext.copy(runConfig = agentContext.runConfig?.forNewLiveSession())
             }
           val events = if (liveRun != null) runLive(roundContext) else runAsync(agentContext)
-          emitAll(
-            events.transformWhile { event ->
-              if (round.live && event.content?.parts?.any { it.fileData != null } == true) {
-                round.recordingIds += event.id
+          collectWithinFinishWait(round) { emitting ->
+            emitAll(
+              events.transformWhile { event ->
+                emitting.withLock {
+                  if (round.live && event.hasFileData()) round.recordingIds += event.id
+                  emitRoundEvent(context, event, round, finish, toolsByName)
+                }
               }
-              emitRoundEvent(context, event, round, finish, toolsByName)
-            }
-          )
+            )
+          }
         } finally {
           claim?.release()
         }
@@ -582,6 +600,7 @@ class LlmAgent(
           storeAbandonedHeldEvents(context, agentContext, liveRun, round)
           val unused = liveRun.takeSentAnswers(context.nodePath)
           val unusedHistory = liveRun.takeSentHistoryAnswerEvents(context.nodePath)
+          val unusedBoundary = liveRun.takeTurnBoundary(context.nodePath)
           // Queued answers to the step's calls would otherwise reach a task's connection.
           liveRun.requestQueue.discardAnswersTo(round.stepCalls)
           recordDeferredFinalAnswers(context, liveRun)
@@ -610,6 +629,7 @@ class LlmAgent(
     val live: Boolean,
     private val sessionEvents: List<Event>,
     private val isolationScope: String?,
+    val finishTimeout: Duration,
   ) {
     /** The task delegations the model made this round; empty until it makes some. */
     var delegations = emptyList<FunctionCall>()
@@ -617,7 +637,10 @@ class LlmAgent(
     /** Long-running calls of this round that no response has answered yet. */
     val pendingLongRunningCalls = mutableSetOf<String>()
 
-    /** The delegating step's calls besides its delegations; see [waitedCallIds]. */
+    /**
+     * The delegating step's calls besides its delegations, or the calls of the turn that finished a
+     * live task; see [waitedCallIds].
+     */
     var stepCalls = emptySet<String>()
 
     /** The [stepCalls] still unanswered: by a response, or by the caller for a long-running one. */
@@ -626,7 +649,10 @@ class LlmAgent(
     /** The [stepCalls] whose answers have not yet been written to the live connection. */
     val unwrittenCalls = mutableSetOf<String>()
 
-    /** Response event ids of this delegating step mapped to the [stepCalls] they answered. */
+    /** Calls whose answers have been written to the live connection in this round so far. */
+    val writtenCalls = mutableSetOf<String>()
+
+    /** Response event ids of this round mapped to the call ids they answered. */
     val answerEventCalls = mutableMapOf<String, List<String>>()
 
     /** Session event ids present when this step delegated, or null before [delegations] is set. */
@@ -656,6 +682,23 @@ class LlmAgent(
       }
     }
 
+    /** Calls answered in this round so far, including before the step delegates or finishes. */
+    val answeredCalls = mutableSetOf<String>()
+
+    /**
+     * The calls of the model's current live turn, which may arrive across several messages; see
+     * [waitedCallIds].
+     */
+    val turnCalls = mutableSetOf<String>()
+
+    /** Whether the model's live turn has ended, so its next step starts a new [turnCalls] set. */
+    var turnEnded = false
+
+    /** Completes once a live task's finish waits for the remaining [callsDue] of its turn. */
+    val finishing = CompletableDeferred<Unit>()
+
+    /** Whether this round has seen its terminal `finish_task` response. */
+    var finished = false
     /**
      * Whether the live delegating step has only long-running calls left, which the caller answers
      * over the connection, so the caller must see them now.
@@ -803,8 +846,11 @@ class LlmAgent(
    */
   private suspend fun FlowCollector<Any?>.emitAuthored(context: Context, event: Event) {
     if (event.author.isNotEmpty()) context.eventAuthor = event.author
-    emit(event)
-    context.eventAuthor = name
+    try {
+      emit(event)
+    } finally {
+      context.eventAuthor = name
+    }
   }
 
   /**
@@ -981,7 +1027,7 @@ class LlmAgent(
                 context,
                 agentContext,
                 liveRun,
-                cancelledEagerResponsesEvent(agentContext, unanswered),
+                cancelledEagerResponsesEvent(agentContext, unanswered, outOfTurn = round.finished),
               )
             }
           }
@@ -996,10 +1042,11 @@ class LlmAgent(
     }
   }
 
-  /** Builds the response event answering [calls] whose delegating round ended before they did. */
+  /** Builds the response event answering [calls] whose round ended before they did. */
   private fun cancelledEagerResponsesEvent(
     agentContext: InvocationContext,
     calls: List<FunctionCall>,
+    outOfTurn: Boolean,
   ): Event =
     Event(
       invocationId = agentContext.invocationId,
@@ -1017,6 +1064,7 @@ class LlmAgent(
               )
             },
         ),
+      customMetadata = if (outOfTurn) mapOf(OUT_OF_TURN_ANSWER_KEY to true) else null,
     )
 
   /** Returns [event] carrying the output write of [round]'s finish when it is that finish. */
@@ -1083,9 +1131,10 @@ class LlmAgent(
   }
 
   /**
-   * Emits [event] from a round and returns whether the round goes on. Once the model delegates
-   * tasks, the round only keeps that step's tool responses; a task run ends with its successful
-   * `finish_task` response, and a live round also ends at a `transfer_to_agent` handoff.
+   * Emits [event] from a round and returns whether the round goes on. After task delegation, the
+   * round keeps only that step's tool responses. A task run ends on a successful `finish_task`
+   * response (once its turn's other calls answer in a live run), and a live round also ends on a
+   * `transfer_to_agent` handoff.
    */
   private suspend fun FlowCollector<Any?>.emitRoundEvent(
     context: Context,
@@ -1096,24 +1145,37 @@ class LlmAgent(
   ): Boolean {
     // Drain answers written before [event], so a reused call id in [event] is never cleared early.
     context.invocationContext.liveRun?.let {
+      if (it.takeTurnBoundary(context.nodePath)) round.turnEnded = true
       val sent = it.takeSentAnswers(context.nodePath)
       // Only a long-running call waits on the caller; any other call waits for its own answer.
-      round.callsDue -= sent.intersect(round.pendingLongRunningCalls)
+      val answeredByCaller = sent.intersect(round.pendingLongRunningCalls)
+      round.callsDue -= answeredByCaller
+      round.answeredCalls += answeredByCaller
       round.pendingLongRunningCalls -= sent
       round.unwrittenCalls -= sent
+      round.writtenCalls += sent
       for (eventId in it.takeSentHistoryAnswerEvents(context.nodePath)) {
-        round.answerEventCalls.remove(eventId)?.let(round.unwrittenCalls::removeAll)
+        round.answerEventCalls.remove(eventId)?.let { ids ->
+          round.unwrittenCalls -= ids
+          round.writtenCalls += ids
+        }
       }
     }
     round.pendingLongRunningCalls += event.longRunningToolIds
-    val stepAnswered = mutableListOf<String>()
+    val answeredIds = mutableListOf<String>()
     for (response in event.functionResponses()) {
       val id = response.id ?: continue
       round.pendingLongRunningCalls -= id
       round.callsDue -= id
-      if (id in round.stepCalls) stepAnswered += id
+      round.answeredCalls += id
+      answeredIds += id
     }
-    if (stepAnswered.isNotEmpty()) round.answerEventCalls[event.id] = stepAnswered
+    if (answeredIds.isNotEmpty()) round.answerEventCalls[event.id] = answeredIds
+    val branch = context.invocationContext.branch
+    if (round.live && !round.finishing.isCompleted && round.delegations.isEmpty()) {
+      trackTurnCalls(event, round, branch, toolsByName)
+    }
+    if (round.finishing.isCompleted) return emitWhileFinishing(context, event, round, branch)
     if (round.delegations.isNotEmpty()) {
       return emitDelegatingStepResponse(context, event, round)
     }
@@ -1125,6 +1187,7 @@ class LlmAgent(
           return true
         }
         is FinishStep.Done -> {
+          round.finished = true
           val key = outputKey?.takeIf { it.isNotEmpty() }
           if (key != null && step.output != null) {
             if (round.live) {
@@ -1133,8 +1196,19 @@ class LlmAgent(
               context.updateState(key, step.output)
             }
           }
+          val handsOver = round.live && event.actions.transferToAgent != null
+          if (handsOver) round.handedOff = true
           emitEnding(context, round, event.copy(output = step.output))
-          return false
+          if (round.live) {
+            round.stepCalls = round.turnCalls.toSet()
+            // A live finish waits for its turn's other calls, but not for those the caller answers.
+            round.callsDue += round.stepCalls - round.answeredCalls - round.pendingLongRunningCalls
+          }
+          if (handsOver || round.finishTimeout <= Duration.ZERO || round.callsDue.isEmpty()) {
+            return false
+          }
+          round.finishing.complete(Unit)
+          return true
         }
         null -> {}
       }
@@ -1158,9 +1232,16 @@ class LlmAgent(
     }
     if (round.delegations.isNotEmpty()) {
       round.markDelegated()
-      round.stepCalls = waitedCallIds(event, toolsByName)
-      round.callsDue += round.stepCalls
-      round.unwrittenCalls += round.stepCalls
+      // A live step also includes the calls its turn sent in earlier messages.
+      if (round.live) {
+        round.stepCalls = round.turnCalls.toSet()
+        round.callsDue += round.stepCalls - round.answeredCalls
+        round.unwrittenCalls += round.stepCalls - round.writtenCalls
+      } else {
+        round.stepCalls = waitedCallIds(event, toolsByName)
+        round.callsDue += round.stepCalls
+        round.unwrittenCalls += round.stepCalls
+      }
     }
     // A step waiting only on the caller shows it the calls now; any other delegating step is held.
     if (round.delegations.isNotEmpty() && !round.waitsOnTheCaller) {
@@ -1183,7 +1264,7 @@ class LlmAgent(
   ): Boolean {
     val branch = context.invocationContext.branch
     // A saved recording is the turn's history, not the model's next step, so it goes out now.
-    if (round.live && event.content?.parts?.any { it.fileData != null } == true) {
+    if (round.live && event.hasFileData()) {
       emitAuthored(context, event)
       return true
     }
@@ -1224,6 +1305,120 @@ class LlmAgent(
     }
     return continues
   }
+
+  /**
+   * Records [event]'s calls in the current live turn of [round]. A completed turn, an interruption,
+   * or non-transcription user content marks the turn ended after [event], whose own calls stay in
+   * it.
+   */
+  private fun trackTurnCalls(
+    event: Event,
+    round: DelegationRound,
+    branch: String?,
+    toolsByName: Map<String, BaseTool>,
+  ) {
+    if (
+      event.author == Role.USER &&
+        event.inputTranscription == null &&
+        event.functionResponses().isEmpty() &&
+        !event.hasFileData()
+    ) {
+      round.turnEnded = true
+      return
+    }
+    if (!isOwnStep(event, branch)) return
+    val content = event.content
+    if (
+      !event.partial &&
+        content != null &&
+        (content.role == Role.MODEL || content.role == null) &&
+        event.functionResponses().isEmpty() &&
+        !event.hasFileData()
+    ) {
+      if (round.turnEnded) {
+        round.turnCalls.clear()
+        round.answerEventCalls.clear()
+        round.turnEnded = false
+      }
+      val added = waitedCallIds(event, toolsByName)
+      round.turnCalls += added
+      round.answeredCalls -= added
+      round.writtenCalls -= added
+      if (added.isNotEmpty() && round.answerEventCalls.isNotEmpty()) {
+        val entries = round.answerEventCalls.iterator()
+        while (entries.hasNext()) {
+          val entry = entries.next()
+          val remaining = entry.value - added
+          if (remaining.isEmpty()) entries.remove() else entry.setValue(remaining)
+        }
+      }
+    }
+    val completedTurn =
+      event.turnComplete && event.interactionStatus != InteractionStatus.IN_PROGRESS
+    if (completedTurn || event.interrupted) round.turnEnded = true
+  }
+
+  /**
+   * Emits [event] while a live task's finish waits for the other calls of its turn, and returns
+   * whether the round goes on. A new call or handoff ends the wait before running it, since the
+   * task has already finished.
+   */
+  private suspend fun FlowCollector<Any?>.emitWhileFinishing(
+    context: Context,
+    event: Event,
+    round: DelegationRound,
+    branch: String?,
+  ): Boolean {
+    val own = isOwnStep(event, branch)
+    if (own && event.functionCalls().isNotEmpty()) return false
+    val handsOver = own && event.actions.transferToAgent != null
+    if (handsOver && event.functionResponses().isEmpty()) return false
+    val kept =
+      if (!handsOver) event else event.copy(actions = event.actions.copy(transferToAgent = null))
+    // Speech and answers go out now, so only the finish waits.
+    emitAuthored(context, kept)
+    return !handsOver && round.callsDue.isNotEmpty()
+  }
+
+  /**
+   * Runs [collect], cut short once a live task's finish has waited [DelegationRound.finishTimeout]
+   * for the remaining calls of its turn; the round's end then stops any calls still running.
+   * Holding the passed [Mutex] keeps the timeout from cutting an event's downstream emission short.
+   */
+  // Mutex is concurrency-safe and guards round.callsDue across collect and limit.
+  @Suppress("UnsafeCoroutineCrossing")
+  private suspend fun collectWithinFinishWait(
+    round: DelegationRound,
+    collect: suspend (Mutex) -> Unit,
+  ) {
+    val timeout = round.finishTimeout
+    if (!round.live || timeout <= Duration.ZERO) return collect(Mutex())
+    val finishing = round.finishing
+    val emitting = Mutex()
+    try {
+      coroutineScope {
+        val limit = launch {
+          finishing.await()
+          delay(timeout)
+          emitting.withLock { if (round.callsDue.isNotEmpty()) throw FinishWaitTimeout() }
+        }
+        try {
+          collect(emitting)
+        } finally {
+          limit.cancel()
+        }
+      }
+    } catch (e: FinishWaitTimeout) {
+      currentCoroutineContext().ensureActive()
+      logger.warn {
+        "Live tool calls (${round.callsDue.size}) still running $timeout after `finish_task` " +
+          "will be stopped."
+      }
+    }
+  }
+
+  /** Thrown once a live task's wait for the remaining calls of its turn expires. */
+  private class FinishWaitTimeout : Exception()
 
   /** Answers a deferred transfer [call], which hands off once this run ends. */
   private suspend fun FlowCollector<Any?>.emitDeferredTransfer(
@@ -1400,6 +1595,9 @@ class LlmAgent(
         !event.outputTranscription?.text.isNullOrEmpty() ||
         !event.inputTranscription?.text.isNullOrEmpty() ||
         event.interrupted)
+
+  /** Whether this event carries a saved artifact reference (`fileData`). */
+  private fun Event.hasFileData(): Boolean = content?.parts?.any { it.fileData != null } == true
 
   /** Whether [event] is this agent's own step on [branch], not one from a run on a sub-branch. */
   private fun isOwnStep(event: Event, branch: String?): Boolean =

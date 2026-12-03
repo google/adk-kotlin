@@ -66,7 +66,9 @@ enum class ToolExecutionMode {
    * Runs tool calls one after another in request order, awaiting each before starting the next.
    *
    * This orders external side effects and callbacks across calls; `stateDelta` writes still stay
-   * isolated per call and merge into the session at the end of the turn.
+   * isolated per call and merge into the session at the end of the turn. A live run orders the
+   * calls of one model message in the background, while streams, handovers and non-blocking calls
+   * run beside.
    */
   SEQUENTIAL,
 }
