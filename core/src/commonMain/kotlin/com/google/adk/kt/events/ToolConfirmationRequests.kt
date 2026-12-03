@@ -22,6 +22,14 @@ import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.Part
 
 /**
+ * Whether this call has the confirmation request's name, `adk_request_confirmation`. The name
+ * doesn't show that ADK made the call, so a caller that relies on it checks more, such as the
+ * event's author and long-running IDs.
+ */
+internal val FunctionCall.isConfirmationRequest: Boolean
+  get() = name == FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+
+/**
  * Recovers the original `FunctionCall` that this synthetic `adk_request_confirmation` call was
  * created to gate, from the synth call's `args[`[FunctionCall.ORIGINAL_FUNCTION_CALL_KEY]`]`
  * payload.

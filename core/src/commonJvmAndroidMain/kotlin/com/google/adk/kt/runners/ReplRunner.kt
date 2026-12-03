@@ -19,6 +19,7 @@ package com.google.adk.kt.runners
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.ToolConfirmation
+import com.google.adk.kt.events.isConfirmationRequest
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -254,9 +255,7 @@ open class ReplRunner(agent: BaseAgent) : InMemoryRunner(agent) {
       val call =
         event.functionCalls().firstOrNull { fc ->
           val id = fc.id
-          id != null &&
-            id in event.longRunningToolIds &&
-            fc.name != FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+          id != null && id in event.longRunningToolIds && !fc.isConfirmationRequest
         } ?: return null
       val options = (call.args["options"] as? List<*>)?.map { it.toString() }
       return PendingInputRequest(callId = call.id!!, toolName = call.name, options = options)
@@ -291,10 +290,7 @@ open class ReplRunner(agent: BaseAgent) : InMemoryRunner(agent) {
     @VisibleForTesting
     internal fun resolvePendingConfirmations(event: Event): Map<String, ToolConfirmation> {
       if (event.actions.requestedToolConfirmations.isEmpty()) return emptyMap()
-      val synthCalls =
-        event.functionCalls().filter {
-          it.name == FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-        }
+      val synthCalls = event.functionCalls().filter { it.isConfirmationRequest }
       if (synthCalls.isEmpty()) return emptyMap()
       // Pair each synthetic call's id with the matching ToolConfirmation (the wire-format resume
       // path expects FunctionResponses keyed by the SYNTHETIC call id, not the original tool call

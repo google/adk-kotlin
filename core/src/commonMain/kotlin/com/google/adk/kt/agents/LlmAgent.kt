@@ -32,6 +32,7 @@ import com.google.adk.kt.describesOnlyObjects
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.events.applyRewinds
+import com.google.adk.kt.events.isConfirmationRequest
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.processors.AgentTransferProcessor
@@ -1292,7 +1293,7 @@ class LlmAgent(
   private fun startsModelRound(event: Event, branch: String?, round: DelegationRound): Boolean =
     isOwnStep(event, branch) &&
       isModelContent(event, round) &&
-      event.functionCalls().none { it.name == FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME }
+      event.functionCalls().none { it.isConfirmationRequest }
 
   /**
    * Whether [event] holds the model's content. Gemini Live sends the model's audio with no role, so

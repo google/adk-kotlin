@@ -21,6 +21,7 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.events.embeddedOriginalCall
+import com.google.adk.kt.events.isConfirmationRequest
 import com.google.adk.kt.events.parseToolConfirmation
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
@@ -93,9 +94,7 @@ internal class RequestConfirmationProcessor : LlmRequestProcessor {
       events
         .asSequence()
         .flatMap { event -> event.functionCalls().asSequence().map { it to event.author } }
-        .filter { (call, _) ->
-          call.id != null && call.name != FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-        }
+        .filter { (call, _) -> call.id != null && !call.isConfirmationRequest }
         .fold(mutableMapOf<String, AuthoredCall>()) { acc, (call, author) ->
           val id = call.id!!
           val existing = acc[id]
