@@ -487,11 +487,11 @@ internal class LiveStreamingTools(
     }
   }
 
+  /** Takes the oldest event a tool sent the caller that is not delivered yet, or null if none. */
+  fun pollEvent(): ToolEvent? = undelivered.exchange(null) ?: events.tryReceive().getOrNull()
+
   /** Takes every event tools sent the caller that is not delivered yet, oldest first. */
-  fun drainEvents(): List<Event> = buildList {
-    undelivered.exchange(null)?.let { add(it.event) }
-    addAll(generateSequence { events.tryReceive().getOrNull()?.event })
-  }
+  fun drainEvents(): List<Event> = generateSequence { pollEvent()?.event }.toList()
 
   /**
    * Cancels every running call and waits for them as [stopAll] does, keeping their final answers
