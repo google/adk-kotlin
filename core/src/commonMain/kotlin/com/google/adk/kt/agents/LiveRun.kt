@@ -165,6 +165,23 @@ internal class LiveRun(
     }
   }
 
+  /** The answer event ids a live node's fresh connection sent in its history. */
+  private val sentHistoryAnswerEvents = AtomicReference(emptyMap<String, Set<String>>())
+
+  /** Records that the live node at [nodePath] sent history holding answer [eventIds]. */
+  fun recordSentHistoryAnswerEvents(nodePath: String, eventIds: Set<String>) {
+    sentHistoryAnswerEvents.mutate { it + (nodePath to it[nodePath].orEmpty() + eventIds) }
+  }
+
+  /** Takes the answer event ids [recordSentHistoryAnswerEvents] recorded for [nodePath]. */
+  fun takeSentHistoryAnswerEvents(nodePath: String): Set<String> {
+    while (true) {
+      val sent = sentHistoryAnswerEvents.load()
+      val taken = sent[nodePath] ?: return emptySet()
+      if (sentHistoryAnswerEvents.compareAndSet(sent, sent - nodePath)) return taken
+    }
+  }
+
   /**
    * Leaves [saves], which a turn of the live node at [nodePath] left running when its round ended
    * it, for that round to wait for, emit and cancel.

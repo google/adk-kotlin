@@ -720,6 +720,10 @@ internal class LlmAgentTurn(
     ) {
       connection.sendHistory(request.contents)
     }
+    // Answers sent in a fresh session's history are no longer unwritten on this connection.
+    val nodePath = nodePath() ?: return
+    val inHistory = liveRun().historyAnswerIds
+    if (inHistory.isNotEmpty()) liveRun().recordSentHistoryAnswerEvents(nodePath, inHistory)
   }
 
   /**

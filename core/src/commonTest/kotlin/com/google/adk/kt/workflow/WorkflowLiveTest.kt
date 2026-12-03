@@ -55,6 +55,7 @@ import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.nonBlockingTool
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
@@ -85,11 +86,13 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -100,7 +103,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * A live-only model whose connections each answer their inputs with the turns of their own script,
  * in connect order, completing each turn only if [completesTurns]. Connects and closes go to [log],
- * and a send of the text [stallOn] never completes.
+ * and on its first connection a send of the text [stallOn] never completes.
  */
 private class LiveNodeModel(
   override val name: String,
@@ -111,6 +114,8 @@ private class LiveNodeModel(
   private val turnReplies: List<Content> = emptyList(),
   private val failSendOnce: ((Content) -> Boolean)? = null,
   private val stallAfterSend: ((Content) -> Boolean)? = null,
+  private val beforeSend: suspend (Content) -> Unit = {},
+  private val beforeResponse: suspend (Content) -> Unit = {},
 ) : Model {
   val connections = mutableListOf<LiveNodeConnection>()
   val requests = mutableListOf<LlmRequest>()
@@ -133,14 +138,17 @@ private class LiveNodeModel(
         false
       }
     }
+    val stall = stallOn.takeIf { connections.isEmpty() }
     return LiveNodeConnection(
         name,
         turns,
         log,
-        stallOn,
+        stall,
         completesTurns,
         shouldFailSend,
         stallAfterSend ?: { false },
+        beforeSend,
+        beforeResponse,
       )
       .also {
         connections += it
@@ -167,6 +175,8 @@ private class LiveNodeConnection(
   private val completesTurns: Boolean,
   private val shouldFailSend: (Content) -> Boolean = { false },
   private val stallAfterSend: (Content) -> Boolean = { false },
+  private val beforeSend: suspend (Content) -> Unit = {},
+  private val beforeResponse: suspend (Content) -> Unit = {},
 ) : SingleCollectorLiveConnection() {
   val received = mutableListOf<Content>()
   /** The realtime audio sent to this connection, each chunk's bytes read as text. */
@@ -177,6 +187,9 @@ private class LiveNodeConnection(
   /** Completes once the agent starts closing this connection. */
   val closing = CompletableDeferred<Unit>()
 
+  /** How many times the agent has started reading this connection's next turn. */
+  val reads = MutableStateFlow(0)
+
   private val replies = Channel<Content>(Channel.UNLIMITED)
   private var next = 0
 
@@ -186,9 +199,13 @@ private class LiveNodeConnection(
     received.flatMap { it.parts }.mapNotNull { it.functionResponse }
 
   override fun responses(): Flow<LlmResponse> = flow {
+    reads.update { it + 1 }
     val turn = replies.receiveCatching().getOrNull() ?: return@flow
+    beforeResponse(turn)
     when {
       turn === GO_AWAY -> emit(LlmResponse(goAway = LiveServerGoAway(timeLeft = null)))
+      turn === SIGNAL -> emit(LlmResponse(turnComplete = true))
+      turn === INTERRUPTED -> emit(LlmResponse(interrupted = true))
       turn.role == SPOKEN ->
         emit(LlmResponse(outputTranscription = Transcription(turn.text()), partial = true))
       turn.role == Role.USER -> emit(LlmResponse(inputTranscription = Transcription(turn.text())))
@@ -208,6 +225,7 @@ private class LiveNodeConnection(
       val unused = replies.trySend(GO_AWAY)
       error("dead socket")
     }
+    beforeSend(content)
     received += content
     answer()
     if (stallAfterSend(content)) awaitCancellation()
@@ -226,16 +244,24 @@ private class LiveNodeConnection(
   }
 
   private fun answer() {
-    // A server sends what it heard with the turn after it, and a go-away right after a turn.
+    // A server sends what it heard with the turn after it, and a go-away or signal right after.
     do {
       val turn = turns.getOrNull(next++) ?: return
       val unused = replies.trySend(turn)
-    } while (turn.role == Role.USER || turns.getOrNull(next) === GO_AWAY)
+    } while (
+      turn.role == Role.USER || turns.getOrNull(next).let { it === GO_AWAY || it === SIGNAL }
+    )
   }
 }
 
 /** A script entry that sends a go-away without a resumption handle, so the agent reconnects. */
 private val GO_AWAY = modelMessage("(server going away)")
+
+/** A script entry that sends a bare turn-complete signal right after the turn before it. */
+private val SIGNAL = modelMessage("(turn complete)")
+
+/** A script entry that emits a bare interruption marker. */
+private val INTERRUPTED = modelMessage("(interrupted)")
 
 /** The role of a script entry the model speaks; see [spoke]. */
 private const val SPOKEN = "spoken"
@@ -297,6 +323,9 @@ private fun audio() =
     parts = listOf(Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(8)))),
   )
 
+/** A short audio chunk without a role, as Gemini Live sends the model's speech. */
+private fun roleLessAudio() = audio().copy(role = null)
+
 /** The function calls and answers in [author]'s events, in order, as "call x" and "answer x". */
 private fun List<Event>.functionSteps(author: String): List<String> =
   filter { it.author == author }
@@ -309,9 +338,19 @@ private fun List<Event>.functionSteps(author: String): List<String> =
 private fun booker(model: LiveNodeModel) =
   LlmAgent(name = "booker", model = model, description = "Books trips.", mode = AgentMode.TASK)
 
-/** A chat agent on [model] that delegates to [tasks]. */
-private fun planner(model: LiveNodeModel, vararg tasks: LlmAgent) =
-  LlmAgent(name = "planner", model = model, subAgents = tasks.toList(), mode = AgentMode.CHAT)
+/** A chat agent on [model] that delegates to [tasks] and calls [tools]. */
+private fun planner(
+  model: LiveNodeModel,
+  vararg tasks: LlmAgent,
+  tools: List<BaseTool> = listOf(),
+) =
+  LlmAgent(
+    name = "planner",
+    model = model,
+    subAgents = tasks.toList(),
+    tools = tools,
+    mode = AgentMode.CHAT,
+  )
 
 /**
  * Runs [workflow] live as an app's root on [queue] with [runConfig], [sessionService] and
@@ -2614,6 +2653,566 @@ class WorkflowLiveTest {
       assertEquals(listOf("booker"), history.mapNotNull { it.functionCall?.name })
     }
   }
+
+  /** A model turn calling [tools] beside the `booker` task. */
+  private fun delegatingTurn(vararg tools: String, id: String? = null, taskId: String? = null) =
+    Content(
+      Role.MODEL,
+      tools.map { Part(functionCall = FunctionCall(it, emptyMap(), id = id)) } +
+        Part(functionCall = FunctionCall("booker", mapOf("request" to "book"), id = taskId)),
+    )
+
+  /** Queues a caller [FunctionResponse] to [id] / [name] with [body]. */
+  private fun LiveRequestQueue.sendAnswer(
+    id: String?,
+    name: String,
+    body: Map<String, Any?> = mapOf("ok" to true),
+  ) =
+    sendContent(
+      Content(
+        Role.USER,
+        listOf(Part(functionResponse = FunctionResponse(id = id, name = name, response = body))),
+      )
+    )
+
+  /** Runs [planner] live with initial [messages] until `"Booked."`. */
+  private suspend fun runLiveChat(
+    planner: LlmAgent,
+    vararg messages: String = arrayOf("book"),
+    extraEdges: List<Edge> = emptyList(),
+    onQueue: (LiveRequestQueue) -> Unit = {},
+    onEvent: (LiveRequestQueue, Event) -> Unit = { _, _ -> },
+  ): List<Event> {
+    val queue = LiveRequestQueue().apply { for (m in messages) sendContent(userMessage(m)) }
+    onQueue(queue)
+    return withTimeout(3.seconds) {
+      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, planner)) + extraEdges), queue) { e ->
+        onEvent(queue, e)
+        if (e.contentText() == "Booked.") queue.close()
+      }
+    }
+  }
+
+  private fun bookingTask(log: MutableList<String> = mutableListOf()) =
+    LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+
+  private fun approveTool() =
+    DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })
+
+  @Test
+  fun chatNode_liveTurnDelegatingBesideTwoBackgroundCalls_answersBothBeforeTheTask() =
+    runBlocking(BackgroundToolCalls) {
+      assertNotifyAnswersBeforeTheTask(nonBlockingTool("lookup") { "found" }, "found")
+    }
+
+  @Test
+  fun chatNode_liveTurnMixingAToolAndABackgroundCallBesideATask_waitsForTheBackgroundAnswer() =
+    runBlocking(BackgroundToolCalls) {
+      assertNotifyAnswersBeforeTheTask(DummyTool("lookup", onRun = { _, _ -> "sunny" }), "sunny")
+    }
+
+  private suspend fun assertNotifyAnswersBeforeTheTask(lookup: BaseTool, lookupResult: String) {
+    val heard = CompletableDeferred<Unit>()
+    val script = listOf(delegatingTurn("lookup", "notify"), roleLessAudio())
+    val chatModel = LiveNodeModel("planner", listOf(script, listOf(modelMessage("Booked."))))
+    val notify =
+      nonBlockingTool("notify") {
+        heard.await()
+        "sent"
+      }
+    val planner = planner(chatModel, booker(bookingTask()), tools = listOf(lookup, notify))
+    var openWhenHeard: Boolean? = null
+    var answersAtDelegation: List<String>? = null
+    val events =
+      runLiveChat(planner) { _, e ->
+        if (answersAtDelegation == null && e.functionCalls().any { it.name == "booker" }) {
+          answersAtDelegation = chatModel.connections[0].receivedResponses().map { it.name }
+        }
+        if (e.author == "planner" && e.hasAudio()) {
+          openWhenHeard = !chatModel.connections[0].closed
+          heard.complete(Unit)
+        }
+      }
+    assertEquals(true, openWhenHeard)
+    // The lookup answer alone kept the call held; it went out with the speech that answer prompted.
+    assertEquals(listOf("lookup"), answersAtDelegation)
+    assertEquals(
+      listOf("call lookup", "call notify", "call booker", "answer lookup", "answer notify"),
+      events.functionSteps("planner"),
+    )
+    assertEquals(
+      listOf(mapOf("result" to lookupResult), mapOf("result" to "sent")),
+      events
+        .filter { it.author == "planner" }
+        .flatMap { it.functionResponses() }
+        .map { it.response },
+    )
+    assertEquals(
+      listOf("lookup", "notify", "booker"),
+      chatModel.connections[1].receivedResponses().map { it.name },
+    )
+  }
+
+  @Test
+  fun chatNode_earlierTurnsBackgroundAnswerDuringADelegatingStep_leavesTheStepOpen() =
+    runBlocking(BackgroundToolCalls) {
+      val notifyRuns = CompletableDeferred<Unit>()
+      val heard = CompletableDeferred<Unit>()
+      val script =
+        listOf(modelFunctionCall("lookup", emptyMap()), delegatingTurn("notify"), roleLessAudio())
+      val chatModel = LiveNodeModel("planner", listOf(script, listOf(modelMessage("Booked."))))
+      val lookup =
+        nonBlockingTool("lookup") {
+          notifyRuns.await()
+          "found"
+        }
+      val notify =
+        nonBlockingTool("notify") {
+          notifyRuns.complete(Unit)
+          heard.await()
+          "sent"
+        }
+      val planner = planner(chatModel, booker(bookingTask()), tools = listOf(lookup, notify))
+      val events =
+        runLiveChat(planner, "look it up") { queue, e ->
+          if (e.functionCalls().any { it.name == "lookup" }) {
+            queue.sendContent(userMessage("book it"))
+          }
+          if (e.author == "planner" && e.hasAudio()) heard.complete(Unit)
+        }
+      assertEquals(
+        listOf("call lookup", "call notify", "call booker", "answer lookup", "answer notify"),
+        events.functionSteps("planner"),
+      )
+    }
+
+  @Test
+  fun chatNode_liveTurnWithALongRunningAndABackgroundCallBesideATask_waitsOnTheCallerAfterward() =
+    runBlocking(BackgroundToolCalls) {
+      assertCallerAnswersApproveBeforeTheTask(nonBlockingTool("notify") { "sent" })
+    }
+
+  @Test
+  fun chatNode_liveTurnWithALongRunningAndAPlainToolBesideATask_waitsOnTheCallerAfterward() =
+    runBlocking {
+      assertCallerAnswersApproveBeforeTheTask()
+    }
+
+  @Test
+  fun chatNode_callerAnswersLongRunningCallAndModelCompletesTurn_endsTheStep() = runBlocking {
+    val silent = Content(role = null, parts = emptyList())
+    assertCallerAnswersApproveBeforeTheTask(afterCalls = listOf(silent, silent))
+  }
+
+  @Test
+  fun chatNode_modelSpeaksTextWhileWaitingOnCaller_keepsTheStepOpen() = runBlocking {
+    assertCallerAnswersApproveBeforeTheTask(
+      afterCalls = listOf(modelMessage("Please approve."), roleLessAudio()),
+      answerOnText = "Please approve.",
+      expectedChatAnswers = listOf("notify", "approve"),
+    )
+  }
+
+  @Test
+  fun chatNode_emptyInputTranscriptionWhileWaitingOnCaller_keepsTheStepOpen() = runBlocking {
+    assertCallerAnswersApproveBeforeTheTask(
+      afterCalls = listOf(heard(""), modelMessage("Please approve."), roleLessAudio()),
+      answerOnText = "Please approve.",
+      expectedChatAnswers = listOf("notify", "approve"),
+    )
+  }
+
+  @Test
+  fun chatNode_roleLessAudioBeforeSiblingAnswerIsWritten_keepsTheStepOpen() = runBlocking {
+    val audioSeen = CompletableDeferred<Unit>()
+    assertCallerAnswersApproveBeforeTheTask(
+      afterCalls = listOf(roleLessAudio(), roleLessAudio()),
+      beforeSend = {
+        if (it.parts.any { p -> p.functionResponse?.name == "notify" }) audioSeen.await()
+      },
+      onEvent = { if (it.author == "planner" && it.hasAudio()) audioSeen.complete(Unit) },
+    )
+  }
+
+  @Test
+  fun chatNode_callerTypesWhileRegularToolRunsBesideLongRunningAndTask_laterTextEndsStep() =
+    runBlocking {
+      val scripts =
+        listOf(
+          listOf(delegatingTurn("approve", "notify"), modelMessage("Okay."), modelMessage("Wait.")),
+          listOf(modelMessage("Booked.")),
+        )
+      val typed = CompletableDeferred<Unit>()
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          scripts,
+          beforeSend = { if (it.text() == "never mind") typed.complete(Unit) },
+        )
+      val taskModel = bookingTask()
+      lateinit var queue: LiveRequestQueue
+      val notify =
+        DummyTool("notify") { _, _ ->
+          queue.sendContent(userMessage("never mind"))
+          typed.await()
+          "sent"
+        }
+      val planner = planner(chatModel, booker(taskModel), tools = listOf(approveTool(), notify))
+      val events = runLiveChat(planner, onQueue = { queue = it })
+      assertEquals(listOf("book", "never mind"), chatModel.connections[0].receivedTexts())
+      assertEquals(1, taskModel.connections.size)
+      assertTrue(events.any { it.contentText() == "Booked." })
+    }
+
+  @Test
+  fun chatNode_reusedCallIdAcrossRounds_waitsOnLongRunningCall() = runBlocking {
+    val lookupC2 =
+      Content(
+        Role.MODEL,
+        listOf(Part(functionCall = FunctionCall("lookup", emptyMap(), id = "c2"))),
+      )
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        listOf(
+          listOf(delegatingTurn("lookup", id = "c1", taskId = "b1")),
+          listOf(delegatingTurn("approve", id = "c1", taskId = "b2"), roleLessAudio()),
+          listOf(lookupC2, delegatingTurn("approve", id = "c2", taskId = "b3"), roleLessAudio()),
+          listOf(modelMessage("Booked.")),
+        ),
+      )
+    val taskModel =
+      LiveNodeModel(
+        "booker",
+        listOf(
+          listOf(finishTask("result" to "b1")),
+          listOf(finishTask("result" to "b2")),
+          listOf(finishTask("result" to "b3")),
+        ),
+      )
+    val tools = listOf(DummyTool("lookup", onRun = { _, _ -> "ok" }), approveTool())
+    val planner = planner(chatModel, booker(taskModel), tools = tools)
+    val approvedIds = mutableListOf<String>()
+    val events =
+      runLiveChat(planner) { queue, e ->
+        e.functionCalls()
+          .firstOrNull { it.name == "approve" }
+          ?.let {
+            approvedIds += it.id.orEmpty()
+            queue.sendAnswer(it.id, "approve")
+          }
+      }
+    assertEquals(listOf("c1", "c2"), approvedIds)
+    assertEquals(3, taskModel.connections.size)
+    assertTrue(events.any { it.contentText() == "Booked." })
+  }
+
+  @Test
+  fun chatNode_parallelSingleTurnNodeInputWhileWaitingOnCaller_keepsTheStepOpen() = runBlocking {
+    val released = CompletableDeferred<Unit>()
+    val helperInjected = CompletableDeferred<Unit>()
+    val helperDone = CompletableDeferred<Unit>()
+    val gate =
+      node<Any?, String>("gate") { _, _ ->
+        released.await()
+        "side input"
+      }
+    val helperModel =
+      DummyModel("helper") {
+        flow {
+          helperInjected.complete(Unit)
+          helperDone.await()
+          emit(LlmResponse(content = modelMessage("helper done")))
+        }
+      }
+    val helper = LlmAgent(name = "helper", model = helperModel, mode = AgentMode.SINGLE_TURN)
+    assertCallerAnswersApproveBeforeTheTask(
+      afterCalls = listOf(modelMessage("Please approve."), roleLessAudio()),
+      answerOnText = "Please approve.",
+      expectedChatAnswers = listOf("notify", "approve"),
+      beforeResponse = { if (it.text() == "Please approve.") helperInjected.await() },
+      extraEdges = listOf(Edge(Start, gate), Edge(gate, helper)),
+      onEvent = { e ->
+        if (e.functionCalls().any { it.name == "approve" }) released.complete(Unit)
+        if (e.contentText() == "Please approve.") helperDone.complete(Unit)
+      },
+    )
+  }
+
+  private suspend fun assertCallerAnswersApproveBeforeTheTask(
+    notify: BaseTool = DummyTool("notify", onRun = { _, _ -> "sent" }),
+    afterCalls: List<Content> = listOf(Content(role = null, parts = emptyList()), roleLessAudio()),
+    answerOnText: String? = null,
+    expectedChatAnswers: List<String> = listOf("approve", "notify"),
+    beforeSend: suspend (Content) -> Unit = {},
+    beforeResponse: suspend (Content) -> Unit = {},
+    extraEdges: List<Edge> = emptyList(),
+    onEvent: (Event) -> Unit = {},
+  ) {
+    val log = mutableListOf<String>()
+    val scripts =
+      listOf(
+        listOf(delegatingTurn("approve", "notify")) + afterCalls,
+        listOf(modelMessage("Booked.")),
+      )
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        scripts,
+        log,
+        beforeSend = beforeSend,
+        beforeResponse = beforeResponse,
+      )
+    val taskModel = bookingTask(log)
+    val approve = approveTool()
+    val planner = planner(chatModel, booker(taskModel), tools = listOf(approve, notify))
+    var approveId: String? = null
+    val events =
+      runLiveChat(planner, extraEdges = extraEdges) { queue, e ->
+        onEvent(e)
+        e.functionCalls().firstOrNull { it.name == "approve" }?.let { approveId = it.id }
+        val ready =
+          if (answerOnText == null) e.functionCalls().any { it.name == "approve" }
+          else e.contentText() == answerOnText
+        if (ready && approveId != null) queue.sendAnswer(approveId, "approve")
+      }
+    assertEquals(expectedChatAnswers, chatModel.connections[0].receivedResponses().map { it.name })
+    assertEquals(emptyList(), taskModel.connections.single().receivedResponses())
+    val chatRound = listOf("planner connect", "planner close")
+    assertEquals(chatRound + listOf("booker connect", "booker close") + chatRound, log)
+    assertEquals(
+      listOf("call approve", "call notify", "call booker", "answer notify"),
+      events.functionSteps("planner"),
+    )
+  }
+
+  @Test
+  fun chatNode_backgroundAnswerSentInRestartHistory_letsTurnCompleteEndTheStep() =
+    runBlocking(BackgroundToolCalls) {
+      val notifyDelivered = CompletableDeferred<Unit>()
+      val silent = Content(role = null, parts = emptyList())
+      val scripts =
+        listOf(
+          listOf(delegatingTurn("notify", "approve"), GO_AWAY),
+          listOf(silent, silent, silent),
+          listOf(modelMessage("Booked.")),
+        )
+      val chatModel =
+        LiveNodeModel("planner", scripts, stallOn = "hold") {
+          if (it === GO_AWAY) notifyDelivered.await()
+        }
+      val taskModel = bookingTask()
+      val approve = approveTool()
+      val planner =
+        planner(
+          chatModel,
+          booker(taskModel),
+          tools = listOf(nonBlockingTool("notify") { "sent" }, approve),
+        )
+      var approveId: String? = null
+      val events =
+        runLiveChat(
+          planner,
+          "book",
+          "hold",
+          onQueue = { q ->
+            chatModel.reconnected.invokeOnCompletion { q.sendAnswer(approveId, "approve") }
+          },
+        ) { _, e ->
+          e.functionCalls().firstOrNull { it.name == "approve" }?.let { approveId = it.id }
+          if (e.functionResponses().any { it.name == "notify" }) notifyDelivered.complete(Unit)
+        }
+      assertEquals(
+        listOf("notify", "approve"),
+        chatModel.connections[1].receivedResponses().map { it.name },
+      )
+      assertEquals(emptyList(), taskModel.connections.single().receivedResponses())
+      assertTrue(events.any { it.contentText() == "Booked." })
+    }
+
+  @Test
+  fun chatNode_callerAnsweringABackgroundCallItself_stillWaitsForTheCallsOwnAnswer() =
+    runBlocking(BackgroundToolCalls) {
+      val heardTwice = CompletableDeferred<Unit>()
+      val script = listOf(delegatingTurn("lookup", "notify"), roleLessAudio(), roleLessAudio())
+      val chatModel = LiveNodeModel("planner", listOf(script, listOf(modelMessage("Booked."))))
+      val notify =
+        nonBlockingTool("notify") {
+          heardTwice.await()
+          "sent"
+        }
+      val planner =
+        planner(
+          chatModel,
+          booker(bookingTask()),
+          tools = listOf(nonBlockingTool("lookup") { "found" }, notify),
+        )
+      var notifyId: String? = null
+      var heard = 0
+      val events =
+        runLiveChat(planner) { queue, e ->
+          e.functionCalls().firstOrNull { it.name == "notify" }?.let { notifyId = it.id }
+          if (e.author == "planner" && e.hasAudio()) {
+            if (++heard == 1) queue.sendAnswer(notifyId, "notify", mapOf("by" to "caller"))
+            else heardTwice.complete(Unit)
+          }
+        }
+      assertEquals(
+        listOf("call lookup", "call notify", "call booker", "answer lookup", "answer notify"),
+        events.functionSteps("planner"),
+      )
+      assertEquals(
+        listOf(mapOf("result" to "found"), mapOf("result" to "sent")),
+        events
+          .filter { it.author == "planner" }
+          .flatMap { it.functionResponses() }
+          .map { it.response },
+      )
+    }
+
+  @Test
+  fun chatNode_liveSignalWhileADelegatingStepWaits_keepsTheStepHeld() =
+    runBlocking(BackgroundToolCalls) {
+      val script = listOf(delegatingTurn("notify"), SIGNAL)
+      val chatModel = LiveNodeModel("planner", listOf(script, listOf(modelMessage("Booked."))))
+      val notify =
+        nonBlockingTool("notify") {
+          chatModel.connections[0].reads.first { it >= 3 }
+          "sent"
+        }
+      val planner = planner(chatModel, booker(bookingTask()), tools = listOf(notify))
+      var closedAtDelegation: Boolean? = null
+      val events =
+        runLiveChat(planner) { _, e ->
+          if (e.functionCalls().any { it.name == "booker" }) {
+            closedAtDelegation = chatModel.connections[0].closed
+          }
+        }
+      assertEquals(true, closedAtDelegation)
+      assertEquals(
+        listOf("call notify", "call booker", "answer notify"),
+        events.functionSteps("planner"),
+      )
+    }
+
+  @Test
+  fun chatNode_liveStepEndingWithAToolAnswerStillQueued_keepsTheAnswerFromTheTask() =
+    runBlocking(BackgroundToolCalls) {
+      val scripts =
+        listOf(listOf(delegatingTurn("lookup", "notify")), listOf(modelMessage("Booked.")))
+      val chatModel = LiveNodeModel("planner", scripts, stallOn = "hold")
+      val taskModel = bookingTask()
+      val lookup = DummyTool("lookup", onRun = { _, _ -> "sunny" })
+      val notify =
+        nonBlockingTool("notify") {
+          chatModel.connections[0].reads.first { it >= 2 }
+          "sent"
+        }
+      val planner = planner(chatModel, booker(taskModel), tools = listOf(lookup, notify))
+      val events = runLiveChat(planner, "book", "hold")
+      assertEquals(
+        listOf("call lookup", "call notify", "call booker", "answer lookup", "answer notify"),
+        events.functionSteps("planner"),
+      )
+      assertEquals(emptyList(), taskModel.connections.single().receivedResponses())
+      assertEquals(
+        listOf("lookup", "notify", "booker"),
+        chatModel.connections[1].receivedResponses().map { it.name },
+      )
+    }
+
+  @Test
+  fun chatNode_startedByRunNode_liveTransferBesideATaskAndABackgroundCall_handsOverAfterTheTask() =
+    runBlocking(BackgroundToolCalls) {
+      val log = mutableListOf<String>()
+      val transfer =
+        Part(functionCall = FunctionCall("transfer_to_agent", mapOf("agent_name" to "support")))
+      val turn = delegatingTurn("notify").let { it.copy(parts = it.parts + transfer) }
+      val chatModel = LiveNodeModel("planner", listOf(listOf(turn)), log)
+      val support =
+        LlmAgent(
+          "support",
+          LiveNodeModel("support", listOf(listOf(modelMessage("Hi, support."))), log),
+          "Helps.",
+        )
+      val notify = nonBlockingTool("notify") { awaitCancellation() }
+      val planner = planner(chatModel, booker(bookingTask(log)), support, tools = listOf(notify))
+      val queue = LiveRequestQueue().apply { sendContent(userMessage("plan a trip")) }
+      val unused =
+        runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(planner)))), queue) { e ->
+          if (e.contentText() == "Hi, support.") queue.close()
+        }
+      assertEquals(
+        listOf("planner connect", "planner close", "booker connect", "booker close") +
+          listOf("support connect", "support close"),
+        log,
+      )
+    }
+
+  @Test
+  fun chatNode_stepEndingEarlyWithLongRunningAnswerQueued_keepsItFromTheTask() = runBlocking {
+    val transfer =
+      Part(functionCall = FunctionCall("transfer_to_agent", mapOf("agent_name" to "support")))
+    val turn = delegatingTurn("approve").let { it.copy(parts = it.parts + transfer) }
+    val chatModel = LiveNodeModel("planner", listOf(listOf(turn)))
+    val taskModel = bookingTask()
+    val support =
+      LlmAgent("support", LiveNodeModel("support", listOf(listOf(modelMessage("Hi.")))), "Helps.")
+    val approve = approveTool()
+    val planner = planner(chatModel, booker(taskModel), support, tools = listOf(approve))
+    val queue = LiveRequestQueue().apply { sendContent(userMessage("book")) }
+    val unused =
+      withTimeout(3.seconds) {
+        runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(planner)))), queue) { e ->
+          if (e.contentText() == "Hi.") queue.close()
+          e.functionCalls()
+            .firstOrNull { it.name == "approve" }
+            ?.let { q -> queue.sendAnswer(q.id, "approve", mapOf()) }
+        }
+      }
+    assertEquals(emptyList(), taskModel.connections.single().receivedResponses())
+  }
+
+  @Test
+  fun chatNode_modelTextAndInterruptionWhileWaitingOnBackgroundCall_reachCallerAndWait() =
+    runBlocking(BackgroundToolCalls) {
+      val interruptedSeen = CompletableDeferred<Unit>()
+      val thought = modelMessage(Part(text = "hm", thought = true))
+      val script =
+        listOf(
+          delegatingTurn("lookup", "cache", "notify"),
+          thought,
+          modelMessage("Working on it."),
+          INTERRUPTED,
+        )
+      val chatModel = LiveNodeModel("planner", listOf(script, listOf(modelMessage("Booked."))))
+      val tools =
+        listOf(
+          DummyTool("lookup", onRun = { _, _ -> "sunny" }),
+          nonBlockingTool("cache") { "warm" },
+          nonBlockingTool("notify") {
+            interruptedSeen.await()
+            "sent"
+          },
+        )
+      val planner = planner(chatModel, booker(bookingTask()), tools = tools)
+      var closedWhenInterrupted: Boolean? = null
+      var answersAtDelegation: List<String>? = null
+      val events =
+        runLiveChat(planner) { queue, e ->
+          if (answersAtDelegation == null && e.functionCalls().any { it.name == "booker" }) {
+            answersAtDelegation = chatModel.connections[0].receivedResponses().map { it.name }
+          }
+          if (e.contentText() == "Working on it.") queue.sendContent(userMessage("stop"))
+          if (e.interrupted) {
+            closedWhenInterrupted = chatModel.connections[0].closed
+            interruptedSeen.complete(Unit)
+          }
+        }
+      assertEquals(setOf("lookup", "cache"), answersAtDelegation?.toSet())
+      assertEquals(false, closedWhenInterrupted)
+      assertContains(events.functionSteps("planner"), "answer notify")
+    }
 
   @Test
   fun chatNode_startedByRunNode_liveTransferBesideATaskDelegation_handsOverOnceTheTaskAnswers() =
