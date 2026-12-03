@@ -170,20 +170,22 @@ private constructor(
     val policy = node.config.retryConfig
     var attempt = 1
     while (true) {
+      // Snapshot child counters so a child-failure retry can rewind them.
+      val countersAtStart =
+        if (policy != null && node !is Workflow) childRunIds.snapshot() else null
       val activation = Activation(newContext(attempt))
       // Only the targets of a single-turn node's handoff read its input, not the nodes they start.
       val handoff = if (handoffOutputOf != null) EmptyCoroutineContext else HandoffInput.NONE
       val context = withContext(InNodeRun + handoff) { activation.run(nodeInput, validateInput) }
-      // A workflow reports a child's failure by setting it on the context and returning, not by
-      // raising, so both thrown exceptions and child failures run through the retry policy here.
       val failure = context.requireNodeState().failure
-      if (
-        activation.canRetry &&
-          failure != null &&
-          policy != null &&
-          policy.shouldRetry(failure.cause, attempt)
-      ) {
+      // Workflows set failure on context; parallel nodes leave retryConfig unset.
+      if (failure != null && policy != null && policy.shouldRetry(failure.cause, attempt)) {
         delay(policy.delayFor(attempt))
+        if (activation.childFailed && countersAtStart != null) {
+          childRunIds.restore(countersAtStart)
+        }
+        // Wait until events queued by siblings (even cancelled ones) are persisted before rescan.
+        eventSink.drain()
         attempt += 1
         continue
       }
@@ -258,27 +260,30 @@ private constructor(
   private inner class Activation(val context: Context) {
     private val nodeState = context.requireNodeState()
     private val spanEventIds = if (tracesWholeRun) runSpanEventIds else mutableListOf()
-    var canRetry = true
+    var childFailed = false
       private set
 
     suspend fun run(nodeInput: Any?, validateInput: Boolean): Context {
-      val cancelledNodePaths = context.invocationContext.frameworkData.cancelledNodePaths
+      val frameworkData = context.invocationContext.frameworkData
+      val cancelledNodePaths = frameworkData.cancelledNodePaths
+      val failedNodePaths = frameworkData.failedNodePaths
       try {
-        runAttempt(nodeInput, validateInput)
-        flushPending()
-      } catch (e: NodeInterruptedException) {
-        // A dispatched child paused, or raiseOnWait aborted the run. Any interrupt ids are already
-        // recorded where the child was dispatched, so this attempt counts as finished.
-        nodeState.childWaiting = true
+        try {
+          runAttempt(nodeInput, validateInput)
+        } catch (e: NodeInterruptedException) {
+          // A dispatched child paused or raiseOnWait aborted; interrupts are already recorded.
+          nodeState.childWaiting = true
+        }
         flushPending()
       } catch (e: DynamicNodeFailedException) {
-        // A dynamically dispatched child failed; carry its failure up without retrying here.
-        canRetry = false
+        // The child already emitted its error event; adopt its failure without sending another.
+        childFailed = true
         nodeState.failure = NodeExecutionFailure(e.error, e.errorNodePath)
       } catch (e: CancellationException) {
         // This node's own timeout already surfaced as a NodeTimeoutException, so a cancellation
         // reaching here is an outer scope tearing the node down and must not be retried.
         cancelledNodePaths[nodeState.nodePath] = Unit
+        failedNodePaths -= nodeState.nodePath
         throw e
       } catch (e: Exception) {
         fail(e)
@@ -286,6 +291,8 @@ private constructor(
       // A node that swallowed the cancellation is cut short too; a clean finish clears the record.
       if (currentCoroutineContext().isActive) cancelledNodePaths -= nodeState.nodePath
       else cancelledNodePaths[nodeState.nodePath] = Unit
+      if (nodeState.failure != null) failedNodePaths[nodeState.nodePath] = Unit
+      else failedNodePaths -= nodeState.nodePath
       return context
     }
 
@@ -660,12 +667,12 @@ private constructor(
       val failure = coroutineScope {
         val channel = Channel<QueuedEvent>(Channel.BUFFERED)
 
-        suspend fun send(event: Event, nodeFailure: Exception?, own: Boolean) {
+        suspend fun send(event: Event?, nodeFailure: Exception?, own: Boolean) {
           try {
             // A late sender, after the collector stopped or [body] ended, finds the sink closed
             // too.
             if (stop.load() != null || bodyEnded.load()) throw EventSinkClosedException()
-            if (event.partial && !own) {
+            if (event != null && event.partial && !own) {
               channel.sendOrClosed(QueuedEvent(event, processed = null, nodeFailure))
               return
             }
@@ -683,15 +690,18 @@ private constructor(
           }
         }
 
+        fun sinkFor(own: Boolean): EventSink =
+          object : EventSink {
+            override suspend fun send(event: Event, nodeFailure: Exception?) =
+              send(event, nodeFailure, own)
+
+            override suspend fun drain() = send(event = null, nodeFailure = null, own)
+          }
+
         val failureDeferred = async {
           try {
-            val sink = EventSink { event, nodeFailure -> send(event, nodeFailure, own = false) }
-            val ownSink =
-              if (ownEventsInStep) {
-                EventSink { event, nodeFailure -> send(event, nodeFailure, own = true) }
-              } else {
-                sink
-              }
+            val sink = sinkFor(own = false)
+            val ownSink = if (ownEventsInStep) sinkFor(own = true) else sink
             // Every context derived from this one copies the sink. A copy of the holder starts
             // without the live run, so pass it on.
             val frameworkData =
@@ -708,6 +718,10 @@ private constructor(
         var callerStop: Throwable? = null
         try {
           for ((event, processed, nodeFailure) in channel) {
+            if (event == null) {
+              processed?.complete(Unit)
+              continue
+            }
             try {
               emit(event)
             } catch (e: Exception) {
@@ -819,11 +833,12 @@ private constructor(
 }
 
 /**
- * An event on its way to the root collector; [processed] is null for a partial event, and
- * [nodeFailure] is set when [event] is the error event of a node that failed with it.
+ * An event on its way to the root collector, or a drain barrier when [event] is null. [processed]
+ * is null for a partial event, and [nodeFailure] is set when [event] is the error event of a node
+ * that failed with it.
  */
 private data class QueuedEvent(
-  val event: Event,
+  val event: Event?,
   val processed: CompletableDeferred<Unit>?,
   val nodeFailure: Exception?,
 )
