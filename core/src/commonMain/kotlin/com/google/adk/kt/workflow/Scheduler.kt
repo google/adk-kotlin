@@ -124,10 +124,22 @@ internal class Scheduler(
         // a failing sibling would have its successors started only to be cancelled. Python likewise
         // drains the FIRST_COMPLETED batch and stops on an error before scheduling.
         val batch = awaitCompletedBatch()
+        passSkipSummarization(batch)
         if (handleFailures(batch)) return
         handleCompletion(batch)
       }
       finalize()
+    }
+
+    /**
+     * Copies the `skipSummarization` flag of any node in [batch] to the workflow's context, so
+     * whatever runs the workflow sees it. As in ADK Python, a node that failed still passes it, and
+     * after a handoff the final target does.
+     */
+    private fun passSkipSummarization(batch: List<Pair<String, Context>>) {
+      if (batch.any { (_, ctx) -> ctx.actions.skipSummarization }) {
+        context.actions.skipSummarization = true
+      }
     }
 
     /**

@@ -1574,6 +1574,56 @@ class DynamicDispatchTest {
   }
 
   @Test
+  fun runNode_workflowStepSkipsSummarization_callerInheritsIt() {
+    // Arrange
+    val inner =
+      Workflow(name = "inner", edges = listOf(Edge(Start, SkipSummarizingChild("step", "S"))))
+    val probe = SkipSummarizationProbe("dispatcher", inner)
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, probe)))
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(true, events.single { it.nodeInfo?.path == "wf@1/dispatcher@1" }.output)
+  }
+
+  @Test
+  fun runNode_workflowStepSkipsSummarizationThenFails_callerStillInheritsIt() {
+    // Arrange: as in ADK Python, a step that fails still passes the flag to the workflow's caller.
+    val skipsThenFails =
+      object : Node {
+        override val name = "step"
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          context.actions.skipSummarization = true
+          throw TestNodeException("broken")
+        }
+      }
+    val inner = Workflow(name = "inner", edges = listOf(Edge(Start, skipsThenFails)))
+    val probe =
+      object : Node {
+        override val name = "dispatcher"
+        override val rerunOnResume = true
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          try {
+            context.runNode(inner)
+          } catch (e: DynamicNodeFailedException) {
+            emit(context.actions.skipSummarization)
+          }
+        }
+      }
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, probe)))
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(true, events.single { it.nodeInfo?.path == "wf@1/dispatcher@1" }.output)
+  }
+
+  @Test
   fun runNode_fromWorkflowContextChildInterrupts_workflowPublishesNoOutput() {
     // Arrange: the child pauses on the workflow's own context, so its dispatcher completes.
     val helper = ParentScopeDispatcher("helper", InterruptingChild("child", "ask"))
@@ -2117,6 +2167,60 @@ class DynamicDispatchTest {
     assertEquals(1, modelCalls)
     val response = session.events.single { it.functionResponses().isNotEmpty() }
     assertTrue(response.actions.skipSummarization)
+  }
+
+  @Test
+  fun runNode_fromToolCallWorkflowStepSkipsSummarization_endsTheCallersTurnWithTheResponse() {
+    // Arrange
+    val inner =
+      Workflow(name = "inner", edges = listOf(Edge(Start, SkipSummarizingChild("step", "final"))))
+    val tool = childRunningTool { context -> context.runNode(inner) }
+    var modelCalls = 0
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model =
+          DummyModel("model") { _ ->
+            if (++modelCalls == 1) {
+              flowOf(modelFunctionCallResponse("run_child", id = "fc_1"))
+            } else {
+              flowOf(LlmResponse(content = modelMessage("Summary.")))
+            }
+          },
+        tools = listOf(tool),
+      )
+
+    // Act
+    val session = runNodeAsApp(agent)
+
+    // Assert
+    assertEquals(1, modelCalls)
+    val response = session.events.single { it.functionResponses().isNotEmpty() }
+    assertEquals(mapOf("result" to "final"), response.functionResponses().single().response)
+    assertTrue(response.actions.skipSummarization)
+  }
+
+  @Test
+  fun runNode_fromToolCallWorkflowStepSkipsSummarizationThenAnotherFails_letsTheModelAnswer() {
+    // Arrange: the tool recovers from the workflow's failure, so the model still sees the response.
+    val skips = SkipSummarizingChild("skips", "S")
+    val fails = ThrowingNode("fails") { TestNodeException("broken") }
+    val inner = Workflow(name = "inner", edges = listOf(Edge(Start, skips), Edge(skips, fails)))
+    val tool = childRunningTool { context ->
+      try {
+        context.runNode(inner)
+      } catch (e: DynamicNodeFailedException) {
+        "recovered"
+      }
+    }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    val response = session.events.single { it.functionResponses().isNotEmpty() }
+    assertFalse(response.actions.skipSummarization)
+    assertTrue(session.events.any { it.content?.text() == "Done." })
   }
 
   @Test
