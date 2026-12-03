@@ -37,6 +37,7 @@ Keep these when changing the runtime:
 - Don't choose a dispatcher on the agent, model or tool path; it inherits the collector's. Always rethrow `CancellationException`.
 - Plugin callbacks run before an agent's own callbacks.
 - `internal` and `@FrameworkInternalApi` symbols are not public API. `@ExperimentalClassifierApi` marks the experimental classifiers in the `classifiers` package.
+- `@ExperimentalNodeToolApi` marks the experimental API that runs a workflow node as an agent tool. Running a node with `Context.runNode` outside a node activation, as from a tool, is experimental too, though no marker enforces it.
 - `@AdkJavaInteropApi` marks builders and bridges for Java callers. Kotlin code
   uses the constructors with named arguments. When adding an optional field to a
   public data class, append it at the end, ensure the primary constructor has
