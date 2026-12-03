@@ -46,6 +46,8 @@ import io.opentelemetry.api.trace.Span as OpenTelemetrySpan
 import io.opentelemetry.api.trace.SpanContext
 import io.opentelemetry.sdk.trace.ReadableSpan
 import io.opentelemetry.sdk.trace.SdkTracerProvider
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
+import io.opentelemetry.sdk.trace.export.SpanExporter
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
@@ -64,7 +66,10 @@ import org.junit.runners.JUnit4
 @RunWith(JUnit4::class)
 class CallbackSpanConsistencyTest {
 
-  private val provider = SdkTracerProvider.builder().build()
+  private val provider =
+    SdkTracerProvider.builder()
+      .addSpanProcessor(SimpleSpanProcessor.create(SpanExporter.composite()))
+      .build()
 
   @Before
   fun setUp() {
