@@ -45,6 +45,7 @@ import com.google.devtools.ksp.symbol.KSTypeAlias
 import com.google.devtools.ksp.symbol.KSTypeParameter
 import com.google.devtools.ksp.symbol.KSValueParameter
 import com.google.devtools.ksp.symbol.Modifier
+import com.google.devtools.ksp.symbol.Nullability
 import com.google.devtools.ksp.symbol.Variance
 import com.squareup.kotlinpoet.AnnotationSpec
 import com.squareup.kotlinpoet.BOOLEAN
@@ -86,23 +87,43 @@ internal class FunctionToolGenerator(
     val className = "${functionName.replaceFirstChar { it.uppercaseChar() }}Tool"
 
     val returnType = function.returnType?.resolve()
-    val streams = returnType != null && isStream(returnType)
-    if (streams) {
-      val kind = if (isPublisher(returnType)) "Publisher" else "Flow"
-      // The runtime only handles a non-null Flow or Publisher.
+    val hasSingleResult = function.findAnnotation(SINGLE_RESULT_QUALIFIED_NAME) != null
+    val isSinglePublisher = returnType != null && isPublisher(returnType) && hasSingleResult
+    val isCompletionStage =
+      returnType != null && !isStream(returnType) && isCompletionStage(returnType)
+    if (hasSingleResult && (returnType == null || !isPublisher(returnType))) {
+      logger.error(
+        "@SingleResult can only be used on a @Tool function returning a Publisher: ${functionName}",
+        function,
+      )
+      return null
+    }
+    val streams = returnType != null && isStream(returnType) && !isSinglePublisher
+    if (returnType != null && (streams || isSinglePublisher || isCompletionStage)) {
+      val kind =
+        when {
+          isPublisher(returnType) -> "Publisher"
+          isCompletionStage -> "CompletionStage"
+          else -> "Flow"
+        }
+      // The runtime only handles a non-null Flow, Publisher, or CompletionStage.
       if (returnType.isMarkedNullable) {
         logger.error("A @Tool function cannot return a nullable $kind: ${functionName}", function)
         return null
       }
-      if (flowElementType(returnType) == null) {
+      val elementType =
+        if (isCompletionStage) completionStageElementType(returnType)
+        else flowElementType(returnType)
+      if (elementType == null) {
         logger.error(
           "A @Tool $kind return needs a concrete element type: ${functionName}",
           function,
         )
         return null
       }
-      // Reactive Streams forbids null values, and asFlow() needs a non-null element type.
-      if (isPublisher(returnType) && flowElementType(returnType)?.isMarkedNullable == true) {
+      // Reactive Streams forbids null values, and asFlow()/awaitSingleOrNullChecked() need a
+      // non-null element type.
+      if (isPublisher(returnType) && elementType.isMarkedNullable) {
         logger.error(
           "A @Tool Publisher return cannot carry nullable values: ${functionName}",
           function,
@@ -124,10 +145,15 @@ internal class FunctionToolGenerator(
       return null
     }
     // The live input is set only while a returned stream runs, so any other return never hears it.
-    if (publisherParameters.isNotEmpty() && (returnType == null || !isStream(returnType))) {
+    if (publisherParameters.isNotEmpty() && !streams) {
       logger.error(
-        "A @Tool function that takes the live input must return a Flow or a Publisher: " +
-          functionName,
+        if (isSinglePublisher) {
+          "A @Tool function that takes the live input cannot be annotated with @SingleResult: " +
+            functionName
+        } else {
+          "A @Tool function that takes the live input must return a Flow or a Publisher: " +
+            functionName
+        },
         function,
       )
       return null
@@ -217,7 +243,8 @@ internal class FunctionToolGenerator(
 
     val instanceProperty = buildPrimaryConstructor(function, typeBuilder)
 
-    val executeFun = buildExecuteFunction(function, instanceProperty)
+    val executeFun =
+      buildExecuteFunction(function, instanceProperty, isSinglePublisher, isCompletionStage)
 
     if (executeFun == null) {
       logger.error("Failed to generate execute function for function ${functionName}", function)
@@ -291,6 +318,8 @@ internal class FunctionToolGenerator(
   private fun buildExecuteFunction(
     function: KSFunctionDeclaration,
     instanceProperty: String?,
+    isSinglePublisher: Boolean,
+    isCompletionStage: Boolean,
   ): FunSpec? {
     val executeFun =
       FunSpec.builder("execute")
@@ -305,8 +334,31 @@ internal class FunctionToolGenerator(
         )
         .returns(Any::class.asClassName())
 
+    if (isSinglePublisher) {
+      executeFun.addAnnotation(
+        AnnotationSpec.builder(ClassName("kotlin", "OptIn"))
+          .addMember("%T::class", ClassName("com.google.adk.kt.annotations", "AdkJavaInteropApi"))
+          .addMember(
+            "%T::class",
+            ClassName("com.google.adk.kt.annotations", "FrameworkInternalApi"),
+          )
+          .build()
+      )
+    }
+
     val invokeArgs = buildExecuteParameters(function, executeFun) ?: return null
-    buildExecuteReturn(function, executeFun, instanceProperty, invokeArgs)
+    if (
+      !buildExecuteReturn(
+        function,
+        executeFun,
+        instanceProperty,
+        invokeArgs,
+        isSinglePublisher,
+        isCompletionStage,
+      )
+    ) {
+      return null
+    }
 
     return executeFun.build()
   }
@@ -934,7 +986,9 @@ internal class FunctionToolGenerator(
     executeFun: FunSpec.Builder,
     instanceProperty: String?,
     invokeArgs: List<String>,
-  ) {
+    isSinglePublisher: Boolean,
+    isCompletionStage: Boolean,
+  ): Boolean {
     val functionName = function.simpleName.asString()
     val callStatement =
       "${instanceProperty?.let { "${it}." } ?: ""}${functionName}(${invokeArgs.joinToString(", ")})"
@@ -956,6 +1010,58 @@ internal class FunctionToolGenerator(
         // `BaseTool.isLongRunning`.
         executeFun.addStatement("return Unit")
       }
+      isSinglePublisher || isCompletionStage -> {
+        val elementType =
+          checkNotNull(
+            if (isCompletionStage) completionStageElementType(returnType)
+            else flowElementType(returnType)
+          ) {
+            "checked in generate"
+          }
+        val elementTypeName = elementType.declaration.qualifiedName?.asString()
+        val awaitExpr =
+          if (isSinglePublisher) "%T.awaitSingleOrNullChecked($callStatement, this.name)"
+          else "$callStatement.%M()"
+        val awaitArg: Any =
+          if (isSinglePublisher) BASE_SINGLE_PUBLISHER_TOOL else FUTURE_AWAIT_MEMBER
+        if (elementTypeName == UNIT_QUALIFIED_NAME || elementTypeName == JAVA_VOID_QUALIFIED_NAME) {
+          executeFun.addStatement(awaitExpr, awaitArg)
+          executeFun.addStatement("return Unit")
+          return true
+        }
+        executeFun.addStatement("val awaited = $awaitExpr", awaitArg)
+        if (isSinglePublisher || elementType.nullability != Nullability.NOT_NULL) {
+          executeFun.addStatement("val result = awaited ?: return Unit")
+        } else {
+          // Upcast avoids a useless-Elvis warning while still catching null completions from Java.
+          executeFun.addStatement("if ((awaited as Any?) == null) return Unit")
+          executeFun.addStatement("val result = awaited")
+        }
+        when (elementTypeName) {
+          FUNCTION_RESPONSE_QUALIFIED_NAME -> executeFun.addStatement("return result")
+          ANY_QUALIFIED_NAME ->
+            executeFun.addStatement(
+              "return when (result) { Unit -> Unit; is %T -> result; else -> mapOf(%T.RESULT_KEY to result) }",
+              FunctionResponse::class.asClassName(),
+              BaseTool::class.asClassName(),
+            )
+          else -> {
+            val serialized =
+              buildOutputSerialization("result", elementType.makeNotNullable(), mutableSetOf())
+            if (serialized == null) {
+              logger.error(
+                "Unsupported async return element type for serialization: $elementTypeName in $functionName",
+                function,
+              )
+              return false
+            }
+            executeFun.addStatement(
+              "return mapOf(%T.RESULT_KEY to $serialized)",
+              BaseTool::class.asClassName(),
+            )
+          }
+        }
+      }
       isStream(returnType) -> {
         val elementType = checkNotNull(flowElementType(returnType)) { "checked in generate" }
         // A Publisher becomes a Flow, so both are handled alike.
@@ -964,7 +1070,7 @@ internal class FunctionToolGenerator(
         if (isPassThroughElement(elementType)) {
           // Passed through; the runtime routes Events, unwraps FunctionResponses, wraps the rest.
           executeFun.addStatement("return $stream", *streamArgs)
-          return
+          return true
         }
 
         val element =
@@ -975,7 +1081,7 @@ internal class FunctionToolGenerator(
               "${elementType.declaration.qualifiedName?.asString()} in ${functionName}",
             function,
           )
-          return
+          return false
         }
 
         val wrapped = "mapOf(%T.RESULT_KEY to $element)"
@@ -989,6 +1095,14 @@ internal class FunctionToolGenerator(
           BaseTool::class.asClassName(),
         )
       }
+      returnTypeNameString == FUNCTION_RESPONSE_QUALIFIED_NAME -> {
+        executeFun.addStatement("val result = $callStatement")
+        if (returnType.nullability != Nullability.NOT_NULL) {
+          executeFun.addStatement("return result ?: Unit")
+        } else {
+          executeFun.addStatement("return result")
+        }
+      }
       else -> {
         executeFun.addStatement("val result = $callStatement")
         val serializedResult = buildOutputSerialization("result", returnType, mutableSetOf())
@@ -997,7 +1111,7 @@ internal class FunctionToolGenerator(
             "Unsupported return type for serialization: ${returnTypeNameString} in ${functionName}",
             function,
           )
-          return
+          return false
         }
         executeFun.addStatement(
           "return mapOf(%T.RESULT_KEY to $serializedResult)",
@@ -1005,6 +1119,7 @@ internal class FunctionToolGenerator(
         )
       }
     }
+    return true
   }
 
   private fun buildDeclarationFunction(
@@ -1056,9 +1171,10 @@ internal class FunctionToolGenerator(
 
   /**
    * Builds the response schema for `mapOf(RESULT_KEY to ...)` around the return type (or the
-   * element type of a returned [FLOW]), leaving `result` optional. Returns `null` when the shape is
-   * unknown: `Unit`, a long-running tool, a [FLOW] of `Event`, `FunctionResponse` or `Any`, or a
-   * type that [describesFaithfully] rejects.
+   * element type of a returned [FLOW], `CompletionStage`, or `@SingleResult Publisher`), leaving
+   * `result` optional. Returns `null` when the shape is unknown or passed through directly: `Unit`,
+   * `Void`, `FunctionResponse`, a long-running tool, an async `Any`, a stream of
+   * `Event`/`FunctionResponse`/`Any`, or a type that [describesFaithfully] rejects.
    */
   private fun buildResponseSchema(
     function: KSFunctionDeclaration,
@@ -1066,14 +1182,31 @@ internal class FunctionToolGenerator(
   ): CodeBlock? {
     if (isLongRunning) return null
     val declaredType = function.returnType?.resolve() ?: return null
+    val isSinglePublisher =
+      isPublisher(declaredType) && function.findAnnotation(SINGLE_RESULT_QUALIFIED_NAME) != null
+    val isAsyncStage = !isStream(declaredType) && isCompletionStage(declaredType)
     val returnType =
-      if (isStream(declaredType)) {
-        flowElementType(declaredType)?.takeUnless { isPassThroughElement(it) } ?: return null
-      } else {
-        declaredType
+      when {
+        isAsyncStage || isSinglePublisher -> {
+          val elem =
+            (if (isAsyncStage) completionStageElementType(declaredType)
+            else flowElementType(declaredType)) ?: return null
+          val elemName = elem.declaration.qualifiedName?.asString()
+          if (elemName == ANY_QUALIFIED_NAME || elemName == JAVA_VOID_QUALIFIED_NAME) {
+            return null
+          }
+          elem
+        }
+        isStream(declaredType) ->
+          flowElementType(declaredType)?.takeUnless { isPassThroughElement(it) } ?: return null
+        else -> declaredType
       }
     val returnTypeName = returnType.declaration.qualifiedName?.asString() ?: return null
-    if (returnTypeName == UNIT_QUALIFIED_NAME) return null
+    if (
+      returnTypeName == UNIT_QUALIFIED_NAME || returnTypeName == FUNCTION_RESPONSE_QUALIFIED_NAME
+    ) {
+      return null
+    }
     if (!describesFaithfully(returnType, mutableSetOf())) return null
 
     val resultSchema =
@@ -1463,14 +1596,21 @@ internal class FunctionToolGenerator(
       )
 
     private val FLOW = ClassName("kotlinx.coroutines.flow", "Flow")
+    private val BASE_SINGLE_PUBLISHER_TOOL =
+      ClassName("com.google.adk.kt.interop", "BaseSinglePublisherTool")
+    private val FUNCTION_RESPONSE_QUALIFIED_NAME = FunctionResponse::class.qualifiedName
     private val PASS_THROUGH_QUALIFIED_NAMES =
-      setOf(Event::class.qualifiedName, FunctionResponse::class.qualifiedName, ANY_QUALIFIED_NAME)
+      setOf(Event::class.qualifiedName, FUNCTION_RESPONSE_QUALIFIED_NAME, ANY_QUALIFIED_NAME)
     private val FLOW_MAP_MEMBER = MemberName("kotlinx.coroutines.flow", "map")
     private val ASFLOW_MEMBER = MemberName("kotlinx.coroutines.reactive", "asFlow")
     private val ASPUBLISHER_MEMBER = MemberName("kotlinx.coroutines.reactive", "asPublisher")
+    private val FUTURE_AWAIT_MEMBER = MemberName("kotlinx.coroutines.future", "await")
     private val CURRENT_COROUTINE_CONTEXT_MEMBER =
       MemberName("kotlinx.coroutines", "currentCoroutineContext")
     private const val PUBLISHER_QUALIFIED_NAME = "org.reactivestreams.Publisher"
+    private const val COMPLETION_STAGE_QUALIFIED_NAME = "java.util.concurrent.CompletionStage"
+    private const val JAVA_VOID_QUALIFIED_NAME = "java.lang.Void"
+    private const val SINGLE_RESULT_QUALIFIED_NAME = "com.google.adk.kt.interop.SingleResult"
     private const val LIVE_REQUEST_QUALIFIED_NAME = "com.google.adk.kt.agents.LiveRequest"
 
     /**
@@ -1550,6 +1690,43 @@ internal class FunctionToolGenerator(
 
     /** Whether [type] is a Reactive Streams Publisher, or a subtype such as RxJava's `Flowable`. */
     private fun isPublisher(type: KSType): Boolean = isOrExtends(type, PUBLISHER_QUALIFIED_NAME)
+
+    /**
+     * Whether [type] is a `java.util.concurrent.CompletionStage` (including `CompletableFuture`).
+     */
+    private fun isCompletionStage(type: KSType): Boolean =
+      isOrExtends(type, COMPLETION_STAGE_QUALIFIED_NAME)
+
+    /**
+     * The `T` of `CompletionStage<T>` as seen from [type], resolved through any subtype's type
+     * parameters. Returns null when star-projected, contravariant, or unresolvable.
+     */
+    private fun completionStageElementType(type: KSType): KSType? {
+      val declaration = type.declaration as? KSClassDeclaration ?: return null
+      val parameter = flowParameterOf(declaration, COMPLETION_STAGE_QUALIFIED_NAME)
+      if (parameter != null) {
+        val argument = type.arguments.getOrNull(declaration.typeParameters.indexOf(parameter))
+        if (argument?.variance == Variance.STAR || argument?.variance == Variance.CONTRAVARIANT) {
+          return null
+        }
+      }
+      val stage =
+        (sequenceOf(declaration) +
+            declaration.getAllSuperTypes().mapNotNull { it.declaration as? KSClassDeclaration })
+          .firstOrNull { it.qualifiedName?.asString() == COMPLETION_STAGE_QUALIFIED_NAME }
+          ?: return null
+      val toFuture =
+        stage.getDeclaredFunctions().firstOrNull {
+          it.simpleName.asString() == "toCompletableFuture"
+        }
+      val futureArg =
+        toFuture?.asMemberOf(type.makeNotNullable())?.returnType?.arguments?.singleOrNull()
+          ?: return null
+      if (futureArg.variance == Variance.STAR || futureArg.variance == Variance.CONTRAVARIANT) {
+        return null
+      }
+      return futureArg.type?.resolve()
+    }
 
     /** Whether [type] is a Flow or a Publisher, which a live run streams. */
     private fun isStream(type: KSType): Boolean = isFlow(type) || isPublisher(type)

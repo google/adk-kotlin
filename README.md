@@ -179,10 +179,12 @@ with `CompletableFuture` and Reactive Streams `Publisher`:
     service so that each call returns a `CompletableFuture`, which Reactor
     adapts with `Mono.fromFuture(...)`. Closing a wrapper also closes the
     service it wraps, if that service is `AutoCloseable`.
--   **`BaseFutureTool`, `BasePublisherTool`, `BaseFutureToolset`,
-    `BaseFuturePlugin`, `BasePublisherModel`**, and the `BaseFuture*` session,
-    memory, and artifact services let you implement ADK extension points in
-    Java by overriding `CompletableFuture`- or `Publisher`-returning methods.
+-   **`BaseFutureTool`, `BaseSinglePublisherTool`, `BasePublisherTool`,
+    `BaseFutureToolset`, `BaseFuturePlugin`, `BasePublisherModel`**, and the
+    `BaseFuture*` session, memory, and artifact services let you implement ADK
+    extension points in Java by overriding `CompletableFuture`- or
+    `Publisher`-returning methods (`BaseSinglePublisherTool` awaits a single
+    result and persists its final response in both turn-based and live runs).
 -   **`BaseFutureLiveConnection`** lets a Java model support live
     connections: subclass it and return an instance in a `CompletableFuture`
     from the model's `BasePublisherModel.connectAsync` override. Its sends and
@@ -190,10 +192,11 @@ with `CompletableFuture` and Reactive Streams `Publisher`:
 -   **`InteropContextView`** lets Java code call a `Context`'s suspending
     methods, such as `loadArtifact`, `addSessionToMemory` and `runNode`, each of
     which returns a `CompletableFuture`.
--   **`@Tool` / `@Param`** annotations work from Java:
-    `ReflectiveTools.fromMethod(...)` turns an annotated plain method into a tool
-    for `javac`-only modules, or KSP can process `@Tool` directly when you build
-    with the Kotlin toolchain.
+-   **`@Tool` / `@Param` / `@SingleResult`** annotations work from Java:
+    `ReflectiveTools.fromMethod(...)` turns an annotated plain method (including
+    `CompletionStage<T>` and `@SingleResult` `Publisher<T>` single-result tools)
+    into a tool for `javac`-only modules, or KSP can process `@Tool` directly
+    when you build with the Kotlin toolchain.
 
 See [`examples/java/`](examples/java) for runnable ports of this repository's
 agents written entirely in Java.

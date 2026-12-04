@@ -35,14 +35,29 @@ val agent = LlmAgent(name = "guide", model = model, tools = GuideService().gener
     tool's `responseScheduling` for that value) or `Any` passes values through
     unconverted. A connected live run streams each value to the model, except an
     `Event`, which goes to the caller; anywhere else, the call fails, so return
-    a value instead.
+    a value instead. On JVM and Android, a `@Tool` method may also return a
+    `CompletionStage<T>` (such as `CompletableFuture<T>`) or a `@SingleResult`
+    `Publisher<T>` (such as a Reactor `Mono`) to run non-streaming, work in both
+    turn-based and live runs, and persist its final `FunctionResponse` in
+    session history (`FunctionResponse` passes through; `null`/`Unit` becomes
+    `Unit`; other values wrap under `result`). Returning a `FunctionResponse`
+    directly from any non-streaming `@Tool` unwraps its payload map and per-call
+    `scheduling`.
 - Data classes do not need `@Serializable`.
-- A return value reaches the model as `{"result": ...}`; `Unit` becomes `{}`.
+- A plain return value reaches the model as `{"result": ...}`; `Unit` becomes
+  `{"result": null}` (or no response if `isLongRunning`), and `FunctionResponse`
+  returns pass through directly.
 - `com.google.adk.kt.annotations.Tool` clashes by name with `com.google.adk.kt.types.Tool`; alias one when both are imported.
 
 ## Hand-written tools
 
-Subclass `FunctionTool` (adds the optional confirmation gate) and implement `declaration()` and `execute(...)`, or subclass `BaseTool` and implement `run(...)`. Return JSON-native values (see best-practices.md).
+Subclass `FunctionTool` (adds the optional confirmation gate) and implement
+`declaration()` and `execute(...)`, or subclass `BaseTool` and implement
+`run(...)`. Return JSON-native values or a `FunctionResponse` (see
+best-practices.md). Java callers can subclass `BaseFutureTool`
+(`CompletableFuture`), `BaseSinglePublisherTool` (single-result `Publisher`,
+non-streaming, persists its final response), or `BasePublisherTool` (streaming
+`Publisher` for live runs).
 
 ```kotlin
 class LookupTool : FunctionTool(name = "lookup", description = "Looks a thing up") {

@@ -26,12 +26,17 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * The generated wrapper converts the function's return value into a JSON-native [Map]: data
  * classes, enums, lists, maps, and nested structures are translated at compile time. A function may
  * therefore return a data class directly, unlike a hand-written [com.google.adk.kt.tools.BaseTool],
- * whose result must already be JSON-native. It may also return a [kotlinx.coroutines.flow.Flow] or
- * a Reactive Streams `Publisher`; a `Flow` or `Publisher` of `Event`, `FunctionResponse` (whose
- * `scheduling`, when set, overrides [responseScheduling] for that value) or `Any` passes its values
- * through unconverted. A connected live run streams each value to the model, except an `Event`,
- * which goes to the caller; anywhere else, the call fails (see
- * [com.google.adk.kt.tools.BaseTool.run]), so return a value instead.
+ * whose result must already be JSON-native. Returning a [com.google.adk.kt.types.FunctionResponse]
+ * directly from a non-streaming tool unwraps its payload map and per-call `scheduling`. On JVM and
+ * Android, a method may also return a `CompletionStage<T>` (such as `CompletableFuture<T>`) or a
+ * `@SingleResult` `Publisher<T>` to run non-streaming and persist its final `FunctionResponse` (a
+ * `FunctionResponse` passes through; `null`/`Unit`/`Void` maps to `Unit`; other values wrap under
+ * [com.google.adk.kt.tools.BaseTool.RESULT_KEY]). It may also return a
+ * [kotlinx.coroutines.flow.Flow] or a streaming Reactive Streams `Publisher`; a `Flow` or
+ * `Publisher` of `Event`, `FunctionResponse` (whose `scheduling`, when set, overrides
+ * [responseScheduling] for that value) or `Any` passes its values through unconverted. A connected
+ * live run streams each value to the model, except an `Event`, which goes to the caller; anywhere
+ * else, the call fails (see [com.google.adk.kt.tools.BaseTool.run]), so return a value instead.
  *
  * A streaming tool may take one `Publisher<LiveRequest>` for the run's input. The input is set only
  * while the returned stream runs, so subscribe to it from inside that stream; outside it, the input
