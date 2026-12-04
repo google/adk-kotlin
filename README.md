@@ -411,14 +411,24 @@ it. To start it:
 
 Then pick `workflow` in the dev UI, click the microphone button, and say hello.
 
-`LiveAgentDemoJava`, `LiveServerMainJava` and `LiveWorkflowJava` are the Java
-ports of `LiveAgentDemo`, `LiveServerMain` and `LiveWorkflow` and take the same
-settings:
+`LiveSingleAgent` serves a dice agent the same way. Ask it to roll a die or to
+check which numbers are prime, and it calls a tool for each, keeping every roll
+in the session state under `rolls`. To start it:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveSingleAgent
+```
+
+Then pick `single_agent` in the dev UI and click the microphone button.
+
+Each of these examples has a Java port, named with a `Java` suffix, that takes
+the same settings:
 
 ```shell
 ./gradlew :google-adk-kotlin-examples-java:runLiveAgentDemoJava
 ./gradlew :google-adk-kotlin-examples-java:runLiveServerJava
 ./gradlew :google-adk-kotlin-examples-java:runLiveWorkflowJava
+./gradlew :google-adk-kotlin-examples-java:runLiveSingleAgentJava
 ```
 
 `LiveParallelToolsAgent` serves a home helper with two tools, `turn_on_lights`
@@ -462,6 +472,21 @@ its Java port `LiveToolsAgentJava`:
 Then pick `tools_agent` in the dev UI, click the microphone button, and ask it
 to monitor the price of a stock. To try the video monitor, also click the camera
 button and ask it to watch how many people are in the video.
+
+`LiveStreamingToolEvents` serves an agent whose streaming tool talks to two
+audiences: each `Event` it emits goes straight to you, costing no model turn,
+and every other value goes to the model, which reports it in its own words. To
+start it, or its Java port `LiveStreamingToolEventsJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveStreamingToolEvents
+./gradlew :google-adk-kotlin-examples-java:runLiveStreamingToolEventsJava
+```
+
+Then pick `streaming_tool_events` in the dev UI, click the microphone button,
+and ask it to monitor the price of a stock. Messages such as "Connected to the
+XYZ price feed." come from the tool itself, while the price alerts come in the
+model's words.
 
 ## 📂 Examples
 
