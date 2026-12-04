@@ -463,6 +463,21 @@ Then pick `tools_agent` in the dev UI, click the microphone button, and ask it
 to monitor the price of a stock. To try the video monitor, also click the camera
 button and ask it to watch how many people are in the video.
 
+`LiveStreamingToolEvents` serves an agent whose streaming tool talks to two
+audiences: each `Event` it emits goes straight to you, costing no model turn,
+and every other value goes to the model, which reports it in its own words. To
+start it, or its Java port `LiveStreamingToolEventsJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveStreamingToolEvents
+./gradlew :google-adk-kotlin-examples-java:runLiveStreamingToolEventsJava
+```
+
+Then pick `streaming_tool_events` in the dev UI, click the microphone button,
+and ask it to monitor the price of a stock. Messages such as "Connected to the
+XYZ price feed." come from the tool itself, while the price alerts come in the
+model's words.
+
 ## 📂 Examples
 
 The agent snippet above is the short version. Every runnable example lives under
