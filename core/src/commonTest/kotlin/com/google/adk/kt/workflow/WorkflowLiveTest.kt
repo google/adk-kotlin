@@ -27,6 +27,7 @@ import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SingleTurnAgentTool
 import com.google.adk.kt.agents.taskWaitsInAnotherInvocation
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
@@ -51,6 +52,7 @@ import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.SaveHookArtifactService
+import com.google.adk.kt.testing.connectionDrop
 import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
@@ -71,6 +73,7 @@ import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
 import com.google.adk.kt.types.Type
+import com.google.genai.kotlin.GenAiApiException
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -4826,6 +4829,136 @@ class WorkflowLiveTest {
       assertEquals(listOf("call approve"), stored.functionSteps("helper"))
       assertEquals(listOf("planner connect", "planner close"), log)
       assertTrue(testScheduler.currentTime < 5_000L, "paused at ${testScheduler.currentTime} ms")
+    }
+  }
+
+  @Test
+  fun chatNode_dropAfterABackgroundCallFinished_storesItsAnswerThenFails() {
+    runBlocking(BackgroundToolCalls) {
+      // The call finishes just as the chat's connection drops, before the turn takes its answer.
+      val release = CompletableDeferred<Unit>()
+      val finished = CompletableDeferred<Unit>()
+      val lookup =
+        nonBlockingTool("lookup") {
+          release.await()
+          finished.complete(Unit)
+          "found"
+        }
+      val model =
+        object : Model {
+          override val name = "planner"
+
+          override suspend fun connect(request: LlmRequest): LiveConnection =
+            object : SingleCollectorLiveConnection() {
+              override fun responses(): Flow<LlmResponse> = flow {
+                emit(modelFunctionCallResponse("lookup", id = "c1"))
+                release.complete(Unit)
+                finished.await()
+                throw connectionDrop()
+              }
+
+              override suspend fun sendHistory(history: List<Content>) {}
+
+              override suspend fun sendContent(content: Content, partial: Boolean) {}
+
+              override suspend fun sendRealtime(input: RealtimeInput) {}
+
+              override suspend fun closeSession() {}
+            }
+
+          override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+            flow {}
+        }
+      val chat =
+        LlmAgent(name = "planner", model = model, tools = listOf(lookup), mode = AgentMode.CHAT)
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("where is my order?"))
+      val answered = mutableListOf<String?>()
+
+      assertFailsWith<GenAiApiException> {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, chat))),
+          queue,
+          sessionService = sessions,
+        ) { event ->
+          answered += event.functionResponses().map { it.id }
+        }
+      }
+
+      // The caller and the session get the call's own answer once, though the node failed.
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(listOf<String?>("c1"), answered)
+      assertEquals(
+        listOf("c1" to mapOf("result" to "found")),
+        stored.flatMap { it.functionResponses() }.map { it.id to it.response },
+      )
+    }
+  }
+
+  @Test
+  fun chatNode_inlineToolPausingWithAStreamMessageWaiting_storesTheMessage() {
+    runBlocking {
+      // The stream queues a message right as the inline helper's pause unwinds the turn.
+      val log = mutableListOf<String>()
+      val release = CompletableDeferred<Unit>()
+      val sending = CompletableDeferred<Unit>()
+      val monitor =
+        DummyTool("monitor") { _, _ ->
+          flow {
+            release.await()
+            sending.complete(Unit)
+            emit(Event(content = userMessage("tick")))
+            awaitCancellation()
+          }
+        }
+      val helper =
+        object : BaseTool("helper", "Checks.") {
+          private val inner = SingleTurnAgentTool(pausingHelper())
+          // Streaming tools answer in the turn, so the helper's pause is an inline one.
+          @OptIn(FrameworkInternalApi::class) override val isStreaming = true
+
+          override fun declaration() = inner.declaration()
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any =
+            try {
+              inner.run(context, args)
+            } catch (e: Throwable) {
+              release.complete(Unit)
+              sending.await()
+              throw e
+            }
+        }
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(
+            listOf(
+              modelFunctionCall("monitor", emptyMap()),
+              modelFunctionCall("helper", mapOf("request" to "check")),
+            ),
+            listOf(modelMessage("Done.")),
+          ),
+          log,
+        )
+      val sessions = InMemorySessionService()
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("check"))
+
+      val events =
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, planner(chatModel, tools = listOf(monitor, helper))))),
+          queue,
+          sessionService = sessions,
+        )
+
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertTrue("call helper" in stored.functionSteps("planner"))
+      assertFalse("answer helper" in stored.functionSteps("planner"))
+      assertEquals(listOf("call approve"), stored.functionSteps("helper"))
+      assertContains(events.map { it.contentText() }, "tick")
+      assertContains(stored.map { it.contentText() }, "tick")
+      assertEquals(listOf("planner connect", "planner close"), log)
     }
   }
 

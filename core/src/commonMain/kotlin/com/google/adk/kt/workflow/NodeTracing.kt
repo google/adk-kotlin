@@ -22,6 +22,7 @@ import com.google.adk.kt.telemetry.Telemetry
 import com.google.adk.kt.telemetry.TelemetryAttributes
 import com.google.adk.kt.telemetry.TelemetryContextElement
 import com.google.adk.kt.telemetry.failureDescription
+import com.google.adk.kt.telemetry.isCollectorFailure
 import com.google.adk.kt.telemetry.isFailure
 import com.google.adk.kt.telemetry.isMarkedInWorkflow
 import com.google.adk.kt.telemetry.markedInWorkflow
@@ -116,7 +117,7 @@ internal fun <T> Flow<T>.traceWorkflowEntrypoint(
   val upstream = this
   return flow {
     val nested = inWorkflowSpan()
-    var collectorFailed = false
+    var callerStop: Throwable? = null
     val operation = TelemetryAttributes.OPERATION_INVOKE_WORKFLOW
     val traced =
       tracedFlow<T>(
@@ -127,7 +128,7 @@ internal fun <T> Flow<T>.traceWorkflowEntrypoint(
           this[TelemetryAttributes.GEN_AI_WORKFLOW_NAME] = workflow.name
           if (nested) this[TelemetryAttributes.GEN_AI_WORKFLOW_NESTED] = true
         },
-        isOwnFailure = { !collectorFailed },
+        isOwnFailure = { !it.isCollectorFailure(callerStop) },
       ) { _, spanContext ->
         // The marked telemetry context extends the span's own, so it takes its place.
         val marked = markedInWorkflow(spanContext.context).asContextElement()
@@ -135,7 +136,7 @@ internal fun <T> Flow<T>.traceWorkflowEntrypoint(
           try {
             emit(it)
           } catch (e: Throwable) {
-            collectorFailed = true
+            callerStop = e
             throw e
           }
         }

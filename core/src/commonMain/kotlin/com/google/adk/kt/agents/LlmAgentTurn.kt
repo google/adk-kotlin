@@ -94,6 +94,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -444,12 +445,23 @@ internal class LlmAgentTurn(
       context.liveRequestQueue?.let { queue ->
         LiveStreamingTools(queue, agent.name, context.invocationId, currentCoroutineContext())
       }
+    // Set once the caller throws, since a flow must not emit to it after that.
+    var callerThrew = false
+    val caller =
+      FlowCollector<Event> { event ->
+        try {
+          this@flow.emit(event)
+        } catch (e: Throwable) {
+          callerThrew = true
+          throw e
+        }
+      }
     var turn = LlmAgentTurn(agent, context, requestProcessors, responseProcessors, tools)
     var firstSession = true
     var failure: Throwable? = null
     try {
       // Restarting in a loop keeps repeated restarts from nesting flows.
-      while (turn.runLiveSession(this, firstSession) && !turn.context.isEndOfInvocation) {
+      while (turn.runLiveSession(caller, firstSession) && !turn.context.isEndOfInvocation) {
         if (tools?.isPaused == true) break
         firstSession = false
         turn = turn.restartedTurn()
@@ -470,39 +482,72 @@ internal class LlmAgentTurn(
           context.liveRequestQueue?.discardAnswersTo(handover.backgroundCallIds)
         }
       }
-      finishLiveRun(tools, failure)
+      finishLiveRun(tools, failure, callerThrew)
     }
   }
 
   /**
-   * Stops the run's streaming [tools] however the run ended, recording each call it stops. After a
-   * normal end, with no [failure], it first waits up to [LiveRunConfig.toolFinishTimeout] for the
-   * running background calls and hands the caller what the tools sent, without any transfer; after
-   * a tool's pause it drains what was already sent. Unless a failure or a cancellation ended the
-   * run, a tool's pause then pauses it.
+   * Stops the run's streaming [tools] however the run ended, recording each call it stops, after
+   * handing the caller what the tools sent (without any transfer) unless [callerThrew] or a
+   * cancellation or [Error] ended the run. Only a normal end, with no [failure], first waits up to
+   * [LiveRunConfig.toolFinishTimeout] for the running background calls. Unless a failure or a
+   * cancellation ended the run, a tool's pause then pauses it.
    */
   // close and the record run under NonCancellable; a recorded pause throws without suspending.
   @Suppress("SuspendInFinally")
   private suspend fun FlowCollector<Event>.finishLiveRun(
     tools: LiveStreamingTools?,
     failure: Throwable?,
+    callerThrew: Boolean,
   ) {
     if (tools == null) return
     var end = failure
     try {
-      // Not a pause the caller threw: emitting to it again would break the flow's contract.
-      val paused = tools.isToolPause(failure) && currentCoroutineContext().isActive
-      if (failure == null || paused) {
+      if (failure == null) {
         val timeout = toolFinishTimeout()
         // Emitted first, so the session stores them before the `finally` records the answers.
-        if (failure == null && timeout > Duration.ZERO) {
+        if (timeout > Duration.ZERO) {
           tools.awaitRunningCalls(timeout) { next ->
             emit(next.event.withoutTransfer())
             true
           }
         }
+      }
+      // Keeps what finished unless the caller threw, or a cancellation or an Error ended the run.
+      val deliversToolEvents =
+        failure == null ||
+          (!callerThrew &&
+            failure !is CancellationException &&
+            failure !is Error &&
+            currentCoroutineContext().isActive)
+      if (deliversToolEvents) {
         tools.stopRunning()
-        for (event in tools.drainEvents()) emit(event.withoutTransfer())
+        try {
+          for (event in tools.drainEvents()) emit(event.withoutTransfer())
+        } catch (e: Throwable) {
+          // A caller that stops early, as first() does, cancels while active; its timeout fails.
+          val callerAbort =
+            e is CancellationException &&
+              e !is TimeoutCancellationException &&
+              currentCoroutineContext().isActive
+          val outerCancel = e is CancellationException && !currentCoroutineContext().isActive
+          if (
+            failure == null ||
+              outerCancel ||
+              e is Error ||
+              (failure is NodeInterruptedException && !callerAbort)
+          ) {
+            // The caller's own pause still asks what the run's pause asked.
+            if (e is NodeInterruptedException && failure is NodeInterruptedException) {
+              val missing = failure.requests.filter { it !in e.requests }
+              if (missing.isNotEmpty()) throw NodeInterruptedException(e.requests + missing)
+            }
+            throw e
+          }
+          // The run still fails if the caller stops or throws at one of them, as a node round can.
+          failure.addSuppressed(e)
+          throw failure
+        }
       }
     } catch (e: Throwable) {
       end = e
@@ -510,7 +555,8 @@ internal class LlmAgentTurn(
     } finally {
       recordFinalAnswers(tools.close())
       // A caller that stops reading, as a node round does at a step's end, does not cancel the run.
-      if (end == null || end is CancellationException) tools.throwIfPaused()
+      val stopped = end is CancellationException && end !is TimeoutCancellationException
+      if (end == null || stopped) tools.throwIfPaused()
       else if (end is NodeInterruptedException) tools.rethrowWithPauseRequests(end)
     }
   }

@@ -186,8 +186,6 @@ internal class LiveStreamingTools(
   // The first pause a tool's node raised; requests from every pausing tool accumulate below.
   private val pauseInterrupt = CompletableDeferred<NodeInterruptedException>()
   private val pauseRequests = AtomicReference<List<RequestInput>>(emptyList())
-  // The last pause this object threw, so finishLiveRun knows it did not come from the caller.
-  private val thrownPause = AtomicReference<NodeInterruptedException?>(null)
   // An event whose hand-off was cancelled after it left the channel; taken first next time.
   private val undelivered = AtomicReference<ToolEvent?>(null)
   private val events =
@@ -454,9 +452,6 @@ internal class LiveStreamingTools(
   val isPaused: Boolean
     get() = pauseInterrupt.isCompleted
 
-  /** Whether [e] is a pause this object threw, rather than one thrown elsewhere. */
-  fun isToolPause(e: Throwable?): Boolean = e != null && thrownPause.load() === e
-
   /**
    * If pausing tools recorded requests absent from [target], throws a combined pause with all of
    * them; otherwise returns so [target] keeps propagating.
@@ -468,9 +463,7 @@ internal class LiveStreamingTools(
 
   private fun pauseToThrow(first: NodeInterruptedException): NodeInterruptedException {
     val all = pauseRequests.load()
-    val result = if (all == first.requests) first else NodeInterruptedException(all)
-    thrownPause.store(result)
-    return result
+    return if (all == first.requests) first else NodeInterruptedException(all)
   }
 
   /** Puts back an event whose hand-off to the caller never reached it. */

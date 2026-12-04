@@ -25,6 +25,17 @@ internal fun isFailure(e: Throwable): Boolean =
   e !is CancellationException && e !is NodeInterruptedException
 
 /**
+ * Whether this, escaping a flow whose collector threw [stop], is the collector's failure: [stop],
+ * an exception wrapping it, or a same-class copy kotlinx made of it. Anything else is the flow's
+ * own, such as a run's failure rethrown with [stop] suppressed.
+ */
+internal fun Throwable.isCollectorFailure(stop: Throwable?): Boolean =
+  stop != null &&
+    (this === stop ||
+      cause === stop ||
+      (this::class == stop::class && stop.cause != null && cause === stop.cause))
+
+/**
  * Records [e] on this span with its `error.type` and an ERROR status. The message can carry user or
  * tool data, so the exception event and [statusDescription] (evaluated only when capture is on) are
  * recorded only when [TelemetryConfig.captureMessageContent] is enabled; otherwise the status names

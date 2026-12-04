@@ -160,7 +160,7 @@ private fun <T> Flow<T>.traceWithParent(
   val span = spanBuilder.startSpan()
 
   // A failure of the collector handling a value is not this span's own, as in Python ADK.
-  var collectorFailed = false
+  var callerStop: Throwable? = null
   try {
     // We use flowOn to inject the span into the upstream coroutine context safely,
     // honoring Kotlin's Flow context preservation invariants without affecting the
@@ -169,12 +169,12 @@ private fun <T> Flow<T>.traceWithParent(
       try {
         emit(it)
       } catch (e: Throwable) {
-        collectorFailed = true
+        callerStop = e
         throw e
       }
     }
   } catch (e: Throwable) {
-    if (isFailure(e) && !collectorFailed) span.recordFailure(e)
+    if (isFailure(e) && !e.isCollectorFailure(callerStop)) span.recordFailure(e)
     throw e
   } finally {
     span.end()
@@ -190,13 +190,13 @@ private fun <T> Flow<T>.traceWithParent(
  * flow-invariant problem [withSpan] has. The span's parent is the span on the coroutine context
  * when there is one, else the thread's current context.
  *
- * @param isOwnFailure whether the failure escaping [block] is the span's own, which the span
+ * @param isOwnFailure whether the given failure escaping [block] is the span's own, which the span
  *   records; it records nothing for any other, as Python ADK does.
  */
 internal fun <T> tracedFlow(
   name: String,
   builder: SpanBuilder.() -> Unit = {},
-  isOwnFailure: () -> Boolean,
+  isOwnFailure: (Throwable) -> Boolean,
   block: suspend FlowCollector<T>.(span: Span, spanContext: TelemetryContextElement) -> Unit,
 ): Flow<T> = flow {
   val spanBuilder = Telemetry.tracer.spanBuilder(name)
@@ -209,7 +209,7 @@ internal fun <T> tracedFlow(
   try {
     block(span, spanContext)
   } catch (e: Throwable) {
-    if (isFailure(e) && isOwnFailure()) span.recordFailure(e)
+    if (isFailure(e) && isOwnFailure(e)) span.recordFailure(e)
     throw e
   } finally {
     span.end()

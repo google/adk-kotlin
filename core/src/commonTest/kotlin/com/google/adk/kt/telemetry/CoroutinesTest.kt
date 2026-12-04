@@ -334,6 +334,25 @@ class CoroutinesTest {
     }
 
   @Test
+  fun flowTrace_ownFailureAfterTheCollectorFailed_recordsIt() =
+    runBlocking<Unit> {
+      // As a failed live run does after handing over what finished, keeping the collector's.
+      val failing = flow {
+        try {
+          emit(1)
+        } catch (e: RuntimeException) {
+          throw IllegalStateException("own failure").apply { addSuppressed(e) }
+        }
+      }
+      assertFailsWith<IllegalStateException> {
+        failing.trace("flow_span").collect { throw RuntimeException("collector boom") }
+      }
+
+      val span = tracer.recordedSpans.single()
+      assertEquals("IllegalStateException", span.attributes[TelemetryAttributes.ERROR_TYPE])
+    }
+
+  @Test
   fun tracedFlow_doesNotInstallSpanIntoCollectorContext() = runTest {
     // The collector runs in the caller's context; callers needing the span on upstream work must
     // opt in via `.flowOn(spanContext)`.
