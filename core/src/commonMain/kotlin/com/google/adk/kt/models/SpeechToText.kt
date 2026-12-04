@@ -1,0 +1,55 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.google.adk.kt.models
+
+import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
+import com.google.adk.kt.types.Blob
+import kotlinx.coroutines.flow.Flow
+
+/**
+ * Speech-to-text stage of a `CascadeLive` model, which calls [transcribe] once per audio segment to
+ * turn user audio into text and turn-boundary events.
+ *
+ * A segment ends when the client signals the end of its activity or audio stream; the returned flow
+ * must complete once its audio flow completes and its last events are emitted, because the next
+ * segment waits for it. To implement a stage in Java, extend `BasePublisherSpeechToText`.
+ */
+@ExperimentalCascadeLiveApi
+fun interface SpeechToText {
+  /**
+   * Returns the events recognized in [audio], emitting a final [SttEvent.Transcript] each time a
+   * complete user utterance has been recognized.
+   */
+  fun transcribe(audio: Flow<Blob>): Flow<SttEvent>
+}
+
+/** What a [SpeechToText] emits while it recognizes the user's speech. */
+@ExperimentalCascadeLiveApi
+sealed interface SttEvent {
+  /**
+   * A transcript of the current utterance, which `CascadeLive` forwards to the client as an input
+   * transcription; a final one is also sent to the model as the user's turn.
+   *
+   * @property text While [partial], the whole hypothesis so far (not a delta), replacing the
+   *   previous one; otherwise the utterance's final transcript.
+   * @property partial Whether this is an interim result that a later transcript replaces.
+   */
+  @ExperimentalCascadeLiveApi
+  data class Transcript(val text: String, val partial: Boolean) : SttEvent
+
+  /** The start of speech; while the agent is thinking or speaking, it interrupts the agent. */
+  @ExperimentalCascadeLiveApi data object SpeechStarted : SttEvent
+}
