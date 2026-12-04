@@ -86,6 +86,18 @@ class LiveRequestQueue : AutoCloseable {
 
   private val discards = AtomicReference<List<Discard>>(emptyList())
 
+  // Queued by holdOwnAnswers, releaseHeldAnswers and dropHeldAnswers, so the reader applies each in
+  // order with the requests around it.
+  private val holdMark = QueuedLiveRequest(LiveRequest())
+  private val releaseMark = QueuedLiveRequest(LiveRequest())
+  private val dropMark = QueuedLiveRequest(LiveRequest())
+
+  // Used only under [receiving]: whether the agent's own answers are held, those held, and those
+  // released but not yet returned.
+  private var holding = false
+  private val heldAnswers = ArrayDeque<QueuedLiveRequest>()
+  private val releasedAnswers = ArrayDeque<QueuedLiveRequest>()
+
   /** Whether the caller has closed the queue. */
   internal val isClosed: Boolean
     get() = _closed.isCompleted
@@ -154,11 +166,27 @@ class LiveRequestQueue : AutoCloseable {
     while (true) {
       // A queued request returns without suspending, so check for cancellation here.
       currentCoroutineContext().ensureActive()
-      val queued = redelivery.exchange(null) ?: channel.receiveCatching().getOrNull()
+      val queued =
+        releasedAnswers.removeFirstOrNull()
+          ?: redelivery.exchange(null)
+          ?: channel.receiveCatching().getOrNull()
       val passed = discards.load().find { it.mark === queued }
       when {
-        passed != null -> discards.mutate { it - passed }
-        queued == null || !isDiscarded(queued.request) -> return queued
+        queued === holdMark -> holding = true
+        queued === releaseMark || queued === dropMark -> {
+          if (queued === releaseMark) releasedAnswers += heldAnswers
+          heldAnswers.clear()
+          holding = false
+        }
+        passed != null -> {
+          // Held answers were queued before the mark, so the discard drops them too.
+          heldAnswers.removeAll { isDiscarded(it.request) }
+          discards.mutate { it - passed }
+        }
+        queued == null -> return null
+        isDiscarded(queued.request) -> {}
+        holding && queued.ownAnswer -> heldAnswers += queued
+        else -> return queued
       }
     }
   }
@@ -169,6 +197,24 @@ class LiveRequestQueue : AutoCloseable {
     val parts = (request.input as? ContentInput)?.content?.parts ?: return false
     val ids = current.flatMapTo(mutableSetOf()) { it.callIds }
     return request.stateDelta.isEmpty() && parts.all { it.functionResponse?.id in ids }
+  }
+
+  /**
+   * Holds back the agent's own tool answers queued from now on, so the model hears none of them
+   * until [releaseHeldAnswers] or [dropHeldAnswers]; the caller's input still goes through.
+   */
+  internal fun holdOwnAnswers() {
+    val unused = channel.trySend(holdMark)
+  }
+
+  /** Lets the answers [holdOwnAnswers] held through, in the order they came, and stops holding. */
+  internal fun releaseHeldAnswers() {
+    val unused = channel.trySend(releaseMark)
+  }
+
+  /** Drops the answers [holdOwnAnswers] held, and stops holding. */
+  internal fun dropHeldAnswers() {
+    val unused = channel.trySend(dropMark)
   }
 
   /**

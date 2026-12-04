@@ -1920,6 +1920,40 @@ class HistoryRewriterProcessorTest {
     assertEquals(listOf("lr_2"), contents[4].parts.mapNotNull { it.functionResponse?.id })
   }
 
+  @Test
+  fun rewrite_nonLiveTrailingCallAfterLongRunningPlaceholder_truncatesToResumedAnswer() {
+    val events =
+      listOf(
+        userEvent("start"),
+        Event(author = "agent", content = modelFunctionCall("job", id = "lr1")),
+        Event(author = "agent", content = userFunctionResponse("job", "lr1", status("pending"))),
+        Event(author = "agent", content = modelFunctionCall("helper", id = "h1")),
+        Event(author = "agent", content = userFunctionResponse("helper", "h1", status("ok"))),
+        Event(author = "agent", content = modelMessage("waiting")),
+        Event(author = "user", content = userFunctionResponse("job", "lr1", status("done"))),
+      )
+    assertEquals(listOf("start", "job", "job"), partNames(rewrite(events)))
+  }
+
+  @Test
+  fun rewrite_reusedCallIdAcrossUserTurn_truncatesNonLiveAndAvoidsCrossPairingLive() {
+    val events =
+      listOf(
+        userEvent("u1"),
+        Event(author = "agent", content = modelFunctionCall("lr", id = "lr1")),
+        Event(author = "agent", content = modelFunctionCall("toolA", id = "c1")),
+        Event(author = "agent", content = userFunctionResponse("toolA", "c1", status("A"))),
+        userEvent("u2"),
+        Event(author = "agent", content = modelFunctionCall("toolB", id = "c1")),
+        Event(author = "agent", content = userFunctionResponse("toolB", "c1", status("B"))),
+        Event(author = "user", content = userFunctionResponse("lr", "lr1", status("done"))),
+      )
+    assertEquals(listOf("u1", "lr", "lr"), partNames(rewrite(events)))
+    val live =
+      HistoryRewriterProcessor().rewrite(events, "agent", null, keepLaterSplitTurnCalls = true)
+    assertEquals(listOf("u1", "lr", "done", "toolA", "A"), summaries(live))
+  }
+
   private fun rewrite(
     events: List<Event>,
     agentName: String = "agent",

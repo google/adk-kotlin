@@ -466,9 +466,72 @@ class LiveRequestQueueTest {
       assertSame(earlier, queue.receiveAll().single())
     }
   }
+
+  @Test
+  fun holdOwnAnswers_untilReleased_passesTheCallersInputAndKeepsOwnAnswersInOrder() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdOwnAnswers()
+
+    queue.sendOwnAnswer(userFunctionResponse("lookup", "c1", mapOf("n" to 1)))
+    queue.sendContent(userFunctionResponse("approve", "c2", mapOf("ok" to true)))
+    queue.sendOwnAnswer(userFunctionResponse("notify", "c3", mapOf("n" to 3)))
+    queue.sendContent(userMessage("hello"))
+    queue.releaseHeldAnswers()
+    queue.close()
+
+    val received = queue.receiveAll().map { it.answerIdOrText() }
+    assertEquals(listOf("c2", "hello", "c1", "c3"), received)
+  }
+
+  @Test
+  fun holdOwnAnswers_dropOrDiscard_dropsHeldAnswers() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdOwnAnswers()
+    val notify = LiveRequest(ContentInput(userFunctionResponse("notify", "c2", mapOf("n" to 2))))
+    queue.sendOwnAnswer(userFunctionResponse("lookup", "c1", mapOf("n" to 1)))
+    assertTrue(queue.enqueue(notify, ownAnswer = true))
+    queue.sendOwnAnswer(userFunctionResponse("cache", "c3", mapOf("n" to 3)))
+    queue.sendContent(userMessage("hello"))
+    // Reading the caller's turn first leaves the three answers held when the discards come.
+    assertEquals("hello", queue.receiveRequest()?.text())
+
+    queue.discardAnswersTo(listOf("c1"))
+    queue.discardRequests(listOf(notify))
+    queue.releaseHeldAnswers()
+    queue.holdOwnAnswers()
+    queue.sendOwnAnswer(userFunctionResponse("watch", "c4", mapOf("n" to 4)))
+    queue.dropHeldAnswers()
+    queue.sendOwnAnswer(userFunctionResponse("ping", "c5", mapOf("n" to 5)))
+    queue.close()
+
+    assertEquals(listOf("c3", "c5"), queue.receiveAll().map { it.answerIdOrText() })
+  }
+
+  @Test
+  fun holdOwnAnswers_closedWhileHolding_dropsTheHeldAnswers() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdOwnAnswers()
+    queue.sendOwnAnswer(userFunctionResponse("lookup", "c1", mapOf("n" to 1)))
+    queue.sendContent(userMessage("hello"))
+    queue.close()
+
+    val queued =
+      queue.enqueue(
+        LiveRequest(ContentInput(userFunctionResponse("notify", "c2", mapOf("n" to 2)))),
+        ownAnswer = true,
+      )
+    queue.releaseHeldAnswers()
+
+    assertFalse(queued)
+    assertEquals(listOf("hello"), queue.receiveAll().map { it.answerIdOrText() })
+  }
 }
 
 private fun LiveRequest.text(): String? = (input as? ContentInput)?.content?.parts?.single()?.text
+
+/** The id of the call this request answers, or else its text. */
+private fun LiveRequest.answerIdOrText(): String? =
+  (input as? ContentInput)?.content?.parts?.single()?.functionResponse?.id ?: text()
 
 /** Receives until the queue ends, as the live flow's sender does. */
 private suspend fun LiveRequestQueue.receiveAll(): List<LiveRequest> {

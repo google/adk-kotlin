@@ -1231,6 +1231,51 @@ class LlmAgentModeTest {
   }
 
   @Test
+  fun chatMode_delegatingStepReusingEarlierCallId_stillRunsAndAnswersSiblingTool() = runBlocking {
+    // Arrange: step 1 answers lookup with id c1; step 2 reuses c1 for notify beside worker.
+    var notifyRuns = 0
+    val worker =
+      taskAgent("worker", ModeScriptedModel(call("finish_task", mapOf("result" to "worked"))))
+    val tools =
+      listOf(
+        DummyTool("lookup", onRun = { _, _ -> mapOf("ok" to 1) }),
+        DummyTool(
+          "notify",
+          onRun = { _, _ ->
+            notifyRuns++
+            mapOf("ok" to 2)
+          },
+        ),
+      )
+    val model =
+      ModeScriptedModel(
+        Content(
+          Role.MODEL,
+          listOf(Part(functionCall = FunctionCall(name = "lookup", args = emptyMap(), id = "c1"))),
+        ),
+        Content(
+          Role.MODEL,
+          listOf(
+            Part(functionCall = FunctionCall(name = "notify", args = emptyMap(), id = "c1")),
+            Part(
+              functionCall =
+                FunctionCall(name = "worker", args = mapOf("request" to "run"), id = "d1")
+            ),
+          ),
+        ),
+        text("done"),
+      )
+
+    // Act
+    val events = runnerFor(coordinator(model, listOf(worker), tools)).send("go")
+
+    // Assert: notify still ran and answered before worker delegated.
+    assertEquals(1, notifyRuns)
+    assertEquals(listOf("lookup", "notify", "finish_task", "worker"), events.responseNames())
+    assertEquals(3, model.requests.size)
+  }
+
+  @Test
   fun chatMode_toolsetCallBesideTask_isAnsweredBeforeTheNextRequest() = runBlocking {
     // Arrange: one turn calls a toolset tool and a task agent together.
     val worker =

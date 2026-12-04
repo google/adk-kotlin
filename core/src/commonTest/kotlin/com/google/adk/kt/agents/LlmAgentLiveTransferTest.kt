@@ -185,6 +185,8 @@ class LlmAgentLiveTransferTest {
         }
       val calls =
         (1..6).map { FunctionCall(name = "monitor", args = mapOf("n" to it), id = "c$it") }
+      // Each call answers from the background, on a message of its own.
+      val pending = mutableSetOf<String>()
       val parentModel =
         DummyLiveModel(
           listOf(
@@ -192,8 +194,9 @@ class LlmAgentLiveTransferTest {
               LlmResponse(content = Content(Role.MODEL, calls.map { Part(functionCall = it) }))
             ),
             AwaitSent("the pending answers") {
-              it is ContentInput &&
-                it.content.parts.count { part -> part.functionResponse != null } == 6
+              if (it is ContentInput)
+                it.content.parts.mapNotNullTo(pending) { p -> p.functionResponse?.id }
+              pending.size == 6
             },
             Respond(modelTransferToAgentResponse("weather_agent")),
             EndStream,
@@ -247,6 +250,17 @@ class LlmAgentLiveTransferTest {
           awaitCancellation()
         }
       }
+    // Answers from the background once the transfer is decided, while the turn is screening.
+    val transferSeen = CompletableDeferred<Unit>()
+    var newsStarted = false
+    val news =
+      nonBlockingTool("news") {
+        transferSeen.await()
+        flow<String> {
+          newsStarted = true
+          awaitCancellation()
+        }
+      }
     val transfer =
       FunctionCall(
         name = TRANSFER_TO_AGENT_TOOL_NAME,
@@ -260,7 +274,11 @@ class LlmAgentLiveTransferTest {
           content =
             Content(
               Role.MODEL,
-              listOf(Part(functionCall = monitorCall), Part(functionCall = transfer)),
+              listOf(
+                Part(functionCall = monitorCall),
+                Part(functionCall = FunctionCall(name = "news", id = "c2")),
+                Part(functionCall = transfer),
+              ),
             )
         )
     val parentModel = DummyLiveModel(listOf(Respond(calls), EndStream))
@@ -274,26 +292,37 @@ class LlmAgentLiveTransferTest {
         name = "router",
         model = parentModel,
         subAgents = listOf(child),
-        tools = listOf(monitor),
+        tools = listOf(monitor, news),
         beforeModelCallbacks = listOf(slowScreening),
       )
 
-    val unused = InMemoryRunner(agent = parent).runLive("u", "s", LiveRequestQueue()).toList()
+    val events =
+      InMemoryRunner(agent = parent)
+        .runLive("u", "s", LiveRequestQueue())
+        .onEach { if (it.actions.transferToAgent != null) transferSeen.complete(Unit) }
+        .toList()
 
     assertWithMessage("a stream answered alongside a transfer should never start")
-      .that(started)
+      .that(started || newsStarted)
       .isFalse()
+    val transferAt = events.indexOfFirst { it.actions.transferToAgent != null }
+    val newsAnswerAt = events.indexOfFirst { e -> e.functionResponses().any { it.id == "c2" } }
+    assertWithMessage("the background call answered after the transfer")
+      .that(newsAnswerAt)
+      .isGreaterThan(transferAt)
     val heard =
       childModel.connections
         .flatMap { it.sent }
         .filterIsInstance<ContentInput>()
-        .filter { input -> input.content.parts.any { it.functionResponse?.id == "c1" } }
+        .filter { input ->
+          input.content.parts.any { it.functionResponse?.id in setOf("c1", "c2") }
+        }
     assertWithMessage("the child heard the never-started stream").that(heard).isEmpty()
   }
 
   @Test
   fun runLive_backgroundCallAnswersWhileARestartedSessionTransfers_streamNeverStarts(): Unit =
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val transferSeen = CompletableDeferred<Unit>()
       var newsStarted = false
       val news =
@@ -349,6 +378,8 @@ class LlmAgentLiveTransferTest {
     // Distinct arguments, so no call counts as a repeat of another.
     val calls =
       (1..6).map { n -> FunctionCall(name = "monitor", args = mapOf("n" to n), id = "c$n") }
+    // Each call answers from the background, on a message of its own.
+    val pending = mutableSetOf<String>()
     val parentModel =
       DummyLiveModel(
         listOf(
@@ -356,7 +387,9 @@ class LlmAgentLiveTransferTest {
             LlmResponse(content = Content(Role.MODEL, calls.map { Part(functionCall = it) }))
           ),
           AwaitSent("the pending answers") {
-            it is ContentInput && it.content.parts.count { p -> p.functionResponse != null } == 6
+            if (it is ContentInput)
+              it.content.parts.mapNotNullTo(pending) { p -> p.functionResponse?.id }
+            pending.size == 6
           },
           Respond(modelTransferToAgentResponse("weather_agent")),
           EndStream,
@@ -517,8 +550,8 @@ class LlmAgentLiveTransferTest {
   }
 
   @Test
-  fun runLive_transferWhileBackgroundCallsRun_answersEachCallOnce(): Unit =
-    runBlocking(BackgroundToolCalls) {
+  fun runLive_transferWhileBackgroundCallsRun_answersEachCallOnce() {
+    runBlocking {
       val firstHandled = CompletableDeferred<Unit>()
       val idle = flow<String> { awaitCancellation() }
       val tools =
@@ -582,6 +615,7 @@ class LlmAgentLiveTransferTest {
           "held" to "held was stopped when its live session ended; its result will not arrive.",
         )
     }
+  }
 
   /**
    * An agent named [name] that says "sunny" over its own connection, and that connection's model.
@@ -593,7 +627,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundAnswerTransfers_handsOverToTheTarget() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (child, childModel) = talkingChild("weather_agent")
       val parentModel =
         DummyLiveModel(
@@ -633,7 +667,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundTransferWhoseAnswerWriteDrops_handsOverWithoutWaiting() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (child, childModel) = talkingChild("weather_agent")
       val parentModel =
         DummyLiveModel.perConnection(
@@ -665,7 +699,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundTransferBehindADroppedWrite_handsOverWithoutWaiting() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (child, childModel) = talkingChild("weather_agent")
       val queue = LiveRequestQueue()
       val parentModel =
@@ -708,7 +742,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundTransferBehindASlowWrite_stillSendsItsAnswer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (child, childModel) = talkingChild("weather_agent")
       val queue = LiveRequestQueue()
       val parentModel =
@@ -746,7 +780,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundTransferWhileTheModelKeepsTalking_stillSendsItsAnswer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (child, childModel) = talkingChild("weather_agent")
       val queue = LiveRequestQueue()
       val parentModel =
@@ -796,7 +830,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundTransferDuringAGoAwayDrain_handsOverWithoutWaiting() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The drain stopped the parent's writes, so its answer goes out on neither connection.
       val (child, childModel) = talkingChild("weather_agent")
       val parentModel =
@@ -836,7 +870,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_twoBackgroundAnswersTransfer_handsOverToTheFirstOnly() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (weather, weatherModel) = talkingChild("weather_agent")
       val (news, newsModel) = talkingChild("news_agent")
       val tools =
@@ -878,7 +912,7 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_backgroundAnswerTransfersAfterTheModelsTransfer_keepsTheModelsTarget() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (weather, weatherModel) = talkingChild("weather_agent")
       val (news, newsModel) = talkingChild("news_agent")
       val modelTransferSeen = CompletableDeferred<Unit>()
@@ -963,8 +997,8 @@ class LlmAgentLiveTransferTest {
   }
 
   @Test
-  fun runLive_backgroundAnswerToTaskCompleted_endsTheStepAfterItsPause(): Unit =
-    runTest(BackgroundToolCalls) {
+  fun runLive_backgroundAnswerToTaskCompleted_endsTheStepAfterItsPause() {
+    runTest {
       val step2Model = DummyLiveModel(listOf(wholeText("sunny"), EndStream))
       val step1Model =
         DummyLiveModel(
@@ -1000,10 +1034,11 @@ class LlmAgentLiveTransferTest {
       assertThat(testScheduler.currentTime).isAtLeast(100L)
       assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
+  }
 
   @Test
   fun runLive_backgroundTaskCompletedBeforeABackgroundTransfer_endsWithoutTheTransfer(): Unit =
-    runTest(BackgroundToolCalls) {
+    runTest {
       val (weather, weatherModel) = talkingChild("weather_agent")
       val taskCompletedSeen = CompletableDeferred<Unit>()
       val tools =
@@ -1044,8 +1079,8 @@ class LlmAgentLiveTransferTest {
     }
 
   @Test
-  fun runLive_callFinishingDuringTheTaskCompletedPause_storesItsAnswer(): Unit =
-    runTest(BackgroundToolCalls) {
+  fun runLive_callFinishingDuringTheTaskCompletedPause_storesItsAnswer() {
+    runTest {
       val taskCompletedSeen = CompletableDeferred<Unit>()
       val lookup =
         nonBlockingTool("lookup") {
@@ -1085,4 +1120,72 @@ class LlmAgentLiveTransferTest {
       // The model stopped being read at task_completed, so it never hears the late answer.
       assertThat(toolResponseNames(model)).containsExactly(TASK_COMPLETED_TOOL_NAME)
     }
+  }
+
+  @Test
+  fun runLive_handoverTurnsBackgroundCalls_finishAndStoreTheirStateFirst() = runTest {
+    val transfer =
+      FunctionCall(TRANSFER_TO_AGENT_TOOL_NAME, mapOf("agent_name" to "weather_agent"), id = "t1")
+    val done = FunctionCall(TASK_COMPLETED_TOOL_NAME, id = "t1")
+    val save = FunctionCall("save_order", id = "o1")
+    val check = FunctionCall("check", id = "c1")
+    // Each turn's messages: a call beside or before its handover, non-blocking, before a tool's
+    // own transfer, or before a sequential call that the handover keeps in the turn.
+    val turns =
+      listOf(
+        listOf(listOf(save, transfer)),
+        listOf(listOf(save, done)),
+        listOf(listOf(FunctionCall("notify", id = "n1"), transfer)),
+        listOf(listOf(save), listOf(transfer)),
+        listOf(listOf(save), listOf(done)),
+        listOf(listOf(save, FunctionCall("route", id = "t1"))),
+        listOf(listOf(save), listOf(check, transfer)),
+      )
+    for (messages in turns) {
+      val log = mutableListOf<String>()
+      val tools =
+        listOf(
+          DummyTool("save_order", declares = true) { ctx, _ ->
+            delay(1500.milliseconds)
+            ctx.actions.stateDelta["order_saved"] = true
+            "save_order".also { log += it }
+          },
+          nonBlockingTool("notify") {
+            delay(1500.milliseconds)
+            "notify".also { log += it }
+          },
+          DummyTool("check", declares = true) { _, _ -> "check".also { log += it } },
+          DummyTool("route", declares = true) { ctx, _ ->
+            ctx.actions.transferToAgent = "weather_agent"
+            "routed"
+          },
+          DummyTool(TASK_COMPLETED_TOOL_NAME, onRun = { _, _ -> "done" }),
+        )
+      val responses = messages.map { calls ->
+        Respond(LlmResponse(content = Content(Role.MODEL, calls.map { Part(functionCall = it) })))
+      }
+      val model = DummyLiveModel(responses + EndStream)
+      val agent = LlmAgent("router", model, subAgents = listOf(sunnyChild()), tools = tools)
+      val sequential = check in messages.flatten()
+      val mode = if (sequential) ToolExecutionMode.SEQUENTIAL else ToolExecutionMode.PARALLEL
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused =
+        runner.runLive("u", "s", LiveRequestQueue(), RunConfig(toolExecutionMode = mode)).toList()
+
+      // Each call ran to the end, in order, and its answer and state change were stored.
+      val ran = messages.flatten().filter { it.id != "t1" }
+      assertWithMessage("$messages")
+        .that(log)
+        .containsExactlyElementsIn(ran.map { it.name })
+        .inOrder()
+      val answers = runner.storedEvents().flatMap { it.functionResponses() }
+      assertWithMessage("$messages")
+        .that(answers.filter { it.id != "t1" }.map { it.id to it.response["result"] })
+        .containsExactlyElementsIn(ran.map { it.id to it.name })
+        .inOrder()
+      val state = runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))?.state
+      assertThat(state?.get("order_saved")).isEqualTo(true.takeIf { save in ran })
+    }
+  }
 }

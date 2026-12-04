@@ -90,6 +90,7 @@ internal class ContentsProcessor : LlmRequestProcessor {
           handoffInputId = currentCoroutineContext()[HandoffInput]?.eventId,
           answerIds = answerIds,
           keptCallIds = liveRun?.historyKeptCallIds.orEmpty(),
+          keepLaterSplitTurnCalls = liveRun != null,
         )
     liveRun?.historyAnswerIds = answerIds
 

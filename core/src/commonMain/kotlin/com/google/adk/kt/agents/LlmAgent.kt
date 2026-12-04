@@ -53,13 +53,16 @@ import com.google.adk.kt.processors.findTransferTargets
 import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.Toolset
+import com.google.adk.kt.tools.TransferToAgentTool
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.GenerateContentConfig
+import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
+import com.google.adk.kt.types.VoiceActivityType
 import com.google.adk.kt.workflow.NodeConfig
 import com.google.adk.kt.workflow.NodeInfo
 import com.google.adk.kt.workflow.NodeInterruptedException
@@ -533,8 +536,15 @@ class LlmAgent(
     if (resumedTasks && agentContext.liveRequestQueue?.isClosed == true) return@flow
     val finish = finishTool?.let(::FinishState)
     val liveRun = agentContext.liveRun
+    val trackSplitTurns = liveRun != null
     while (true) {
-      val round = DelegationRound(liveRun != null, context.session.events, context.isolationScope)
+      val round =
+        DelegationRound(
+          liveRun != null,
+          trackSplitTurns,
+          context.session.events,
+          context.isolationScope,
+        )
       try {
         // Claimed before connecting, and held only while the round's connection is open.
         val claim = liveRun?.claimLiveNode(context.nodePath)
@@ -549,13 +559,15 @@ class LlmAgent(
           val events = if (liveRun != null) runLive(roundContext) else runAsync(agentContext)
           emitAll(
             events.transformWhile { event ->
-              if (round.live && event.content?.parts?.any { it.fileData != null } == true) {
-                round.recordingIds += event.id
+              if (round.live && event.hasFileData()) round.recordingIds += event.id
+              emitRoundEvent(context, event, round, finish, toolsByName).also { goesOn ->
+                if (goesOn && liveRun != null) holdAnswersWhileStepWaits(liveRun, round)
               }
-              emitRoundEvent(context, event, round, finish, toolsByName)
             }
           )
         } finally {
+          // Dropped before another live node can claim the queue; the session keeps their events.
+          if (round.holdsAnswers) liveRun?.requestQueue?.dropHeldAnswers()
           claim?.release()
         }
         // Only now has a live round's connection closed; see DelegationRound.heldEvents.
@@ -582,6 +594,7 @@ class LlmAgent(
           storeAbandonedHeldEvents(context, agentContext, liveRun, round)
           val unused = liveRun.takeSentAnswers(context.nodePath)
           val unusedHistory = liveRun.takeSentHistoryAnswerEvents(context.nodePath)
+          val unusedBoundary = liveRun.takeTurnBoundary(context.nodePath)
           // Queued answers to the step's calls would otherwise reach a task's connection.
           liveRun.requestQueue.discardAnswersTo(round.stepCalls)
           recordDeferredFinalAnswers(context, liveRun)
@@ -605,9 +618,27 @@ class LlmAgent(
     }
   }
 
+  /**
+   * Holds this agent's own tool answers from the model while [round]'s delegating step still waits
+   * on calls the caller doesn't answer. A live model that hears only some of them may call again,
+   * which ends the step and stops the rest; the step's end keeps their answers for the next round.
+   */
+  private fun holdAnswersWhileStepWaits(liveRun: LiveRun, round: DelegationRound) {
+    val waitsOnOwnCalls =
+      round.delegations.isNotEmpty() && !round.pendingLongRunningCalls.containsAll(round.callsDue)
+    if (waitsOnOwnCalls == round.holdsAnswers) return
+    round.holdsAnswers = waitsOnOwnCalls
+    if (waitsOnOwnCalls) {
+      liveRun.requestQueue.holdOwnAnswers()
+    } else {
+      liveRun.requestQueue.releaseHeldAnswers()
+    }
+  }
+
   /** What one round of [runWithDelegations], [live] or turn-based, has seen so far. */
   private class DelegationRound(
     val live: Boolean,
+    val trackSplitTurns: Boolean,
     private val sessionEvents: List<Event>,
     private val isolationScope: String?,
   ) {
@@ -617,7 +648,10 @@ class LlmAgent(
     /** Long-running calls of this round that no response has answered yet. */
     val pendingLongRunningCalls = mutableSetOf<String>()
 
-    /** The delegating step's calls besides its delegations; see [waitedCallIds]. */
+    /**
+     * The delegating step's calls besides its delegations, across a live turn's messages when
+     * [trackSplitTurns] is on; see [waitedCallIds].
+     */
     var stepCalls = emptySet<String>()
 
     /** The [stepCalls] still unanswered: by a response, or by the caller for a long-running one. */
@@ -626,8 +660,23 @@ class LlmAgent(
     /** The [stepCalls] whose answers have not yet been written to the live connection. */
     val unwrittenCalls = mutableSetOf<String>()
 
-    /** Response event ids of this delegating step mapped to the [stepCalls] they answered. */
-    val answerEventCalls = mutableMapOf<String, List<String>>()
+    /** Calls whose answers have been written to the live connection in this round so far. */
+    val writtenCalls = mutableSetOf<String>()
+
+    /** Response event ids of this round mapped to the call ids they answered. */
+    val answerEventCalls = mutableMapOf<String, MutableList<String>>()
+
+    /** Calls answered in this round so far, including before the step delegates. */
+    val answeredCalls = mutableSetOf<String>()
+
+    /**
+     * The calls of the model's current live turn, which may arrive across several messages; see
+     * [waitedCallIds].
+     */
+    val turnCalls = mutableSetOf<String>()
+
+    /** Whether the model's live turn has ended, so its next step starts a new [turnCalls] set. */
+    var turnEnded = false
 
     /** Session event ids present when this step delegated, or null before [delegations] is set. */
     var eventIdsAtDelegation: Set<String>? = null
@@ -673,6 +722,9 @@ class LlmAgent(
      * Whether a live round ended at a `transfer_to_agent` handoff, which the dispatch loop runs.
      */
     var handedOff = false
+
+    /** Whether this live round holds its agent's own tool answers from the model. */
+    var holdsAnswers = false
 
     /** Whether a tool in this round paused the run with [NodeInterruptedException]. */
     var paused = false
@@ -1096,26 +1148,43 @@ class LlmAgent(
   ): Boolean {
     // Drain answers written before [event], so a reused call id in [event] is never cleared early.
     context.invocationContext.liveRun?.let {
+      if (round.trackSplitTurns && it.takeTurnBoundary(context.nodePath)) round.turnEnded = true
       val sent = it.takeSentAnswers(context.nodePath)
       // Only a long-running call waits on the caller; any other call waits for its own answer.
-      round.callsDue -= sent.intersect(round.pendingLongRunningCalls)
+      val answeredByCaller = sent.intersect(round.pendingLongRunningCalls)
+      round.callsDue -= answeredByCaller
+      if (round.trackSplitTurns) round.answeredCalls += answeredByCaller
       round.pendingLongRunningCalls -= sent
-      round.unwrittenCalls -= sent
+      val written = sent - round.callsDue
+      round.unwrittenCalls -= written
+      if (round.trackSplitTurns) round.writtenCalls += written
       for (eventId in it.takeSentHistoryAnswerEvents(context.nodePath)) {
-        round.answerEventCalls.remove(eventId)?.let(round.unwrittenCalls::removeAll)
+        round.answerEventCalls.remove(eventId)?.let { ids ->
+          round.unwrittenCalls -= ids
+          if (round.trackSplitTurns) round.writtenCalls += ids
+        }
       }
     }
     round.pendingLongRunningCalls += event.longRunningToolIds
-    val stepAnswered = mutableListOf<String>()
+    val answeredIds = mutableListOf<String>()
     for (response in event.functionResponses()) {
       val id = response.id ?: continue
       round.pendingLongRunningCalls -= id
       round.callsDue -= id
-      if (id in round.stepCalls) stepAnswered += id
+      if (round.trackSplitTurns) {
+        round.answeredCalls += id
+        answeredIds += id
+      } else if (round.live && id in round.stepCalls) {
+        answeredIds += id
+      }
     }
-    if (stepAnswered.isNotEmpty()) round.answerEventCalls[event.id] = stepAnswered
+    if (answeredIds.isNotEmpty()) round.answerEventCalls[event.id] = answeredIds
+    val branch = context.invocationContext.branch
+    if (round.trackSplitTurns && round.delegations.isEmpty()) {
+      trackTurnCalls(event, round, branch, toolsByName)
+    }
     if (round.delegations.isNotEmpty()) {
-      return emitDelegatingStepResponse(context, event, round)
+      return emitDelegatingStepResponse(context, event, round, toolsByName)
     }
     if (finish != null) {
       when (val step = finishStepOf(event, finish, toolsByName)) {
@@ -1158,9 +1227,17 @@ class LlmAgent(
     }
     if (round.delegations.isNotEmpty()) {
       round.markDelegated()
-      round.stepCalls = waitedCallIds(event, toolsByName)
-      round.callsDue += round.stepCalls
-      round.unwrittenCalls += round.stepCalls
+      // A live step also includes the calls its turn sent in earlier messages when split-turn is
+      // on.
+      if (round.trackSplitTurns) {
+        round.stepCalls = round.turnCalls.toSet()
+        round.callsDue += round.stepCalls - round.answeredCalls
+        round.unwrittenCalls += round.stepCalls - round.writtenCalls
+      } else {
+        round.stepCalls = waitedCallIds(event, toolsByName)
+        round.callsDue += round.stepCalls
+        round.unwrittenCalls += round.stepCalls
+      }
     }
     // A step waiting only on the caller shows it the calls now; any other delegating step is held.
     if (round.delegations.isNotEmpty() && !round.waitsOnTheCaller) {
@@ -1180,14 +1257,61 @@ class LlmAgent(
     context: Context,
     event: Event,
     round: DelegationRound,
+    toolsByName: Map<String, BaseTool>,
   ): Boolean {
     val branch = context.invocationContext.branch
     // A saved recording is the turn's history, not the model's next step, so it goes out now.
-    if (round.live && event.content?.parts?.any { it.fileData != null } == true) {
+    if (round.live && event.hasFileData()) {
       emitAuthored(context, event)
       return true
     }
     if (!event.inputTranscription?.text.isNullOrEmpty()) round.callerSpokeInStep = true
+    if (round.trackSplitTurns) {
+      val absorbed =
+        !round.turnEnded &&
+          isOwnStep(event, branch) &&
+          !event.partial &&
+          event.functionCalls().isNotEmpty() &&
+          event.actions.transferToAgent == null &&
+          event.functionCalls().none { it.isConfirmationRequest } &&
+          !round.callerSpoke()
+      if (isOwnStep(event, branch) && endsLiveTurn(event)) round.turnEnded = true
+      if (absorbed) {
+        val newDelegations = taskDelegationsIn(event, toolsByName)
+        val hasUnpairedTransfer =
+          newDelegations.isEmpty() &&
+            event.functionCalls().any { it.name == TransferToAgentTool.TRANSFER_TO_AGENT_TOOL_NAME }
+        if (hasUnpairedTransfer) {
+          round.turnEnded = true
+        } else {
+          round.delegations += newDelegations
+          if (round.deferredTransfer == null) {
+            round.deferredTransfer = deferredTransferIn(event, toolsByName)
+          }
+          val added = waitedCallIds(event, toolsByName)
+          if (added.isNotEmpty()) {
+            recordTurnCalls(round, event, added)
+            round.stepCalls += added
+            round.callsDue += added
+            round.unwrittenCalls += added
+          }
+          val firstDelegation =
+            round.heldEvents.indexOfFirst { taskDelegationsIn(it, toolsByName).isNotEmpty() }
+          // Keep non-delegation calls before the held delegation so history preserves their
+          // answers.
+          if (newDelegations.isEmpty() && firstDelegation >= 0) {
+            round.heldEvents.add(firstDelegation, event)
+          } else {
+            round.heldEvents += event
+          }
+          if (round.waitsOnTheCaller) {
+            context.invocationContext.liveRun?.let { emitHeldEvents(context, it, round) }
+          }
+          return true
+        }
+      }
+      if (event.functionResponses().isNotEmpty()) round.turnEnded = true
+    }
     if (startsModelRound(event, branch, round)) return false
     // The handoff waits for the delegated tasks, as in Python, so its response comes later.
     var withoutTransfer = withoutTransferResponses(event)
@@ -1216,13 +1340,95 @@ class LlmAgent(
     if (withoutTransfer.content == null || withoutTransfer.content.parts.isNotEmpty()) {
       val rejected = withFinishTaskRejected(withoutTransfer)
       // Speech goes out now after what was held; the rest waits unless only the caller can answer.
-      if (continues && (round.waitsOnTheCaller || carriesSpeech(rejected))) {
+      val goesOutNow = continues && (round.waitsOnTheCaller || carriesSpeech(rejected))
+      if (round.live && rejected.functionResponses().isNotEmpty()) {
+        holdBeforeDelegation(round, rejected, toolsByName)
+        if (goesOutNow)
+          context.invocationContext.liveRun?.let { emitHeldEvents(context, it, round) }
+      } else if (goesOutNow) {
         emitAfterHeld(context, round, rejected)
       } else {
         emitEnding(context, round, rejected)
       }
     }
     return continues
+  }
+
+  /**
+   * Holds [answer] ahead of [round]'s held delegation when an earlier message made the calls it
+   * answers. A live model reads its history in stored order, and one that sees its task called
+   * before these answers may call everything again. An answer recording a deferred handoff stays
+   * after the delegation, which would otherwise clear the handoff for a resume.
+   */
+  private fun holdBeforeDelegation(
+    round: DelegationRound,
+    answer: Event,
+    toolsByName: Map<String, BaseTool>,
+  ) {
+    val answered = answer.functionResponses().mapNotNullTo(mutableSetOf()) { it.id }
+    val delegation =
+      round.heldEvents.indexOfFirst { taskDelegationsIn(it, toolsByName).isNotEmpty() }
+    val callsLater =
+      delegation < 0 ||
+        answer.customMetadata?.containsKey(DEFERRED_HANDOFF_KEY) == true ||
+        round.heldEvents.drop(delegation).any { held ->
+          held.functionCalls().any { it.id in answered }
+        }
+    if (callsLater) round.heldEvents += answer else round.heldEvents.add(delegation, answer)
+  }
+
+  /**
+   * Records [event]'s calls in the current live turn of [round]. A completed turn, an interruption,
+   * or a server voice-activity start marks the turn ended after [event], whose own calls stay in
+   * it.
+   */
+  private fun trackTurnCalls(
+    event: Event,
+    round: DelegationRound,
+    branch: String?,
+    toolsByName: Map<String, BaseTool>,
+  ) {
+    if (!isOwnStep(event, branch)) return
+    val content = event.content
+    if (
+      !event.partial &&
+        content != null &&
+        (content.role == Role.MODEL || content.role == null) &&
+        event.functionResponses().isEmpty() &&
+        !event.hasFileData()
+    ) {
+      if (round.turnEnded) {
+        round.turnCalls.clear()
+        round.answeredCalls.clear()
+        round.writtenCalls.clear()
+        round.answerEventCalls.clear()
+        round.turnEnded = false
+      }
+      recordTurnCalls(round, event, waitedCallIds(event, toolsByName))
+    }
+    if (endsLiveTurn(event)) round.turnEnded = true
+  }
+
+  /** Adds [added] call ids to [round]'s current turn, clearing stale state for any reused id. */
+  private fun recordTurnCalls(round: DelegationRound, event: Event, added: Set<String>) {
+    if (added.isEmpty()) return
+    round.turnCalls += added
+    round.answeredCalls -= added
+    round.writtenCalls -= added
+    round.pendingLongRunningCalls -= added - event.longRunningToolIds
+    for (calls in round.answerEventCalls.values) {
+      calls -= added
+    }
+    round.answerEventCalls.values.removeAll { it.isEmpty() }
+  }
+
+  /** Whether [event] ends the model's current live turn for split-message call tracking. */
+  private fun endsLiveTurn(event: Event): Boolean {
+    val completedTurn =
+      event.turnComplete && event.interactionStatus != InteractionStatus.IN_PROGRESS
+    return completedTurn ||
+      event.interrupted ||
+      event.voiceActivity?.voiceActivityType == VoiceActivityType.ACTIVITY_START
   }
 
   /** Answers a deferred transfer [call], which hands off once this run ends. */
@@ -1400,6 +1606,9 @@ class LlmAgent(
         !event.outputTranscription?.text.isNullOrEmpty() ||
         !event.inputTranscription?.text.isNullOrEmpty() ||
         event.interrupted)
+
+  /** Whether this event carries a saved artifact reference (`fileData`). */
+  private fun Event.hasFileData(): Boolean = content?.parts?.any { it.fileData != null } == true
 
   /** Whether [event] is this agent's own step on [branch], not one from a run on a sub-branch. */
   private fun isOwnStep(event: Event, branch: String?): Boolean =
