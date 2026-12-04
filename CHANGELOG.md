@@ -1,5 +1,66 @@
 # Changelog
 
+## [2.0.0](https://github.com/google/adk-kotlin/compare/v1.7.0...v2.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* This release removes `AgentLoader`, `SingleAgentLoader`, `MultiAgentLoader`, `AdkServerConfig.agentLoader`, `AdkServerConfig.Builder.agentLoader()`, and `State.getREMOVED()`. Serve agents through `AppLoader`, for example `InMemoryAppLoader(App(appName = "my_app", rootAgent = agent))`. From Java, read the `State.REMOVED` field instead of `State.getREMOVED()`. `AdkServerConfig` now requires a non-null `AdkServerConfig.appLoader` as its first constructor parameter. `Builder.build()` throws `IllegalStateException` if callers omit it. `AdkServerConfig.inMemory(agent)` throws `IllegalArgumentException` when the agent's name is not a valid app name, such as a name with a dot, a space, or a leading underscore or digit. Serve such an agent with `AdkServerConfig.inMemory(App(appName = "support_bot", rootAgent = agent))`.
+* This release removes the `ExperimentalWorkflowApi` and `ExperimentalLiveApi` annotations. The workflow and live APIs need no opt-in. Delete every `@OptIn` and any other use of either annotation, and remove them from `-opt-in` compiler options, where they would otherwise produce an "unresolved marker" warning.
+
+### Features
+
+* **auth:** add CredentialJson so custom credential stores keep credential secrets ([3f0348d](https://github.com/google/adk-kotlin/commit/3f0348da07a3ad0499005ba99931bd833a08f79a))
+* **auth:** add SessionStateCredentialService ([580af74](https://github.com/google/adk-kotlin/commit/580af7408e5a8ccf8e1e8b6315743146336cf3fa))
+* **core:** store and read typed session state with updateStateTyped and readStateTyped ([244ddb7](https://github.com/google/adk-kotlin/commit/244ddb74a4630eb1ab6a8730bbf2e1cbe75a6725))
+* **interop:** add BaseSinglePublisherTool and unwrap non-streaming FunctionResponse ([719ff4f](https://github.com/google/adk-kotlin/commit/719ff4f12c7d7ce86b62d0a24afb50d532f2ba26))
+* **live:** add LiveRunConfig.handoverDelay defaulting to 100 ms ([0e3ca7b](https://github.com/google/adk-kotlin/commit/0e3ca7b8fb4557d62fdb8ffaa16f654e6a65c458))
+* **live:** wait up to 10 s for background tool calls when a live run ends ([68f9442](https://github.com/google/adk-kotlin/commit/68f9442cac661bbaa9cbcc60ddf0ea51cc21d252))
+* remove the deprecated AgentLoader API and State.getREMOVED ([eca16d8](https://github.com/google/adk-kotlin/commit/eca16d813f189b332e43ee7b021df163f67fb328))
+* remove the ExperimentalWorkflowApi and ExperimentalLiveApi annotations ([0d56dca](https://github.com/google/adk-kotlin/commit/0d56dcabd3d8c9f5bf6f510750b06bfe9f948d69))
+* **sessions:** add SessionJson so custom session stores keep credential secrets ([4cf3159](https://github.com/google/adk-kotlin/commit/4cf3159475b2a3d318352ec4bd243dc7de3a7f0e))
+* **sessions:** use SessionJson without the experimental auth opt-in ([14baa6c](https://github.com/google/adk-kotlin/commit/14baa6cb0449825520ab495ca6b99087d077cc0b))
+* stop requiring opt-in for the workflow and live APIs ([6e2e1f5](https://github.com/google/adk-kotlin/commit/6e2e1f57743f3b263a83e5d86d3c671f7e229667))
+* upgrade google-genai-kotlin to 2.4.0 ([4a24133](https://github.com/google/adk-kotlin/commit/4a24133e8ec08190c24a8b15bbc916e6015c9458))
+* **workflow:** add NodeTool to run a workflow node as an agent tool ([ebd8b0b](https://github.com/google/adk-kotlin/commit/ebd8b0b527d12687d6923746801117b0167dc518))
+* **workflow:** give NodeTool its own experimental opt-in ([8b9bfbe](https://github.com/google/adk-kotlin/commit/8b9bfbec907a0af9cac1ff6158ffe1cd32bffcc2))
+* **workflow:** let a tool node's tool run workflow nodes ([b6a8fae](https://github.com/google/adk-kotlin/commit/b6a8faeadbce078b98b8b61f357b0410a33f3587))
+* **workflow:** let LlmAgent nodes set a retry policy and timeout ([b05c82b](https://github.com/google/adk-kotlin/commit/b05c82b7f6f57af29b3eee8f97912d5e93420293))
+* **workflow:** let tools run workflow nodes ([9fff925](https://github.com/google/adk-kotlin/commit/9fff9256fd671039d90d5471333c1e2c44562624))
+
+
+### Bug Fixes
+
+* **a2a:** keep an update's error code when none of its parts convert ([1be5a84](https://github.com/google/adk-kotlin/commit/1be5a84897aeda4ba966f3f6e833e86acd7481cb))
+* **a2a:** keep streamed chunks' metadata on the merged event ([c1a5662](https://github.com/google/adk-kotlin/commit/c1a5662c88199d9a9f6c293a744077d5705585e8))
+* **a2a:** read usage and grounding sent as a protobuf Struct ([74e25c4](https://github.com/google/adk-kotlin/commit/74e25c4eb78e45ccdafe35eaa589bb0b67801a84))
+* **a2a:** stop logging exception messages on A2A parse failures ([f0885fb](https://github.com/google/adk-kotlin/commit/f0885fbe42e760bd4ee21e238488efa15d30c6eb))
+* **bigquery:** skip disabled client setup and harden schema, shutdown, and tool errors ([58a0c90](https://github.com/google/adk-kotlin/commit/58a0c902d44a961c1fadde1775c5df12f6a282a7))
+* **core:** report value types instead of raw values in SchemaUtils errors ([6b61b9e](https://github.com/google/adk-kotlin/commit/6b61b9eae84110bdc096e9cea637e7feae0f877e))
+* drop unanswered function calls from the model's history ([07137dc](https://github.com/google/adk-kotlin/commit/07137dca61f1da927ec0f64b27a26120591a42e8))
+* forward every state change of an agent tool's child agent ([abec5bf](https://github.com/google/adk-kotlin/commit/abec5bfd552aeed12e70d3f4b054987c59c054f9))
+* **live:** deliver buffered tool events when the connection closes cleanly ([ed72946](https://github.com/google/adk-kotlin/commit/ed72946db797ee49de724bbcfec7dc98a4acc13b))
+* **live:** handle background tool pauses and task_completed ([331a9bc](https://github.com/google/adk-kotlin/commit/331a9bcb7b70ce1377df3b035ca9ec3bf2274dea))
+* **live:** keep a task node's output after a long-running call ([20dca1e](https://github.com/google/adk-kotlin/commit/20dca1e2f1389ff23fbeeb2dddc7c247df9cd1be))
+* **live:** keep finished tool answers when a run fails or pauses ([0b3ed8c](https://github.com/google/adk-kotlin/commit/0b3ed8c7b059b8e83d6c6f40d84145fe2a20807d))
+* **live:** let the first of two transfers in one response win ([dbc374f](https://github.com/google/adk-kotlin/commit/dbc374f134e45377dd50c4b927008b1d616e84d6))
+* **live:** pause the run when a streaming tool pauses its node ([53ada95](https://github.com/google/adk-kotlin/commit/53ada95a5c65e1934941eb470a82ea7fd3e13b94))
+* **live:** skip 5 s handover write wait on ended connections ([93bad11](https://github.com/google/adk-kotlin/commit/93bad11cd090d4167a8fdbf8b65bb162fd1d2215))
+* **live:** wait for a delegating step's own tool answers in chat nodes ([76b514d](https://github.com/google/adk-kotlin/commit/76b514dad56d02337e56dd3c6d21370f42b1084d))
+* **mcp:** omit header values from connection parameter toString output ([06fd56d](https://github.com/google/adk-kotlin/commit/06fd56dfd7082fa1bb8a9cd7a3829135bcdbbac2))
+* skip compaction when the summary is unusable ([26974ad](https://github.com/google/adk-kotlin/commit/26974adc69f37d94b97f3e6b04e152a6f02d2c20))
+* **telemetry:** record span exception details only when captureMessageContent is on ([5f30c44](https://github.com/google/adk-kotlin/commit/5f30c44cfcd51d260a4ca8aa1bba836542c27e0c))
+* **workflow:** pass a workflow step's skipSummarization to the caller ([5bd33bc](https://github.com/google/adk-kotlin/commit/5bd33bcdbfdde7042396d97d0aed2156e13aaeb9))
+* **workflow:** reject INTEGER outputs connected to NUMBER inputs ([f69ee6c](https://github.com/google/adk-kotlin/commit/f69ee6c92696560bdca3243d5aaafd873e5ced5e))
+
+
+### Documentation
+
+* **examples:** add a live streaming tool events example and its Java port ([07e173f](https://github.com/google/adk-kotlin/commit/07e173fef72cd4e3ab4fa731b4f0dcf91206339e))
+* **examples:** add a live streaming tools example and its Java port ([f038e9f](https://github.com/google/adk-kotlin/commit/f038e9f4aab7b19d5f6830faa1d3b5e435808128))
+* **examples:** add a live tool callbacks example and its Java port ([8ea86e6](https://github.com/google/adk-kotlin/commit/8ea86e6e834118b748af1084027fa41ab76a21a7))
+* **examples:** switch the Gemini examples to `gemini-4-hydrogen` ([f21074d](https://github.com/google/adk-kotlin/commit/f21074d919fb642c3e31e4954318767479a42cf1))
+
 ## [1.7.0](https://github.com/google/adk-kotlin/compare/v1.6.0...v1.7.0) (2026-11-30)
 
 
