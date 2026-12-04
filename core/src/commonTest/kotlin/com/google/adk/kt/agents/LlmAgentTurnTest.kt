@@ -6564,6 +6564,447 @@ class LlmAgentTurnTest {
     }
   }
 
+  /**
+   * A transfer target that, once connected, gets "hello child" and then the queue's close, and
+   * records in [sent] the texts and answer ids written to it, so a stale answer would show.
+   */
+  private fun helloChild(
+    queue: LiveRequestQueue,
+    sent: MutableList<String>,
+  ): Pair<LlmAgent, RecordingLiveModel> {
+    val conn = ScriptedConn("child") { it.closed.await() }
+    conn.onSendContent = { content ->
+      sent += content.parts.mapNotNull { it.text ?: it.functionResponse?.id }
+    }
+    val model =
+      RecordingLiveModel(
+        conn,
+        onConnect = {
+          queue.sendContent(userMessage("hello child"))
+          queue.close()
+        },
+      )
+    return LlmAgent(name = "child", description = "The transfer target.", model = model) to model
+  }
+
+  @Test
+  fun runLive_backgroundTransferAtAGoAwayWithoutADrain_handsOverWithoutWaitingForTheWrite(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The go-away comes while the caller holds the transfer's answer, whose write never returns.
+      val queue = LiveRequestQueue()
+      val routeSeen = CompletableDeferred<Unit>()
+      val goAwayDone = CompletableDeferred<Unit>()
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          try {
+            emit(goAway())
+          } finally {
+            goAwayDone.complete(Unit)
+          }
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse != null }) awaitCancellation()
+      }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) {
+              routeSeen.complete(Unit)
+              goAwayDone.await()
+            }
+          }
+          .toList()
+
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("r1"), events.flatMap { it.functionResponses() }.map { it.id })
+      // The retiring connection never took the answer, and the target doesn't get it either.
+      assertEquals(listOf("hello child"), childSent)
+      // One handover pause, with no 5 s wait for a write the retiring connection never takes.
+      assertThat(testScheduler.currentTime).isAtLeast(100L)
+      assertThat(testScheduler.currentTime).isLessThan(500L)
+    }
+
+  @Test
+  fun runLive_hangUpInTheHandoverPauseAfterAGoAway_endsTheRunWithoutTheHandover(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The caller hangs up once it has the transfer's answer, after the go-away ended the reading.
+      val queue = LiveRequestQueue()
+      val routeSeen = CompletableDeferred<Unit>()
+      val goAwayDone = CompletableDeferred<Unit>()
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          try {
+            emit(goAway())
+          } finally {
+            goAwayDone.complete(Unit)
+          }
+        }
+      val (child, childModel) = helloChild(queue, mutableListOf())
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) {
+              routeSeen.complete(Unit)
+              goAwayDone.await()
+              launch {
+                delay(50)
+                queue.close()
+              }
+            }
+          }
+          .toList()
+
+      assertEquals(listOf("r1"), events.flatMap { it.functionResponses() }.map { it.id })
+      assertEquals(0, childModel.connectCalls)
+      assertThat(testScheduler.currentTime).isLessThan(100L)
+    }
+
+  @Test
+  fun runLive_backgroundTransferAtAGoAwayAfterTheCallerClosed_deliversTheQueuedInput(): Unit =
+    runTest(BackgroundToolCalls) {
+      // The caller closed with input queued behind a write that never returns, then a go-away.
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("a"))
+      queue.sendContent(userMessage("bye"))
+      queue.close()
+      val routeSeen = CompletableDeferred<Unit>()
+      val goAwayDone = CompletableDeferred<Unit>()
+      val route = nonBlockingTool("route", transferTo = "child") { "routed" }
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("route", id = "r1"))
+          routeSeen.await()
+          try {
+            emit(goAway())
+          } finally {
+            goAwayDone.complete(Unit)
+          }
+        }
+      conn.onSendContent = { awaitCancellation() }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(
+          name = "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+
+      val unused =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "r1" }) {
+              routeSeen.complete(Unit)
+              goAwayDone.await()
+            }
+          }
+          .toList()
+
+      // The close came before the go-away, so the target still runs and gets the queued input.
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("bye"), childSent)
+    }
+
+  @Test
+  fun runLive_modelTransferWhoseAnswerWriteFails_handsOverWithoutWaitingForTheWrite(): Unit =
+    runTest {
+      // The connection is closed, so the write of the transfer's answer fails.
+      val queue = LiveRequestQueue()
+      val conn =
+        ScriptedConn("router") {
+          emit(modelTransferToAgentResponse("child", id = "t1"))
+          it.closed.await()
+        }
+      conn.onSendContent = { content ->
+        if (content.parts.any { it.functionResponse != null }) {
+          throw IllegalStateException("closed")
+        }
+      }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+      val events = InMemoryRunner(agent = agent).runLive("u", "s", queue).toList()
+
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("t1"), events.flatMap { it.functionResponses() }.map { it.id })
+      // The closed connection never took the answer, and the target doesn't get it either.
+      assertEquals(listOf("hello child"), childSent)
+      // The failed write ends the wait for it, so only the handover pause remains.
+      assertThat(testScheduler.currentTime).isAtLeast(100L)
+      assertThat(testScheduler.currentTime).isLessThan(500L)
+    }
+
+  @Test
+  fun runLive_modelTransferQueuedBehindAFailedWrite_keepsItsAnswerFromTheTarget(): Unit = runTest {
+    // A realtime write fails first, so the transfer's answer is still queued at the handover.
+    val queue = LiveRequestQueue()
+    queue.sendActivityStart()
+    val conn =
+      ScriptedConn("router") {
+        emit(modelTransferToAgentResponse("child", id = "t1"))
+        it.closed.await()
+      }
+    conn.onSendRealtime = { throw IllegalStateException("closed") }
+    val childSent = mutableListOf<String>()
+    val (child, childModel) = helloChild(queue, childSent)
+    val agent =
+      LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+    val unused = InMemoryRunner(agent = agent).runLive("u", "s", queue).toList()
+
+    assertEquals(1, childModel.connectCalls)
+    // The target never made the call, so it gets the caller's words but not the answer.
+    assertEquals(listOf("hello child"), childSent)
+    // The failed write ends the wait for the answer's write, so only the handover pause remains.
+    assertThat(testScheduler.currentTime).isAtLeast(100L)
+    assertThat(testScheduler.currentTime).isLessThan(500L)
+  }
+
+  @Test
+  fun runLive_modelTransferBehindFailedWriteCancelledBeforeHandover_discardsItsAnswer(): Unit =
+    runTest {
+      // The run is cancelled during the handover pause after a failed write, before the handover.
+      val queue = LiveRequestQueue()
+      queue.sendActivityStart()
+      val writeStarted = CompletableDeferred<Unit>()
+      val transferSeen = CompletableDeferred<Unit>()
+      val conn =
+        ScriptedConn("router") {
+          writeStarted.await()
+          // Let t = 0 drain so the sender records the write failure before the transfer arrives.
+          delay(1)
+          emit(modelTransferToAgentResponse("child", id = "t1"))
+          it.closed.await()
+        }
+      conn.onSendRealtime = {
+        writeStarted.complete(Unit)
+        throw IllegalStateException("closed")
+      }
+      val childSent = mutableListOf<String>()
+      val (child, _) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+      val runJob = launch {
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "t1" }) transferSeen.complete(Unit)
+          }
+          .collect {}
+      }
+      transferSeen.await()
+      // Cancel once t1's answer is queued and the handover pause is running, before the target.
+      delay(50)
+      runJob.cancelAndJoin()
+      // A later run on the same queue must not receive the unwritten transfer answer.
+      val unusedNext = InMemoryRunner(agent = child).runLive("u", "s2", queue).toList()
+
+      assertEquals(listOf("hello child"), childSent)
+    }
+
+  @Test
+  fun runLive_modelTransferBehindFailedWriteAbortedOnDrainedToolEvent_discardsItsAnswer(): Unit =
+    runTest {
+      // Caller aborts on a drained tool event during handover after a failed write.
+      val queue = LiveRequestQueue()
+      val answered = CompletableDeferred<Unit>()
+      val writeStarted = CompletableDeferred<Unit>()
+      val transferSeen = CompletableDeferred<Unit>()
+      val conn =
+        ScriptedConn("router") {
+          emit(modelFunctionCallResponse("notifier", id = "c1"))
+          answered.await()
+          queue.sendActivityStart()
+          writeStarted.await()
+          delay(1)
+          emit(modelTransferToAgentResponse("child", id = "t1"))
+          it.closed.await()
+        }
+      conn.onSendContent = { answered.complete(Unit) }
+      conn.onSendRealtime = {
+        writeStarted.complete(Unit)
+        throw IllegalStateException("closed")
+      }
+      val notifier =
+        DummyTool("notifier") { _, _ ->
+          flow {
+            transferSeen.await()
+            emit(Event(content = modelMessage("checking")))
+          }
+        }
+      val childSent = mutableListOf<String>()
+      val (child, _) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(
+          "router",
+          model = RecordingLiveModel(conn),
+          subAgents = listOf(child),
+          tools = listOf(notifier),
+        )
+
+      val unused =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            if (event.functionResponses().any { it.id == "t1" }) {
+              transferSeen.complete(Unit)
+              delay(1)
+            }
+          }
+          .first { it.content?.parts?.any { p -> p.text == "checking" } == true }
+      val unusedNext = InMemoryRunner(agent = child).runLive("u", "s2", queue).toList()
+
+      assertEquals(listOf("hello child"), childSent)
+    }
+
+  @Test
+  fun runLive_modelTransferQueuedBehindASendDrop_keepsItsAnswerFromTheTarget(): Unit = runTest {
+    // A realtime write drops once the transfer's answer is queued behind it.
+    val queue = LiveRequestQueue()
+    queue.sendActivityStart()
+    val transferQueued = CompletableDeferred<Unit>()
+    val conn =
+      ScriptedConn("router") {
+        emit(modelTransferToAgentResponse("child", id = "t1"))
+        it.closed.await()
+      }
+    conn.onSendRealtime = {
+      transferQueued.await()
+      // Let t = 0 drain so the receiver queues t1 before the drop fires at 1 ms.
+      delay(1)
+      throw connectionDrop()
+    }
+    val childSent = mutableListOf<String>()
+    val (child, childModel) = helloChild(queue, childSent)
+    val agent =
+      LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+    val unused =
+      InMemoryRunner(agent = agent)
+        .runLive("u", "s", queue)
+        .onEach { event ->
+          if (event.functionResponses().any { it.id == "t1" }) transferQueued.complete(Unit)
+        }
+        .toList()
+
+    assertEquals(1, childModel.connectCalls)
+    assertEquals(listOf("hello child"), childSent)
+  }
+
+  @Test
+  fun runLive_modelTransferQueuedBehindHungWriteAtReceiveDrop_keepsItsAnswerFromTheTarget(): Unit =
+    runTest {
+      // A receive-side drop ends the attempt while a hung write holds the transfer's answer.
+      val queue = LiveRequestQueue()
+      queue.sendActivityStart()
+      val conn =
+        ScriptedConn("router") {
+          emitAll(
+            channelFlow {
+              send(modelTransferToAgentResponse("child", id = "t1"))
+              delay(1)
+              throw connectionDrop()
+            }
+          )
+        }
+      conn.onSendRealtime = { awaitCancellation() }
+      val childSent = mutableListOf<String>()
+      val (child, childModel) = helloChild(queue, childSent)
+      val agent =
+        LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+      val unused = InMemoryRunner(agent = agent).runLive("u", "s", queue).toList()
+
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(listOf("hello child"), childSent)
+    }
+
+  @Test
+  fun runLive_sequentialStepTaskCompletedQueuedBehindAFailedWrite_advancesWithoutLeakingAnswer():
+    Unit = runTest {
+    // A realtime write fails first, so the task_completed answer is still queued at step 1's end.
+    val queue = LiveRequestQueue()
+    queue.sendActivityStart()
+    val step1Conn =
+      ScriptedConn("step1") {
+        emit(taskCompletedCall("tc1"))
+        it.closed.await()
+      }
+    step1Conn.onSendRealtime = { throw IllegalStateException("closed") }
+    val step2Sent = mutableListOf<String>()
+    val (step2, step2Model) = helloChild(queue, step2Sent)
+    val sequence =
+      SequentialAgent(
+        name = "sequence",
+        subAgents = listOf(sequentialStep("step1", RecordingLiveModel(step1Conn)), step2),
+      )
+
+    val events = InMemoryRunner(agent = sequence).runLive("u", "s", queue).toList()
+
+    assertEquals(1, step2Model.connectCalls)
+    assertEquals(listOf("tc1"), events.flatMap { it.functionResponses() }.map { it.id })
+    // Step 2 never made the call, so it gets the caller's words but not step 1's answer.
+    assertEquals(listOf("hello child"), step2Sent)
+    // The failed write ends the 5 s wait early, leaving only the handover pause.
+    assertThat(testScheduler.currentTime).isAtLeast(100L)
+    assertThat(testScheduler.currentTime).isLessThan(500L)
+  }
+
+  @Test
+  fun runLive_modelTransferTimedOutOnOpenConnection_stillReachesTheTarget(): Unit = runTest {
+    // The connection stays open behind a hung realtime write, so the 5 s bound expires cleanly.
+    val queue = LiveRequestQueue()
+    queue.sendActivityStart()
+    val conn =
+      ScriptedConn("router") {
+        emit(modelTransferToAgentResponse("child", id = "t1"))
+        it.closed.await()
+      }
+    conn.onSendRealtime = { awaitCancellation() }
+    val childSent = mutableListOf<String>()
+    val (child, childModel) = helloChild(queue, childSent)
+    val agent =
+      LlmAgent(name = "router", model = RecordingLiveModel(conn), subAgents = listOf(child))
+
+    val unused = InMemoryRunner(agent = agent).runLive("u", "s", queue).toList()
+
+    assertEquals(1, childModel.connectCalls)
+    assertEquals(listOf("t1", "hello child"), childSent)
+    // Waits the full 5 s answer bound plus the handover pause before transferring.
+    assertThat(testScheduler.currentTime).isAtLeast(5_100L)
+  }
+
   @Test
   fun runLive_inputSentAsTheConnectionClosesCleanly_reachesTheTransferTarget() {
     runTest(BackgroundToolCalls) {
