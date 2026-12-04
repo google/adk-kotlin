@@ -60,6 +60,11 @@ interface Runner : AutoCloseable {
    * `buffer()` or `flowOn(<dispatcher>)` runs the flow in another coroutine, stopping early cancels
    * the run instead, which skips them.
    *
+   * A canceled run stores an `INVOCATION_ABORTED` error response for each call it left unanswered,
+   * except calls that a pending confirmation, credential request, or long-running tool still waits
+   * on. Let a canceled collection finish, for example with `cancelAndJoin()`, before sending the
+   * next message in the session.
+   *
    * @param userId The user ID of the session.
    * @param sessionId The session ID, fetched (or created, if the runner creates missing sessions)
    *   when collection starts.
