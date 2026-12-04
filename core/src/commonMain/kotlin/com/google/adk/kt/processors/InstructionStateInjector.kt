@@ -42,8 +42,12 @@ internal object InstructionStateInjector {
         // 1. Append the text before the match
         append(template, lastMatchEnd, match.range.first)
 
-        // 2. Resolve and append the dynamic value
-        append(resolveMatch(context, match.value))
+        // 2. Leave escaped and dollar-brace expressions untouched. The pattern consumes every
+        // consecutive leading '{', so the character before a match is never a '{'.
+        when (template.getOrNull(match.range.first - 1)) {
+          '$', '\\' -> append(match.value)
+          else -> append(resolveMatch(context, match.value))
+        }
 
         lastMatchEnd = match.range.last + 1
       }
