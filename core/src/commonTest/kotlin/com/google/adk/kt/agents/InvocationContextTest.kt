@@ -31,9 +31,13 @@ import com.google.adk.kt.sessions.ListSessionsResponse
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
+import com.google.adk.kt.telemetry.Telemetry
+import com.google.adk.kt.telemetry.TelemetryAttributes
+import com.google.adk.kt.telemetry.TelemetryConfig
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
+import com.google.adk.kt.testing.DummyTracer
 import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.testInvocationContext
@@ -41,6 +45,7 @@ import com.google.adk.kt.testing.testSession
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
+import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -378,6 +383,121 @@ class InvocationContextTest {
       assertThat(plainAnswer.functionResponses().single().scheduling).isNull()
     }
   }
+
+  private suspend fun executeAndExtractFunctionResponse(
+    tool: BaseTool,
+    callId: String,
+    agent: LlmAgent? = null,
+  ): FunctionResponse =
+    checkNotNull(
+        (agent?.let { testInvocationContext(agent = it) } ?: testInvocationContext())
+          .executeSingleFunctionCall(FunctionCall(tool.name, id = callId), mapOf(tool.name to tool))
+      )
+      .functionResponses()
+      .single()
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsFunctionResponse_unwrapsPayloadAndScheduling() =
+    runBlocking {
+      fun scheduledTool(name: String, response: FunctionResponse) =
+        object : BaseTool(name, "A tool.") {
+          override val responseScheduling = FunctionResponseScheduling.WHEN_IDLE
+
+          override fun declaration() = null
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>) = response
+        }
+
+      val overrideTool =
+        scheduledTool(
+          "override",
+          FunctionResponse(
+            "ignored",
+            mapOf("status" to "ok"),
+            "ignored",
+            FunctionResponseScheduling.INTERRUPT,
+          ),
+        )
+      val fallbackTool =
+        scheduledTool("fallback", FunctionResponse("ignored", mapOf("count" to 2), "ignored"))
+
+      assertThat(executeAndExtractFunctionResponse(overrideTool, "c1"))
+        .isEqualTo(
+          FunctionResponse(
+            "override",
+            mapOf("status" to "ok"),
+            "c1",
+            FunctionResponseScheduling.INTERRUPT,
+          )
+        )
+      assertThat(executeAndExtractFunctionResponse(fallbackTool, "c2"))
+        .isEqualTo(
+          FunctionResponse(
+            "fallback",
+            mapOf("count" to 2),
+            "c2",
+            FunctionResponseScheduling.WHEN_IDLE,
+          )
+        )
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsFunctionResponse_passesUnwrappedMapToCallbacksAndTelemetry() =
+    runBlocking {
+      val tracer = DummyTracer()
+      val previousCapture = TelemetryConfig.captureMessageContent
+      Telemetry.setTracerForTest(tracer)
+      TelemetryConfig.captureMessageContent = true
+      try {
+        var callbackInput: Map<String, Any?>? = null
+        val afterCallback = AfterToolCallback { _, _, _, response ->
+          callbackInput = response
+          response + ("after" to true)
+        }
+        val okTool =
+          DummyTool("ok") { _, _ ->
+            FunctionResponse(
+              "ignored",
+              mapOf("raw" to 1),
+              "ignored",
+              FunctionResponseScheduling.SILENT,
+            )
+          }
+        val failTool =
+          object : FunctionTool("fail", "Err.") {
+            override fun declaration() = null
+
+            override suspend fun execute(context: ToolContext, args: Map<String, Any?>) =
+              FunctionResponse(
+                "ignored",
+                mapOf("error" to "bad"),
+                "ignored",
+                FunctionResponseScheduling.SILENT,
+              )
+          }
+        val agent = LlmAgent("a", DummyModel("m"), afterToolCallbacks = listOf(afterCallback))
+
+        assertThat(executeAndExtractFunctionResponse(okTool, "c1", agent))
+          .isEqualTo(
+            FunctionResponse(
+              "ok",
+              mapOf("raw" to 1, "after" to true),
+              "c1",
+              FunctionResponseScheduling.SILENT,
+            )
+          )
+        val unused = executeAndExtractFunctionResponse(failTool, "c2")
+        assertThat(callbackInput).isEqualTo(mapOf("raw" to 1))
+        val okSpan = tracer.recordedSpans.single { it.name == "execute_tool ok" }
+        val failSpan = tracer.recordedSpans.single { it.name == "execute_tool fail" }
+        assertThat(okSpan.attributes[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_RESPONSE])
+          .isEqualTo("{\"raw\":1,\"after\":true}")
+        assertThat(failSpan.attributes[TelemetryAttributes.ERROR_TYPE]).isEqualTo("TOOL_ERROR")
+      } finally {
+        Telemetry.resetTracer()
+        TelemetryConfig.captureMessageContent = previousCapture
+      }
+    }
 
   @Test
   fun setAgentState_withNewState_updatesMap() {

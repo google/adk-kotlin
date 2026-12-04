@@ -51,6 +51,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.workflow.EventSink
@@ -767,13 +768,17 @@ data class InvocationContext(
       if ((tool.isLongRunning || tool is TaskAgentTool) && toolResult === Unit) {
         return@withSpan null
       }
+      // A returned FunctionResponse contributes its payload map and per-call scheduling; its name
+      // and id are stamped below, since the call it answers is not the tool's to choose.
+      val returnedScheduling = (toolResult as? FunctionResponse)?.scheduling
+      val unwrapped = unwrapToolResult(toolResult)
       // A regular tool's `Unit`, or a `null` leaked by a Java tool that breaks the non-null `run`
       // contract, is Python's `None`: it answers as `{"result": null}`, since the spec requires
       // the
       // response to be a map. Only a long-running tool's or a task delegation's `Unit` defers.
-      if (toolResult === Unit || (toolResult as Any?) == null) {
-        toolResult = mapOf(BaseTool.RESULT_KEY to null)
-      }
+      toolResult =
+        if (unwrapped === Unit || unwrapped == null) mapOf(BaseTool.RESULT_KEY to null)
+        else unwrapped
 
       // 3. Run after tool callbacks
       val rawResult = toolResult
@@ -795,7 +800,14 @@ data class InvocationContext(
       val shownResult =
         if (afterResult == null || afterResult == toFinalResponseMap(rawResult)) rawResult
         else afterResult
-      buildResponseEvent(tool, toolResult, toolContext, responseEventId, shownResult)
+      buildResponseEvent(
+        tool,
+        toolResult,
+        toolContext,
+        responseEventId,
+        shownResult,
+        returnedScheduling,
+      )
     }
   }
 
@@ -906,6 +918,7 @@ data class InvocationContext(
     toolContext: ToolContext,
     eventId: String,
     shownResult: Any? = toolResult,
+    scheduling: FunctionResponseScheduling? = null,
   ): Event {
     return Event(
       id = eventId,
@@ -923,7 +936,7 @@ data class InvocationContext(
                     response = toFinalResponseMap(toolResult),
                     id = toolContext.functionCallId,
                     // Stamped outside live runs too, so a tool's answers look the same in history.
-                    scheduling = tool.responseScheduling,
+                    scheduling = scheduling ?: tool.responseScheduling,
                   )
               ),
               skippedSummaryText(tool, toolResult, shownResult, toolContext)?.let {
@@ -1228,6 +1241,14 @@ internal val DEFAULT_TOOL_RUNNER: ToolRunner = { tool, context, args ->
   }
   result
 }
+
+/**
+ * Unwraps a [FunctionResponse] returned or emitted by a tool to its payload map, leaving any other
+ * value as is.
+ */
+@JvmSynthetic
+internal fun unwrapToolResult(value: Any?): Any? =
+  if (value is FunctionResponse) value.response else value
 
 /**
  * Returns [payload] as a function-response map: a [Map] keeps its string-keyed entries, and any

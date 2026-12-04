@@ -82,7 +82,7 @@ private const val ERROR_KEY = "error"
  * since the call it answers is not the tool's to choose.
  */
 private fun functionResponseContent(tool: BaseTool, callId: String, value: Any?): Content {
-  val payload = if (value is FunctionResponse) value.response else value
+  val payload = unwrapToolResult(value)
   return Content(
     role = Role.USER,
     parts =

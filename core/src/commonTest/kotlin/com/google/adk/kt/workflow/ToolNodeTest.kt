@@ -38,6 +38,8 @@ import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -1028,6 +1030,16 @@ class ToolNodeTest {
       runner.reportSessionEvents().any { it.actions.artifactDelta["report.txt"] == version },
       "no persisted event records report.txt version $version",
     )
+  }
+
+  @Test
+  fun run_toolReturnsFunctionResponse_unwrapsPayloadMap() {
+    val tool =
+      DummyTool("lookup_quote") { _, _ ->
+        FunctionResponse("x", mapOf("price" to 42), "x", FunctionResponseScheduling.WHEN_IDLE)
+      }
+    val events = runToolAfter(emptyMap<String, Any?>(), tool.asNode())
+    assertEquals(mapOf("price" to 42), events.outputAt("wf@1/lookup_quote@1"))
   }
 
   @Test

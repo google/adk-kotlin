@@ -65,10 +65,12 @@ abstract class BaseTool(
   /**
    * When a live model reacts to this tool's responses: [FunctionResponseScheduling.SILENT] only
    * adds them to its context, [FunctionResponseScheduling.WHEN_IDLE] reacts once the model is idle,
-   * and [FunctionResponseScheduling.INTERRUPT] reacts at once. A streaming tool can choose
-   * differently for one value by emitting a [com.google.adk.kt.types.FunctionResponse] that sets
-   * `scheduling`. With a `null` [behavior], a tool that sets it is declared non-blocking in a live
-   * run.
+   * and [FunctionResponseScheduling.INTERRUPT] reacts at once. With a `null` [behavior], setting
+   * this property to a non-null value declares the tool [Behavior.NON_BLOCKING] in a live run (Java
+   * subclasses override `getResponseScheduling()` or `getBehavior()`). A non-blocking tool can
+   * override scheduling for one response by returning (or, when streaming, emitting) a
+   * [com.google.adk.kt.types.FunctionResponse] that sets `scheduling`; returning one does not
+   * itself make a blocking tool non-blocking.
    */
   open val responseScheduling: FunctionResponseScheduling? = null
 
@@ -78,10 +80,12 @@ abstract class BaseTool(
   /**
    * Executes the tool and returns its result.
    *
-   * The result must be JSON-native: a [Map], [List], [String], number, [Boolean], or `null`; a
-   * non-[Map] result is wrapped under [RESULT_KEY], with a regular tool's `Unit` (no result) sent
-   * as `null`. Returning a non-JSON type such as a Kotlin data class throws when the resulting
-   * event is persisted. To return structured data, return a [Map], or expose the function via
+   * The result must be JSON-native (a [Map], [List], [String], number, [Boolean], or `null`) or a
+   * [com.google.adk.kt.types.FunctionResponse] (whose payload map and optional `scheduling` are
+   * unwrapped while the framework stamps `name` and `id`); any other non-[Map] result is wrapped
+   * under [RESULT_KEY], with a regular tool's `Unit` (no result) sent as `null`. Returning another
+   * non-JSON type such as a Kotlin data class throws when the resulting event is persisted. To
+   * return structured data, return a [Map], or expose the function via
    * [com.google.adk.kt.annotations.Tool], which converts data classes (and enums, lists, and nested
    * structures) into Maps automatically.
    *

@@ -22,6 +22,7 @@ package com.google.adk.kt.workflow
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.DEFAULT_TOOL_RUNNER
+import com.google.adk.kt.agents.unwrapToolResult
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
@@ -58,10 +59,11 @@ import kotlinx.coroutines.flow.flow
  * **Validation.** The node declares no input or output schema and checks the arguments against
  * none. The tool validates its own arguments in [BaseTool.run], as it does when a model calls it.
  *
- * **Output.** The tool's return value, unchanged, is the node's output; a tool that returns
- * nothing, including a long-running tool that defers its result, gives the node no output. The
- * tool's state and artifact changes travel on the node's output event. Actions that only a model
- * call can honor are dropped: an agent transfer and the skip-summarization flag.
+ * **Output.** The tool's return value (or its payload map for a
+ * [com.google.adk.kt.types.FunctionResponse]) is the node's output; a tool that returns nothing,
+ * including a long-running tool that defers its result, gives the node no output. The tool's state
+ * and artifact changes travel on the node's output event. Actions that only a model call can honor
+ * are dropped: an agent transfer and the skip-summarization flag.
  *
  * **Confirmation.** A tool that asks for confirmation, such as a
  * [FunctionTool][com.google.adk.kt.tools.FunctionTool] that requires it, pauses the workflow with
@@ -162,7 +164,7 @@ internal class ToolNode(internal val tool: BaseTool, name: String, config: NodeC
         )
       // An event marks a run that output nothing as finished, so a resume does not run it again.
       result == Unit || result == null -> emit(Event())
-      else -> emit(result)
+      else -> emit(unwrapToolResult(result))
     }
   }
 
