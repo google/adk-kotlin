@@ -117,6 +117,18 @@ internal constructor(
   }
 
   /**
+   * Opens a live session on this model with a [config] the caller built, such as [GeminiStt]'s
+   * transcription-only one. Unlike [connect], it returns once the setup is sent, without waiting
+   * for the server to confirm it.
+   */
+  internal suspend fun openLiveSession(config: GenAiLiveConnectConfig): LiveSessionHandle =
+    openHandle(
+      name,
+      config.copy(httpOptions = requestHttpOptions.withApiVersion(requestApiVersion)),
+      currentCoroutineContext().minusKey(Job),
+    )
+
+  /**
    * Creates a [Gemini] instance from a preconfigured GenAI SDK [Client] for callers that need a
    * custom transport or auth. Each generate request and live connection appends ADK's tracking tag
    * to the client's `user-agent` and `x-goog-api-client` headers; a client header spelled
