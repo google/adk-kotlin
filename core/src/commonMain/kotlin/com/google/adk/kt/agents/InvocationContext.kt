@@ -20,6 +20,7 @@ import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.auth.withoutSecrets
 import com.google.adk.kt.callbacks.BeforeToolCallbacksResult
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.runAfterToolCallbacksPipeline
@@ -951,8 +952,8 @@ data class InvocationContext(
 
   /**
    * Returns the text ADK Python adds when a [NodeTool] call skips summarization: [shown] itself if
-   * it is a string, else its JSON, so a UI that shows no function responses still shows it. Null
-   * for other calls, errors and empty outputs.
+   * it is a string, else its JSON without credential secrets (unlike Python), so a UI that shows no
+   * function responses still shows it. Null for other calls, errors and empty outputs.
    */
   @OptIn(ExperimentalNodeToolApi::class, FrameworkInternalApi::class)
   private fun skippedSummaryText(
@@ -968,7 +969,8 @@ data class InvocationContext(
       "",
       mapOf(BaseTool.RESULT_KEY to null) -> null
       is String -> shown
-      else -> anyToJsonElement(shown).toString()
+      // Redact now: once this is text, output redaction can no longer find the credential.
+      else -> anyToJsonElement(shown).withoutSecrets().toString()
     }
   }
 

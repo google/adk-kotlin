@@ -22,6 +22,9 @@ package com.google.adk.kt.types
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.auth.encodeCredentialOrNull
+import com.google.adk.kt.auth.withoutSecrets
+import com.google.adk.kt.auth.withoutSecretsAsArgsOf
+import com.google.adk.kt.auth.withoutSecretsAsResponseOf
 import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.serialization.adkJson
 import com.google.genai.kotlin.types.Blob as GenAiBlob
@@ -90,18 +93,20 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 
 // --- JsonElement <-> Any? helpers ---
 /**
- * Recursively converts an arbitrary value into a [JsonElement] for the GenAI SDK.
+ * Recursively converts an arbitrary value into a redacted [JsonElement] for the GenAI SDK.
  *
  * A `null` becomes [JsonNull] at any depth, so a map entry explicitly set to `null` reaches the
- * model as JSON `null` rather than disappearing. Only non-string keys are normalized, never
- * dropped.
+ * model as JSON `null` rather than disappearing. Credential secrets are removed before returning.
  */
+internal fun Any?.toJsonElement(): JsonElement = toRawJsonElement().withoutSecrets()
+
 @OptIn(FrameworkInternalApi::class)
-internal fun Any?.toJsonElement(): JsonElement =
+private fun Any?.toRawJsonElement(): JsonElement =
   when (this) {
     null -> JsonNull
     is JsonElement -> this
@@ -109,9 +114,9 @@ internal fun Any?.toJsonElement(): JsonElement =
     is Number -> JsonPrimitive(this)
     is String -> JsonPrimitive(this)
     is Map<*, *> ->
-      JsonObject(this.entries.associate { (k, v) -> k.toString() to v.toJsonElement() })
-    is Iterable<*> -> JsonArray(this.map { it.toJsonElement() })
-    is Array<*> -> JsonArray(this.map { it.toJsonElement() })
+      JsonObject(this.entries.associate { (k, v) -> k.toString() to v.toRawJsonElement() })
+    is Iterable<*> -> JsonArray(this.map { it.toRawJsonElement() })
+    is Array<*> -> JsonArray(this.map { it.toRawJsonElement() })
     // Edge-case fallback for a custom object arriving as erased `Any`; KSP `@Tool`s don't reach
     // here (data-class returns are decomposed to maps). Best-effort via the platform [Json].
     else ->
@@ -274,7 +279,7 @@ internal fun GenAiFunctionCall.fromGenaiSdk(): FunctionCall =
 internal fun FunctionCall.toGenaiSdk(): GenAiFunctionCall =
   GenAiFunctionCall(
     name = name,
-    args = args.mapValues { it.value.toJsonElement() },
+    args = args.toRawJsonElement().jsonObject.withoutSecretsAsArgsOf(name),
     id = id,
     partialArgs = partialArgs?.takeIf { it.isNotEmpty() }?.map { it.toGenaiSdk() },
     willContinue = willContinue?.takeIf { it },
@@ -315,7 +320,7 @@ internal fun GenAiFunctionResponse.fromGenaiSdk(): FunctionResponse =
 internal fun FunctionResponse.toGenaiSdk(): GenAiFunctionResponse =
   GenAiFunctionResponse(
     name = name,
-    response = response.mapValues { it.value.toJsonElement() },
+    response = response.toRawJsonElement().jsonObject.withoutSecretsAsResponseOf(name),
     id = id,
     scheduling = scheduling?.toGenaiSdk(),
   )
@@ -910,7 +915,7 @@ internal fun Part.toGenaiSdk(): GenAiPart =
     videoMetadata = videoMetadata?.toGenaiSdk(),
     toolCall = toolCall?.toGenaiSdk(),
     toolResponse = toolResponse?.toGenaiSdk(),
-    partMetadata = partMetadata?.mapValues { it.value.toJsonElement() },
+    partMetadata = partMetadata?.toJsonElement()?.jsonObject,
     executableCode = executableCode?.toGenaiSdk(),
     codeExecutionResult = codeExecutionResult?.toGenaiSdk(),
     mediaResolution = mediaResolution?.toGenaiSdk(),
@@ -948,7 +953,7 @@ internal fun ToolCall.toGenaiSdk(): GenAiToolCall =
   GenAiToolCall(
     id = id,
     toolType = toolType?.let { GenAiToolType(it.value) },
-    args = args?.mapValues { it.value.toJsonElement() },
+    args = args?.toJsonElement()?.jsonObject,
   )
 
 // --- ToolResponse ---
@@ -965,7 +970,7 @@ internal fun ToolResponse.toGenaiSdk(): GenAiToolResponse =
   GenAiToolResponse(
     id = id,
     toolType = toolType?.let { GenAiToolType(it.value) },
-    response = response?.mapValues { it.value.toJsonElement() },
+    response = response?.toJsonElement()?.jsonObject,
   )
 
 // --- VideoMetadata ---

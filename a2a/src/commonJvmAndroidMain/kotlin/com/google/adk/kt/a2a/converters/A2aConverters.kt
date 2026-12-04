@@ -20,7 +20,10 @@
 package com.google.adk.kt.a2a.converters
 
 import com.google.adk.kt.agents.InvocationContext
+import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.auth.CredentialRedaction
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.ids.Uuid
@@ -591,9 +594,10 @@ private fun Part.mediaControlMetadata(): Map<String, Any> = buildMap {
   }
 }
 
-/** Encodes [value], whose type serializes as a JSON object, as a map of its fields. */
+/** Encodes [value], whose type serializes as a JSON object, as a redacted map of its fields. */
 private fun <T> encodeAsMap(serializer: KSerializer<T>, value: T): Map<*, *> =
-  jsonElementToAny(adkJson.encodeToJsonElement(serializer, value)) as Map<*, *>
+  jsonElementToAny(CredentialRedaction.redact(adkJson.encodeToJsonElement(serializer, value)))
+    as Map<*, *>
 
 /**
  * Turns tagged inline JSON, as [toInlineJsonPart] makes, back into a DataPart carrying [metadata],
@@ -602,16 +606,78 @@ private fun <T> encodeAsMap(serializer: KSerializer<T>, value: T): Map<*, *> =
 private fun Blob.toTaggedDataPartOrNull(metadata: Map<String, Any?>): DataPart? {
   val json =
     taggedJsonOrNull("Sending tagged inline data that is not JSON as a file") ?: return null
-  val dataValue = jsonElementToAny(json)
+  val dataValue = jsonElementToAny(CredentialRedaction.redact(json))
   if (dataValue == null) {
     // The SDK's DataPart cannot carry JSON null, so it goes out as a file, unlike in Python.
     logger.warn("Sending tagged inline JSON null as a file")
     return null
   }
   // Drops top-level nulls, unlike Python: the A2A Java SDK cannot parse them in a peer's reply.
-  val dataMetadata = metadata.mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
+  val dataMetadata =
+    metadata.withoutSecrets().mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
   return DataPart(dataValue, dataMetadata.ifEmpty { null })
 }
+
+/**
+ * Returns this metadata without credential secrets. A primitive that redaction leaves alone stays
+ * as it is, as does a map or collection of such values, so a number keeps its type and a value with
+ * no JSON form, such as a UUID, passes through.
+ */
+private fun Map<String, Any?>.withoutSecrets(): Map<String, Any?> {
+  val json = toRedactableJson()
+  @Suppress("UNCHECKED_CAST") // Redaction keeps an object an object, so this stays a string map.
+  return withRedaction(json, CredentialRedaction.redact(json)) as Map<String, Any?>
+}
+
+/** Returns the JSON form of this value, with its string standing in for a part that has none. */
+private fun Any?.toRedactableJson(): JsonElement =
+  when (this) {
+    is Map<*, *> ->
+      JsonObject(entries.associate { (key, value) -> key.toString() to value.toRedactableJson() })
+    is Collection<*> -> JsonArray(map { it.toRedactableJson() })
+    is Array<*> -> JsonArray(map { it.toRedactableJson() })
+    else ->
+      try {
+        anyToJsonElement(this)
+      } catch (_: IllegalArgumentException) {
+        JsonPrimitive(toString())
+      }
+  }
+
+/**
+ * Returns this value after the redaction that turned its JSON form [json] into [redacted]. A value
+ * other than a [Secret] whose primitive form redaction left alone stays, as does a map or
+ * collection whose entries all stay; any other value, such as a typed credential, becomes its
+ * redacted JSON form.
+ */
+@OptIn(ExperimentalAuthApi::class)
+private fun Any?.withRedaction(json: JsonElement, redacted: JsonElement): Any? {
+  if (json is JsonPrimitive && redacted == json && this !is Secret) return this
+  val items = itemsOrNull()
+  return when {
+    this is Map<*, *> && json is JsonObject && redacted is JsonObject -> {
+      val values = entries.associate { (key, value) -> key.toString() to value }
+      val merged = redacted.mapValues { (key, value) ->
+        values[key].withRedaction(json.getValue(key), value)
+      }
+      val unchanged = merged.size == size && merged.all { (key, value) -> value === values[key] }
+      if (unchanged) this else merged
+    }
+    items != null && json is JsonArray && redacted is JsonArray -> {
+      val merged = items.mapIndexed { i, item -> item.withRedaction(json[i], redacted[i]) }
+      if (merged.indices.all { merged[it] === items[it] }) this else merged
+    }
+    else -> jsonElementToAny(redacted)
+  }
+}
+
+/** Returns the items of this collection or array, or null if it is neither. */
+private fun Any?.itemsOrNull(): List<Any?>? =
+  when (this) {
+    is Collection<*> -> toList()
+    is Array<*> -> asList()
+    else -> null
+  }
 
 /**
  * Returns the JSON in tagged inline data, as [toInlineJsonPart] makes, or null if this is not

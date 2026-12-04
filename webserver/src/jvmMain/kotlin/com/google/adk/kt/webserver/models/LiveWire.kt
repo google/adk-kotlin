@@ -18,6 +18,7 @@ package com.google.adk.kt.webserver.models
 
 import com.google.adk.kt.agents.LiveRequest
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.auth.CredentialRedaction
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.RealtimeInput
@@ -163,10 +164,11 @@ private fun LiveRequestFrame.toLiveRequests(): List<LiveRequest> {
 /**
  * Encodes one agent event as the single JSON text frame a live client expects.
  *
- * Inline media is encoded as base64 so browser clients can decode it.
+ * Inline media is encoded as base64 so browser clients can decode it. Credentials are written
+ * without their secrets, including ones held as plain values.
  */
 @OptIn(FrameworkInternalApi::class)
-internal fun encodeLiveEvent(event: Event): String = adkJson.encodeToString(event)
+internal fun encodeLiveEvent(event: Event): String = CredentialRedaction.encodeForOutput(event)
 
 /**
  * Audio and image media as realtime input; any other blob is dropped with a warning, since the

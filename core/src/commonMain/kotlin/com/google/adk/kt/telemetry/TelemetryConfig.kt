@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.telemetry
 
+import com.google.adk.kt.auth.withoutSecrets
 import com.google.adk.kt.platform.getEnv
 import kotlinx.serialization.json.JsonElement
 
@@ -39,18 +40,14 @@ internal const val EMPTY_JSON: String = "{}"
 internal const val SERIALIZATION_ERROR_JSON: String = "{\"error\": \"serialization failed\"}"
 
 /**
- * Returns the JSON serialization of [payload] when [TelemetryConfig.captureMessageContent] is
- * enabled, otherwise the [EMPTY_JSON] placeholder.
- *
- * Callers build [payload] from the shared `adkJson` serializer, so a given value serializes to
- * identical JSON on every platform. The placeholder is always emitted (rather than omitting the
- * attribute) because the ADK Dev UI `JSON.parse`s these span attributes unconditionally. [payload]
- * is only evaluated when capture is enabled, so callers may build expensive payloads lazily.
+ * Returns [payload] as JSON without credential secrets when [TelemetryConfig.captureMessageContent]
+ * is on, and the [EMPTY_JSON] placeholder otherwise, since the ADK Dev UI parses these attributes
+ * unconditionally. [payload] is evaluated only when capture is on, so it may be expensive.
  */
 internal fun capturedJson(payload: () -> JsonElement): String {
   if (!TelemetryConfig.captureMessageContent) return EMPTY_JSON
   return try {
-    payload().toString()
+    payload().withoutSecrets().toString()
   } catch (e: Throwable) {
     SERIALIZATION_ERROR_JSON
   }

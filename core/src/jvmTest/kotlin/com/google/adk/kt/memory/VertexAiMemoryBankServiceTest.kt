@@ -28,7 +28,9 @@ import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.VideoMetadata
 import com.google.auth.oauth2.AccessToken
 import com.google.auth.oauth2.GoogleCredentials
@@ -39,6 +41,7 @@ import java.io.IOException
 import java.util.Date
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -395,6 +398,43 @@ class VertexAiMemoryBankServiceTest {
         )
       )
     }
+  }
+
+  @Test
+  fun addEventsToMemory_plainCredentialInFunctionResponse_redactsSecretOnWire() = runBlocking {
+    val client = FakeMemoryBankClient()
+    val service = VertexAiMemoryBankService(client)
+    val event =
+      Event(
+        id = "e1",
+        author = "agent",
+        content =
+          Content(
+            role = Role.USER,
+            parts =
+              listOf(
+                Part(
+                  functionResponse =
+                    FunctionResponse(
+                      name = "use_key",
+                      response =
+                        mapOf("credential" to mapOf("authType" to "apiKey", "apiKey" to "canary")),
+                    )
+                )
+              ),
+          ),
+      )
+
+    service.addEventsToMemory("app", "user", listOf(event))
+
+    val wire =
+      requireNotNull(client.ingested.single().directContentsSource)
+        .events
+        .single()
+        .content
+        .toString()
+    assertThat(wire).contains("\"authType\":\"apiKey\"")
+    assertThat(wire).doesNotContain("canary")
   }
 
   /**

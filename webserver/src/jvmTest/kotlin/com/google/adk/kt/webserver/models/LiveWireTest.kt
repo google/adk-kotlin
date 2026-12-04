@@ -18,11 +18,13 @@ package com.google.adk.kt.webserver.models
 
 import com.google.adk.kt.agents.LiveRequest
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.common.truth.Truth.assertThat
@@ -555,6 +557,56 @@ class LiveWireTest {
         """{"content":{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":[1,2,3]}}]}}"""
       )
     }
+  }
+
+  @Test
+  fun encodeLiveEvent_plainCredentialInFunctionResponse_leavesSecretOut() {
+    val event =
+      Event(
+        author = "agent",
+        content =
+          Content(
+            role = Role.USER,
+            parts =
+              listOf(
+                Part(
+                  functionResponse =
+                    FunctionResponse(
+                      name = "fetch",
+                      response = mapOf("authType" to "apiKey", "apiKey" to "secret-sentinel"),
+                    )
+                )
+              ),
+          ),
+      )
+
+    val encoded = encodeLiveEvent(event)
+
+    assertThat(encoded).contains("\"authType\":\"apiKey\"")
+    assertThat(encoded).doesNotContain("secret-sentinel")
+  }
+
+  @Test
+  fun encodeLiveEvent_bareTokenUnderCredentialStateDeltaKey_writesItRedacted() {
+    val event =
+      Event(
+        author = "agent",
+        actions =
+          EventActions(
+            stateDelta =
+              mutableMapOf(
+                "temp:adk_apiKey_0123456789abcdef_" to "secret-sentinel",
+                "adk_oauth_state:req-1" to "oauth-state-sentinel",
+              )
+          ),
+      )
+
+    val encoded = encodeLiveEvent(event)
+
+    assertThat(encoded).contains("\"temp:adk_apiKey_0123456789abcdef_\":\"<redacted>\"")
+    assertThat(encoded).contains("\"adk_oauth_state:req-1\":\"<redacted>\"")
+    assertThat(encoded).doesNotContain("secret-sentinel")
+    assertThat(encoded).doesNotContain("oauth-state-sentinel")
   }
 
   /** The one request a frame with a single input decodes to. */

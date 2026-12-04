@@ -16,6 +16,9 @@
 package com.google.adk.kt.a2a.converters
 
 import com.google.adk.kt.agents.InvocationContext
+import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -44,7 +47,9 @@ import com.google.adk.kt.types.UsageMetadata
 import com.google.adk.kt.types.VideoMetadata
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import java.nio.file.Paths
 import java.util.Base64
+import java.util.UUID
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
@@ -1587,6 +1592,170 @@ class A2aConvertersTest {
 
     val call = result.content?.parts?.first()?.functionCall
     assertThat(call?.args).containsExactly("input_required", "Pick")
+  }
+
+  @Test
+  fun toA2A_plainCredentialAndAuthResult_redactsSecrets() {
+    val plainPart =
+      Part(
+        functionResponse =
+          FunctionResponse(
+            name = "use_key",
+            response = mapOf("credential" to mapOf("authType" to "apiKey", "apiKey" to "canary-1")),
+          )
+      )
+    val authPart =
+      Part(
+        functionResponse =
+          FunctionResponse(
+            name = "mock_function_call_for_required_user_auth",
+            response = mapOf("result" to "canary-2"),
+          )
+      )
+    val taggedDataPart =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "text/plain",
+            data =
+              ("<a2a_datapart_json>{\"authType\":\"apiKey\"," +
+                  "\"apiKey\":\"canary-3\"}</a2a_datapart_json>")
+                .encodeToByteArray(),
+          )
+      )
+
+    val plainData = (plainPart.toA2A() as DataPart).data.toString()
+    val authData = (authPart.toA2A() as DataPart).data.toString()
+    val taggedData = (taggedDataPart.toA2A() as DataPart).data.toString()
+
+    assertThat(plainData).contains("apiKey")
+    assertThat(plainData).doesNotContain("canary-1")
+    assertThat(authData).contains("<redacted>")
+    assertThat(authData).doesNotContain("canary-2")
+    assertThat(taggedData).contains("apiKey")
+    assertThat(taggedData).doesNotContain("canary-3")
+  }
+
+  @Test
+  fun toA2A_taggedInlineJsonWithCredentialInPartMetadata_redactsMetadata() {
+    val part =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "text/plain",
+            data = "<a2a_datapart_json>{\"key\":\"value\"}</a2a_datapart_json>".encodeToByteArray(),
+          ),
+        partMetadata =
+          mapOf(
+            "meta" to "data",
+            "dropped" to null,
+            "credential" to mapOf("authType" to "apiKey", "apiKey" to "canary-part-meta"),
+          ),
+      )
+
+    val result = part.toA2A() as DataPart
+
+    assertThat(result.metadata.toString()).doesNotContain("canary-part-meta")
+    assertThat(result.metadata)
+      .isEqualTo(mapOf("meta" to "data", "credential" to mapOf("authType" to "apiKey")))
+  }
+
+  @Test
+  fun toA2A_taggedInlineJsonWithNonJsonAndNumericPartMetadata_keepsValuesAsTheyWere() {
+    val id = UUID.fromString("00000000-0000-0000-0000-000000000001")
+    val tags = setOf("a", "b")
+    val path = Paths.get("a", "b")
+    val part =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "text/plain",
+            data = "<a2a_datapart_json>{\"key\":\"value\"}</a2a_datapart_json>".encodeToByteArray(),
+          ),
+        partMetadata =
+          mapOf(
+            "id" to id,
+            "tags" to tags,
+            "path" to path,
+            "n" to 5,
+            "f" to 1.5f,
+            "nested" to mapOf("n" to 7, "list" to listOf(2, 2.5f)),
+          ),
+      )
+
+    val metadata = assertNotNull((part.toA2A() as DataPart).metadata)
+
+    assertThat(metadata["id"]).isSameInstanceAs(id)
+    assertThat(metadata["tags"]).isSameInstanceAs(tags)
+    assertThat(metadata["path"]).isSameInstanceAs(path)
+    assertThat(metadata["n"]).isInstanceOf(Int::class.javaObjectType)
+    assertThat(metadata["f"]).isInstanceOf(Float::class.javaObjectType)
+    val nested = metadata["nested"] as Map<*, *>
+    assertThat(nested["n"]).isInstanceOf(Int::class.javaObjectType)
+    assertThat((nested["list"] as List<*>).map { it?.javaClass })
+      .containsExactly(Int::class.javaObjectType, Float::class.javaObjectType)
+      .inOrder()
+  }
+
+  @OptIn(ExperimentalAuthApi::class)
+  @Test
+  fun toA2A_taggedInlineJsonWithTypedCredentialInPartMetadata_sendsItWithoutSecret() {
+    val part =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "text/plain",
+            data = "<a2a_datapart_json>{\"key\":\"value\"}</a2a_datapart_json>".encodeToByteArray(),
+          ),
+        partMetadata =
+          mapOf("credential" to AuthCredential.ApiKey.of("canary-typed-meta"), "n" to 5),
+      )
+
+    val metadata = assertNotNull((part.toA2A() as DataPart).metadata)
+
+    assertThat(metadata["credential"]).isEqualTo(mapOf("authType" to "apiKey"))
+    assertThat(metadata["n"]).isEqualTo(5)
+  }
+
+  @OptIn(ExperimentalAuthApi::class)
+  @Test
+  fun toA2A_taggedInlineJsonWithSecretInPartMetadata_sendsItRedacted() {
+    val part =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "text/plain",
+            data = "<a2a_datapart_json>{\"key\":\"value\"}</a2a_datapart_json>".encodeToByteArray(),
+          ),
+        partMetadata = mapOf("secret" to Secret("canary-secret-meta")),
+      )
+
+    val metadata = assertNotNull((part.toA2A() as DataPart).metadata)
+
+    assertThat(metadata["secret"]).isEqualTo("<redacted>")
+    assertThat(metadata.toString()).doesNotContain("canary-secret-meta")
+  }
+
+  @Test
+  fun toA2A_taggedInlineJsonWithCredentialsInCollectionsInPartMetadata_redactsMetadata() {
+    val part =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "text/plain",
+            data = "<a2a_datapart_json>{\"key\":\"value\"}</a2a_datapart_json>".encodeToByteArray(),
+          ),
+        partMetadata =
+          mapOf(
+            "creds" to listOf(mapOf("authType" to "apiKey", "apiKey" to "canary-list")),
+            "arr" to arrayOf(mapOf("authType" to "apiKey", "apiKey" to "canary-array")),
+          ),
+      )
+
+    val metadata = assertNotNull((part.toA2A() as DataPart).metadata)
+
+    assertThat(metadata["creds"]).isEqualTo(listOf(mapOf("authType" to "apiKey")))
+    assertThat(metadata["arr"]).isEqualTo(listOf(mapOf("authType" to "apiKey")))
   }
 
   @Test
