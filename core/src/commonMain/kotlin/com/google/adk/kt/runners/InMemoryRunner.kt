@@ -183,6 +183,10 @@ open class InMemoryRunner : AbstractRunner {
   }
 
   companion object {
-    @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+    @AdkJavaInteropApi
+    @JvmStatic
+    fun builder(): Builder {
+      return Builder()
+    }
   }
 }
