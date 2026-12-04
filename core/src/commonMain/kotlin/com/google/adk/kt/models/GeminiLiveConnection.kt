@@ -649,7 +649,7 @@ internal class GeminiLiveConnection(
 }
 
 /** Drops audio and internal `_adk_live` artifact references, which the model can't resolve. */
-private fun Content.withoutReplayOnlyParts(): Content =
+internal fun Content.withoutReplayOnlyParts(): Content =
   copy(parts = parts.filterNot { it.isAudio() || it.isAdkLiveArtifact() })
 
 /** Matches Python's `is_audio_part`: an `audio/` mime type on either binary field. */

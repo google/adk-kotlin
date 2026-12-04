@@ -19,6 +19,7 @@ import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.serialization.Json
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.GenerateContentResponse
@@ -32,9 +33,13 @@ import com.google.adk.kt.types.toGenaiSdk
 import com.google.genai.kotlin.Client
 import com.google.genai.kotlin.ClientException
 import com.google.genai.kotlin.GenAiApiException
+import com.google.genai.kotlin.types.GenerateContentConfig as GenAiGenerateContentConfig
+import com.google.genai.kotlin.types.GenerateContentResponse as GenAiGenerateContentResponse
+import com.google.genai.kotlin.types.GetModelConfig
 import com.google.genai.kotlin.types.HttpOptions
 import com.google.genai.kotlin.types.HttpRetryOptions
 import com.google.genai.kotlin.types.LiveConnectConfig as GenAiLiveConnectConfig
+import com.google.genai.kotlin.types.Modality as GenAiModality
 import kotlin.coroutines.CoroutineContext
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
@@ -47,8 +52,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -114,6 +121,67 @@ internal constructor(
   private class RealGeminiLive(private val delegate: com.google.genai.kotlin.Live) : GeminiLive {
     override suspend fun connect(model: String, config: GenAiLiveConnectConfig): LiveSessionHandle =
       SdkLiveSessionHandle(delegate.connect(model, config))
+  }
+
+  /**
+   * Opens a live session on this model with a [config] the caller built, such as [GeminiStt]'s
+   * transcription-only one. Unlike [connect], it returns once the setup is sent, without waiting
+   * for the server to confirm it.
+   */
+  internal suspend fun openLiveSession(config: GenAiLiveConnectConfig): LiveSessionHandle =
+    openHandle(
+      name,
+      config.copy(httpOptions = requestHttpOptions.withApiVersion(requestApiVersion)),
+      currentCoroutineContext().minusKey(Job),
+    )
+
+  /** How [GeminiTts] synthesizes speech; settable for the same reason as [live]. */
+  internal var speech: GeminiSpeech =
+    RealGeminiSpeech(
+      client.models,
+      // One attempt per request, as Python makes by default: GeminiTts retries on its own budget.
+      (requestHttpOptions.withApiVersion(requestApiVersion) ?: HttpOptions()).copy(
+        retryOptions = HttpRetryOptions(attempts = 1)
+      ),
+    )
+
+  /**
+   * Speech synthesis over the GenAI SDK's generate calls, in ADK types. A separate seam from
+   * [GeminiModels] because ADK's [GenerateContentConfig] has no speech config.
+   */
+  internal interface GeminiSpeech {
+    /** Streams the audio [model] speaks for [text], in the voice [speechConfig] sets. */
+    fun synthesize(model: String, text: String, speechConfig: SpeechConfig): Flow<Blob>
+
+    /** Fetches [model]'s metadata, which opens the client's connection and fetches credentials. */
+    suspend fun warmUp(model: String)
+  }
+
+  private class RealGeminiSpeech(
+    private val delegate: com.google.genai.kotlin.Models,
+    private val requestHttpOptions: HttpOptions?,
+  ) : GeminiSpeech {
+    override fun synthesize(model: String, text: String, speechConfig: SpeechConfig): Flow<Blob> =
+      delegate
+        .generateContentStream(
+          model,
+          listOf(Content(role = Role.USER, parts = listOf(Part(text = text))).toGenaiSdk()),
+          GenAiGenerateContentConfig(
+            responseModalities = listOf(GenAiModality.AUDIO.value),
+            speechConfig = speechConfig.toGenaiSdk(),
+            httpOptions = requestHttpOptions,
+          ),
+        )
+        // A failure travels as a value, so the audio the buffer already took is delivered first.
+        .map { Result.success(it) }
+        .catch { emit(Result.failure(it)) }
+        // Keeps collector exceptions out of the SDK's resume-after-error catch, which would resend.
+        .buffer(Channel.RENDEZVOUS)
+        .transform { result -> result.getOrThrow().inlineAudio().forEach { emit(it) } }
+
+    override suspend fun warmUp(model: String) {
+      val unused = delegate.get(model, GetModelConfig(httpOptions = requestHttpOptions))
+    }
   }
 
   /**
@@ -663,3 +731,7 @@ internal fun LiveConnectConfig.carryingAgentConfig(
     thinkingConfig = config.thinkingConfig ?: thinkingConfig,
     safetySettings = safetySettings ?: config.safetySettings,
   )
+
+/** The audio in this TTS response's first candidate; responses without any yield none. */
+internal fun GenAiGenerateContentResponse.inlineAudio(): List<Blob> =
+  candidates?.firstOrNull()?.content?.parts.orEmpty().mapNotNull { it.inlineData?.fromGenaiSdk() }

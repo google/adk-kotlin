@@ -21,6 +21,7 @@ import com.google.adk.kt.agents.ContextCacheConfig
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.genAiSystemName
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.annotations.ExperimentalContextCachingFeature
 import com.google.adk.kt.annotations.ExperimentalPrewarmingApi
 import com.google.adk.kt.runners.InMemoryRunner
@@ -59,6 +60,7 @@ import kotlin.test.assertSame
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -135,6 +137,16 @@ class GeminiJvmTest {
     val vertex = Gemini(name = "gemini-test", vertexCredentials = fakeVertexCredentials())
 
     PrewarmingLiveModel(vertex).use { assertThat(genAiSystemName(it)).isEqualTo("vertex_ai") }
+  }
+
+  @OptIn(ExperimentalCascadeLiveApi::class)
+  @Test
+  fun genAiSystemName_cascade_reportsTheBackendOfItsReasoningModel() {
+    val vertex = Gemini(name = "gemini-test", vertexCredentials = fakeVertexCredentials())
+
+    val cascade = CascadeLive(vertex, stt = { emptyFlow() }, tts = { emptyFlow() })
+
+    assertThat(genAiSystemName(cascade)).isEqualTo("vertex_ai")
   }
 
   @OptIn(AdkJavaInteropApi::class)
