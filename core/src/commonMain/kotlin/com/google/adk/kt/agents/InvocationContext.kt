@@ -1259,7 +1259,28 @@ internal constructor(internal val agent: BaseAgent, internal val mode: AgentMode
 class InvocationEventSink internal constructor(internal val sink: EventSink) {
   /** The invocation's [ContextFrameworkData.cancelledNodePaths], shared by every holder copy. */
   internal val cancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
+
+  /**
+   * Per-caller (`"$parentPath/$name"`) run-ID counter for `transfer_to_agent` hops outside a node
+   * activation (as from a tool), using a `"hop-"` prefix so hops never collide with numeric child
+   * run IDs across turns or resumes.
+   */
+  private val standaloneHopRunIds = ChildRunIds()
+
+  /** Returns the next run ID for a standalone handoff to [name] under [parentPath]. */
+  internal fun nextStandaloneHopRunId(parentPath: String, name: String): String =
+    "$STANDALONE_HOP_PREFIX${standaloneHopRunIds.next("$parentPath/$name")}"
+
+  /**
+   * Reserves [runId] so a later standalone handoff to [name] under [parentPath] takes a fresh ID.
+   */
+  internal fun reserveStandaloneHopRunId(parentPath: String, name: String, runId: String) {
+    val num = runId.removePrefix(STANDALONE_HOP_PREFIX).takeIf { it != runId } ?: return
+    standaloneHopRunIds.reserve("$parentPath/$name", num)
+  }
 }
+
+private const val STANDALONE_HOP_PREFIX = "hop-"
 
 /** The mode override set for [agent], or null when none is. */
 @OptIn(FrameworkInternalApi::class)

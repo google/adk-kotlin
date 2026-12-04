@@ -60,12 +60,20 @@ internal class HistoryRewriterProcessor {
     // Calls kept without a response, because their answers may still arrive.
     keptCallIds: Set<String> = emptySet(),
   ): List<Content> {
-    // A handoff target reads its router's input as its own, as ADK Python runs it inline.
+    // A handoff target reads its router's input as its own, on its own path, branch, and scope.
     val events =
       if (handoffInputId == null) events
       else
         events.map {
-          if (it.id == handoffInputId) it.copy(nodeInfo = NodeInfo(nodePath.orEmpty())) else it
+          if (it.id == handoffInputId) {
+            it.copy(
+              nodeInfo = NodeInfo(nodePath.orEmpty()),
+              branch = currentBranch,
+              isolationScope = isolationScope,
+            )
+          } else {
+            it
+          }
         }
     val workingEvents =
       when (includeContents) {

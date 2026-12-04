@@ -444,6 +444,7 @@ class LlmAgent(
   private fun runSingleTurn(context: Context, nodeInput: Any?): Flow<Any?> = flow {
     context.eventAuthor = name
     val injected = injectNodeInput(context, nodeInput)
+    val emittedIds = mutableSetOf<String>()
     val agentContext = agentContext(context, AgentMode.SINGLE_TURN)
     var outputMarked = false
     var handedOff = false
@@ -454,6 +455,7 @@ class LlmAgent(
           // Only the first final turn is the output; later content is not a second one.
           val marked = if (outputMarked) event else markOutputIfFinalTurn(event)
           outputMarked = outputMarked || marked !== event
+          if (injected != null && !marked.partial) emittedIds += marked.id
           emit(marked)
           // Leave the handoff to the dispatch loop, so the target runs once, as a node.
           if (event.actions.transferToAgent == null) return@transformWhile true
@@ -465,8 +467,12 @@ class LlmAgent(
     } finally {
       // Later nodes do not see the input; the handoff puts it back for the transfer targets.
       if (injected != null) {
-        if (handedOff) context.handoffInput = injected
-        context.invocationContext.session.events.remove(injected)
+        val events = context.invocationContext.session.events
+        if (handedOff) {
+          val anchorId = events.firstOrNull { it.id in emittedIds }?.id
+          context.handoffInput = PendingHandoffInput(injected, beforeEventId = anchorId)
+        }
+        events.remove(injected)
       }
     }
   }

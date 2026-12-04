@@ -73,7 +73,7 @@ private constructor(
   private val overrideIsolationScope: String? = null,
   private val openInterrupts: Set<String> = emptySet(),
   private val handoffOutputOf: LlmAgent? = null,
-  private val standalone: Boolean = false,
+  private val standaloneCall: StandaloneCall? = null,
 ) {
 
   constructor(
@@ -88,9 +88,14 @@ private constructor(
     openInterrupts: Set<String> = emptySet(),
     handoffOutputOf: LlmAgent? = null,
     turnBased: Boolean = false,
+    copyInvocationContext: Boolean = false,
   ) : this(
     node = node,
-    invocationContext = parent.invocationContext.let { if (turnBased) it.withoutLiveRun() else it },
+    invocationContext =
+      parent.invocationContext.let {
+        val copied = if (copyInvocationContext) it.copy() else it
+        if (turnBased) copied.withoutLiveRun() else copied
+      },
     eventSink = parent.requireNodeState().eventSink,
     parent = parent,
     runId = runId,
@@ -114,7 +119,7 @@ private constructor(
   // A root reads its invocation's events once, for its own answers and replay; a standalone node
   // never does.
   private val rootHistory: List<Event>? =
-    if (parent == null && !standalone && !resumesItself) {
+    if (parent == null && standaloneCall == null && !resumesItself) {
       ResumeScan.invocationEvents(invocationContext)
     } else {
       null
@@ -125,7 +130,8 @@ private constructor(
   private val nodePath: String =
     Context.buildNodePath(
       parent?.nodePath
-        ?: if (standalone) invocationContext.frameworkData.nodePath else ancestorAgentPath(node),
+        ?: if (standaloneCall != null) invocationContext.frameworkData.nodePath
+        else ancestorAgentPath(node),
       node.name,
       runId,
     )
@@ -139,7 +145,7 @@ private constructor(
     }
 
   // Python's runner opens the root workflow's span once per invocation, not once per attempt.
-  private val tracesWholeRun: Boolean = parent == null && !standalone && node is Workflow
+  private val tracesWholeRun: Boolean = parent == null && standaloneCall == null && node is Workflow
   private val runSpanEventIds = mutableListOf<String>()
   private val nestedInWorkflow: Boolean =
     generateSequence(parent) { it.parent }.any { it.node is Workflow }
@@ -235,6 +241,7 @@ private constructor(
       childRunIds = if (node is Workflow) ChildRunIds() else childRunIds,
       childRuns = if (node is Workflow) ChildRuns() else childRuns,
       isolationScope = overrideIsolationScope,
+      standaloneCall = standaloneCall,
     )
 
   private fun childInvocationContext(): InvocationContext =
@@ -516,22 +523,23 @@ private constructor(
   companion object {
     /**
      * Runs [node] standalone, outside any node activation, as for a tool call: under the caller's
-     * node path, sending its events to [sink]; [node] itself is never replayed. A pause fails
-     * [node] before its request is stored, since a standalone run cannot pause yet.
+     * node path, sending its events to [sink], with no replay of [node] or of the agents it hands
+     * off to. Follows its `transfer_to_agent` handoffs and returns the context of the agent that
+     * ends them. A pause fails the node that pauses, before its request is stored, since a
+     * standalone run cannot pause yet.
      */
     suspend fun runStandalone(
       node: Node,
       invocationContext: InvocationContext,
-      sink: EventSink,
+      sink: InvocationEventSink,
       runId: String,
       input: Any?,
       useSubBranch: Boolean,
       overrideBranch: String?,
       overrideIsolationScope: String?,
     ): Context {
-      val parentPath = invocationContext.frameworkData.nodePath
-      return NodeRunner(
-          node = node,
+      val call =
+        StandaloneCall(
           // The caller's node context and mode are its own, not the child's. As in ADK Python, the
           // child keeps the end flag, so a child agent started after endInvocation() does not run.
           invocationContext =
@@ -539,14 +547,97 @@ private constructor(
               frameworkData =
                 invocationContext.frameworkData.copy(nodeContext = null, agentModeOverride = null)
             ),
-          eventSink = PauseRejectingSink(sink),
-          runId = runId,
+          invocationSink = sink,
           useSubBranch = useSubBranch,
           overrideBranch = overrideBranch,
-          overrideIsolationScope = overrideIsolationScope ?: taskScope(node, parentPath, runId),
-          standalone = true,
+          overrideIsolationScope = overrideIsolationScope,
         )
-        // Context.runNode already validated [input] against [node]'s input schema.
+      // Reserve [runId] upfront so concurrent or eventless handoffs skip an explicit "hop-" ID.
+      sink.reserveStandaloneHopRunId(call.callerPath, node.name, runId)
+      val first = runUnderCaller(node, call, runId, input, handoffOutputOf = null)
+      // A single-turn router's targets answer as its output, as in ADK Python.
+      val singleTurn =
+        (node as? LlmAgent)?.takeIf { it.nodeMode(call.invocationContext) == AgentMode.SINGLE_TURN }
+      return followHandoffs(node, first, parent = null) { agent, parent ->
+        runStandaloneHop(agent, parent, call, handoffOutputOf = singleTurn)
+      }
+    }
+
+    /**
+     * Runs [agent], a handoff target in [call]'s standalone run, under [parent], or under [call]'s
+     * caller when [parent] is null (as ADK Python caps a handoff at the tool). Each visit under the
+     * caller takes the next run ID for the agent across the invocation, so a later visit doesn't
+     * replay an earlier one's children.
+     */
+    suspend fun runStandaloneHop(
+      agent: BaseAgent,
+      parent: Context?,
+      call: StandaloneCall,
+      handoffOutputOf: LlmAgent?,
+    ): Context {
+      if (parent != null) {
+        return runChildHop(
+          agent,
+          parent,
+          call.useSubBranch,
+          call.overrideBranch,
+          call.overrideIsolationScope,
+          handoffOutputOf = handoffOutputOf,
+          copyInvocationContext = true,
+        )
+      }
+      // A target is not in the static graph that Workflow validates, so check it here.
+      if (call.useSubBranch) validateNodeName(agent.name) else validateRootNodeName(agent)
+      reserveRecordedChildren(call.invocationContext, call.callerPath, call.invocationSink)
+      val id = call.invocationSink.nextStandaloneHopRunId(call.callerPath, agent.name)
+      return runUnderCaller(agent, call, id, input = null, handoffOutputOf)
+    }
+
+    /**
+     * Reserves run IDs of direct children already recorded under [callerPath] in this invocation.
+     */
+    private fun reserveRecordedChildren(
+      invocationContext: InvocationContext,
+      callerPath: String,
+      sink: InvocationEventSink,
+    ) {
+      val prefix = if (callerPath.isEmpty()) "" else "$callerPath/"
+      for (event in ResumeScan.invocationEvents(invocationContext)) {
+        val path = event.nodeInfo?.path ?: continue
+        if (!path.startsWith(prefix)) continue
+        val segment = path.removePrefix(prefix).substringBefore('/')
+        val sep = segment.lastIndexOf('@')
+        if (sep <= 0) continue
+        sink.reserveStandaloneHopRunId(
+          callerPath,
+          segment.substring(0, sep),
+          segment.substring(sep + 1),
+        )
+      }
+    }
+
+    /** Runs [node] standalone under [call]'s caller as run [runId] on the already valid [input]. */
+    private suspend fun runUnderCaller(
+      node: Node,
+      call: StandaloneCall,
+      runId: String,
+      input: Any?,
+      handoffOutputOf: LlmAgent?,
+    ): Context {
+      val parentPath = call.invocationContext.frameworkData.nodePath
+      return NodeRunner(
+          node = node,
+          // Isolate endInvocation() per hop so one hop calling it doesn't skip the target.
+          invocationContext = call.invocationContext.copy(),
+          eventSink = call.sink,
+          runId = runId,
+          useSubBranch = call.useSubBranch,
+          overrideBranch = call.overrideBranch,
+          overrideIsolationScope =
+            call.overrideIsolationScope ?: taskScope(node, parentPath, runId),
+          handoffOutputOf = handoffOutputOf,
+          standaloneCall = call,
+        )
         .run(nodeInput = input, validateInput = false)
     }
 
@@ -673,18 +764,38 @@ private constructor(
           if (parent == null) {
             runTopLevelHop(agent, invocationContext, sink, input = null)
           } else {
-            validateNodeName(agent.name)
-            val id = parent.requireNodeState().nextChildRunId(agent.name)
-            NodeRunner(
-                node = agent,
-                parent = parent,
-                runId = id,
-                overrideIsolationScope = taskScope(agent, parent.nodePath, id),
-              )
-              .run(nodeInput = null)
+            runChildHop(agent, parent)
           }
         }
       return last.requireNodeState().failure?.cause
+    }
+
+    /**
+     * Runs [agent], a handoff target that runs under [parent], with the next run ID for its name
+     * there and, unless [overrideIsolationScope] is set, in its own scope when it is a task agent.
+     */
+    private suspend fun runChildHop(
+      agent: BaseAgent,
+      parent: Context,
+      useSubBranch: Boolean = false,
+      overrideBranch: String? = null,
+      overrideIsolationScope: String? = null,
+      handoffOutputOf: LlmAgent? = null,
+      copyInvocationContext: Boolean = false,
+    ): Context {
+      validateNodeName(agent.name)
+      val id = parent.requireNodeState().nextChildRunId(agent.name)
+      return NodeRunner(
+          node = agent,
+          parent = parent,
+          runId = id,
+          useSubBranch = useSubBranch,
+          overrideBranch = overrideBranch,
+          overrideIsolationScope = overrideIsolationScope ?: taskScope(agent, parent.nodePath, id),
+          handoffOutputOf = handoffOutputOf,
+          copyInvocationContext = copyInvocationContext,
+        )
+        .run(nodeInput = null)
     }
 
     /** A task agent works in a scope named by its node path, as in [Context.runNode]. */
@@ -714,9 +825,21 @@ private data class QueuedEvent(
   val nodeFailure: Exception?,
 )
 
-/** Whether this is a standalone run's sink, from which a handoff can't leave the run yet. */
-internal val EventSink.isStandaloneRun: Boolean
-  get() = this is PauseRejectingSink
+/**
+ * A [Context.runNode] call outside a node activation, as from a tool: the invocation context and
+ * sink its run uses, and the options it was called with. A handoff that leaves the run's nodes runs
+ * under this call too, as ADK Python caps a handoff at the tool that ran the node.
+ */
+internal class StandaloneCall(
+  val invocationContext: InvocationContext,
+  val invocationSink: InvocationEventSink,
+  val useSubBranch: Boolean,
+  val overrideBranch: String?,
+  val overrideIsolationScope: String?,
+) {
+  val sink: EventSink = PauseRejectingSink(invocationSink.sink)
+  val callerPath: String = invocationContext.frameworkData.nodePath.orEmpty()
+}
 
 /**
  * The sink of a node run outside a node activation, which cannot pause yet: [rejectPause] fails a
