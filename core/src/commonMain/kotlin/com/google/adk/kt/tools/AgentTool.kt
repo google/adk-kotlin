@@ -39,8 +39,6 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlin.jvm.JvmStatic
-import kotlinx.coroutines.flow.lastOrNull
-import kotlinx.coroutines.flow.onEach
 
 /**
  * A tool that wraps a [BaseAgent].
@@ -154,47 +152,37 @@ open class AgentTool(
     // As in ADK Python, text and grounding come from the last event with content, not a later one.
     var lastContentEvent: Event? = null
     var lastErrorMessage: String? = null
-    val lastEvent =
-      runner
-        .runAsync(
-          userId = childSession.key.userId,
-          sessionId = childSession.key.id!!,
-          newMessage = content,
-          runConfig = createChildRunConfig(context.invocationContext.runConfig),
-        )
-        .onEach {
-          if (it.content != null) lastContentEvent = it
-          if (!it.errorMessage.isNullOrEmpty()) lastErrorMessage = it.errorMessage
-        }
-        .lastOrNull()
-
-    if (lastEvent != null) {
-      // Propagate non-internal state back to the parent context. Artifact deltas are recorded
-      // per-save by [ForwardingArtifactService] into `context.actions.artifactDelta`, so no
-      // post-hoc merge is needed (and the child's last-event delta would refer to its throwaway
-      // session anyway).
-      context.actions.stateDelta.putAll(lastEvent.actions.stateDelta)
-
-      if (propagateGroundingMetadata) {
-        lastContentEvent?.groundingMetadata?.let {
-          context.actions.stateDelta[GROUNDING_METADATA_TEMP_KEY] = it
-        }
+    runner
+      .runAsync(
+        userId = childSession.key.userId,
+        sessionId = childSession.key.id!!,
+        newMessage = content,
+        runConfig = createChildRunConfig(context.invocationContext.runConfig),
+      )
+      .collect {
+        if (it.content != null) lastContentEvent = it
+        if (!it.errorMessage.isNullOrEmpty()) lastErrorMessage = it.errorMessage
+        // Every event's state changes reach the caller, as in ADK Python; artifacts go per save.
+        context.actions.stateDelta.putAll(it.actions.stateDelta)
       }
 
-      // Skips parts with no visible text, such as tool calls, so they can't hide the error message.
-      val text =
-        lastContentEvent
-          ?.content
-          ?.parts
-          ?.filter { it.thought != true }
-          ?.mapNotNull { it.visibleText().ifEmpty { null } }
-          ?.joinToString("\n")
-          .orEmpty()
-
-      return text.ifEmpty { lastErrorMessage.orEmpty() }
+    if (propagateGroundingMetadata) {
+      lastContentEvent?.groundingMetadata?.let {
+        context.actions.stateDelta[GROUNDING_METADATA_TEMP_KEY] = it
+      }
     }
 
-    return ""
+    // Skips parts with no visible text, such as tool calls, so they can't hide the error message.
+    val text =
+      lastContentEvent
+        ?.content
+        ?.parts
+        ?.filter { it.thought != true }
+        ?.mapNotNull { it.visibleText().ifEmpty { null } }
+        ?.joinToString("\n")
+        .orEmpty()
+
+    return text.ifEmpty { lastErrorMessage.orEmpty() }
   }
 
   /** Follows [callerRunConfig] but runs unary, as partial chunks would not be the final answer. */

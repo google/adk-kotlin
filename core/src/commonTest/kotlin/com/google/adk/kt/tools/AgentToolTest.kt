@@ -18,6 +18,7 @@ package com.google.adk.kt.tools
 
 import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.CallbackContext
+import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
@@ -26,6 +27,7 @@ import com.google.adk.kt.agents.ToolExecutionMode
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterAgentCallback
+import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
@@ -59,6 +61,7 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -164,6 +167,47 @@ class AgentToolTest {
       )
 
     assertEquals("Done", result)
+  }
+
+  @Test
+  fun run_agentChangesStateBeforeItsLastEvent_forwardsEveryChange(): Unit = runBlocking {
+    val agent =
+      DummyAgent(
+        name = "inner-agent",
+        onRunAsync = {
+          // Not stored, but ADK Python forwards its state changes too.
+          emit(
+            Event(
+              author = "inner-agent",
+              partial = true,
+              actions = EventActions(stateDelta = mutableMapOf("draft" to 1)),
+            )
+          )
+          emit(
+            Event(
+              author = "inner-agent",
+              actions = EventActions(stateDelta = mutableMapOf("a" to 1, "b" to 1)),
+            )
+          )
+          emit(
+            Event(
+              author = "inner-agent",
+              actions = EventActions(stateDelta = mutableMapOf("b" to 2)),
+            )
+          )
+          // Like a model's answer after its tool changed state: no state changes of its own.
+          emit(Event(author = "inner-agent", content = modelMessage("Done")))
+        },
+      )
+    val context = testToolContext(testInvocationContext(agent = agent))
+
+    val result = AgentTool(agent).run(context, mapOf("request" to "Hello"))
+
+    assertEquals("Done", result)
+    assertEquals(
+      mapOf<String, Any>("draft" to 1, "a" to 1, "b" to 2),
+      context.actions.stateDelta.toMap(),
+    )
   }
 
   @Test
@@ -329,7 +373,7 @@ class AgentToolTest {
   }
 
   /**
-   * Parent [ToolContext] must see the wrapped agent's state changes (last-event `stateDelta`) and
+   * Parent [ToolContext] must see the wrapped agent's state changes (its events' `stateDelta`) and
    * any artifacts the wrapped agent saved via the forwarding artifact service (recorded in
    * `actions.artifactDelta` per save).
    */
@@ -994,6 +1038,132 @@ class AgentToolTest {
       Part(text = "test 2 3"),
       parentArtifactService.loadArtifact(parentSession.key, "artifact_3"),
     )
+  }
+
+  /**
+   * A state change the wrapped agent makes before its answer reaches its own instruction and the
+   * caller's session. Mirrors Python `test_update_state`.
+   */
+  @Test
+  fun run_throughInMemoryRunner_childChangesStateBeforeAnswering_updatesCallerState(): Unit =
+    runBlocking {
+      val childInstructions = mutableListOf<String>()
+      val toolAgent =
+        LlmAgent(
+          name = "tool_agent",
+          model =
+            DummyModel("inner-model") { request ->
+              childInstructions += request.config.systemInstruction?.text().orEmpty()
+              flowOf(LlmResponse(content = modelMessage("response1")))
+            },
+          instruction = Instruction("input: {state_1}"),
+          beforeAgentCallbacks =
+            listOf(
+              BeforeAgentCallback { cb ->
+                cb.updateState("state_1", "changed_value")
+                CallbackChoice.Continue(EventActions())
+              }
+            ),
+        )
+      val rootAgent =
+        LlmAgent(
+          name = "root_agent",
+          model =
+            DummyModel.createSequential(
+              "root-model",
+              listOf(
+                modelFunctionCallResponse(name = "tool_agent", args = mapOf("request" to "go")),
+                LlmResponse(content = modelMessage("response2")),
+              ),
+            ),
+          tools = listOf(AgentTool(toolAgent)),
+        )
+      val sessionService = InMemorySessionService()
+      val sessionKey = com.google.adk.kt.sessions.SessionKey("InMemoryRunner", "user1", "session1")
+      val unusedSession =
+        sessionService.createSession(sessionKey, state = mapOf("state_1" to "state1_value"))
+      val runner = InMemoryRunner(agent = rootAgent, sessionService = sessionService)
+
+      val unused =
+        runner
+          .runAsync(userId = "user1", sessionId = "session1", newMessage = userMessage("test1"))
+          .toList()
+
+      assertContains(childInstructions.single(), "input: changed_value")
+      assertEquals("changed_value", sessionService.getSession(sessionKey)?.state?.get("state_1"))
+    }
+
+  /**
+   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records none
+   * of it, and the caller's own `temp:` value is unchanged. Mirrors Python
+   * `test_agent_tool_temp_state_is_not_copied_back_to_caller`, except that the wrapped agent writes
+   * new `temp:` keys rather than editing the caller's, since Kotlin does not pass the caller's
+   * `temp:` state to it.
+   */
+  @Test
+  fun run_throughInMemoryRunner_childWritesTempState_doesNotReachCaller(): Unit = runBlocking {
+    val childScratch = mutableListOf<Any?>()
+    val editTempState =
+      DummyTool(name = "edit_temp_state") { context, _ ->
+        context.updateState("temp:ticket", "changed")
+        context.updateState("temp:scratch", "child")
+        childScratch += context.state["temp:scratch"]
+        "edited"
+      }
+    val toolAgent =
+      LlmAgent(
+        name = "tool_agent",
+        model =
+          DummyModel.createSequential(
+            "inner-model",
+            listOf(
+              modelFunctionCallResponse(name = "edit_temp_state"),
+              LlmResponse(content = modelMessage("response1")),
+            ),
+          ),
+        tools = listOf(editTempState),
+      )
+    val callerDeltas = mutableListOf<Map<String, Any>>()
+    val callerTickets = mutableListOf<Any?>()
+    val rootAgent =
+      LlmAgent(
+        name = "root_agent",
+        model =
+          DummyModel.createSequential(
+            "root-model",
+            listOf(
+              modelFunctionCallResponse(name = "tool_agent", args = mapOf("request" to "go")),
+              LlmResponse(content = modelMessage("response2")),
+            ),
+          ),
+        tools = listOf(AgentTool(toolAgent)),
+        beforeAgentCallbacks =
+          listOf(
+            BeforeAgentCallback { cb ->
+              cb.updateState("temp:ticket", "T-42")
+              CallbackChoice.Continue(EventActions())
+            }
+          ),
+        afterToolCallbacks =
+          listOf(
+            AfterToolCallback { context, _, _, result ->
+              callerDeltas += context.actions.stateDelta.toMap()
+              callerTickets += context.state["temp:ticket"]
+              result
+            }
+          ),
+      )
+    val runner = InMemoryRunner(agent = rootAgent)
+
+    val unused =
+      runner
+        .runAsync(userId = "user1", sessionId = "session1", newMessage = userMessage("test1"))
+        .toList()
+
+    assertEquals(listOf<Any?>("child"), childScratch)
+    assertEquals(1, callerDeltas.size)
+    assertEquals(emptySet(), callerDeltas.single().keys.filter { it.startsWith("temp:") }.toSet())
+    assertEquals(listOf<Any?>("T-42"), callerTickets)
   }
 
   @Test
