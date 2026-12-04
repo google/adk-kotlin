@@ -23,6 +23,7 @@ import com.google.adk.kt.types.HttpOptions
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.http.headersOf
 import java.io.IOException
@@ -243,13 +244,62 @@ class KtorChatCompletionsClientTest {
   }
 
   @Test
-  fun sendsTrackingHeaders_onlyToGoogleApis() {
-    val vertex =
-      "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+  fun sendsTrackingHeaders_onlyToHttpsGoogleApis() {
+    val cases =
+      listOf(
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi" to
+          true,
+        "https://api.openai.com/v1" to false,
+        "https://googleapis.com.example.org/v1" to false,
+        "https://aiplatform.googleapis.com/v1" to true,
+        "https://aiplatform.mtls.googleapis.com/v1" to true,
+        "http://aiplatform.googleapis.com/v1" to false,
+        "https://notgoogleapis.com/v1" to false,
+        "https://googleapis.com.evil.com/v1" to false,
+        "https://example.com/v1" to false,
+        // The apex is not a service endpoint.
+        "https://googleapis.com/v1" to false,
+        "https://BigQuery.GoogleAPIs.com/v1" to true,
+        "HTTPS://bigquery.googleapis.com/v1" to true,
+        "https://googleapis.com@evil.com/v1" to false,
+        "https://user@bigquery.googleapis.com/v1" to false,
+        "https://bigquery.googleapis.com/v1/a@b?q=c@d" to true,
+        "https://evil.com\\.googleapis.com/v1" to false,
+        "https://evil.com\\@bigquery.googleapis.com/v1" to false,
+        // A backslash outside the authority is fine.
+        "https://bigquery.googleapis.com/v1?q=a\\b" to true,
+        "https://bigquery.googleapis.com#a\\b" to true,
+        "" to false,
+        "https://aiplatform.googleapis.com:443/v1" to true,
+        "https://example.com/?u=https://aiplatform.googleapis.com" to false,
+        "http://example.com/?u=https://aiplatform.googleapis.com" to false,
+        "https://example.com?x.googleapis.com" to false,
+        "https://example.com#x.googleapis.com" to false,
+      )
 
-    assertThat(sendsTrackingHeaders(vertex)).isTrue()
-    assertThat(sendsTrackingHeaders("https://api.openai.com/v1")).isFalse()
-    assertThat(sendsTrackingHeaders("https://googleapis.com.example.org/v1")).isFalse()
+    for ((url, expected) in cases) {
+      assertWithMessage(url).that(sendsTrackingHeaders(url)).isEqualTo(expected)
+    }
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun create_onCloudRun_sendsTheRuntimeTag() {
+    val client =
+      KtorChatCompletionsClient(
+        headersProvider = { emptyMap() },
+        httpOptions = HttpOptions(baseUrl = server.url("/").toString()),
+        sendTrackingHeaders = true,
+        env = mapOf("K_SERVICE" to "service")::get,
+      )
+    server.enqueue(jsonResponse("""{"choices":[]}"""))
+
+    val unused = runBlocking { client.create(request()) }
+
+    val recorded = server.takeRequest()
+    val tracking = "${TrackingHeaders.ADK_TAG}+cloud_run gl-kotlin/${KotlinVersion.CURRENT}"
+    assertThat(recorded.headers.values("user-agent")).containsExactly(tracking)
+    assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(tracking)
   }
 
   @Test
@@ -260,9 +310,10 @@ class KtorChatCompletionsClientTest {
         provided = mapOf("User-Agent" to "provided/1.0", "Authorization" to "Bearer t"),
         fixed = mapOf("user-agent" to "my-app/1.0", "x-goog-api-client" to "lib/2 google-adk/0.1"),
         tracked = true,
+        env = { null },
       )
 
-    assertThat(headers["user-agent"]).isEqualTo("my-app/1.0 ${TrackingHeaders.VALUE}")
+    assertThat(headers["user-agent"]).isEqualTo("my-app/1.0 $TRACKING_VALUE")
     assertThat(headers["x-goog-api-client"])
       .isEqualTo("lib/2 google-adk/0.1 gl-kotlin/${KotlinVersion.CURRENT}")
     assertThat(headers["Authorization"]).isEqualTo("Bearer t")
@@ -277,15 +328,15 @@ class KtorChatCompletionsClientTest {
         headersProvider = { mapOf("User-Agent" to "my-app/1.0") },
         httpOptions = HttpOptions(baseUrl = server.url("/").toString()),
         sendTrackingHeaders = true,
+        env = { null },
       )
     server.enqueue(jsonResponse("""{"choices":[]}"""))
 
     val unused = runBlocking { client.create(request()) }
 
     val recorded = server.takeRequest()
-    assertThat(recorded.headers.values("user-agent"))
-      .containsExactly("my-app/1.0 ${TrackingHeaders.VALUE}")
-    assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(TrackingHeaders.VALUE)
+    assertThat(recorded.headers.values("user-agent")).containsExactly("my-app/1.0 $TRACKING_VALUE")
+    assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(TRACKING_VALUE)
   }
 
   @Test
@@ -296,6 +347,7 @@ class KtorChatCompletionsClientTest {
         headersProvider = { mapOf("User-Agent" to "my-app/1.0 gl-kotlin/1.9.0") },
         httpOptions = HttpOptions(baseUrl = server.url("/").toString()),
         sendTrackingHeaders = true,
+        env = { null },
       )
     server.enqueue(jsonResponse("""{"choices":[]}"""))
 
@@ -304,7 +356,7 @@ class KtorChatCompletionsClientTest {
     val recorded = server.takeRequest()
     assertThat(recorded.headers.values("user-agent"))
       .containsExactly("my-app/1.0 gl-kotlin/1.9.0 ${TrackingHeaders.ADK_TAG}")
-    assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(TrackingHeaders.VALUE)
+    assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(TRACKING_VALUE)
   }
 
   @Test
@@ -902,5 +954,9 @@ class KtorChatCompletionsClientTest {
     /** An error body whose message must never reach an exception. */
     const val ERROR_BODY =
       """{"error":{"type":"invalid_request_error","message":"secret prompt text"}}"""
+
+    /** ADK's tracking tags without a runtime suffix. */
+    @OptIn(FrameworkInternalApi::class)
+    val TRACKING_VALUE = "${TrackingHeaders.ADK_TAG} gl-kotlin/${KotlinVersion.CURRENT}"
   }
 }

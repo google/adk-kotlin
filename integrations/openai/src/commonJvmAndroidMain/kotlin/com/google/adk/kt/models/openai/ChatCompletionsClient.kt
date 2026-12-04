@@ -36,7 +36,6 @@ import io.ktor.http.content.TextContent
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.readUTF8Line
 import java.io.IOException
-import java.net.URI
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -123,7 +122,7 @@ internal fun bearerAuth(key: String?): Map<String, String> =
  * [ChatCompletionsClient] backed by a Ktor [HttpClient] on the OkHttp engine, as the Gemini model's
  * client is. Cancelling the caller closes the HTTP exchange. [headersProvider] is called before
  * each attempt, so it can hand out a refreshed token; tests pass [retryDelay], [streamReadTimeout],
- * and [sendTrackingHeaders].
+ * [sendTrackingHeaders], and [env], which replaces the environment.
  */
 internal class KtorChatCompletionsClient(
   private val headersProvider: () -> Map<String, String>,
@@ -132,6 +131,7 @@ internal class KtorChatCompletionsClient(
   private val streamReadTimeout: Duration = STREAM_READ_TIMEOUT,
   private val sendTrackingHeaders: Boolean =
     sendsTrackingHeaders(httpOptions?.baseUrl ?: DEFAULT_BASE_URL),
+  private val env: (String) -> String? = System::getenv,
 ) : ChatCompletionsClient {
 
   private val endpoint =
@@ -265,7 +265,7 @@ internal class KtorChatCompletionsClient(
     return HttpRequestBuilder().apply {
       method = HttpMethod.Post
       url(endpoint)
-      for ((name, value) in requestHeaders(provided, fixedHeaders, sendTrackingHeaders)) {
+      for ((name, value) in requestHeaders(provided, fixedHeaders, sendTrackingHeaders, env)) {
         headers[name] = value
       }
       setBody(
@@ -278,26 +278,34 @@ internal class KtorChatCompletionsClient(
 /**
  * Builds the headers for a single request. [fixed] headers replace [provided] headers
  * case-insensitively, and when [tracked] is true, ADK's tracking headers are merged in via
- * [TrackingHeaders.mergeInto].
+ * [TrackingHeaders.mergeInto], which reads the environment through [env].
  */
 @OptIn(FrameworkInternalApi::class)
 internal fun requestHeaders(
   provided: Map<String, String>,
   fixed: Map<String, String>,
   tracked: Boolean,
+  env: (String) -> String?,
 ): Map<String, String> {
   val headers = TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER)
   headers.putAll(provided)
   headers.putAll(fixed)
-  return if (tracked) TrackingHeaders.mergeInto(headers) else headers
+  return if (tracked) TrackingHeaders.mergeInto(headers, env) else headers
 }
 
 /**
- * Returns whether requests to [url] carry usage-tracking headers. Only Google APIs, such as Vertex
- * AI, receive them, matching the Claude backend.
+ * Returns whether requests to [url] carry usage-tracking headers: only an https `*.googleapis.com`
+ * URL, such as Vertex AI's, as for the Claude backend. A user info or backslash in the authority is
+ * rejected, because HTTP clients disagree on which host such a URL names.
  */
-internal fun sendsTrackingHeaders(url: String): Boolean =
-  URI.create(url).host?.lowercase()?.endsWith(".googleapis.com") == true
+internal fun sendsTrackingHeaders(url: String): Boolean {
+  val authority = RAW_HTTPS_AUTHORITY.find(url)?.groupValues?.get(1) ?: return false
+  if ('@' in authority || '\\' in authority) return false
+  return authority.substringBefore(':').lowercase().endsWith(".googleapis.com")
+}
+
+/** The authority of an https URL as written: up to the path, query, or fragment. */
+private val RAW_HTTPS_AUTHORITY = Regex("^(?i)https://([^/?#]*)")
 
 /**
  * A response with an error status, carrying the [error] to throw and what decides a retry; it never

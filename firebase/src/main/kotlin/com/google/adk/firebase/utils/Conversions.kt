@@ -957,6 +957,6 @@ internal class Conversions {
      */
     @OptIn(FrameworkInternalApi::class)
     fun requestOptions(): RequestOptions =
-      RequestOptionsFactory.createWithCustomHeader(RequestOptions(), TrackingHeaders.ADK_TAG)
+      RequestOptionsFactory.createWithCustomHeader(RequestOptions(), TrackingHeaders.adkTag())
   }
 }

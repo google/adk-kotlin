@@ -69,9 +69,7 @@ dependencies {
 }
 
 // Every server a test starts reads OTEL_* settings, so the developer's or CI's must not reach them.
-tasks.withType<Test>().configureEach {
-  setEnvironment(System.getenv().filterKeys { !it.startsWith("OTEL_") })
-}
+tasks.withType<Test>().configureEach { environment.keys.removeAll { it.startsWith("OTEL_") } }
 
 // Core resolves its tracer once per JVM, so each test exporting through it needs a JVM of its own.
 val endToEndTest =

@@ -964,17 +964,31 @@ class ClaudeTest {
             "claude-haiku-4-5:rawPredict"
         )
       assertThat(recorded.headers["Authorization"]).isEqualTo("Bearer fake-token")
-      assertThat(recorded.headers.values("x-goog-api-client"))
-        .containsExactly(TrackingHeaders.VALUE)
+      val tracking = "${TrackingHeaders.ADK_TAG} gl-kotlin/${KotlinVersion.CURRENT}"
+      assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(tracking)
       // The tracking value extends the SDK's own User-Agent rather than replacing it.
       val userAgent = recorded.headers.values("user-agent").single()
-      assertThat(userAgent)
-        .matches("AnthropicClient\\w*/Java \\S+ ${Regex.escape(TrackingHeaders.VALUE)}")
+      assertThat(userAgent).matches("AnthropicClient\\w*/Java \\S+ ${Regex.escape(tracking)}")
       assertThat(userAgent.split(' ').map { it.substringBefore('/') }).containsNoDuplicates()
       val body = Json.parseToJsonElement(recorded.body!!.utf8()).jsonObject
       assertThat(body["anthropic_version"]!!.jsonPrimitive.content).isEqualTo("vertex-2023-10-16")
       // The model id travels in the URL, not the body.
       assertThat(body).doesNotContainKey("model")
+    }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun vertexClient_onCloudRun_sendsTheRuntimeTag() =
+    runBlocking<Unit> {
+      server.enqueue(jsonResponse(message(content = """[{"type":"text","text":"pong"}]""")))
+      val vertex = vertexClaude(env = mapOf("K_SERVICE" to "service")::get)
+
+      val unused = vertex.generateContent(userRequest("Ping"), stream = false).toList()
+
+      val recorded = server.takeRequest()
+      val tracking = "${TrackingHeaders.ADK_TAG}+cloud_run gl-kotlin/${KotlinVersion.CURRENT}"
+      assertThat(recorded.headers.values("x-goog-api-client")).containsExactly(tracking)
+      assertThat(recorded.headers.values("user-agent").single()).endsWith(" $tracking")
     }
 
   @Test
