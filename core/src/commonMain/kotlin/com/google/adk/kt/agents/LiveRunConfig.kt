@@ -35,9 +35,9 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * Settings of a live run, held in [RunConfig.live]. Only live runs read them.
  *
- * Every property but [saveLiveBlob] and [toolFinishTimeout] configures the live connection, set
- * once when it opens and not changed per turn; those two control ADK-side behavior and never reach
- * the connection.
+ * Every property but [saveLiveBlob], [toolFinishTimeout], and [handoverDelay] configures the live
+ * connection, set once when it opens and not changed per turn; those three control ADK-side
+ * behavior and never reach the connection.
  *
  * @property responseModalities The modalities the model may return. Empty leaves it unset, and the
  *   SDK then asks for audio on a live connection, as unset does in ADK Python. A value set here is
@@ -65,6 +65,12 @@ import kotlin.time.Duration.Companion.seconds
  * @property toolFinishTimeout How long a live run ending normally waits for running background tool
  *   calls to answer before stopping them, 10 seconds by default. [Duration.ZERO] skips the wait and
  *   stops them immediately; must not be negative.
+ * @property handoverDelay How long to keep the old live connection open unread after writing a
+ *   `transfer_to_agent` or `task_completed` response before closing, 100 milliseconds by default.
+ *   [Duration.ZERO] closes immediately once written, closing the queue ends the pause early, and
+ *   workflow handoffs and server go-away drains skip it. Must be finite and not negative; raising
+ *   it gives the backend extra time before transport close, while lowering it reduces handover
+ *   latency.
  */
 data class LiveRunConfig
 @JvmOverloads
@@ -83,13 +89,20 @@ constructor(
   val saveLiveBlob: Boolean = false,
   val avatarConfig: AvatarConfig? = null,
   val toolFinishTimeout: Duration = DEFAULT_TOOL_FINISH_TIMEOUT,
+  val handoverDelay: Duration = DEFAULT_HANDOVER_DELAY,
 ) {
   init {
     require(toolFinishTimeout >= Duration.ZERO) { "toolFinishTimeout must not be negative." }
+    require(handoverDelay.isFinite() && handoverDelay >= Duration.ZERO) {
+      "handoverDelay must be finite and not negative, but was $handoverDelay."
+    }
   }
 
   /** Returns [toolFinishTimeout] in whole milliseconds (its getter is mangled for Java). */
   fun toolFinishTimeoutMillis(): Long = toolFinishTimeout.inWholeMilliseconds
+
+  /** Returns [handoverDelay] in whole milliseconds (its getter is mangled for Java). */
+  fun handoverDelayMillis(): Long = handoverDelay.inWholeMilliseconds
 
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -113,6 +126,7 @@ constructor(
       .saveLiveBlob(saveLiveBlob)
       .avatarConfig(avatarConfig)
       .toolFinishTimeout(toolFinishTimeout)
+      .handoverDelay(handoverDelay)
 
   /**
    * Fluent builder for [LiveRunConfig], provided primarily for Java callers. Any property left
@@ -135,6 +149,7 @@ constructor(
     private var saveLiveBlob: Boolean = false
     private var avatarConfig: AvatarConfig? = null
     private var toolFinishTimeout: Duration = DEFAULT_TOOL_FINISH_TIMEOUT
+    private var handoverDelay: Duration = DEFAULT_HANDOVER_DELAY
 
     fun responseModalities(responseModalities: List<Modality>): Builder = apply {
       this.responseModalities = responseModalities
@@ -198,6 +213,16 @@ constructor(
       this.toolFinishTimeout = toolFinishTimeoutMillis.milliseconds
     }
 
+    // Lets toBuilder keep sub-millisecond precision that the millisecond setter would truncate.
+    internal fun handoverDelay(handoverDelay: Duration): Builder = apply {
+      this.handoverDelay = handoverDelay
+    }
+
+    /** Sets [LiveRunConfig.handoverDelay] in milliseconds; `0` closes immediately once written. */
+    fun handoverDelayMillis(handoverDelayMillis: Long): Builder = apply {
+      this.handoverDelay = handoverDelayMillis.milliseconds
+    }
+
     fun build(): LiveRunConfig =
       LiveRunConfig(
         responseModalities = responseModalities,
@@ -214,11 +239,13 @@ constructor(
         saveLiveBlob = saveLiveBlob,
         avatarConfig = avatarConfig,
         toolFinishTimeout = toolFinishTimeout,
+        handoverDelay = handoverDelay,
       )
   }
 
   companion object {
     internal val DEFAULT_TOOL_FINISH_TIMEOUT: Duration = 10.seconds
+    internal val DEFAULT_HANDOVER_DELAY: Duration = 100.milliseconds
 
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
   }

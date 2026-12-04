@@ -1893,7 +1893,7 @@ class LlmAgentLiveReconnectTest {
 
     val unused = InMemoryRunner(agent = parent).runLive("u", "s", LiveRequestQueue()).toList()
 
-    assertThat(childConnectedAt).isLessThan(1_000L)
+    assertThat(childConnectedAt).isLessThan(100L)
     assertWithMessage("a callback's transfer has no tool answer to pass on")
       .that(
         childModel.connections.single().sent.filterIsInstance<ContentInput>().flatMap {

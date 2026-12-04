@@ -68,7 +68,7 @@ import kotlinx.coroutines.test.runTest
  * If a transfer ran inside function-response handling rather than around the connection, the parent
  * would see the child's events and answer the child's tool calls on its own connection too. These
  * tests therefore check what each connection received, not only what the caller saw; tests using
- * `runTest` skip the handover's one-second delay in virtual time.
+ * `runTest` skip the handover's 100 ms delay in virtual time.
  */
 class LlmAgentLiveTransferTest {
 
@@ -830,7 +830,7 @@ class LlmAgentLiveTransferTest {
       assertThat(events.filter { it.author == "weather_agent" }.map { it.contentText() })
         .contains("sunny")
       // The handover went at the answer, with no wait or pause inside the drain's four seconds.
-      assertThat(testScheduler.currentTime).isLessThan(1_000L)
+      assertThat(testScheduler.currentTime).isLessThan(200L)
     }
   }
 
@@ -997,8 +997,8 @@ class LlmAgentLiveTransferTest {
       assertThat(step2Model.connections).hasSize(1)
       // The answer reached the step's model, and the step paused before the next one connected.
       assertThat(toolResponseNames(step1Model)).containsExactly(TASK_COMPLETED_TOOL_NAME)
-      assertThat(testScheduler.currentTime).isAtLeast(1_000L)
-      assertThat(testScheduler.currentTime).isLessThan(5_000L)
+      assertThat(testScheduler.currentTime).isAtLeast(100L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
 
   @Test
@@ -1011,8 +1011,8 @@ class LlmAgentLiveTransferTest {
           nonBlockingTool(TASK_COMPLETED_TOOL_NAME) { "done" },
           nonBlockingTool("route", transferTo = "weather_agent") {
             taskCompletedSeen.await()
-            // Halfway through the one-second pause that follows the task_completed answer.
-            delay(500.milliseconds)
+            // Halfway through the 100 ms pause that follows the task_completed answer.
+            delay(50.milliseconds)
             "routed"
           },
         )
@@ -1050,8 +1050,8 @@ class LlmAgentLiveTransferTest {
       val lookup =
         nonBlockingTool("lookup") {
           taskCompletedSeen.await()
-          // Halfway through the one-second pause that follows the task_completed answer.
-          delay(500.milliseconds)
+          // Halfway through the 100 ms pause that follows the task_completed answer.
+          delay(50.milliseconds)
           "found"
         }
       val model =

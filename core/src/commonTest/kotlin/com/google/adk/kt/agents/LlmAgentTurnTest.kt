@@ -145,6 +145,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -4966,7 +4967,7 @@ class LlmAgentTurnTest {
       }
     parentConn.onSendContent = { content ->
       when {
-        // Once the answer is written, the caller speaks during the 1 s pause.
+        // Once the answer is written, the caller speaks during the 100 ms pause.
         content.parts.any { it.functionResponse != null } -> queue.sendContent(userMessage("late"))
         content.parts.any { it.text == "late" } -> throw connectionDrop()
       }
@@ -5992,8 +5993,8 @@ class LlmAgentTurnTest {
       // None of them is left queued for the target's connection.
       assertEquals(emptyList<Content>(), childSent)
       // One handover pause, with no wait for an answer the closed connection can't take.
-      assertThat(testScheduler.currentTime).isAtLeast(1_000L)
-      assertThat(testScheduler.currentTime).isLessThan(2_000L)
+      assertThat(testScheduler.currentTime).isAtLeast(200L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
   }
 
@@ -6012,7 +6013,7 @@ class LlmAgentTurnTest {
           },
           nonBlockingTool("lookup") {
             taskCompletedSeen.await()
-            delay(500.milliseconds)
+            delay(50.milliseconds)
             "found"
           },
         )
@@ -6251,7 +6252,7 @@ class LlmAgentTurnTest {
           },
           nonBlockingTool("lookup") {
             taskCompletedSeen.await()
-            delay(500.milliseconds)
+            delay(50.milliseconds)
             "found"
           },
         )
@@ -6359,8 +6360,8 @@ class LlmAgentTurnTest {
       // The closed connection never took the transfer's answer, and the target doesn't get it.
       assertEquals(emptyList<Content>(), childSent)
       // One handover pause, with no wait for a write the closed connection never takes.
-      assertThat(testScheduler.currentTime).isAtLeast(1_000L)
-      assertThat(testScheduler.currentTime).isLessThan(2_000L)
+      assertThat(testScheduler.currentTime).isAtLeast(200L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
   }
 
@@ -6391,8 +6392,8 @@ class LlmAgentTurnTest {
       assertEquals(1, childModel.connectCalls)
       // As for a buffered answer at close: one pause, and nothing left for the target.
       assertEquals(emptyList<Content>(), childSent)
-      assertThat(testScheduler.currentTime).isAtLeast(1_100L)
-      assertThat(testScheduler.currentTime).isLessThan(2_000L)
+      assertThat(testScheduler.currentTime).isAtLeast(200L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
   }
 
@@ -6480,7 +6481,7 @@ class LlmAgentTurnTest {
             }
             if ("route" in ids) {
               backgroundScope.launch {
-                delay(300)
+                delay(50)
                 queue.close()
               }
             }
@@ -6489,8 +6490,8 @@ class LlmAgentTurnTest {
 
       // The run paused for the handover until the hang-up, which then ended it, as in the turn.
       assertEquals(0, childModel.connectCalls)
-      assertThat(testScheduler.currentTime).isAtLeast(400L)
-      assertThat(testScheduler.currentTime).isLessThan(1_100L)
+      assertThat(testScheduler.currentTime).isAtLeast(150L)
+      assertThat(testScheduler.currentTime).isLessThan(200L)
     }
   }
 
@@ -6736,8 +6737,8 @@ class LlmAgentTurnTest {
         listOf("route" to mapOf("result" to "routed"), "lookup" to mapOf("status" to stopped)),
         runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
       )
-      assertThat(testScheduler.currentTime).isAtLeast(1_500L)
-      assertThat(testScheduler.currentTime).isLessThan(2_500L)
+      assertThat(testScheduler.currentTime).isAtLeast(600L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
   }
 
@@ -6933,8 +6934,8 @@ class LlmAgentTurnTest {
         ),
         runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response },
       )
-      assertThat(testScheduler.currentTime).isAtLeast(1_500L)
-      assertThat(testScheduler.currentTime).isLessThan(2_500L)
+      assertThat(testScheduler.currentTime).isAtLeast(600L)
+      assertThat(testScheduler.currentTime).isLessThan(1_000L)
     }
   }
 
@@ -9330,7 +9331,7 @@ class LlmAgentTurnTest {
             send(LlmResponse(content = modelAudio(2)))
             send(modelTransferToAgentResponse("child"))
             // The connection drops during the handover pause.
-            delay(200)
+            delay(50)
             throw connectionDrop()
           }
         )
@@ -9466,9 +9467,9 @@ class LlmAgentTurnTest {
 
     val events = withTimeoutOrNull(60_000) { sequence.runLive(context).toList() }
 
-    // Once the store has timed out, the step end skips its own save; only the 1 s pause remains.
+    // Once the store times out, the step end skips its own save; only the 100 ms pause remains.
     assertNotNull(events)
-    assertTrue(step2AtMs in 11_000..12_000, "step 2 connected at $step2AtMs ms")
+    assertTrue(step2AtMs in 10_100..11_100, "step 2 connected at $step2AtMs ms")
     // Step 1's last audio is dropped then, not saved under step 2's name.
     val step2Recording =
       checkNotNull(events).single {
@@ -9697,8 +9698,8 @@ class LlmAgentTurnTest {
     parent.runLive(liveContextFor(parent, queue)).toList()
 
     assertEquals(1, childModel.connectCalls)
-    // Virtual time is exact: the 5 s answer bound, then the 1 s pause.
-    assertEquals(6_000L, childAtMs)
+    // Virtual time is exact: the 5 s answer bound, then the 100 ms pause.
+    assertEquals(5_100L, childAtMs)
   }
 
   @Test
@@ -9726,7 +9727,73 @@ class LlmAgentTurnTest {
     parent.runLive(liveContextFor(parent, queue)).toList()
 
     assertEquals(1, childModel.connectCalls)
-    assertTrue(childAtMs >= 1_000, "no handover pause before the child connected (${childAtMs}ms)")
+    assertTrue(childAtMs >= 100, "no handover pause before the child connected (${childAtMs}ms)")
+  }
+
+  @Test
+  fun runLive_transfer_zeroHandoverDelaySkipsPause() = runTest {
+    val childAtMs = runTransferWithHandoverDelay(Duration.ZERO)
+
+    assertThat(childAtMs).isEqualTo(0L)
+  }
+
+  @Test
+  fun runLive_transfer_zeroHandoverDelayStillWaitsForAnswerWrite() = runTest {
+    var transferAnswerSent = false
+    val childAtMs =
+      runTransferWithHandoverDelay(Duration.ZERO) { queue, parentConn ->
+        queue.sendRealtime(
+          RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = ByteArray(4)))
+        )
+        parentConn.onSendRealtime = { delay(100.milliseconds) }
+        parentConn.onSendContent = { content ->
+          if (content.parts.any { it.functionResponse?.name == TRANSFER_TO_AGENT_TOOL_NAME }) {
+            transferAnswerSent = true
+          }
+        }
+      }
+
+    assertThat(transferAnswerSent).isTrue()
+    assertThat(childAtMs).isEqualTo(100L)
+  }
+
+  @Test
+  fun runLive_transfer_customHandoverDelayWaitsConfiguredDuration() = runTest {
+    val childAtMs = runTransferWithHandoverDelay(3.seconds)
+
+    assertThat(childAtMs).isEqualTo(3_000L)
+  }
+
+  private suspend fun TestScope.runTransferWithHandoverDelay(
+    handoverDelay: Duration,
+    beforeRun: (LiveRequestQueue, ScriptedConn) -> Unit = { _, _ -> },
+  ): Long {
+    val queue = LiveRequestQueue()
+    val parentConn =
+      ScriptedConn("parent") {
+        emit(modelTransferToAgentResponse("child"))
+        it.closed.await()
+      }
+    beforeRun(queue, parentConn)
+    var childAtMs = -1L
+    val childConn = ScriptedConn("child") { it.closed.await() }
+    val childModel =
+      RecordingLiveModel(
+        childConn,
+        onConnect = {
+          childAtMs = testScheduler.currentTime
+          queue.close()
+        },
+      )
+    val child = LlmAgent(name = "child", description = "c", model = childModel)
+    val parent =
+      LlmAgent(name = "parent", model = RecordingLiveModel(parentConn), subAgents = listOf(child))
+    val runConfig = RunConfig(live = LiveRunConfig(handoverDelay = handoverDelay))
+
+    parent.runLive(liveContextFor(parent, queue, runConfig = runConfig)).toList()
+
+    assertThat(childModel.connectCalls).isEqualTo(1)
+    return childAtMs
   }
 
   @Test
@@ -9756,7 +9823,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_callerHangsUpDuringHandover_endsPromptly() = runTest {
-    // A caller hang-up before a handover skips the 5 s + 1 s wait: the answer can never be written.
+    // A hang-up before a handover skips the 5 s + 100 ms wait: the answer can never be written.
     val queue = LiveRequestQueue()
     val parentConn =
       ScriptedConn("parent") {
@@ -9772,7 +9839,7 @@ class LlmAgentTurnTest {
 
     parent.runLive(liveContextFor(parent, queue)).toList()
 
-    assertTrue(testScheduler.currentTime < 1_000, "waited out the handover after a hang-up")
+    assertTrue(testScheduler.currentTime < 100, "waited out the handover after a hang-up")
   }
 
   @Test
@@ -10268,13 +10335,48 @@ class LlmAgentTurnTest {
 
     assertEquals(1, step2Model.connectCalls)
     assertTrue(
-      step2AtMs >= 1_000,
+      step2AtMs >= 100,
       "no handover pause before the next step connected (${step2AtMs}ms)",
     )
     assertTrue(
       step2AtMs < 5_000,
       "waited the answer bound though the answer was written (${step2AtMs}ms)",
     )
+  }
+
+  @Test
+  fun runLive_sequentialStep_zeroHandoverDelaySkipsPause() = runTest {
+    val step2AtMs = runSequentialStepWithHandoverDelay(Duration.ZERO)
+
+    assertThat(step2AtMs).isEqualTo(0L)
+  }
+
+  @Test
+  fun runLive_sequentialStep_customHandoverDelayWaitsConfiguredDuration() = runTest {
+    val step2AtMs = runSequentialStepWithHandoverDelay(250.milliseconds)
+
+    assertThat(step2AtMs).isEqualTo(250L)
+  }
+
+  private suspend fun TestScope.runSequentialStepWithHandoverDelay(handoverDelay: Duration): Long {
+    var step2AtMs = -1L
+    val step1Model = RecordingLiveModel(RecordingLiveConnection(taskCompletedTurn("tc1")))
+    val step2Model =
+      RecordingLiveModel(
+        RecordingLiveConnection(taskCompletedTurn("tc2")),
+        onConnect = { step2AtMs = testScheduler.currentTime },
+      )
+    val sequence =
+      SequentialAgent(
+        name = "sequence",
+        subAgents = listOf(sequentialStep("step1", step1Model), sequentialStep("step2", step2Model)),
+      )
+    val runConfig = RunConfig(live = LiveRunConfig(handoverDelay = handoverDelay))
+
+    sequence.runLive(liveContextFor(sequence, runConfig = runConfig)).toList()
+
+    assertThat(step2Model.connectCalls).isEqualTo(1)
+    return step2AtMs
   }
 
   @Test
@@ -10287,7 +10389,7 @@ class LlmAgentTurnTest {
           flow {
             while (true) {
               emit("tick")
-              delay(50.milliseconds)
+              delay(20.milliseconds)
             }
           }
         }
@@ -10883,7 +10985,7 @@ class LlmAgentTurnTest {
         emit(taskCompletedCall("tc1"))
         it.closed.await()
       }
-    // The caller hangs up once the answer is written, i.e. during the 1 s completion pause.
+    // The caller hangs up once the answer is written, i.e. during the 100 ms completion pause.
     step1Conn.onSendContent = { content ->
       if (content.parts.any { it.functionResponse != null }) queue.close()
     }

@@ -58,8 +58,9 @@ class LiveRunConfigTest {
         contextWindowCompression = ContextWindowCompressionConfig(triggerTokens = 1024L),
         saveLiveBlob = true,
         avatarConfig = AvatarConfig(avatarName = "avatar-1"),
-        // Sub-millisecond value ensures toBuilder() preserves precision instead of truncating.
+        // Sub-millisecond values ensure toBuilder() preserves precision instead of truncating.
         toolFinishTimeout = 1_500.microseconds,
+        handoverDelay = 250.milliseconds + 500.microseconds,
       )
 
     assertThat(config.toBuilder().build()).isEqualTo(config.copy())
@@ -79,7 +80,7 @@ class LiveRunConfigTest {
           " realtimeInputConfig=null, explicitVadSignal=null, translationConfig=null," +
           " enableAffectiveDialog=null, proactivity=null," +
           " sessionResumption=null, contextWindowCompression=null, saveLiveBlob=false," +
-          " avatarConfig=null, toolFinishTimeout=10s)"
+          " avatarConfig=null, toolFinishTimeout=10s, handoverDelay=100ms)"
       )
   }
 
@@ -120,6 +121,29 @@ class LiveRunConfigTest {
     }
     assertFailsWith<IllegalArgumentException> {
       LiveRunConfig.builder().toolFinishTimeoutMillis(-1L).build()
+    }
+  }
+
+  @Test
+  fun handoverDelay_defaultZeroAndMillisBuilder() {
+    assertThat(LiveRunConfig().handoverDelay).isEqualTo(100.milliseconds)
+    assertThat(LiveRunConfig().handoverDelayMillis()).isEqualTo(100L)
+
+    val disabled = LiveRunConfig(handoverDelay = Duration.ZERO)
+    assertThat(disabled.handoverDelay).isEqualTo(Duration.ZERO)
+    assertThat(disabled.handoverDelayMillis()).isEqualTo(0L)
+
+    val fromBuilder = LiveRunConfig.builder().handoverDelayMillis(250L).build()
+    assertThat(fromBuilder.handoverDelay).isEqualTo(250.milliseconds)
+    assertThat(fromBuilder.handoverDelayMillis()).isEqualTo(250L)
+  }
+
+  @Test
+  fun handoverDelay_negativeOrInfinite_rejected() {
+    assertFailsWith<IllegalArgumentException> { LiveRunConfig(handoverDelay = (-1).milliseconds) }
+    assertFailsWith<IllegalArgumentException> { LiveRunConfig(handoverDelay = Duration.INFINITE) }
+    assertFailsWith<IllegalArgumentException> {
+      LiveRunConfig.builder().handoverDelayMillis(-1L).build()
     }
   }
 }

@@ -2041,7 +2041,7 @@ class WorkflowLiveTest {
       )
       assertFalse("late" in events.replies())
       assertFalse(queue.isClosed)
-      assertTrue(testScheduler.currentTime >= 1_000L)
+      assertTrue(testScheduler.currentTime >= 100L)
     }
 
   @Test
@@ -2052,7 +2052,7 @@ class WorkflowLiveTest {
       val lookup =
         nonBlockingTool("lookup") {
           taskCompletedSeen.await()
-          delay(500.milliseconds)
+          delay(50.milliseconds)
           "found"
         }
       val turn =

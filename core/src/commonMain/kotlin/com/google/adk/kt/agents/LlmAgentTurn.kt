@@ -877,7 +877,7 @@ internal class LlmAgentTurn(
     val handover = pendingHandover.load()?.takeIf { it.inBackground && !it.settled } ?: return
     handover.settled = true
     stoppingCallsAround(handover) {
-      pauseBeforeHandover(handover, queue)
+      pauseBeforeHandover(queue)
       // Dropped, since the next agent must not get it either.
       queue.discardAnswersTo(handover.backgroundCallIds)
     }
@@ -1153,7 +1153,7 @@ internal class LlmAgentTurn(
                 sender.onJoin {}
               }
               writing.cancel()
-              pauseBeforeHandover(handover, queue)
+              pauseBeforeHandover(queue)
               // With the sender gone, the answer could only reach the next agent.
               if (sender.isCompleted) queue.discardAnswersTo(handover.backgroundCallIds)
             }
@@ -1637,7 +1637,7 @@ internal class LlmAgentTurn(
    */
   private suspend fun handOverConnection(handover: PendingHandover, queue: LiveRequestQueue) {
     awaitHandoverAnswer(handover, queue)
-    pauseBeforeHandover(handover, queue)
+    pauseBeforeHandover(queue)
   }
 
   /**
@@ -1659,14 +1659,14 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Pauses for [TRANSFER_HANDOVER_DELAY] or [TASK_COMPLETION_DELAY] before [handover], so the
-   * model's turn and, at a `task_completed`, the running calls can finish. A hang-up ends it early,
-   * since nothing follows one.
+   * Pauses for [LiveRunConfig.handoverDelay] (100 milliseconds by default) before handing over, so
+   * the model's turn and, at a `task_completed`, the running calls can finish. A hang-up ends it
+   * early, since nothing follows one.
    */
   // The queue is only ever awaited here, never written, so the cross-coroutine read is safe.
   @Suppress("UnsafeCoroutineCrossing")
-  private suspend fun pauseBeforeHandover(handover: PendingHandover, queue: LiveRequestQueue) {
-    val pause = if (handover.transferTo != null) TRANSFER_HANDOVER_DELAY else TASK_COMPLETION_DELAY
+  private suspend fun pauseBeforeHandover(queue: LiveRequestQueue) {
+    val pause = context.runConfig?.live?.handoverDelay ?: LiveRunConfig.DEFAULT_HANDOVER_DELAY
     withTimeoutOrNull(pause) { queue.closed.await() }
   }
 
@@ -2919,22 +2919,6 @@ private class PendingHandover(
  * background call's, which is dropped. ADK Python never waits for the answer.
  */
 private val TRANSFER_ANSWER_TIMEOUT = 5.seconds
-
-/**
- * How long the old connection stays open after a transfer's answer, the figure ADK Python holds in
- * `DEFAULT_TRANSFER_AGENT_DELAY`.
- *
- * Nothing is read from it meanwhile, so anything the model streams during the pause is dropped with
- * the connection, as in ADK Python.
- */
-private val TRANSFER_HANDOVER_DELAY = 1.seconds
-
-/**
- * How long a live agent's connection stays open after a `task_completed` answer, the figure ADK
- * Python holds in `DEFAULT_TASK_COMPLETION_DELAY`; as after a transfer, anything the model streams
- * meanwhile is dropped.
- */
-private val TASK_COMPLETION_DELAY = 1.seconds
 
 /** This event without its `transferToAgent`. */
 private fun Event.withoutTransfer(): Event =
