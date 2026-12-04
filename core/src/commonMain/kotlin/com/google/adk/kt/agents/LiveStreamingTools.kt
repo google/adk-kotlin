@@ -174,6 +174,9 @@ internal class LiveStreamingTools(
   // Background calls still running before their answers are queued.
   private val backgroundIds = AtomicReference<Set<String>>(emptySet())
 
+  // Last sequential background call started, so later sequential calls wait for it to answer.
+  private val lastSequential = AtomicReference<StreamingCall?>(null)
+
   // Calls the next stopAll owes a final answer: stopped, ended or never started.
   private val owed = AtomicReference<List<StreamingCall>>(emptyList())
 
@@ -210,6 +213,8 @@ internal class LiveStreamingTools(
     val inBackground: Boolean = false,
     // Completed once a background call's answer waits for the caller, or once its job ends.
     val answered: CompletableDeferred<Unit> = CompletableDeferred(),
+    // Completed once the caller has taken a background call's answer, or once its job ends.
+    val ready: CompletableDeferred<Unit> = CompletableDeferred(),
   ) {
     val toolName: String
       get() = tool.name
@@ -329,9 +334,9 @@ internal class LiveStreamingTools(
   /**
    * Runs call [callId] to [tool] in the background, where [execute] runs its tool pipeline. Its
    * answer reaches the caller, then the model; a failure is answered with an error on a copy of
-   * [errorEvent], and a pause of its node gets no answer but pauses the run. A stream it returns
-   * starts only if the run is not [handingOver] when the answer arrives; `stop_streaming` leaves
-   * the call itself running.
+   * [errorEvent], and a pause of its node gets no answer but pauses the run. With [sequential], it
+   * runs [execute] once the caller has taken the previous sequential call's answer, or that call
+   * ended; `stop_streaming` leaves the call itself running.
    */
   // Only the launched coroutine reads errorEvent, and the state it shares here is atomic.
   @Suppress("UnsafeCoroutineCrossing")
@@ -339,12 +344,20 @@ internal class LiveStreamingTools(
     tool: BaseTool,
     callId: String,
     errorEvent: Event,
+    sequential: Boolean = false,
     execute: suspend () -> Event?,
   ) {
     val answered = CompletableDeferred<Unit>()
-    // Lazy, so the call is listed before it can finish and leave the list.
+    val ready = CompletableDeferred<Unit>()
+    val prior = AtomicReference<StreamingCall?>(null)
+    // Lazy, so the call is listed and chained before it can finish and leave the list.
     val job =
       scope.launch(start = CoroutineStart.LAZY) {
+        prior.exchange(null)?.let { prev ->
+          prev.ready.await()
+          currentCoroutineContext().ensureActive()
+          if (prev.job.isCancelled || isPaused) return@launch
+        }
         val answer =
           try {
             execute()
@@ -366,19 +379,21 @@ internal class LiveStreamingTools(
                 errorEvent.customMetadata.orEmpty() + (FAILED_LIVE_CALL_IDS_KEY to listOf(callId)),
             )
           }
-        if (answer != null) deliver(answer, answered)
+        if (answer != null) deliver(answer, answered, ready)
       }
-    val call =
-      StreamingCall(tool, callId, emptyMap(), job, inBackground = true, answered = answered)
+    val call = StreamingCall(tool, callId, emptyMap(), job, inBackground = true, answered, ready)
+    if (sequential) prior.store(lastSequential.exchange(call))
     active.mutate { calls -> calls + call }
     kept.mutate { ids -> ids - callId }
     backgroundIds.mutate { ids -> ids + callId }
     job.invokeOnCompletion {
+      if (sequential) lastSequential.compareAndSet(call, null)
       finished.mutate { ids -> ids + callId }
       backgroundIds.mutate { ids -> ids - callId }
       active.mutate { calls -> calls - call }
       // Last, so a wait that ends on it no longer finds the call running.
       answered.complete(Unit)
+      ready.complete(Unit)
     }
     job.start()
   }
@@ -529,7 +544,9 @@ internal class LiveStreamingTools(
               pauseInterrupt.onAwait { null }
             }
             ?: break
-        if (!take(next)) break
+        val goesOn = take(next)
+        next.taken.complete(Unit)
+        if (!goesOn) break
       }
     } finally {
       answeredInTime.cancel()
@@ -545,6 +562,38 @@ internal class LiveStreamingTools(
   }
 
   /**
+   * Waits up to [timeout] for the background calls [callIds] to answer, unless a call pauses. Every
+   * answer now waits behind a handover, so no sequential call waits for the caller to take one.
+   */
+  suspend fun awaitCalls(callIds: Set<String>, timeout: Duration) {
+    val running = active.load().filter { it.inBackground }
+    for (call in running) call.answered.invokeOnCompletion { call.ready.complete(Unit) }
+    withTimeoutOrNull(timeout) {
+      for (call in running.filter { it.callId in callIds }) {
+        select {
+          call.answered.onAwait {}
+          pauseInterrupt.onAwait {}
+        }
+        if (isPaused) break
+      }
+    }
+  }
+
+  /**
+   * Waits up to [timeout] until the caller has taken the last sequential background call's answer,
+   * or a call pauses.
+   */
+  suspend fun awaitLastSequential(timeout: Duration) {
+    val last = lastSequential.load() ?: return
+    withTimeoutOrNull(timeout) {
+      select {
+        last.ready.onAwait {}
+        pauseInterrupt.onAwait {}
+      }
+    }
+  }
+
+  /**
    * Cancels every running call and waits for them as [stopAll] does, keeping their final answers
    * for the next [stopAll]. The queued answers to [keepAnswersTo] still reach the model. With
    * [keepUnfinished], calls that outlive the wait are awaited again by [stopAll] once closed.
@@ -554,6 +603,7 @@ internal class LiveStreamingTools(
     keepUnfinished: Boolean = false,
   ): Unit =
     withContext(NonCancellable) {
+      lastSequential.store(null)
       val running = active.exchange(emptyList())
       // Before cancelling: a replaced call, or one stop_streaming ended, needs no stopped answer.
       owed.mutate { calls -> calls + running.filter { !it.job.isCancelled } }
@@ -731,16 +781,20 @@ internal class LiveStreamingTools(
 
   /**
    * Hands a background call's [answer] to the caller and, once the caller has it, to the model.
-   * Completes [answered] once the answer waits for the caller.
+   * Completes [answered] once the answer waits for the caller, and [ready] once the caller took it.
    */
-  private suspend fun deliver(answer: Event, answered: CompletableDeferred<Unit>) {
+  private suspend fun deliver(
+    answer: Event,
+    answered: CompletableDeferred<Unit>,
+    ready: CompletableDeferred<Unit>,
+  ) {
     // A stopped call is owed a stopped answer, so its own late one must not reach the caller.
     currentCoroutineContext().ensureActive()
     val content = answer.content ?: return
     val request = LiveRequest(ContentInput(content))
     // A background answer can land after later turns, which the next run's history must keep.
     val marked = answer.customMetadata.orEmpty() + (OUT_OF_TURN_ANSWER_KEY to true)
-    val delivered = ToolEvent(answer.copy(customMetadata = marked))
+    val delivered = ToolEvent(answer.copy(customMetadata = marked), taken = ready)
     val job = currentCoroutineContext().job
     val enqueuing = AtomicBoolean(false)
     val queued = CompletableDeferred<Unit>()
@@ -856,7 +910,8 @@ internal class LiveStreamingTools(
     calls: List<StreamingCall>,
     extras: List<Job> = emptyList(),
   ): Boolean {
-    for (call in calls) {
+    // Newest first, so a queued sequential call is cancelled before the call it waits for ends.
+    for (call in calls.asReversed()) {
       call.job.cancel()
     }
     val stopped =
@@ -876,8 +931,11 @@ internal class LiveStreamingTools(
       }
   }
 
-  /** An event a tool sent the caller, and the signal that the caller has handled it. */
-  class ToolEvent(val event: Event) {
+  /**
+   * An event a tool sent the caller, the signal that the caller has [taken] it (stored, unless a
+   * handover holds it back), and the signal that the caller has handled it.
+   */
+  class ToolEvent(val event: Event, val taken: CompletableDeferred<Unit> = CompletableDeferred()) {
     val handled = CompletableDeferred<Unit>()
   }
 

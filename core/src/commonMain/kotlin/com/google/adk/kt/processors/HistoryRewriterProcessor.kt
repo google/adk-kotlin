@@ -59,6 +59,8 @@ internal class HistoryRewriterProcessor {
     answerIds: MutableSet<String> = mutableSetOf(),
     // Calls kept without a response, because their answers may still arrive.
     keptCallIds: Set<String> = emptySet(),
+    // Keeps answered same-turn trailing calls after an earlier live delegation/call.
+    keepLaterSplitTurnCalls: Boolean = false,
   ): List<Content> {
     // A handoff target reads its router's input as its own, as ADK Python runs it inline.
     val events =
@@ -148,7 +150,7 @@ internal class HistoryRewriterProcessor {
       filteredEvents
         // Node filters can hide a call; elsewhere a trailing orphan still fails, unlike Python.
         .let { if (nodePath != null) dropOrphanedFunctionResponses(it) else it }
-        .let { rearrangeEventsForLatestFunctionResponse(it) }
+        .let { rearrangeEventsForLatestFunctionResponse(it, keepLaterSplitTurnCalls) }
         .let { rearrangeEventsForAsyncFunctionResponsesInHistory(it) }
         // Last, so a dropped trailing call never makes an earlier answer the one to rearrange.
         .let { dropOrphanedFunctionCalls(it, keptCallIds) }
@@ -1052,7 +1054,10 @@ internal class HistoryRewriterProcessor {
    * @param events The list of events to rearrange.
    * @return The rearranged list of events.
    */
-  fun rearrangeEventsForLatestFunctionResponse(events: List<Event>): List<Event> {
+  fun rearrangeEventsForLatestFunctionResponse(
+    events: List<Event>,
+    keepLaterSplitTurnCalls: Boolean = false,
+  ): List<Event> {
     if (events.size < 2) return events
 
     val lastEvent = events.last()
@@ -1097,15 +1102,65 @@ internal class HistoryRewriterProcessor {
 
     // An answer to an earlier call that came in meanwhile stays for the async step to pair.
     val earlierCallIds = events.subList(0, functionCallEventIndex).functionCallIds()
-    val earlierCallResponses =
-      events.subList(functionCallEventIndex + 1, events.size - 1).filter { event ->
+    val between = events.subList(functionCallEventIndex + 1, events.size - 1)
+    val earlierCallResponses = mutableListOf<Event>()
+    val laterCallEvents = mutableListOf<Event>()
+    if (!keepLaterSplitTurnCalls) {
+      between.filterTo(earlierCallResponses) { event ->
         val responses = event.functionResponses()
         responses.isNotEmpty() && responses.all { it.id in earlierCallIds }
       }
+    } else {
+      val activeEarlierCallIds = earlierCallIds.toMutableSet()
+      val seenBetweenCallIds = mutableSetOf<String>()
+      val activeBetweenCallIds = mutableSetOf<String>()
+      var sawUserTurn = false
+      for ((offset, event) in between.withIndex()) {
+        val calls = event.functionCalls()
+        if (calls.isNotEmpty()) {
+          val ids = calls.mapNotNull { it.id }.toSet()
+          val kept =
+            !sawUserTurn &&
+              ids.size == calls.size &&
+              calls.all { call ->
+                val id = call.id ?: return@all false
+                id !in functionCallIds &&
+                  id !in activeEarlierCallIds &&
+                  id !in seenBetweenCallIds &&
+                  between.subList(offset + 1, between.size).any { next ->
+                    if (next.functionCalls().any { it.id == id }) return@all false
+                    val r = next.functionResponses()
+                    r.any { it.id == id && it.name == call.name } &&
+                      r.all { it.id in ids || it.id in activeBetweenCallIds }
+                  }
+              }
+          seenBetweenCallIds += ids
+          if (kept) {
+            activeBetweenCallIds += ids
+            laterCallEvents += event
+          } else {
+            activeBetweenCallIds -= ids
+            activeEarlierCallIds -= ids
+          }
+          continue
+        }
+        val responses = event.functionResponses()
+        if (responses.isEmpty()) {
+          if (event.content?.role == Role.USER) sawUserTurn = true
+          continue
+        }
+        if (responses.all { it.id in activeBetweenCallIds }) {
+          laterCallEvents += event
+        } else if (responses.all { it.id in activeEarlierCallIds }) {
+          earlierCallResponses += event
+        }
+      }
+    }
 
     return events.subList(0, functionCallEventIndex + 1) +
       earlierCallResponses +
-      mergeFunctionResponseEvents(functionResponseEvents)
+      mergeFunctionResponseEvents(functionResponseEvents) +
+      laterCallEvents
   }
 
   /**
