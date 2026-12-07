@@ -102,11 +102,17 @@ Mark the tool long-running (`isLongRunning = true` or `@Tool(isLongRunning = tru
 In a live run, `@Tool(behavior = Behavior.NON_BLOCKING)`, or overriding
 `behavior` on a hand-written tool, lets the model keep the conversation going
 while a call is pending; `Behavior.BLOCKING` makes it wait for the
-response. A tool that returns a `Flow` is always declared non-blocking, and a
-tool that doesn't stream still runs to completion before the live run reads the
-model's next message. `@Tool(responseScheduling = ...)`, or overriding
+response. A `@Tool` function returning a `Flow` or `Publisher`, or a
+`BasePublisherTool`, is always declared non-blocking and streams from its turn.
+Other tool calls run in the background, so a slow tool usually doesn't stop the
+run from hearing the user, and each answer goes out when its call finishes.
+Turn-steering calls (`transfer_to_agent`, `task_completed`, `finish_task`), and
+ordinary calls beside a handover or in a live workflow chat node, still answer
+in their turn. A handover, or a run ending normally, waits up to
+`LiveRunConfig.toolFinishTimeout` (ten seconds by default) for running calls.
+`@Tool(responseScheduling = ...)`, or overriding
 `responseScheduling` on a hand-written tool, sets when the model reacts to its
-answers, and with no `behavior` set it also declares the tool non-blocking.
+answers, and with no `behavior` set makes the tool non-blocking too.
 
 ## Confirmation-gated tools
 

@@ -55,10 +55,11 @@ abstract class BaseTool(
    * How a live run declares this tool to the model: [Behavior.NON_BLOCKING] lets the model keep the
    * conversation going while a call is pending, [Behavior.BLOCKING] makes it wait for the response,
    * and [Behavior.UNSPECIFIED], or `null` without a [responseScheduling], leaves the tool's
-   * declaration as it is. Override it with [Behavior.NON_BLOCKING] on a tool whose [run] returns a
-   * Flow; a tool that doesn't stream still runs to completion before the live run reads the model's
-   * next message. A [com.google.adk.kt.annotations.Tool] function returning a Flow, or a
-   * `BasePublisherTool`, is declared non-blocking without it.
+   * declaration as it is. A live run runs non-streaming calls in the background (ordinary calls
+   * beside a handover or in a live workflow chat node still answer in their turn), and a returned
+   * Flow still streams. A [com.google.adk.kt.annotations.Tool] function returning a Flow or
+   * Publisher, or a `BasePublisherTool`, is declared non-blocking without it and streams from its
+   * own turn.
    */
   open val behavior: Behavior? = null
 

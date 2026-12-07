@@ -629,6 +629,107 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun runInBackground_sequential_runsInOrderContinuesAfterErrorAndDeliversAtClose(): Unit =
+    runBlocking {
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+      val order = mutableListOf<String>()
+      fun answer(id: String) =
+        Event(invocationId = "invocation", author = "agent", content = answerTo(id))
+      tools.runInBackground(DummyTool("a"), "a1", errorEvent, sequential = true) {
+        order += "start:a"
+        delay(20.milliseconds)
+        order += "end:a"
+        answer("a1")
+      }
+      tools.runInBackground(DummyTool("b"), "b1", errorEvent, sequential = true) {
+        order += "b"
+        throw AssertionError("secret")
+      }
+      tools.runInBackground(DummyTool("c"), "c1", errorEvent, sequential = true) {
+        order += "c"
+        answer("c1")
+      }
+
+      // awaitRunningCalls drains without completing ToolEvent.handled, as clean close / hang-up
+      // does; each call starts only once the slow caller has taken the previous answer.
+      val delivered = mutableListOf<Event>()
+      withTimeout(5.seconds) {
+        tools.awaitRunningCalls(2.seconds) {
+          delay(10.milliseconds)
+          delivered += it.event
+          order += "took"
+          true
+        }
+      }
+      val unused = tools.close()
+
+      assertThat(order)
+        .containsExactly("start:a", "end:a", "took", "b", "took", "c", "took")
+        .inOrder()
+      assertThat(delivered.flatMap { it.functionResponses() }.map { it.id to it.response.keys })
+        .containsExactly("a1" to setOf("status"), "b1" to setOf("error"), "c1" to setOf("status"))
+        .inOrder()
+    }
+
+  @Test
+  fun runInBackground_sequential_stopOrPauseSkipsQueuedSecondCall(): Unit =
+    runBlocking(InNodeRun) {
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+      val stopping = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val started = CompletableDeferred<Unit>()
+      var ranAfterStop = false
+      stopping.runInBackground(DummyTool("lookup"), "a1", errorEvent, sequential = true) {
+        started.complete(Unit)
+        awaitCancellation()
+      }
+      stopping.runInBackground(DummyTool("notify"), "a2", errorEvent, sequential = true) {
+        ranAfterStop = true
+        null
+      }
+      started.await()
+      val stopped = stopping.close().background
+
+      val pausing = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val pause = NodeInterruptedException()
+      var ranAfterPause = false
+      pausing.runInBackground(DummyTool("a"), "p1", errorEvent, sequential = true) { throw pause }
+      pausing.runInBackground(DummyTool("b"), "p2", errorEvent, sequential = true) {
+        ranAfterPause = true
+        null
+      }
+      assertThat(assertFailsWith<NodeInterruptedException> { pausing.nextEvent() })
+        .isSameInstanceAs(pause)
+      val unused = pausing.close()
+
+      assertThat(ranAfterStop).isFalse()
+      assertThat(ranAfterPause).isFalse()
+      assertThat(
+          stopped.flatMap { it.parts }.map { it.functionResponse?.id to it.functionResponse?.name }
+        )
+        .containsExactly("a1" to "lookup", "a2" to "notify")
+    }
+
+  @Test
+  fun awaitCalls_sequentialCallBehindAnUntakenAnswer_stillRuns(): Unit = runBlocking {
+    val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+    val errorEvent = Event(invocationId = "invocation", author = "agent")
+    val answer = Event(invocationId = "invocation", author = "agent", content = answerTo("a1"))
+    var ranB = false
+    tools.runInBackground(DummyTool("a"), "a1", errorEvent, sequential = true) { answer }
+    tools.runInBackground(DummyTool("b"), "b1", errorEvent, sequential = true) {
+      ranB = true
+      null
+    }
+
+    // Nobody takes a1's answer, as behind a handover, yet the wait for b1 alone lets it run.
+    tools.awaitCalls(setOf("b1"), 2.seconds)
+    val unused = tools.close()
+
+    assertThat(ranB).isTrue()
+  }
+
+  @Test
   fun nextEvent_backgroundCallPausesItsNode_throwsThePauseAfterTheAnswerSentBefore(): Unit =
     runBlocking(InNodeRun) {
       val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
@@ -982,21 +1083,42 @@ class LiveStreamingToolsTest {
   }
 
   @Test
+  fun runInBackground_callFails_errorAnswerCarriesTheToolsScheduling() {
+    runBlocking {
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+
+      val answer =
+        try {
+          tools.runInBackground(ScheduledTool { "done" }, "b1", errorEvent) { error("secret") }
+          tools.nextEvent().event
+        } finally {
+          withContext(NonCancellable) { tools.close() }
+        }
+
+      assertThat(answer.functionResponses().map { it.response.keys to it.scheduling })
+        .containsExactly(setOf("error") to WHEN_IDLE)
+    }
+  }
+
+  @Test
   fun close_finalAnswers_carryTheToolsScheduling() {
     runBlocking {
       val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
       val tool = ScheduledTool { flow<String> { awaitCancellation() } }
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
 
       tools.startStream(tool, "c1")
+      tools.runInBackground(tool, "b1", errorEvent) { awaitCancellation() }
       val closed = tools.close()
 
       assertThat(
-          closed.streams
+          (closed.streams + closed.background)
             .flatMap { it.parts }
             .mapNotNull { it.functionResponse }
             .map { it.id to it.scheduling }
         )
-        .containsExactly("c1" to WHEN_IDLE)
+        .containsExactly("c1" to WHEN_IDLE, "b1" to WHEN_IDLE)
     }
   }
 

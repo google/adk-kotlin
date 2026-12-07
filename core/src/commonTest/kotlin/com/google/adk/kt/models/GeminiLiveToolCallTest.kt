@@ -54,6 +54,8 @@ import com.google.genai.kotlin.types.Part as SdkPart
 import com.google.genai.kotlin.types.Transcription as SdkTranscription
 import com.google.genai.kotlin.types.UsageMetadata as SdkLiveUsageMetadata
 import kotlin.test.Test
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
@@ -1011,7 +1013,13 @@ class GeminiLiveToolCallTest {
 
   @Test
   fun runLive_speechAroundAnOrdinaryToolCall_isStoredInTwoPartsInSpokenOrder(): Unit = runBlocking {
-    val lookup = DummyTool(name = "lookup", declares = true) { _, _ -> "sunny" }
+    // Answers once the speech after its call is in, since a live run reads on while a call runs.
+    val spokeAgain = CompletableDeferred<Unit>()
+    val lookup =
+      DummyTool(name = "lookup", declares = true) { _, _ ->
+        spokeAgain.await()
+        "sunny"
+      }
     val agent =
       LlmAgent(
         name = "agent",
@@ -1027,14 +1035,26 @@ class GeminiLiveToolCallTest {
         tools = listOf(lookup),
       )
 
-    val runner = runLiveAndStore(agent, endOnTurnComplete = true)
+    val runner = InMemoryRunner(agent = agent)
+    val queue = LiveRequestQueue()
+    val unused =
+      withTimeout(5.seconds) {
+        runner
+          .runLive("u", "s", queue)
+          .onEach { event ->
+            val heard = event.outputTranscription
+            if (heard?.finished == true && heard.text == " It's sunny.") spokeAgain.complete(Unit)
+            if (event.functionResponses().isNotEmpty()) queue.close()
+          }
+          .toList()
+      }
 
     assertThat(storedTimeline(runner))
       .containsExactly(
         "agent said:Let me check.",
         "call:lookup",
-        "answer:lookup",
         "agent said: It's sunny.",
+        "answer:lookup",
       )
       .inOrder()
   }

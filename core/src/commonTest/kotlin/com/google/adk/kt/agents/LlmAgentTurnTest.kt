@@ -239,6 +239,17 @@ class LlmAgentTurnTest {
     part.text ?: part.functionCall?.name ?: part.functionResponse?.response
   }
 
+  /** A tool marked as streaming, so a live run answers its calls in their turn; runs [onRun]. */
+  @OptIn(FrameworkInternalApi::class)
+  private fun inTurnTool(name: String, onRun: suspend () -> Any): BaseTool =
+    object : BaseTool(name, "A tool.") {
+      override val isStreaming = true
+
+      override fun declaration() = FunctionDeclaration(name, description)
+
+      override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = onRun()
+    }
+
   /** The answer `lookup` gives once the model has answered the user's question. */
   private val lateAnswer = mapOf("result" to "gold is 300")
 
@@ -272,7 +283,7 @@ class LlmAgentTurnTest {
       val slowRan = CompletableDeferred<Unit>()
       var streams = 0
       val monitor =
-        DummyTool(name = "monitor") { _, _ ->
+        inTurnTool("monitor") {
           monitorRan.complete(Unit)
           flow {
             streams++
@@ -280,9 +291,9 @@ class LlmAgentTurnTest {
             awaitCancellation()
           }
         }
-      // Holds the response's answers back until a send drops the connection.
+      // Answered in the turn, so it holds the response's answers back until a send drops it.
       val slow =
-        DummyTool(name = "slow") { _, _ ->
+        inTurnTool("slow") {
           slowRan.complete(Unit)
           awaitCancellation()
         }
@@ -360,7 +371,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWithAStoredBackgroundAnswerQueued_dropsTheQueuedAnswer() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart = freshRestartWithAQueuedAnswer(stored = true)
 
       assertThat(restart.heard).isEmpty()
@@ -370,7 +381,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWithAStoredAnswerToACallWithoutAnId_dropsTheQueuedAnswer() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart =
         freshRestartWithAQueuedAnswer(stored = true, callId = null, liveSessionId = null)
 
@@ -380,7 +391,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWithAnUnstoredBackgroundAnswerQueued_stillSendsIt() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart = freshRestartWithAQueuedAnswer(stored = false)
 
       assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
@@ -389,7 +400,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWithQueuedAnswerMissingFromHistory_keepsItsCallInHistory() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart =
         freshRestartWithAQueuedAnswer(stored = true, liveSessionId = null, storeAnswer = false)
 
@@ -400,7 +411,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartAfterBackgroundAnswerWriteFails_dropsStoredAndReplaysUnstored() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val stored = freshRestartWithAQueuedAnswer(stored = true, failOnAnswerWrite = true)
       assertThat(stored.heard).isEmpty()
       assertThat(stored.history.mapNotNull { it.text }.joinToString()).contains("returned result")
@@ -428,7 +439,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWhoseHistoryLacksAStoredBackgroundAnswer_stillSendsItOnce() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart = freshRestartWithAQueuedAnswer(stored = true, currentTurnOnly = true)
 
       assertThat(restart.heard).containsExactly(mapOf("result" to "done"))
@@ -437,7 +448,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWithABackgroundStreamQueued_dropsOnlyItsStoredPendingAnswer() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart = freshRestartWithAQueuedAnswer(stored = true, streams = true)
 
       assertThat(restart.heard).containsExactly(mapOf("result" to "300"))
@@ -445,8 +456,18 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun runLive_freshRestartWithAStoredBlockingAnswerQueued_sendsItOnlyInTheHistory() {
+    runBlocking {
+      val restart = freshRestartWithAQueuedAnswer(stored = true, blocking = true)
+
+      assertThat(restart.heard).isEmpty()
+      assertThat(restart.history.mapNotNull { it.text }.joinToString()).contains("returned result")
+    }
+  }
+
+  @Test
   fun runLive_storedBackgroundAnswerDuringTheDrain_reachesTheFreshSessionOnlyInItsHistory() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val restart = freshRestartWithAQueuedAnswer(stored = true, drains = true)
 
       assertThat(restart.heard).isEmpty()
@@ -455,17 +476,46 @@ class LlmAgentTurnTest {
   }
 
   @Test
-  fun runLive_secondFreshRestartWhoseHistoryDropsTheNarratedAnswer_stillSendsTheQueuedOne() {
-    runBlocking(BackgroundToolCalls) {
-      secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = false)
+  fun runLive_nonBlockingCallDuringTheDrain_neverRuns() {
+    runBlocking {
+      // A call during the drain restarts the session fresh, so it must not also start running.
+      var runs = 0
+      val first =
+        ScriptedConn("c0") {
+          emit(LlmResponse(content = modelMessage("checking")))
+          emit(goAway(timeLeft = 5.seconds))
+          emit(modelFunctionCallResponse("slow", id = "c1"))
+        }
+      val second =
+        ScriptedConn("c1") {
+          emit(turnComplete())
+          it.closed.await()
+        }
+      val queue = LiveRequestQueue()
+      val model = RecordingLiveModel(first, second)
+      val slow = nonBlockingTool("slow") { "done".also { runs++ } }
+      val agent = LlmAgent(name = "agent", model = model, tools = listOf(slow))
+
+      val events =
+        InMemoryRunner(agent = agent)
+          .runLive("u", "s", queue)
+          .onEach { if (it.turnComplete) queue.close() }
+          .toList()
+
+      assertThat(runs).isEqualTo(0)
+      assertThat(model.connectCalls).isEqualTo(2)
+      assertThat(events.flatMap { it.functionResponses() }).isEmpty()
     }
   }
 
   @Test
+  fun runLive_secondFreshRestartWhoseHistoryDropsTheNarratedAnswer_stillSendsTheQueuedOne() {
+    runBlocking { secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = false) }
+  }
+
+  @Test
   fun runLive_secondFreshRestartKeepingAnEarlierAnswerToTheSameCallId_stillSendsTheQueuedOne() {
-    runBlocking(BackgroundToolCalls) {
-      secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = true)
-    }
+    runBlocking { secondFreshRestartDroppingTheNarratedAnswer(reusesCallId = true) }
   }
 
   /**
@@ -568,9 +618,10 @@ class LlmAgentTurnTest {
    * in live session [liveSessionId], is still queued. [stored] runs through a runner, whose session
    * stores the answer; otherwise nothing stores it. [streams] makes the call return a Flow whose
    * first value the go-away waits for, [currentTurnOnly] keeps only the turn the user's next words
-   * start, [drains] answers during a go-away's drain instead of behind a stuck write, and
-   * [storeAnswer] controls whether the session stores `slow`'s answer event, and
-   * [failOnAnswerWrite] stalls/cancels the first connection while writing `slow`'s answer.
+   * start, [drains] answers during a go-away's drain instead of behind a stuck write, [storeAnswer]
+   * controls whether the session stores `slow`'s answer event, [failOnAnswerWrite] stalls/cancels
+   * the first connection while writing `slow`'s answer, and [blocking] makes `slow` an ordinary
+   * tool.
    */
   private suspend fun freshRestartWithAQueuedAnswer(
     stored: Boolean,
@@ -581,6 +632,7 @@ class LlmAgentTurnTest {
     drains: Boolean = false,
     storeAnswer: Boolean = true,
     failOnAnswerWrite: Boolean = false,
+    blocking: Boolean = false,
   ): RestartResult {
     val writing = CompletableDeferred<Unit>()
     val draining = CompletableDeferred<Unit>()
@@ -632,10 +684,11 @@ class LlmAgentTurnTest {
       RecordingLiveModel(first, second) { connects ->
         if (connects == 2) queue.sendContent(userMessage("next"))
       }
-    val slow =
-      nonBlockingTool("slow") {
-        if (drains) draining.await()
-        if (!streams) return@nonBlockingTool "done"
+    val run: suspend () -> Any = {
+      if (drains) draining.await()
+      if (!streams) {
+        "done"
+      } else {
         flow {
           emit("300")
           // The value is queued once emit returns.
@@ -643,6 +696,10 @@ class LlmAgentTurnTest {
           awaitCancellation()
         }
       }
+    }
+    val slow =
+      if (blocking) DummyTool("slow", declares = true) { _, _ -> run() }
+      else nonBlockingTool("slow", onRun = run)
     val agent =
       LlmAgent(
         name = "agent",
@@ -685,7 +742,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartWhileABackgroundCallRuns_keepsTheCallForItsAnswer() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val history = freshRestartWhileABackgroundCallRuns(liveSessionId = null)
 
       assertThat(history.mapNotNull { it.functionCall?.name }).containsExactly("slow")
@@ -694,7 +751,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_freshRestartBesideAnAnsweredCall_keepsTheRunningBackgroundCall() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val syncAnswered = CompletableDeferred<Unit>()
       val released = CompletableDeferred<Unit>()
       val bgAnswered = CompletableDeferred<Unit>()
@@ -765,7 +822,7 @@ class LlmAgentTurnTest {
   // A call from a live session reaches the restarted session as narration.
   @Test
   fun runLive_freshRestartWhileABackgroundLiveSessionCallRuns_narratesTheCall() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val history = freshRestartWhileABackgroundCallRuns(liveSessionId = "live-1")
 
       assertThat(history.mapNotNull { it.functionCall }).isEmpty()
@@ -814,8 +871,8 @@ class LlmAgentTurnTest {
   }
 
   @Test
-  fun runLive_dropBeforeABackgroundFlowAnswers_streamsAfterReconnect(): Unit =
-    runBlocking(BackgroundToolCalls) {
+  fun runLive_dropBeforeABackgroundFlowAnswers_streamsAfterReconnect() {
+    runBlocking {
       val registered = CompletableDeferred<Unit>()
       val reconnected = CompletableDeferred<Unit>()
       val ticker =
@@ -868,6 +925,7 @@ class LlmAgentTurnTest {
 
       model.connections[1].assertAllWaitsMet()
     }
+  }
 
   @Test
   fun runLive_connectionDropsWhileAToolStreams_deliversWhatItSendsAcrossTheDropOnce(): Unit =
@@ -1155,8 +1213,8 @@ class LlmAgentTurnTest {
 
   @Test
   // runTest: virtual time skips the ten seconds the run's end waits for the call.
-  fun runLive_nextRunAfterANonBlockingCallWasStopped_replaysTheCallAsStopped(): Unit =
-    runTest(BackgroundToolCalls) {
+  fun runLive_nextRunAfterANonBlockingCallWasStopped_replaysTheCallAsStopped() {
+    runTest {
       var cancelled = false
       val tool =
         nonBlockingTool("lookup") {
@@ -1188,11 +1246,11 @@ class LlmAgentTurnTest {
         .inOrder()
       assertWithMessage("the run's end should cancel the call").that(cancelled).isTrue()
     }
+  }
 
   @Test
-  fun runLive_nextRunAfterALateNonBlockingAnswer_replaysItAfterItsCallAndKeepsTheLaterTurns():
-    Unit =
-    runBlocking(BackgroundToolCalls) {
+  fun runLive_nextRunAfterALateNonBlockingAnswer_replaysItAfterItsCallAndKeepsTheLaterTurns() {
+    runBlocking {
       val history = nextRunHistoryAfterALateAnswer()
 
       assertThat(summaries(history))
@@ -1205,17 +1263,18 @@ class LlmAgentTurnTest {
         )
         .inOrder()
     }
+  }
 
   @Test
-  fun runLive_includeContentsNone_nextRunAfterALateNonBlockingAnswer_connectsWithTheLastTurn():
-    Unit =
-    runBlocking(BackgroundToolCalls) {
+  fun runLive_includeContentsNone_nextRunAfterALateNonBlockingAnswer_connectsWithTheLastTurn() {
+    runBlocking {
       val history = nextRunHistoryAfterALateAnswer(LlmAgent.IncludeContents.NONE)
 
       assertThat(summaries(history))
         .containsExactly("Tell me a joke.", "Why did the chicken cross?")
         .inOrder()
     }
+  }
 
   @Test
   fun runLive_freshSessionAfterAToolEvent_leavesTheEventOutOfItsHistory(): Unit = runBlocking {
@@ -2139,7 +2198,7 @@ class LlmAgentTurnTest {
       }
     }
 
-  private fun agentOn(conn: LiveConnection, vararg tools: DummyTool) =
+  private fun agentOn(conn: LiveConnection, vararg tools: BaseTool) =
     LlmAgent("LiveAgent", model = RecordingLiveModel(conn), tools = tools.toList())
 
   private fun transferParent(conn: LiveConnection, child: Model, vararg tools: BaseTool) =
@@ -2617,7 +2676,7 @@ class LlmAgentTurnTest {
         go[2].await()
       }
     val lookup =
-      DummyTool("lookup") { _, _ ->
+      inTurnTool("lookup") {
         go[0].complete(Unit)
         allowLookup.await()
         "found"
@@ -2671,7 +2730,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_streamPausingDuringABackgroundTransfer_discardsTheTransferAnswer() =
-    runBlocking(InNodeRun + BackgroundToolCalls) {
+    runBlocking(InNodeRun) {
       val queue = LiveRequestQueue()
       val started = CompletableDeferred<Unit>()
       val route =
@@ -5973,7 +6032,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_backgroundTransferWhileATransferIsHeldForBlockedSpeech_stillTransfers() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The background answer's transfer lands while a transfer waits for speech a callback blocks.
       val queue = LiveRequestQueue()
       val heldTransferSet = CompletableDeferred<Unit>()
@@ -6001,7 +6060,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_backgroundTaskCompletedWhileATransferIsHeld_endsTheRunWithoutTheTransfer(): Unit =
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The background answer lands while a callback's transfer waits for the speech to pass.
       val queue = LiveRequestQueue()
       val heldTransferSet = CompletableDeferred<Unit>()
@@ -6037,8 +6096,8 @@ class LlmAgentTurnTest {
     }
 
   @Test
-  fun runLive_receiveDropAfterABackgroundTaskCompleted_storesOneAnswerPerCall(): Unit =
-    runTest(BackgroundToolCalls) {
+  fun runLive_receiveDropAfterABackgroundTaskCompleted_storesOneAnswerPerCall() {
+    runTest {
       // The drop lands while the caller handles the task_completed answer, so the handover stops
       // and drains after it; the last call would answer while the caller handles a drained one.
       val taskCompletedSeen = CompletableDeferred<Unit>()
@@ -6084,6 +6143,7 @@ class LlmAgentTurnTest {
         answers.eachCount(),
       )
     }
+  }
 
   private fun toolCallsResponse(tools: List<BaseTool>): LlmResponse =
     LlmResponse(
@@ -6115,7 +6175,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWithBufferedBackgroundTransfer_handsOverAfterThePause() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The server closes while the caller holds the first answer; the others are buffered.
       val firstSeen = CompletableDeferred<Unit>()
       val tools =
@@ -6167,7 +6227,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWithBufferedTaskCompleted_storesACallFinishingInThePause() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The task_completed answer is buffered at close, and lookup finishes in the pause after it.
       val firstSeen = CompletableDeferred<Unit>()
       val taskCompletedSeen = CompletableDeferred<Unit>()
@@ -6218,7 +6278,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWithBufferedStreamMessage_streamsOnThroughTheTaskCompletedPause() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // A stream message and task_completed answer are buffered at close, in that order.
       val tickerStarted = CompletableDeferred<Unit>()
       val firstSeen = CompletableDeferred<Unit>()
@@ -6325,7 +6385,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWithHandleAndBufferedBackgroundAnswer_sendsAnswerOnResume() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val firstSeen = CompletableDeferred<Unit>()
       val secondSent = CompletableDeferred<Unit>()
       val tools =
@@ -6371,7 +6431,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_dropWithBufferedBackgroundTransfer_failsInsteadOfHandingOver() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val firstSeen = CompletableDeferred<Unit>()
       val tools =
         listOf(
@@ -6405,7 +6465,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_taskCompletedAnswerAsTheServerCloses_pausesAndKeepsItFromTheNextStep() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // Writes fail once the server closes, and the reading stops at the handover, not the close.
       val firstSeen = CompletableDeferred<Unit>()
       val taskCompletedSeen = CompletableDeferred<Unit>()
@@ -6487,7 +6547,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_backgroundTransferAsTheConnectionClosesCleanly_dropsItsUnwrittenAnswer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The caller holds the transfer's answer as the server closes, and no write gets through.
       val firstSeen = CompletableDeferred<Unit>()
       val routeSeen = CompletableDeferred<Unit>()
@@ -6534,7 +6594,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_backgroundTransferAnsweringAsTheReadingEnds_stillPausesAndDropsItsAnswer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // Both finish at 100 ms, so the answer lands just after the reading has found the close.
       val tools =
         listOf(
@@ -6589,7 +6649,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_backgroundTransferAtAGoAwayWithoutADrain_handsOverWithoutWaitingForTheWrite(): Unit =
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The go-away comes while the caller holds the transfer's answer, whose write never returns.
       val queue = LiveRequestQueue()
       val routeSeen = CompletableDeferred<Unit>()
@@ -6639,8 +6699,8 @@ class LlmAgentTurnTest {
     }
 
   @Test
-  fun runLive_hangUpInTheHandoverPauseAfterAGoAway_endsTheRunWithoutTheHandover(): Unit =
-    runTest(BackgroundToolCalls) {
+  fun runLive_hangUpInTheHandoverPauseAfterAGoAway_endsTheRunWithoutTheHandover() {
+    runTest {
       // The caller hangs up once it has the transfer's answer, after the go-away ended the reading.
       val queue = LiveRequestQueue()
       val routeSeen = CompletableDeferred<Unit>()
@@ -6684,10 +6744,11 @@ class LlmAgentTurnTest {
       assertEquals(0, childModel.connectCalls)
       assertThat(testScheduler.currentTime).isLessThan(100L)
     }
+  }
 
   @Test
   fun runLive_backgroundTransferAtAGoAwayAfterTheCallerClosed_deliversTheQueuedInput(): Unit =
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The caller closed with input queued behind a write that never returns, then a go-away.
       val queue = LiveRequestQueue()
       queue.sendContent(userMessage("a"))
@@ -7007,7 +7068,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_inputSentAsTheConnectionClosesCleanly_reachesTheTransferTarget() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The caller speaks while it holds the transfer's answer, after the server has closed.
       val routeSeen = CompletableDeferred<Unit>()
       var serverClosed = false
@@ -7059,7 +7120,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_hangUpInTheCleanCloseHandoverPause_endsTheRunWithoutTheHandover() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The transfer answer is buffered at close, and the caller hangs up in the pause after it.
       val firstSeen = CompletableDeferred<Unit>()
       val queue = LiveRequestQueue()
@@ -7105,7 +7166,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWhileABackgroundCallRuns_storesItsAnswerOnceItComes() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The server closes as soon as the call starts, and the call answers two seconds later.
       val started = CompletableDeferred<Unit>()
       val lookup =
@@ -7137,7 +7198,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWithACallRunningPastTenSeconds_storesTheEarlierAnswerAndStopsIt() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // Both calls run at the close: early answers just inside ten seconds, late never does.
       val started = CompletableDeferred<Unit>()
       val tools =
@@ -7173,7 +7234,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_hangUpWhileABackgroundCallRuns_storesItsAnswerOnceItComes() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The caller hangs up as soon as it sees the call, which answers half a second later.
       val queue = LiveRequestQueue()
       val lookup =
@@ -7205,7 +7266,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_hangUpWhileABackgroundTransferRuns_storesItsAnswerWithoutTheTransfer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The caller hangs up on seeing the call, so its transfer lands in the end-of-run wait.
       val queue = LiveRequestQueue()
       val conn =
@@ -7246,7 +7307,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_hangUpInTheCleanCloseWaitBeforeATransferAnswers_storesBothWithoutTheTransfer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The caller hangs up during the clean-close wait, before route or lookup has answered.
       val queue = LiveRequestQueue()
       val started = CompletableDeferred<Unit>()
@@ -7297,7 +7358,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_transferAnswerInTheCleanCloseWait_handsOverWithoutWaitingForTheOtherCall() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // Both calls run at the close: route transfers after half a second, lookup never answers.
       val started = CompletableDeferred<Unit>()
       val tools =
@@ -7352,7 +7413,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_dropWithoutAHandleWhileABackgroundCallRuns_failsWithoutWaitingForIt() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val started = CompletableDeferred<Unit>()
       val lookup =
         nonBlockingTool("lookup") {
@@ -7406,7 +7467,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_dropWithoutAHandleAfterABackgroundCallFinished_deliversItsAnswerThenFails() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val runner = runnerWithADropRightAfterABackgroundAnswer()
       val answered = mutableListOf<String?>()
 
@@ -7428,7 +7489,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_callerStopsAtTheAnswerHandedOverAfterADrop_stillFailsWithTheDrop() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val runner = runnerWithADropRightAfterABackgroundAnswer()
 
       assertFailsWith<GenAiApiException> {
@@ -7445,7 +7506,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_callerThrowsOnTheAnswerHandedOverAfterADrop_stillFailsWithTheDrop() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       val runner = runnerWithADropRightAfterABackgroundAnswer()
 
       assertFailsWith<GenAiApiException> {
@@ -7465,7 +7526,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_callerThrowsWhileAFinishedAnswerWaits_failsWithItsOwnErrorAlone() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       // The caller fails on first's answer once lookup has finished, so lookup's answer waits.
       val firstSeen = CompletableDeferred<Unit>()
       val lookupFinished = CompletableDeferred<Unit>()
@@ -7518,7 +7579,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_dropAfterABackgroundTransferFinished_storesItsAnswerWithoutTheTransfer() {
-    runBlocking(BackgroundToolCalls) {
+    runBlocking {
       // The connection drops right after the transfer call finishes, before the turn takes it.
       val release = CompletableDeferred<Unit>()
       val finished = CompletableDeferred<Unit>()
@@ -7591,7 +7652,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_secondBackgroundTransferBehindTheFirst_isStoredWithoutItsTransfer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // Both answer together: the first hands over, and the second waits behind it.
       val release = CompletableDeferred<Unit>()
       val tools =
@@ -7637,7 +7698,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWhileALongRunningBackgroundCallDefers_endsOnceItReturns() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // The call returns no answer half a second after the close, as a long-running tool may.
       val started = CompletableDeferred<Unit>()
       val lookup =
@@ -7672,7 +7733,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_taskCompletedAnswerInTheCleanCloseWait_endsStepWithoutWaitingForTheOtherCall() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // Both run at the close: task_completed answers at 500 ms while lookup never answers.
       val started = CompletableDeferred<Unit>()
       val tools =
@@ -7730,7 +7791,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_hangUpWhileABackgroundCallPauses_pausesWithoutWaitingForTheOtherCall() {
-    runTest(BackgroundToolCalls + InNodeRun) {
+    runTest(InNodeRun) {
       val queue = LiveRequestQueue()
       val tools =
         listOf(
@@ -7768,7 +7829,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_cleanCloseWhileABackgroundCallFails_storesItsErrorAnswer() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val started = CompletableDeferred<Unit>()
       val lookup =
         nonBlockingTool("lookup") {
@@ -7799,7 +7860,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_customToolFinishTimeout_stopsStillRunningCallAtThatTimeout() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val started = CompletableDeferred<Unit>()
       val lookup =
         nonBlockingTool("lookup") {
@@ -7829,7 +7890,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_zeroToolFinishTimeout_deliversBufferedAnswerAndStopsRunningCallImmediately() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       // buffered finishes while the collector pauses on first; slow never answers.
       val firstSeen = CompletableDeferred<Unit>()
       val tools =
@@ -7877,7 +7938,7 @@ class LlmAgentTurnTest {
 
   @Test
   fun runLive_hangUpWithCustomToolFinishTimeout_stopsStillRunningCallAtThatTimeout() {
-    runTest(BackgroundToolCalls) {
+    runTest {
       val queue = LiveRequestQueue()
       val lookup = nonBlockingTool("lookup") { awaitCancellation() }
       val conn =
@@ -8389,17 +8450,21 @@ class LlmAgentTurnTest {
           mapOf("status" to "ok")
         }
       val answers = mutableListOf<String>()
+      val answered = CompletableDeferred<Unit>()
       val conn =
         ScriptedConn("parent") {
           emit(inputTranscription("What is the weather?", finished = false))
           emit(modelFunctionCallResponse("lookup"))
           emit(inputTranscription("What is the weather?", finished = true))
           emit(turnComplete())
+          // The answer comes from the background, so the caller hangs up once it is sent.
+          answered.await()
           queue.close()
           it.closed.await()
         }
       conn.onSendContent = { content ->
         answers += content.parts.mapNotNull { it.functionResponse?.name }
+        if ("lookup" in answers) answered.complete(Unit)
       }
       val agent =
         LlmAgent(name = "parent", model = RecordingLiveModel(conn), tools = listOf(lookup))

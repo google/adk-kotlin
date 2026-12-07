@@ -536,8 +536,7 @@ class LlmAgent(
     if (resumedTasks && agentContext.liveRequestQueue?.isClosed == true) return@flow
     val finish = finishTool?.let(::FinishState)
     val liveRun = agentContext.liveRun
-    val trackSplitTurns =
-      liveRun != null && currentCoroutineContext()[BackgroundToolCalls.Key] != null
+    val trackSplitTurns = liveRun != null
     while (true) {
       val round =
         DelegationRound(

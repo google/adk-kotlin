@@ -71,6 +71,7 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
+import com.google.adk.kt.types.VoiceActivityType
 import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.errorprone.annotations.CanIgnoreReturnValue
@@ -78,8 +79,6 @@ import com.google.genai.kotlin.GenAiApiException
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.coroutines.AbstractCoroutineContextElement
-import kotlin.coroutines.CoroutineContext
 import kotlin.jvm.JvmSynthetic
 import kotlin.jvm.Volatile
 import kotlin.random.Random
@@ -231,6 +230,12 @@ internal class LlmAgentTurn(
 
   /** Speech stored ahead of a tool call, so the connection's own finished copy is skipped. */
   @Volatile private var storedInput: String? = null
+
+  /** The background calls of the model's current turn, which a handover in it waits for. */
+  private val turnCallIds = AtomicReference<Set<String>>(emptySet())
+
+  /** Whether the live turn ended, so the model's next output starts a new [turnCallIds] set. */
+  private val modelTurnEnded = AtomicBoolean(false)
 
   /**
    * The model's words held, in order, until it is clear whether a tool call follows: during a
@@ -941,6 +946,8 @@ internal class LlmAgentTurn(
   private suspend fun settleBackgroundHandover(queue: LiveRequestQueue) {
     val handover = pendingHandover.load()?.takeIf { it.inBackground && !it.settled } ?: return
     handover.settled = true
+    // The close already waited for the running calls until this handover's answer came.
+    turnCallIds.store(emptySet())
     stoppingCallsAround(handover) {
       pauseBeforeHandover(queue)
       // Dropped, since the next agent must not get it either.
@@ -1249,6 +1256,8 @@ internal class LlmAgentTurn(
           if (toolEvent != null && !takesToolEvent(delivery.event)) {
             // Behind a handover, so its drain stores the event and no model hears the answer.
             liveTools?.putBack(toolEvent)
+            // Held back for the handover, so a sequential call behind it need not wait.
+            toolEvent.taken.complete(Unit)
             return@transform
           }
           val other = delivery.taken !== answerTaken.load()
@@ -1264,6 +1273,8 @@ internal class LlmAgentTurn(
           } finally {
             if (other) emittingOther.store(false)
           }
+          // After the store, so a sequential call behind this answer sees its state changes.
+          toolEvent?.taken?.complete(Unit)
           delivery.handled.complete(Unit)
         }
       }
@@ -1361,6 +1372,12 @@ internal class LlmAgentTurn(
     // A background answer's handover ends the reading, so nothing read after it is handled.
     val pending = pendingHandover.load()
     if (pending?.inBackground == true) return pending.end
+    val modelContent = response.content?.let { it.role != Role.USER } == true
+    if (modelContent && modelTurnEnded.exchange(false)) turnCallIds.store(emptySet())
+    val activityStart =
+      response.voiceActivity?.voiceActivityType == VoiceActivityType.ACTIVITY_START
+    if (response.endsModelTurn() || response.interrupted || activityStart)
+      modelTurnEnded.store(true)
     if (response.turnComplete == true) {
       result.completedATurn = true
     }
@@ -1380,10 +1397,11 @@ internal class LlmAgentTurn(
       val handover = releaseHeldTransfer()
       if (handover != null) {
         emitEvent(handover.event)
-        liveTools?.stopRunning(keepUnfinished = true)
-        // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
-        if (!drain.isDraining && liveTools?.isPaused != true) {
-          handOverConnection(handover, queue, result.writeFailed)
+        stoppingCallsAround(handover) {
+          // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
+          if (!drain.isDraining && liveTools?.isPaused != true) {
+            handOverConnection(handover, queue, result.writeFailed)
+          }
         }
         return LiveTurnsEnd.TRANSFER
       }
@@ -1762,11 +1780,14 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Runs [settle], the pause before [handover], and stops this agent's calls: before it for a
+   * Waits up to [LiveRunConfig.toolFinishTimeout] for the background calls of [handover]'s turn,
+   * then runs [settle], the pause before it, and stops this agent's calls: before it for a
    * transfer, so no answer reaches the next agent, and after it for a `task_completed`, so the
    * calls that finish meanwhile keep their answers. The handover's own answer stays queued.
    */
   private suspend inline fun stoppingCallsAround(handover: PendingHandover, settle: () -> Unit) {
+    // As if they ran in the turn, so their work and state changes come before the handover.
+    liveTools?.awaitCalls(turnCallIds.load(), toolFinishTimeout())
     val keep = handover.backgroundCallIds
     if (handover.transferTo != null) {
       liveTools?.stopRunning(keepAnswersTo = keep, keepUnfinished = true)
@@ -1981,10 +2002,8 @@ internal class LlmAgentTurn(
     currentCoroutineContext().ensureActive()
     when (input) {
       is RealtimeInput -> {
-        if (
-          (input is RealtimeInput.ActivityStart || input is RealtimeInput.AudioStreamEnd) &&
-            currentCoroutineContext()[BackgroundToolCalls.Key] != null
-        ) {
+        if (input is RealtimeInput.ActivityStart || input is RealtimeInput.AudioStreamEnd) {
+          modelTurnEnded.store(true)
           nodePath()?.let(liveRun()::recordTurnBoundary)
         }
         sendingToConnection { connection.sendRealtime(input) }
@@ -2016,11 +2035,8 @@ internal class LlmAgentTurn(
                 }
               }
           }
-        if (
-          !input.partial &&
-            !input.answersTools &&
-            currentCoroutineContext()[BackgroundToolCalls.Key] != null
-        ) {
+        if (!input.partial && !input.answersTools) {
+          modelTurnEnded.store(true)
           nodePath()?.let(liveRun()::recordTurnBoundary)
         }
         sendingToConnection { connection.sendContent(toSend, input.partial) }
@@ -2715,28 +2731,45 @@ internal class LlmAgentTurn(
     }
   }
 
+  @OptIn(FrameworkInternalApi::class)
   private suspend fun handleFunctionCalls(
     actionEvent: Event,
     tools: Map<String, BaseTool>,
     emitEvent: suspend (Event) -> Unit,
   ): Event? {
-    // With background calls on, a live run answers most calls from the background.
-    val inBackground =
-      liveTools != null && currentCoroutineContext()[BackgroundToolCalls.Key] != null
+    val calls = actionEvent.functionCalls()
+    // Ordinary calls beside a handover or a finish, or in a live chat node, answer in their turn.
+    val hasHandover = calls.any { it.name in tools && it.name in TURN_STEERING_TOOL_NAMES }
+    val chatNode =
+      context.frameworkData.nodeContext != null && agent.nodeMode(context) == AgentMode.CHAT
+    val nonBlockingOnly = hasHandover || chatNode
     val (background, functionCalls) =
-      actionEvent.functionCalls().partition { inBackground && runsInBackground(tools[it.name]) }
+      calls.partition { liveTools != null && runsInBackground(tools[it.name], nonBlockingOnly) }
     val liveSessionId = actionEvent.liveSessionId
-    if (liveTools != null) {
+    val sequential = context.runConfig?.toolExecutionMode == ToolExecutionMode.SEQUENTIAL
+    if (liveTools != null && background.isNotEmpty()) {
       for (call in background) {
+        val tool = tools.getValue(call.name)
         val errorEvent = createModelResponseEvent().copy(liveSessionId = liveSessionId)
         // Every live call has an id: the turn fills in a missing one before any tool runs.
         val callId = checkNotNull(call.id) { "A live tool call has no id." }
-        liveTools.runInBackground(tools.getValue(call.name), callId, errorEvent) {
+        turnCallIds.mutate { ids -> ids + callId }
+        liveTools.runInBackground(
+          tool,
+          callId,
+          errorEvent,
+          sequential = sequential && !isNonBlocking(tool),
+        ) {
           context
             .executeSingleFunctionCall(call, tools, toolRunner = liveTools::run)
             ?.copy(liveSessionId = liveSessionId)
         }
       }
+    }
+    // A blocking call kept in the turn still runs after the earlier sequential calls.
+    if (sequential && functionCalls.any { runsInBackground(tools[it.name], false) }) {
+      liveTools?.awaitLastSequential(toolFinishTimeout())
+      if (liveTools?.isPaused == true) return null
     }
     val functionResponseEvent =
       functionCalls
@@ -3177,19 +3210,16 @@ private fun liveBehavior(tool: BaseTool): Behavior? =
     else -> null
   }
 
-/** Turns on answering live tool calls from the background; off until that path is done. */
-internal object BackgroundToolCalls : AbstractCoroutineContextElement(Key) {
-  object Key : CoroutineContext.Key<BackgroundToolCalls>
-}
-
 /**
  * Whether a live run answers a call to [tool] from the background, so it keeps hearing the model
- * and the caller while the tool runs. A stream answers in the turn, and so does a call that hands
- * over or ends or delegates a task, unless it is non-blocking, since its answer steers the turn.
+ * and the caller while the tool runs. A stream answers in the turn, and so does an ordinary call
+ * when [nonBlockingOnly] is true or when [tool] steers the turn.
  */
 @OptIn(FrameworkInternalApi::class)
-private fun runsInBackground(tool: BaseTool?): Boolean =
-  tool != null && !tool.isStreaming && (isNonBlocking(tool) || !steersTheTurn(tool))
+private fun runsInBackground(tool: BaseTool?, nonBlockingOnly: Boolean): Boolean =
+  tool != null &&
+    !tool.isStreaming &&
+    (isNonBlocking(tool) || (!nonBlockingOnly && !steersTheTurn(tool)))
 
 /** Whether [tool] hands the conversation over, or ends or delegates a task. */
 private fun steersTheTurn(tool: BaseTool): Boolean =
