@@ -68,7 +68,7 @@ val docsReactiveStreamsVersion = libs.versions.reactive.streams.get()
 
 allprojects {
   group = "com.google.adk"
-  version = "2.0.0" // x-release-please-version
+  version = "2.0.1-SNAPSHOT" // x-release-please-version
 
   repositories {
     mavenCentral()
