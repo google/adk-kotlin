@@ -24,6 +24,7 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
+import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.Param as AdkParam
 import com.google.adk.kt.annotations.Param
@@ -31,11 +32,13 @@ import com.google.adk.kt.annotations.Requiredness
 import com.google.adk.kt.annotations.Tool as AdkTool
 import com.google.adk.kt.annotations.Tool
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.interop.SingleResult
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.runners.InMemoryRunner
+import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
@@ -53,6 +56,7 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -946,6 +950,71 @@ class FunctionToolProcessorTest {
     }
   }
 
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun execute_singleResultPublisherAndFunctionResponse_workNonStreaming() = runBlocking {
+    val ctx = createDummyContext()
+    val f = SingleResultFixtures()
+    assertThat(SinglePubScalarTool(f).isStreaming).isFalse()
+    val results =
+      listOf(
+        SinglePubScalarTool(f) to mapOf("result" to "ok"),
+        SinglePubEmptyTool(f) to Unit,
+        SinglePubUnitTool(f) to Unit,
+        SinglePubAnyTool(f) to mapOf("result" to "any"),
+        SinglePubMapTool(f) to mapOf("result" to mapOf("a" to 1)),
+        SinglePubResponseTool(f) to scheduledResponse,
+        PlainResponseTool(f) to scheduledResponse,
+        NullableResponseTool(f) to Unit,
+      )
+    for ((tool, expected) in results) {
+      assertThat(tool.execute(ctx, emptyMap())).isEqualTo(expected)
+    }
+    assertThat(SinglePubScalarTool(f).declaration()?.response?.properties?.get("result")?.type)
+      .isEqualTo(Type.STRING)
+    assertThat(SinglePubMapTool(f).declaration()?.response?.properties?.get("result")?.type)
+      .isEqualTo(Type.OBJECT)
+    assertThat(SinglePubUnitTool(f).declaration()?.response).isNull()
+    assertThat(SinglePubAnyTool(f).declaration()?.response).isNull()
+    assertThat(SinglePubResponseTool(f).declaration()?.response).isNull()
+    assertThat(PlainResponseTool(f).declaration()?.response).isNull()
+    assertThat(NullableResponseTool(f).declaration()?.response).isNull()
+    val err =
+      assertThrows(IllegalStateException::class.java) {
+        runBlocking { SinglePubMultiTool(f).execute(ctx, emptyMap()) }
+      }
+    assertThat(err).hasMessageThat().contains("singlePubMulti")
+
+    val sessions = InMemorySessionService()
+    val model =
+      DummyLiveModel(
+        listOf(
+          Respond(modelFunctionCallResponse("singlePubResponse", id = "c1")),
+          AwaitSent(
+            "pub resp",
+            answers("c1", mapOf("price" to 300), FunctionResponseScheduling.INTERRUPT),
+          ),
+          Respond(LlmResponse(turnComplete = true)),
+        )
+      )
+    val queue = LiveRequestQueue()
+    InMemoryRunner(
+        LlmAgent("agent", model, tools = listOf(SinglePubResponseTool(f))),
+        "app",
+        sessionService = sessions,
+      )
+      .runLive("u", "s", queue, RunConfig(streamingMode = StreamingMode.BIDI))
+      .onEach { if (it.turnComplete) queue.close() }
+      .collect()
+    val stored =
+      sessions.getSession(SessionKey("app", "u", "s"))?.events.orEmpty().flatMap {
+        it.functionResponses()
+      }
+    assertThat(stored)
+      .containsExactly(scheduledResponse.copy(name = "singlePubResponse", id = "c1"))
+    model.connections.single().assertAllWaitsMet()
+  }
+
   companion object {
     /**
      * Matches a message that answers call [id] with exactly [response], and with [scheduling] when
@@ -1267,3 +1336,31 @@ internal fun echoLiveInput(input: Publisher<LiveRequest>): Flow<String> =
 @Tool
 internal fun echoOutLiveInput(input: Publisher<out LiveRequest>): Flow<String> =
   input.asFlow().map { "heard" }
+
+private val scheduledResponse =
+  FunctionResponse("x", mapOf("price" to 300), "x", FunctionResponseScheduling.INTERRUPT)
+
+@OptIn(AdkJavaInteropApi::class)
+class SingleResultFixtures {
+  @Tool @SingleResult fun singlePubScalar(): Publisher<String> = flowOf("ok").asPublisher()
+
+  @Tool @SingleResult fun singlePubEmpty(): Publisher<String> = emptyFlow<String>().asPublisher()
+
+  @Tool @SingleResult fun singlePubUnit(): Publisher<Unit> = flowOf(Unit).asPublisher()
+
+  @Tool @SingleResult fun singlePubAny(): Publisher<Any> = flowOf<Any>("any").asPublisher()
+
+  @Tool
+  @SingleResult
+  fun singlePubMap(): Publisher<Map<String, Int>> = flowOf(mapOf("a" to 1)).asPublisher()
+
+  @Tool
+  @SingleResult
+  fun singlePubResponse(): Publisher<FunctionResponse> = flowOf(scheduledResponse).asPublisher()
+
+  @Tool @SingleResult fun singlePubMulti(): Publisher<String> = flowOf("a", "b").asPublisher()
+
+  @Tool fun plainResponse(): FunctionResponse = scheduledResponse
+
+  @Tool fun nullableResponse(): FunctionResponse? = null
+}

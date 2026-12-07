@@ -35,14 +35,28 @@ val agent = LlmAgent(name = "guide", model = model, tools = GuideService().gener
     tool's `responseScheduling` for that value) or `Any` passes values through
     unconverted. A connected live run streams each value to the model, except an
     `Event`, which goes to the caller; anywhere else, the call fails, so return
-    a value instead.
+    a value instead. On JVM and Android, a `@Tool` method may also return a
+    `@SingleResult` `Publisher<T>` (such as a Reactor `Mono`) to run
+    non-streaming, work in both turn-based and live runs, and persist its final
+    `FunctionResponse` in session history (`FunctionResponse` passes through; an
+    empty publisher or `Unit` becomes `Unit`; other values wrap under `result`).
+    Returning a `FunctionResponse` directly from any non-streaming `@Tool`
+    unwraps its payload map and per-call `scheduling`.
 - Data classes do not need `@Serializable`.
-- A return value reaches the model as `{"result": ...}`; `Unit` becomes `{}`.
+-   A plain return value reaches the model as `{"result": ...}`; `Unit` becomes
+    `{"result": null}` (or no response if `isLongRunning`), and
+    `FunctionResponse` returns pass through directly.
 - `com.google.adk.kt.annotations.Tool` clashes by name with `com.google.adk.kt.types.Tool`; alias one when both are imported.
 
 ## Hand-written tools
 
-Subclass `FunctionTool` (adds the optional confirmation gate) and implement `declaration()` and `execute(...)`, or subclass `BaseTool` and implement `run(...)`. Return JSON-native values (see best-practices.md).
+Subclass `FunctionTool` (adds the optional confirmation gate) and implement
+`declaration()` and `execute(...)`, or subclass `BaseTool` and implement
+`run(...)`. Return JSON-native values or a `FunctionResponse` (see
+best-practices.md). Java callers can subclass `BaseFutureTool`
+(`CompletableFuture`), `BaseSinglePublisherTool` (single-result `Publisher`,
+non-streaming, persists its final response), or `BasePublisherTool` (streaming
+`Publisher` for live runs).
 
 ```kotlin
 class LookupTool : FunctionTool(name = "lookup", description = "Looks a thing up") {
@@ -101,8 +115,8 @@ Mark the tool long-running (`isLongRunning = true` or `@Tool(isLongRunning = tru
 
 In a live run, `@Tool(behavior = Behavior.NON_BLOCKING)`, or overriding
 `behavior` on a hand-written tool, lets the model keep the conversation going
-while a call is pending; `Behavior.BLOCKING` makes it wait for the
-response. A `@Tool` function returning a `Flow` or `Publisher`, or a
+while a call is pending; `Behavior.BLOCKING` makes it wait for the response. A
+`@Tool` function returning a `Flow` or a streaming `Publisher`, or a
 `BasePublisherTool`, is always declared non-blocking and streams from its turn.
 Other tool calls run in the background, so a slow tool usually doesn't stop the
 run from hearing the user, and each answer goes out when its call finishes.
@@ -110,9 +124,9 @@ Turn-steering calls (`transfer_to_agent`, `task_completed`, `finish_task`), and
 ordinary calls beside a handover or in a live workflow chat node, still answer
 in their turn. A handover, or a run ending normally, waits up to
 `LiveRunConfig.toolFinishTimeout` (ten seconds by default) for running calls.
-`@Tool(responseScheduling = ...)`, or overriding
-`responseScheduling` on a hand-written tool, sets when the model reacts to its
-answers, and with no `behavior` set makes the tool non-blocking too.
+`@Tool(responseScheduling = ...)`, or overriding `responseScheduling` on a
+hand-written tool, sets when the model reacts to its answers, and with no
+`behavior` set makes the tool non-blocking too.
 
 ## Confirmation-gated tools
 

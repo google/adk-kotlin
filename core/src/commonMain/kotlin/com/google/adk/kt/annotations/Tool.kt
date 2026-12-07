@@ -26,12 +26,17 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * The generated wrapper converts the function's return value into a JSON-native [Map]: data
  * classes, enums, lists, maps, and nested structures are translated at compile time. A function may
  * therefore return a data class directly, unlike a hand-written [com.google.adk.kt.tools.BaseTool],
- * whose result must already be JSON-native. It may also return a [kotlinx.coroutines.flow.Flow] or
- * a Reactive Streams `Publisher`; a `Flow` or `Publisher` of `Event`, `FunctionResponse` (whose
- * `scheduling`, when set, overrides [responseScheduling] for that value) or `Any` passes its values
- * through unconverted. A connected live run streams each value to the model, except an `Event`,
- * which goes to the caller; anywhere else, the call fails (see
- * [com.google.adk.kt.tools.BaseTool.run]), so return a value instead.
+ * whose result must already be JSON-native. Returning a [com.google.adk.kt.types.FunctionResponse]
+ * directly from a non-streaming tool unwraps its payload map and per-call `scheduling`. On JVM and
+ * Android, a method may also return a `@SingleResult` `Publisher<T>` to run non-streaming and
+ * persist its final `FunctionResponse` (a `FunctionResponse` passes through; an empty publisher or
+ * `Unit`/`Void` maps to `Unit`; other values wrap under
+ * [com.google.adk.kt.tools.BaseTool.RESULT_KEY]). It may also return a
+ * [kotlinx.coroutines.flow.Flow] or a streaming Reactive Streams `Publisher`; a `Flow` or
+ * `Publisher` of `Event`, `FunctionResponse` (whose `scheduling`, when set, overrides
+ * [responseScheduling] for that value) or `Any` passes its values through unconverted. A connected
+ * live run streams each value to the model, except an `Event`, which goes to the caller; anywhere
+ * else, the call fails (see [com.google.adk.kt.tools.BaseTool.run]), so return a value instead.
  *
  * A streaming tool may take one `Publisher<LiveRequest>` for the run's input. The input is set only
  * while the returned stream runs, so subscribe to it from inside that stream; outside it, the input
@@ -53,7 +58,7 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  *   the model keep the conversation going while a call is pending, and [Behavior.BLOCKING] makes it
  *   wait for the response. Only live runs use it; non-streaming calls run in the background except
  *   ordinary calls beside a handover or in a live workflow chat node. A function that returns a
- *   Flow or Publisher is always declared non-blocking.
+ *   Flow or a streaming Publisher is always declared non-blocking.
  * @property responseScheduling Controls when a live model reacts to the tool's responses:
  *   [FunctionResponseScheduling.SILENT] only adds them to the model's context,
  *   [FunctionResponseScheduling.WHEN_IDLE] waits until the model is idle to react, and

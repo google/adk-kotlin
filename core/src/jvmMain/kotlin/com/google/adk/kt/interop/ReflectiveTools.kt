@@ -54,8 +54,8 @@ import org.reactivestreams.Publisher
  * [ToolContext] and one `Publisher<LiveRequest>` (or `Publisher<? extends LiveRequest>`), which
  * carries [ToolContext.liveRequests]. Like a KSP tool, the method runs in the calling coroutine and
  * keeps its context (such as MDC), so run blocking methods on a dispatcher meant for blocking work,
- * such as [PublisherRunner.runAsync]'s default; a returned Reactive Streams [Publisher] acts as a
- * returned Flow does (see [BaseTool.run]).
+ * such as [PublisherRunner.runAsync]'s default; a returned [Publisher] streams unless annotated
+ * with [SingleResult] (see [BaseTool.run]).
  */
 @AdkJavaInteropApi
 object ReflectiveTools {
@@ -179,6 +179,19 @@ object ReflectiveTools {
         it == ToolContext::class.java || it == Context::class.java
       }
 
+    private val returnsPublisher: Boolean =
+      Publisher::class.java.isAssignableFrom(method.returnType)
+    private val isSingleResult: Boolean =
+      method.isAnnotationPresent(SingleResult::class.java).also { single ->
+        require(!single || returnsPublisher) {
+          "@SingleResult on ${method.name} requires a Publisher return type."
+        }
+      }
+
+    // Read from the declared type, so a live run can mark the tool before calling it.
+    @OptIn(FrameworkInternalApi::class)
+    override val isStreaming: Boolean = returnsPublisher && !isSingleResult
+
     // The live input goes to the one Publisher<LiveRequest> parameter, which the model never sees.
     private val liveInputIndex: Int = findLiveInputIndex()
 
@@ -210,15 +223,15 @@ object ReflectiveTools {
       }
 
       // The input runs only while a returned stream does, so no other return can hear it.
-      require(Publisher::class.java.isAssignableFrom(method.returnType)) {
-        "${method.name} takes the live input, so it must return a Publisher."
+      require(isStreaming) {
+        if (returnsPublisher) {
+          "${method.name} takes the live input, so it cannot be annotated with @SingleResult."
+        } else {
+          "${method.name} takes the live input, so it must return a Publisher."
+        }
       }
       return index
     }
-
-    // Read from the declared type, so a live run can mark the tool before calling it.
-    @OptIn(FrameworkInternalApi::class)
-    override val isStreaming: Boolean = Publisher::class.java.isAssignableFrom(method.returnType)
 
     private val bound: List<Bound> =
       method.parameters
@@ -297,15 +310,36 @@ object ReflectiveTools {
       // Match KSP @Tool: a Kotlin `Unit?` method has JVM return type Unit, not void.
       return when {
         method.returnType == Void.TYPE || method.returnType == Unit::class.java -> Unit
+        isSingleResult -> {
+          val publisher =
+            checkNotNull(result as? Publisher<*>) {
+              "@SingleResult tool '$name' returned null instead of a Publisher."
+            }
+          @OptIn(FrameworkInternalApi::class)
+          @Suppress("UNCHECKED_CAST") // Safe: Reactive Streams never emits null.
+          wrapSingleValue(
+            BaseSinglePublisherTool.awaitSingleOrNullChecked(publisher as Publisher<Any>, name)
+          )
+        }
         result is Publisher<*> -> {
           // Acts as a returned Flow does, rather than answering with the publisher itself.
           @Suppress("UNCHECKED_CAST") // Safe: Reactive Streams never emits null.
           val values = (result as Publisher<Any>).asFlow()
           if (wrapsPublishedValues) values.map { mapOf(BaseTool.RESULT_KEY to it) } else values
         }
+        method.returnType == FunctionResponse::class.java -> result ?: Unit
+        result is FunctionResponse -> result
         else -> mapOf(BaseTool.RESULT_KEY to result)
       }
     }
+
+    private fun wrapSingleValue(value: Any?): Any =
+      when (value) {
+        null,
+        Unit -> Unit
+        is FunctionResponse -> value
+        else -> mapOf(BaseTool.RESULT_KEY to value)
+      }
 
     /** JSON has one number type; Java has six. Coerce rather than let [Method.invoke] throw. */
     private fun coerce(value: Any?, target: Class<*>): Any? {

@@ -33,6 +33,8 @@ import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.runners.InMemoryRunner
+import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
 import com.google.adk.kt.testing.DummyLiveStep
 import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
@@ -50,6 +52,7 @@ import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -618,6 +621,7 @@ class ReflectiveToolsTest {
     tool: BaseTool,
     ping: ((Int) -> String)? = null,
     extraTools: List<BaseTool> = emptyList(),
+    sessions: InMemorySessionService = InMemorySessionService(),
   ) {
     coroutineScope {
       val model = DummyLiveModel(script)
@@ -631,7 +635,7 @@ class ReflectiveToolsTest {
         }
       }
       try {
-        InMemoryRunner(agent = agent)
+        InMemoryRunner(agent = agent, appName = "app", sessionService = sessions)
           .runLive("u", "s", queue, RunConfig(streamingMode = StreamingMode.BIDI))
           .onEach { if (it.turnComplete) queue.close() }
           .collect()
@@ -990,6 +994,135 @@ class ReflectiveToolsTest {
       "A Publisher parameter of subtype must be a Publisher<LiveRequest>.",
       failure.message,
     )
+  }
+
+  @Test
+  fun run_singleResultPublisherAndFunctionResponse_handlesResultsAndErrors() = runBlocking {
+    val scheduled =
+      FunctionResponse("x", mapOf("k" to 1), "x", FunctionResponseScheduling.INTERRUPT)
+    fun <T : Any> pub(vararg v: T): Publisher<T> = flowOf(*v).asPublisher()
+    class SingleResultFixture {
+      @Tool(description = "d") @SingleResult fun empty(): Publisher<String> = pub()
+
+      @Tool(description = "d") @SingleResult fun one(): Publisher<String> = pub("ok")
+
+      @Tool(description = "d")
+      @SingleResult
+      fun mapVal(): Publisher<Map<String, Int>> = pub(mapOf("a" to 1))
+
+      @Tool(description = "d")
+      @SingleResult
+      fun resp(): Publisher<FunctionResponse> = pub(scheduled)
+
+      @Tool(description = "d") @SingleResult fun two(): Publisher<String> = pub("a", "b")
+
+      @Tool(description = "d") @SingleResult fun unitVal(): Publisher<Unit> = pub(Unit)
+
+      @Tool(description = "d") @SingleResult fun nullPub(): Publisher<String>? = null
+
+      @Tool(description = "d") fun plainResp(): FunctionResponse = scheduled
+
+      @Tool(description = "d") fun nullResp(): FunctionResponse? = null
+    }
+    val f = SingleResultFixture()
+    assertFalse(ReflectiveTools.fromMethod(f, "one").isStreaming)
+    val cases =
+      mapOf(
+        "empty" to Unit,
+        "unitVal" to Unit,
+        "one" to mapOf("result" to "ok"),
+        "mapVal" to mapOf("result" to mapOf("a" to 1)),
+        "resp" to scheduled,
+        "plainResp" to scheduled,
+        "nullResp" to Unit,
+      )
+    for ((m, expected) in cases) {
+      assertEquals(expected, ReflectiveTools.fromMethod(f, m).run(testToolContext(), emptyMap()))
+    }
+    val errors =
+      mapOf(
+        "two" to "two",
+        "nullPub" to "@SingleResult tool 'nullPub' returned null instead of a Publisher.",
+      )
+    for ((m, expectedMsg) in errors) {
+      assertTrue(
+        assertFailsWith<IllegalStateException> {
+            ReflectiveTools.fromMethod(f, m).run(testToolContext(), emptyMap())
+          }
+          .message!!
+          .contains(expectedMsg)
+      )
+    }
+  }
+
+  @Test
+  fun fromMethod_invalidSingleResultOrLiveInputOnSingleResult_fails() {
+    class BadFixture {
+      @Tool(description = "Bad.") @SingleResult fun badSingle(): String = "x"
+
+      @Tool(description = "Bad.")
+      @SingleResult
+      fun singleLive(input: Publisher<LiveRequest>): Publisher<String> = flowOf("x").asPublisher()
+    }
+    val f = BadFixture()
+    val expected =
+      mapOf(
+        "badSingle" to "@SingleResult on badSingle requires a Publisher return type.",
+        "singleLive" to
+          "singleLive takes the live input, so it cannot be annotated with @SingleResult.",
+      )
+    for ((name, msg) in expected) {
+      assertEquals(
+        msg,
+        assertFailsWith<IllegalArgumentException> { ReflectiveTools.fromMethod(f, name) }.message,
+      )
+    }
+  }
+
+  @Test
+  fun runLiveAndRunAsync_singleResultPublisher_persistsFinalFunctionResponse() = runBlocking {
+    val pubResp = FunctionResponse("x", mapOf("p" to 1), "x", FunctionResponseScheduling.INTERRUPT)
+    class SingleResultFixture {
+      @Tool(description = "Pub.")
+      @SingleResult
+      fun pubQuote(): Publisher<FunctionResponse> = flowOf(pubResp).asPublisher()
+    }
+    val f = SingleResultFixture()
+    val pubTool = ReflectiveTools.fromMethod(f, "pubQuote")
+    val expected = listOf(pubResp.copy(name = "pubQuote", id = "c1"))
+    suspend fun stored(s: InMemorySessionService) =
+      s.getSession(SessionKey("app", "u", "s"))?.events.orEmpty().flatMap { it.functionResponses() }
+
+    val liveSessions = InMemorySessionService()
+    runLive(
+      listOf(
+        Respond(modelFunctionCallResponse("pubQuote", id = "c1")),
+        AwaitSent("pub", answers("c1", mapOf("p" to 1))),
+        Respond(LlmResponse(turnComplete = true)),
+      ),
+      pubTool,
+      sessions = liveSessions,
+    )
+    assertEquals(expected, stored(liveSessions))
+
+    val asyncSessions = InMemorySessionService()
+    val asyncModel =
+      DummyModel.createSequential(
+        "m",
+        listOf(
+          modelFunctionCallResponse("pubQuote", id = "c1"),
+          LlmResponse(content = modelMessage("done")),
+        ),
+      )
+    val unused =
+      InMemoryRunner(
+          LlmAgent("a", asyncModel, tools = listOf(pubTool)),
+          "app",
+          sessionService = asyncSessions,
+        )
+        .runAsync(userId = "u", sessionId = "s", newMessage = userMessage("go"))
+        .toList()
+    assertEquals(expected, stored(asyncSessions))
   }
 
   companion object {
