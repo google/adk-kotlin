@@ -331,21 +331,25 @@ internal fun vertexClient(
   val backendBuilder =
     VertexBackend.builder().googleCredentials(credentials).region(location).project(project)
   if (baseUrl != null) backendBuilder.baseUrl(baseUrl)
-  return AnthropicOkHttpClient.builder().backend(TrackingBackend(backendBuilder.build())).build()
+  return AnthropicOkHttpClient.builder()
+    .backend(TrackingBackend(backendBuilder.build(), env))
+    .build()
 }
 
 /**
- * Adds any missing ADK tags to each request's tracking headers. Doing this per request keeps the
- * SDK's own User-Agent, which the SDK sets only when none is configured.
+ * Adds any missing ADK tags to each request's tracking headers, reading the environment through
+ * [env]. Doing this per request keeps the SDK's own User-Agent, which the SDK sets only when none
+ * is configured.
  */
 @OptIn(FrameworkInternalApi::class)
-private class TrackingBackend(private val delegate: Backend) : Backend by delegate {
+private class TrackingBackend(private val delegate: Backend, private val env: (String) -> String?) :
+  Backend by delegate {
   override fun prepareRequest(request: HttpRequest): HttpRequest {
     val prepared = delegate.prepareRequest(request)
     val current =
-      TrackingHeaders.HEADERS.keys.associateWith { prepared.headers.values(it).joinToString(" ") }
+      TrackingHeaders.HEADER_NAMES.associateWith { prepared.headers.values(it).joinToString(" ") }
     val builder = prepared.toBuilder()
-    TrackingHeaders.mergeInto(current).forEach { (name, value) ->
+    TrackingHeaders.mergeInto(current, env).forEach { (name, value) ->
       builder.replaceHeaders(name, value)
     }
     return builder.build()

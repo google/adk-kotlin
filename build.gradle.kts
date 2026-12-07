@@ -243,6 +243,11 @@ subprojects {
         }
       }
     )
+    // These variables tag tracking headers with the hosting runtime, so a run on Cloud Run or
+    // Kubernetes would change what the header tests see.
+    environment.keys.removeAll(
+      setOf("GOOGLE_CLOUD_AGENT_ENGINE_ID", "K_SERVICE", "CLOUD_RUN_JOB", "KUBERNETES_SERVICE_HOST")
+    )
   }
 
   tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*>>().configureEach {
