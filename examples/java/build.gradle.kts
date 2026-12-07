@@ -80,6 +80,16 @@ tasks.register<JavaExec>("runLiveAgentDemoJava") {
   standardInput = System.`in`
 }
 
+// e.g.:
+//   GOOGLE_CLOUD_PROJECT=... ./gradlew \
+//       :google-adk-kotlin-examples-java:runLiveNonBlockingToolAgentJava
+tasks.register<JavaExec>("runLiveNonBlockingToolAgentJava") {
+  group = "application"
+  description = "Serves a live agent with a non-blocking tool and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveNonBlockingToolAgentJava")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
 // e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew \
 //     :google-adk-kotlin-examples-java:runLiveParallelToolsAgentJava
 tasks.register<JavaExec>("runLiveParallelToolsAgentJava") {

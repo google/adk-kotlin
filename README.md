@@ -411,12 +411,25 @@ it. To start it:
 
 Then pick `workflow` in the dev UI, click the microphone button, and say hello.
 
-`LiveAgentDemoJava`, `LiveServerMainJava` and `LiveWorkflowJava` are the Java
-ports of `LiveAgentDemo`, `LiveServerMain` and `LiveWorkflow` and take the same
-settings:
+`LiveNonBlockingToolAgent` serves an agent the same way, with a tool that takes
+ten seconds and is declared non-blocking, so the model keeps talking while it
+runs. To start it:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveNonBlockingToolAgent
+```
+
+Then pick `non_blocking_tool_agent` in the dev UI, click the microphone button,
+ask it to start a slow background task, and keep talking while it runs.
+
+`LiveAgentDemoJava`, `LiveNonBlockingToolAgentJava`, `LiveServerMainJava` and
+`LiveWorkflowJava` are the Java ports of `LiveAgentDemo`,
+`LiveNonBlockingToolAgent`, `LiveServerMain` and `LiveWorkflow` and take the
+same settings:
 
 ```shell
 ./gradlew :google-adk-kotlin-examples-java:runLiveAgentDemoJava
+./gradlew :google-adk-kotlin-examples-java:runLiveNonBlockingToolAgentJava
 ./gradlew :google-adk-kotlin-examples-java:runLiveServerJava
 ./gradlew :google-adk-kotlin-examples-java:runLiveWorkflowJava
 ```
