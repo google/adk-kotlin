@@ -57,6 +57,8 @@ import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Type
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -68,9 +70,12 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -997,11 +1002,12 @@ class ReflectiveToolsTest {
   }
 
   @Test
-  fun run_singleResultPublisherAndFunctionResponse_handlesResultsAndErrors() = runBlocking {
+  fun run_singleResultPublisherAndCompletionStage_handlesResultsAndErrors() = runBlocking {
     val scheduled =
       FunctionResponse("x", mapOf("k" to 1), "x", FunctionResponseScheduling.INTERRUPT)
+    fun <T> cf(v: T): CompletableFuture<T> = CompletableFuture.completedFuture(v)
     fun <T : Any> pub(vararg v: T): Publisher<T> = flowOf(*v).asPublisher()
-    class SingleResultFixture {
+    class AsyncSingleFixture {
       @Tool(description = "d") @SingleResult fun empty(): Publisher<String> = pub()
 
       @Tool(description = "d") @SingleResult fun one(): Publisher<String> = pub("ok")
@@ -1023,9 +1029,30 @@ class ReflectiveToolsTest {
       @Tool(description = "d") fun plainResp(): FunctionResponse = scheduled
 
       @Tool(description = "d") fun nullResp(): FunctionResponse? = null
+
+      @Tool(description = "d") fun stageScalar(): CompletionStage<String> = cf("hi")
+
+      @Tool(description = "d") fun stageNull(): CompletableFuture<String?> = cf(null)
+
+      @Tool(description = "d") fun stageUnit(): CompletionStage<Unit> = cf(Unit)
+
+      @Tool(description = "d")
+      fun stageMap(): CompletableFuture<Map<String, Int>> = cf(mapOf("k" to 2))
+
+      @Tool(description = "d")
+      fun stageIntMap(): CompletionStage<Map<Int, String>> = cf(mapOf(1 to "a"))
+
+      @Tool(description = "d") fun stageResp(): CompletionStage<FunctionResponse> = cf(scheduled)
+
+      @Tool(description = "d")
+      fun stageFail(): CompletionStage<String> =
+        CompletableFuture.failedFuture(IllegalStateException("stage boom"))
+
+      @Tool(description = "d") fun nullStage(): CompletionStage<String>? = null
     }
-    val f = SingleResultFixture()
+    val f = AsyncSingleFixture()
     assertFalse(ReflectiveTools.fromMethod(f, "one").isStreaming)
+    assertFalse(ReflectiveTools.fromMethod(f, "stageScalar").isStreaming)
     val cases =
       mapOf(
         "empty" to Unit,
@@ -1035,6 +1062,12 @@ class ReflectiveToolsTest {
         "resp" to scheduled,
         "plainResp" to scheduled,
         "nullResp" to Unit,
+        "stageScalar" to mapOf("result" to "hi"),
+        "stageNull" to Unit,
+        "stageUnit" to Unit,
+        "stageMap" to mapOf("result" to mapOf("k" to 2)),
+        "stageIntMap" to mapOf("result" to mapOf(1 to "a")),
+        "stageResp" to scheduled,
       )
     for ((m, expected) in cases) {
       assertEquals(expected, ReflectiveTools.fromMethod(f, m).run(testToolContext(), emptyMap()))
@@ -1042,7 +1075,10 @@ class ReflectiveToolsTest {
     val errors =
       mapOf(
         "two" to "two",
+        "stageFail" to "stage boom",
         "nullPub" to "@SingleResult tool 'nullPub' returned null instead of a Publisher.",
+        "nullStage" to
+          "CompletionStage tool 'nullStage' returned null instead of a CompletionStage.",
       )
     for ((m, expectedMsg) in errors) {
       assertTrue(
@@ -1056,13 +1092,42 @@ class ReflectiveToolsTest {
   }
 
   @Test
-  fun fromMethod_invalidSingleResultOrLiveInputOnSingleResult_fails() {
+  fun run_pendingCompletionStage_suspendsAndCancelsFuture() = runBlocking {
+    var pending = CompletableFuture<String>()
+    var invoked = false
+    class PendingStageFixture {
+      @Tool(description = "d")
+      fun pendingStage(): CompletionStage<String> {
+        invoked = true
+        return pending
+      }
+    }
+    val tool = ReflectiveTools.fromMethod(PendingStageFixture(), "pendingStage")
+    val deferred =
+      async(start = CoroutineStart.UNDISPATCHED) { tool.run(testToolContext(), emptyMap()) }
+    assertTrue(invoked)
+    assertFalse(deferred.isCompleted)
+    pending.complete("later")
+    assertEquals(mapOf("result" to "later"), deferred.await())
+
+    pending = CompletableFuture()
+    val job = async(start = CoroutineStart.UNDISPATCHED) { tool.run(testToolContext(), emptyMap()) }
+    job.cancelAndJoin()
+    assertTrue(pending.isCancelled)
+  }
+
+  @Test
+  fun fromMethod_invalidSingleResultOrLiveInputOnNonStreaming_fails() {
     class BadFixture {
       @Tool(description = "Bad.") @SingleResult fun badSingle(): String = "x"
 
       @Tool(description = "Bad.")
       @SingleResult
       fun singleLive(input: Publisher<LiveRequest>): Publisher<String> = flowOf("x").asPublisher()
+
+      @Tool(description = "Bad.")
+      fun stageLive(input: Publisher<LiveRequest>): CompletionStage<String> =
+        CompletableFuture.completedFuture("x")
     }
     val f = BadFixture()
     val expected =
@@ -1070,6 +1135,7 @@ class ReflectiveToolsTest {
         "badSingle" to "@SingleResult on badSingle requires a Publisher return type.",
         "singleLive" to
           "singleLive takes the live input, so it cannot be annotated with @SingleResult.",
+        "stageLive" to "stageLive takes the live input, so it must return a Publisher.",
       )
     for ((name, msg) in expected) {
       assertEquals(
@@ -1080,50 +1146,78 @@ class ReflectiveToolsTest {
   }
 
   @Test
-  fun runLiveAndRunAsync_singleResultPublisher_persistsFinalFunctionResponse() = runBlocking {
-    val pubResp = FunctionResponse("x", mapOf("p" to 1), "x", FunctionResponseScheduling.INTERRUPT)
-    class SingleResultFixture {
-      @Tool(description = "Pub.")
-      @SingleResult
-      fun pubQuote(): Publisher<FunctionResponse> = flowOf(pubResp).asPublisher()
-    }
-    val f = SingleResultFixture()
-    val pubTool = ReflectiveTools.fromMethod(f, "pubQuote")
-    val expected = listOf(pubResp.copy(name = "pubQuote", id = "c1"))
-    suspend fun stored(s: InMemorySessionService) =
-      s.getSession(SessionKey("app", "u", "s"))?.events.orEmpty().flatMap { it.functionResponses() }
+  fun runLiveAndRunAsync_singleResultPublisherAndCompletionStage_persistFinalFunctionResponse() =
+    runBlocking {
+      val pubResp =
+        FunctionResponse("x", mapOf("p" to 1), "x", FunctionResponseScheduling.INTERRUPT)
+      val stageResp =
+        FunctionResponse("x", mapOf("s" to 2), "x", FunctionResponseScheduling.WHEN_IDLE)
+      class AsyncFixture {
+        @Tool(description = "Pub.")
+        @SingleResult
+        fun pubQuote(): Publisher<FunctionResponse> = flowOf(pubResp).asPublisher()
 
-    val liveSessions = InMemorySessionService()
-    runLive(
-      listOf(
-        Respond(modelFunctionCallResponse("pubQuote", id = "c1")),
-        AwaitSent("pub", answers("c1", mapOf("p" to 1))),
-        Respond(LlmResponse(turnComplete = true)),
-      ),
-      pubTool,
-      sessions = liveSessions,
-    )
-    assertEquals(expected, stored(liveSessions))
+        @Tool(description = "Stage.")
+        fun stageQuote(): CompletionStage<FunctionResponse> =
+          CompletableFuture.completedFuture(stageResp)
 
-    val asyncSessions = InMemorySessionService()
-    val asyncModel =
-      DummyModel.createSequential(
-        "m",
+        @Tool(description = "IntMap.")
+        fun intMap(): CompletionStage<Map<Int, String>> =
+          CompletableFuture.completedFuture(mapOf(1 to "a"))
+      }
+      val f = AsyncFixture()
+      val pubTool = ReflectiveTools.fromMethod(f, "pubQuote")
+      val stageTool = ReflectiveTools.fromMethod(f, "stageQuote")
+      val intMapTool = ReflectiveTools.fromMethod(f, "intMap")
+      val expected =
         listOf(
-          modelFunctionCallResponse("pubQuote", id = "c1"),
-          LlmResponse(content = modelMessage("done")),
-        ),
-      )
-    val unused =
-      InMemoryRunner(
-          LlmAgent("a", asyncModel, tools = listOf(pubTool)),
-          "app",
-          sessionService = asyncSessions,
+          pubResp.copy(name = "pubQuote", id = "c1"),
+          stageResp.copy(name = "stageQuote", id = "c2"),
         )
-        .runAsync(userId = "u", sessionId = "s", newMessage = userMessage("go"))
-        .toList()
-    assertEquals(expected, stored(asyncSessions))
-  }
+      suspend fun stored(s: InMemorySessionService) =
+        s.getSession(SessionKey("app", "u", "s"))?.events.orEmpty().flatMap {
+          it.functionResponses()
+        }
+
+      val liveSessions = InMemorySessionService()
+      runLive(
+        listOf(
+          Respond(modelFunctionCallResponse("pubQuote", id = "c1")),
+          AwaitSent("pub", answers("c1", mapOf("p" to 1))),
+          Respond(modelFunctionCallResponse("stageQuote", id = "c2")),
+          AwaitSent("stage", answers("c2", mapOf("s" to 2))),
+          Respond(LlmResponse(turnComplete = true)),
+        ),
+        pubTool,
+        extraTools = listOf(stageTool),
+        sessions = liveSessions,
+      )
+      assertEquals(expected, stored(liveSessions))
+
+      val asyncSessions = InMemorySessionService()
+      val asyncModel =
+        DummyModel.createSequential(
+          "m",
+          listOf(
+            modelFunctionCallResponse("pubQuote", id = "c1"),
+            modelFunctionCallResponse("stageQuote", id = "c2"),
+            modelFunctionCallResponse("intMap", id = "c3"),
+            LlmResponse(content = modelMessage("done")),
+          ),
+        )
+      val unused =
+        InMemoryRunner(
+            LlmAgent("a", asyncModel, tools = listOf(pubTool, stageTool, intMapTool)),
+            "app",
+            sessionService = asyncSessions,
+          )
+          .runAsync(userId = "u", sessionId = "s", newMessage = userMessage("go"))
+          .toList()
+      assertEquals(
+        expected + FunctionResponse("intMap", mapOf("result" to mapOf(1 to "a")), "c3"),
+        stored(asyncSessions),
+      )
+    }
 
   companion object {
     private val PENDING =

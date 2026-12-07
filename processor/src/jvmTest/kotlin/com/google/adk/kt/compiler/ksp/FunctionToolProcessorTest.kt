@@ -53,6 +53,11 @@ import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.collect
@@ -952,67 +957,120 @@ class FunctionToolProcessorTest {
 
   @OptIn(FrameworkInternalApi::class)
   @Test
-  fun execute_singleResultPublisherAndFunctionResponse_workNonStreaming() = runBlocking {
+  fun execute_singleResultPublisherCompletionStageAndFunctionResponse_workNonStreaming() =
+    runBlocking {
+      val ctx = createDummyContext()
+      val f = SingleResultFixtures()
+      assertThat(SinglePubScalarTool(f).isStreaming).isFalse()
+      assertThat(StageScalarTool(f).isStreaming).isFalse()
+      val results =
+        listOf(
+          SinglePubScalarTool(f) to mapOf("result" to "ok"),
+          SinglePubEmptyTool(f) to Unit,
+          SinglePubUnitTool(f) to Unit,
+          SinglePubAnyTool(f) to mapOf("result" to "any"),
+          SinglePubMapTool(f) to mapOf("result" to mapOf("a" to 1)),
+          SinglePubResponseTool(f) to scheduledResponse,
+          StageScalarTool(f) to mapOf("result" to "done"),
+          FutureNullTool(f) to Unit,
+          StageNonNullIntNullTool(f) to Unit,
+          StageNonNullBooleanNullTool(f) to Unit,
+          StageNonNullStringNullTool(f) to Unit,
+          FutureUnitTool(f) to Unit,
+          FutureVoidTool(f) to Unit,
+          StageAnyUnitTool(f) to Unit,
+          StageAnyMapTool(f) to mapOf("result" to mapOf("m" to 3)),
+          FutureMapTool(f) to mapOf("result" to mapOf("b" to 2)),
+          StageIntMapTool(f) to mapOf("result" to mapOf(1 to "a")),
+          StageResponseTool(f) to scheduledResponse,
+          PlainResponseTool(f) to scheduledResponse,
+          NullableResponseTool(f) to Unit,
+        )
+      for ((tool, expected) in results) {
+        assertThat(tool.execute(ctx, emptyMap())).isEqualTo(expected)
+      }
+      assertThat(SinglePubScalarTool(f).declaration()?.response?.properties?.get("result")?.type)
+        .isEqualTo(Type.STRING)
+      assertThat(SinglePubMapTool(f).declaration()?.response?.properties?.get("result")?.type)
+        .isEqualTo(Type.OBJECT)
+      assertThat(StageScalarTool(f).declaration()?.response?.properties?.get("result")?.type)
+        .isEqualTo(Type.STRING)
+      assertThat(FutureMapTool(f).declaration()?.response?.properties?.get("result")?.type)
+        .isEqualTo(Type.OBJECT)
+      assertThat(SinglePubUnitTool(f).declaration()?.response).isNull()
+      assertThat(SinglePubAnyTool(f).declaration()?.response).isNull()
+      assertThat(SinglePubResponseTool(f).declaration()?.response).isNull()
+      assertThat(FutureUnitTool(f).declaration()?.response).isNull()
+      assertThat(FutureVoidTool(f).declaration()?.response).isNull()
+      assertThat(StageAnyUnitTool(f).declaration()?.response).isNull()
+      assertThat(StageResponseTool(f).declaration()?.response).isNull()
+      assertThat(PlainResponseTool(f).declaration()?.response).isNull()
+      assertThat(NullableResponseTool(f).declaration()?.response).isNull()
+      val err =
+        assertThrows(IllegalStateException::class.java) {
+          runBlocking { SinglePubMultiTool(f).execute(ctx, emptyMap()) }
+        }
+      assertThat(err).hasMessageThat().contains("singlePubMulti")
+      val stageErr =
+        assertThrows(IllegalStateException::class.java) {
+          runBlocking { StageFailTool(f).execute(ctx, emptyMap()) }
+        }
+      assertThat(stageErr).hasMessageThat().contains("stage boom")
+
+      val sessions = InMemorySessionService()
+      val model =
+        DummyLiveModel(
+          listOf(
+            Respond(modelFunctionCallResponse("singlePubResponse", id = "c1")),
+            AwaitSent(
+              "pub resp",
+              answers("c1", mapOf("price" to 300), FunctionResponseScheduling.INTERRUPT),
+            ),
+            Respond(modelFunctionCallResponse("stageResponse", id = "c2")),
+            AwaitSent(
+              "stage resp",
+              answers("c2", mapOf("price" to 300), FunctionResponseScheduling.INTERRUPT),
+            ),
+            Respond(LlmResponse(turnComplete = true)),
+          )
+        )
+      val queue = LiveRequestQueue()
+      InMemoryRunner(
+          LlmAgent("agent", model, tools = listOf(SinglePubResponseTool(f), StageResponseTool(f))),
+          "app",
+          sessionService = sessions,
+        )
+        .runLive("u", "s", queue, RunConfig(streamingMode = StreamingMode.BIDI))
+        .onEach { if (it.turnComplete) queue.close() }
+        .collect()
+      val stored =
+        sessions.getSession(SessionKey("app", "u", "s"))?.events.orEmpty().flatMap {
+          it.functionResponses()
+        }
+      assertThat(stored)
+        .containsExactly(
+          scheduledResponse.copy(name = "singlePubResponse", id = "c1"),
+          scheduledResponse.copy(name = "stageResponse", id = "c2"),
+        )
+      model.connections.single().assertAllWaitsMet()
+    }
+
+  @Test
+  fun execute_pendingCompletionStage_suspendsAndCancelsFuture() = runBlocking {
     val ctx = createDummyContext()
     val f = SingleResultFixtures()
-    assertThat(SinglePubScalarTool(f).isStreaming).isFalse()
-    val results =
-      listOf(
-        SinglePubScalarTool(f) to mapOf("result" to "ok"),
-        SinglePubEmptyTool(f) to Unit,
-        SinglePubUnitTool(f) to Unit,
-        SinglePubAnyTool(f) to mapOf("result" to "any"),
-        SinglePubMapTool(f) to mapOf("result" to mapOf("a" to 1)),
-        SinglePubResponseTool(f) to scheduledResponse,
-        PlainResponseTool(f) to scheduledResponse,
-        NullableResponseTool(f) to Unit,
-      )
-    for ((tool, expected) in results) {
-      assertThat(tool.execute(ctx, emptyMap())).isEqualTo(expected)
-    }
-    assertThat(SinglePubScalarTool(f).declaration()?.response?.properties?.get("result")?.type)
-      .isEqualTo(Type.STRING)
-    assertThat(SinglePubMapTool(f).declaration()?.response?.properties?.get("result")?.type)
-      .isEqualTo(Type.OBJECT)
-    assertThat(SinglePubUnitTool(f).declaration()?.response).isNull()
-    assertThat(SinglePubAnyTool(f).declaration()?.response).isNull()
-    assertThat(SinglePubResponseTool(f).declaration()?.response).isNull()
-    assertThat(PlainResponseTool(f).declaration()?.response).isNull()
-    assertThat(NullableResponseTool(f).declaration()?.response).isNull()
-    val err =
-      assertThrows(IllegalStateException::class.java) {
-        runBlocking { SinglePubMultiTool(f).execute(ctx, emptyMap()) }
-      }
-    assertThat(err).hasMessageThat().contains("singlePubMulti")
+    val deferred =
+      async(start = CoroutineStart.UNDISPATCHED) { StagePendingTool(f).execute(ctx, emptyMap()) }
+    assertThat(f.pendingInvoked).isTrue()
+    assertThat(deferred.isCompleted).isFalse()
+    f.pendingStage.complete("later")
+    assertThat(deferred.await()).isEqualTo(mapOf("result" to "later"))
 
-    val sessions = InMemorySessionService()
-    val model =
-      DummyLiveModel(
-        listOf(
-          Respond(modelFunctionCallResponse("singlePubResponse", id = "c1")),
-          AwaitSent(
-            "pub resp",
-            answers("c1", mapOf("price" to 300), FunctionResponseScheduling.INTERRUPT),
-          ),
-          Respond(LlmResponse(turnComplete = true)),
-        )
-      )
-    val queue = LiveRequestQueue()
-    InMemoryRunner(
-        LlmAgent("agent", model, tools = listOf(SinglePubResponseTool(f))),
-        "app",
-        sessionService = sessions,
-      )
-      .runLive("u", "s", queue, RunConfig(streamingMode = StreamingMode.BIDI))
-      .onEach { if (it.turnComplete) queue.close() }
-      .collect()
-    val stored =
-      sessions.getSession(SessionKey("app", "u", "s"))?.events.orEmpty().flatMap {
-        it.functionResponses()
-      }
-    assertThat(stored)
-      .containsExactly(scheduledResponse.copy(name = "singlePubResponse", id = "c1"))
-    model.connections.single().assertAllWaitsMet()
+    f.pendingStage = CompletableFuture()
+    val job =
+      async(start = CoroutineStart.UNDISPATCHED) { StagePendingTool(f).execute(ctx, emptyMap()) }
+    job.cancelAndJoin()
+    assertThat(f.pendingStage.isCancelled).isTrue()
   }
 
   companion object {
@@ -1359,6 +1417,53 @@ class SingleResultFixtures {
   fun singlePubResponse(): Publisher<FunctionResponse> = flowOf(scheduledResponse).asPublisher()
 
   @Tool @SingleResult fun singlePubMulti(): Publisher<String> = flowOf("a", "b").asPublisher()
+
+  @Tool fun stageScalar(): CompletionStage<String> = CompletableFuture.completedFuture("done")
+
+  @Tool fun futureNull(): CompletableFuture<String?> = CompletableFuture.completedFuture(null)
+
+  @Suppress("UNCHECKED_CAST")
+  private fun <T> nullStage(): CompletionStage<T> =
+    CompletableFuture.completedFuture<T?>(null) as CompletionStage<T>
+
+  @Tool fun stageNonNullIntNull(): CompletionStage<Int> = nullStage()
+
+  @Tool fun stageNonNullBooleanNull(): CompletionStage<Boolean> = nullStage()
+
+  @Tool fun stageNonNullStringNull(): CompletionStage<String> = nullStage()
+
+  var pendingStage: CompletableFuture<String> = CompletableFuture()
+  var pendingInvoked: Boolean = false
+
+  @Tool
+  fun stagePending(): CompletionStage<String> {
+    pendingInvoked = true
+    return pendingStage
+  }
+
+  @Tool fun futureUnit(): CompletableFuture<Unit> = CompletableFuture.completedFuture(Unit)
+
+  @Tool fun futureVoid(): CompletableFuture<Void?> = CompletableFuture.completedFuture(null)
+
+  @Tool
+  fun stageFail(): CompletionStage<String> =
+    CompletableFuture.failedFuture(IllegalStateException("stage boom"))
+
+  @Tool fun stageAnyUnit(): CompletionStage<Any> = CompletableFuture.completedFuture(Unit)
+
+  @Tool fun stageAnyMap(): CompletionStage<Any> = CompletableFuture.completedFuture(mapOf("m" to 3))
+
+  @Tool
+  fun futureMap(): CompletableFuture<Map<String, Int>> =
+    CompletableFuture.completedFuture(mapOf("b" to 2))
+
+  @Tool
+  fun stageIntMap(): CompletionStage<Map<Int, String>> =
+    CompletableFuture.completedFuture(mapOf(1 to "a"))
+
+  @Tool
+  fun stageResponse(): CompletionStage<FunctionResponse> =
+    CompletableFuture.completedFuture(scheduledResponse)
 
   @Tool fun plainResponse(): FunctionResponse = scheduledResponse
 

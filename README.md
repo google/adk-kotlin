@@ -194,9 +194,9 @@ with `CompletableFuture` and Reactive Streams `Publisher`:
     which returns a `CompletableFuture`.
 -   **`@Tool` / `@Param` / `@SingleResult`** annotations work from Java:
     `ReflectiveTools.fromMethod(...)` turns an annotated plain method (including
-    `@SingleResult` `Publisher<T>` single-result tools) into a tool for
-    `javac`-only modules, or KSP can process `@Tool` directly when you build
-    with the Kotlin toolchain.
+    `CompletionStage<T>` and `@SingleResult` `Publisher<T>` single-result tools)
+    into a tool for `javac`-only modules, or KSP can process `@Tool` directly
+    when you build with the Kotlin toolchain.
 
 See [`examples/java/`](examples/java) for runnable ports of this repository's
 agents written entirely in Java.

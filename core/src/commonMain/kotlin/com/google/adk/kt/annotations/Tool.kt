@@ -28,9 +28,9 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * therefore return a data class directly, unlike a hand-written [com.google.adk.kt.tools.BaseTool],
  * whose result must already be JSON-native. Returning a [com.google.adk.kt.types.FunctionResponse]
  * directly from a non-streaming tool unwraps its payload map and per-call `scheduling`. On JVM and
- * Android, a method may also return a `@SingleResult` `Publisher<T>` to run non-streaming and
- * persist its final `FunctionResponse` (a `FunctionResponse` passes through; an empty publisher or
- * `Unit`/`Void` maps to `Unit`; other values wrap under
+ * Android, a method may also return a `CompletionStage<T>` (such as `CompletableFuture<T>`) or a
+ * `@SingleResult` `Publisher<T>` to run non-streaming and persist its final `FunctionResponse` (a
+ * `FunctionResponse` passes through; `null`/`Unit`/`Void` maps to `Unit`; other values wrap under
  * [com.google.adk.kt.tools.BaseTool.RESULT_KEY]). It may also return a
  * [kotlinx.coroutines.flow.Flow] or a streaming Reactive Streams `Publisher`; a `Flow` or
  * `Publisher` of `Event`, `FunctionResponse` (whose `scheduling`, when set, overrides

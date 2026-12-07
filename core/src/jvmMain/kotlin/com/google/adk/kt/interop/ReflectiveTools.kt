@@ -39,8 +39,10 @@ import java.lang.reflect.ParameterizedType
 import java.lang.reflect.Type as JavaType
 import java.lang.reflect.TypeVariable
 import java.lang.reflect.WildcardType
+import java.util.concurrent.CompletionStage
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.future.await
 import kotlinx.coroutines.reactive.asFlow
 import kotlinx.coroutines.reactive.asPublisher
 import org.reactivestreams.Publisher
@@ -55,7 +57,8 @@ import org.reactivestreams.Publisher
  * carries [ToolContext.liveRequests]. Like a KSP tool, the method runs in the calling coroutine and
  * keeps its context (such as MDC), so run blocking methods on a dispatcher meant for blocking work,
  * such as [PublisherRunner.runAsync]'s default; a returned [Publisher] streams unless annotated
- * with [SingleResult] (see [BaseTool.run]).
+ * with [SingleResult], and a returned [CompletionStage] is awaited as a single result (see
+ * [BaseTool.run]).
  */
 @AdkJavaInteropApi
 object ReflectiveTools {
@@ -181,6 +184,8 @@ object ReflectiveTools {
 
     private val returnsPublisher: Boolean =
       Publisher::class.java.isAssignableFrom(method.returnType)
+    private val returnsCompletionStage: Boolean =
+      !returnsPublisher && CompletionStage::class.java.isAssignableFrom(method.returnType)
     private val isSingleResult: Boolean =
       method.isAnnotationPresent(SingleResult::class.java).also { single ->
         require(!single || returnsPublisher) {
@@ -320,6 +325,13 @@ object ReflectiveTools {
           wrapSingleValue(
             BaseSinglePublisherTool.awaitSingleOrNullChecked(publisher as Publisher<Any>, name)
           )
+        }
+        returnsCompletionStage -> {
+          val stage =
+            checkNotNull(result as? CompletionStage<*>) {
+              "CompletionStage tool '$name' returned null instead of a CompletionStage."
+            }
+          wrapSingleValue(stage.await())
         }
         result is Publisher<*> -> {
           // Acts as a returned Flow does, rather than answering with the publisher itself.

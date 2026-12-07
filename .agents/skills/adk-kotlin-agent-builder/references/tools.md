@@ -36,12 +36,13 @@ val agent = LlmAgent(name = "guide", model = model, tools = GuideService().gener
     unconverted. A connected live run streams each value to the model, except an
     `Event`, which goes to the caller; anywhere else, the call fails, so return
     a value instead. On JVM and Android, a `@Tool` method may also return a
-    `@SingleResult` `Publisher<T>` (such as a Reactor `Mono`) to run
-    non-streaming, work in both turn-based and live runs, and persist its final
-    `FunctionResponse` in session history (`FunctionResponse` passes through; an
-    empty publisher or `Unit` becomes `Unit`; other values wrap under `result`).
-    Returning a `FunctionResponse` directly from any non-streaming `@Tool`
-    unwraps its payload map and per-call `scheduling`.
+    `CompletionStage<T>` (such as `CompletableFuture<T>`) or a `@SingleResult`
+    `Publisher<T>` (such as a Reactor `Mono`) to run non-streaming, work in both
+    turn-based and live runs, and persist its final `FunctionResponse` in
+    session history (`FunctionResponse` passes through; `null`/`Unit` becomes
+    `Unit`; other values wrap under `result`). Returning a `FunctionResponse`
+    directly from any non-streaming `@Tool` unwraps its payload map and per-call
+    `scheduling`.
 - Data classes do not need `@Serializable`.
 -   A plain return value reaches the model as `{"result": ...}`; `Unit` becomes
     `{"result": null}` (or no response if `isLongRunning`), and
