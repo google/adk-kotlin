@@ -158,6 +158,9 @@ class PublisherRunner private constructor(private val delegate: Runner) : AutoCl
       PublisherRunner(InMemoryRunner(agent = agent, appName = appName, plugins = plugins))
 
     /** An in-memory runner over an [App], the way to configure plugins and resumability. */
-    @JvmStatic fun inMemory(app: App): PublisherRunner = PublisherRunner(InMemoryRunner(app))
+    @JvmStatic
+    fun inMemory(app: App): PublisherRunner {
+      return PublisherRunner(InMemoryRunner(app))
+    }
   }
 }
