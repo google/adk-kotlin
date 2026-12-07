@@ -15,6 +15,7 @@
  */
 package com.google.adk.kt.processors
 
+import com.google.adk.kt.agents.BackgroundToolCalls
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.LlmAgent.IncludeContents
@@ -90,6 +91,8 @@ internal class ContentsProcessor : LlmRequestProcessor {
           handoffInputId = currentCoroutineContext()[HandoffInput]?.eventId,
           answerIds = answerIds,
           keptCallIds = liveRun?.historyKeptCallIds.orEmpty(),
+          keepLaterSplitTurnCalls =
+            liveRun != null && currentCoroutineContext()[BackgroundToolCalls.Key] != null,
         )
     liveRun?.historyAnswerIds = answerIds
 

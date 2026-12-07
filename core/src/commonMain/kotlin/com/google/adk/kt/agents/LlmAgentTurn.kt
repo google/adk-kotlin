@@ -1980,7 +1980,15 @@ internal class LlmAgentTurn(
     // A sender cancelled mid-append stops here, so the request replays on the next connection.
     currentCoroutineContext().ensureActive()
     when (input) {
-      is RealtimeInput -> sendingToConnection { connection.sendRealtime(input) }
+      is RealtimeInput -> {
+        if (
+          (input is RealtimeInput.ActivityStart || input is RealtimeInput.AudioStreamEnd) &&
+            currentCoroutineContext()[BackgroundToolCalls.Key] != null
+        ) {
+          nodePath()?.let(liveRun()::recordTurnBoundary)
+        }
+        sendingToConnection { connection.sendRealtime(input) }
+      }
       is ContentInput -> {
         val sent = input.contentWithRole()
         val toSend =
@@ -2008,6 +2016,13 @@ internal class LlmAgentTurn(
                 }
               }
           }
+        if (
+          !input.partial &&
+            !input.answersTools &&
+            currentCoroutineContext()[BackgroundToolCalls.Key] != null
+        ) {
+          nodePath()?.let(liveRun()::recordTurnBoundary)
+        }
         sendingToConnection { connection.sendContent(toSend, input.partial) }
         // Only once written, so a write replayed after a drop does not count as answered early. A
         // reply that overtakes this record can still reach the round first, as speech before it.
