@@ -781,7 +781,9 @@ open class Context(
    * @param raiseOnWait When `true` and [node] is a [Workflow] or sets [Node.waitForOutput] but
    *   finishes without an output, aborts this node's run like an interrupt, without recording one:
    *   this node completes with any output it already produced, or else waits only if it sets
-   *   [Node.waitForOutput].
+   *   [Node.waitForOutput]. After a handoff to another agent, the last agent is checked instead,
+   *   unless [node] is single-turn or the last agent is another [LlmAgent] (neither counts as
+   *   waiting).
    * @throws IllegalStateException if this node does not set `rerunOnResume = true`, if this node
    *   already produced or delegated its output and [useAsOutput] is `true`, or, outside a node
    *   activation, if the invocation is not on the node path, which needs an [LlmAgent] run as
@@ -1040,7 +1042,7 @@ open class Context(
     // A non-agent's transfer fails in the transfer loop instead.
     if (node !is BaseAgent) return
     // A single-turn node's target is followed, as ADK Python runs it inline.
-    if ((node as? LlmAgent)?.nodeMode(invocationContext) == AgentMode.SINGLE_TURN) return
+    if (asSingleTurnAgent(node) != null) return
     val state = hop.requireNodeState()
     if (state.failure != null || state.isPaused) return
     // The target stays out of the message: the model chose it.
@@ -1062,8 +1064,7 @@ open class Context(
     overrideIsolationScope: String?,
   ): Context {
     // A single-turn node's targets reply for it, as ADK Python runs them inline in its turn.
-    val singleTurn =
-      (node as? LlmAgent)?.takeIf { it.nodeMode(invocationContext) == AgentMode.SINGLE_TURN }
+    val singleTurn = asSingleTurnAgent(node)
     val root = generateSequence(this) { it.parent }.last()
     // In a live run they also run turn-based, and so does any hop from inside such a target, though
     // the run above it is live.
@@ -1311,17 +1312,28 @@ open class Context(
     return childState.output
   }
 
-  /**
-   * Whether [childContext], a run of [node], ended without the output that [node], a [Workflow] or
-   * a node that sets [Node.waitForOutput], waits for.
-   */
+  /** Whether [childContext], a run of [node], ended without the output it waits for. */
   private fun leftWaiting(node: Node, childContext: Context): Boolean {
     val childState = childContext.requireNodeState()
-    return childState.node === node &&
-      !childState.hasProducedOutput &&
+    return !childState.hasProducedOutput &&
       childContext.actions.transferToAgent == null &&
-      (childState.node is Workflow || childState.node.waitForOutput)
+      waitsForOutput(node, childState.node)
   }
+
+  /** Whether the run of [node] that ended on [last] should wait for an output. */
+  private fun waitsForOutput(node: Node, last: Node): Boolean =
+    when {
+      last === node -> node is Workflow || node.waitForOutput
+      // A single-turn node's transfer target runs as part of its turn.
+      asSingleTurnAgent(node) != null -> false
+      // Match existing behavior and ADK Python, where LlmAgent transfer targets do not wait.
+      last is LlmAgent -> false
+      else -> last.waitForOutput
+    }
+
+  /** Returns [node] if it is an [LlmAgent] running in [AgentMode.SINGLE_TURN] on this context. */
+  private fun asSingleTurnAgent(node: Node): LlmAgent? =
+    (node as? LlmAgent)?.takeIf { it.nodeMode(invocationContext) == AgentMode.SINGLE_TURN }
 
   internal fun requireNodeState(): NodeExecutionState =
     checkNotNull(nodeState) { "This member is available only on a node activation context." }
