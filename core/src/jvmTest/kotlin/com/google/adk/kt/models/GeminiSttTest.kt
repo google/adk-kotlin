@@ -17,11 +17,15 @@
 
 package com.google.adk.kt.models
 
+import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.types.AudioTranscriptionConfig
 import com.google.adk.kt.types.AutomaticActivityDetection
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.StartSensitivity
 import com.google.adk.kt.types.toGenaiSdk
 import com.google.common.truth.Truth.assertThat
@@ -58,6 +62,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -73,6 +78,9 @@ import kotlinx.coroutines.yield
  * Covers [GeminiStt] with the Live API faked by sessions whose server messages each test scripts in
  * response to what the transform sends. Each audio frame is 10 ms of 16 kHz audio marked with its
  * index, so the frames a session got read back as indices.
+ *
+ * The Runner-level tests cover the plain end-to-end path through `CascadeLive` and
+ * `InMemoryRunner`, so the other tests here focus on the stage's own behavior.
  */
 class GeminiSttTest {
 
@@ -1209,6 +1217,92 @@ class GeminiSttTest {
     assertThat(testScheduler.currentTime).isLessThan(6_000)
   }
 
+  @Test
+  fun cascade_answersASpokenQuestion() =
+    runBlocking<Unit> {
+      live.script = ::answersOneQuestion
+      val reasoner = ScriptedReasoner(listOf(listOf(modelText("It is sunny."))))
+      val echoTts = TextToSpeech { text ->
+        flow {
+          val reply = text.toList().joinToString("")
+          emit(
+            TtsEvent.Audio(
+              AudioChunk(Blob(mimeType = "audio/pcm", data = reply.encodeToByteArray()))
+            )
+          )
+          emit(TtsEvent.SpokenOutput(reply))
+        }
+      }
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(RealtimeInput.Audio(chunk(1).blob))
+      queue.sendRealtime(RealtimeInput.Audio(chunk(2).blob))
+      queue.sendRealtime(RealtimeInput.ActivityEnd)
+
+      val events =
+        runCascadeLive(CascadeLive(reasoner, stt(), echoTts), queue) { !it.turnComplete }.events
+
+      assertThat(reasoner.requests[0].contents.last())
+        .isEqualTo(Content(role = Role.USER, parts = listOf(Part(text = "What is the weather?"))))
+      assertThat(
+          events.mapNotNull { event -> event.inputTranscription?.let { it.text to it.finished } }
+        )
+        .containsExactly(
+          "what is" to false,
+          "what is the weather" to false,
+          "What is the weather?" to true,
+        )
+        .inOrder()
+      assertThat(
+          events.mapNotNull { it.content?.parts?.firstOrNull()?.inlineData?.data?.decodeToString() }
+        )
+        .containsExactly("It is sunny.")
+    }
+
+  @Test
+  fun speechOverTheAgent_interruptsIt() =
+    runBlocking<Unit> {
+      // The server finalizes a question at frame 2 and hears new speech at frame 3.
+      live.script = { session, sent ->
+        if (sent.kind == "audio") {
+          when (session.audio.size) {
+            1 -> session.reply(activity(START), interim("what is the weather"))
+            2 -> session.reply(final("What is the weather?"), GENERATION_COMPLETE, activity(END))
+            3 -> session.reply(activity(START))
+          }
+        }
+      }
+      val speaking = CompletableDeferred<Unit>()
+      // One second of audio, so the reply is still playing at frame 3.
+      val waitingTts = TextToSpeech { text ->
+        flow {
+          text.collect {}
+          emit(
+            TtsEvent.Audio(
+              AudioChunk(Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(48000)))
+            )
+          )
+          speaking.complete(Unit)
+          awaitCancellation()
+        }
+      }
+      val cascade =
+        CascadeLive(ScriptedReasoner(listOf(listOf(modelText("It is sunny.")))), stt(), waitingTts)
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(RealtimeInput.Audio(chunk(1).blob))
+      queue.sendRealtime(RealtimeInput.Audio(chunk(2).blob))
+
+      val events = coroutineScope {
+        launch {
+          speaking.await()
+          queue.sendRealtime(RealtimeInput.Audio(chunk(3).blob))
+        }
+        runCascadeLive(cascade, queue) { !it.interrupted }.events
+      }
+
+      assertThat(events.last().interrupted).isTrue()
+      assertThat(events.none { it.turnComplete }).isTrue()
+    }
+
   /** What the transform sent: one realtime input. */
   private class Sent(
     val audio: GenAiBlob? = null,
@@ -1368,5 +1462,20 @@ class GeminiSttTest {
         // The microphone stays open without sending more audio.
         if (endless) awaitCancellation()
       }
+
+    /** A server that hears speech in the first frame and finalizes it at the end of the stream. */
+    private fun answersOneQuestion(session: FakeSession, sent: Sent) {
+      if (session.audio == listOf(1)) {
+        session.reply(
+          activity(START),
+          interim("what is"),
+          interim("what is"),
+          interim("what is the weather"),
+        )
+      }
+      if (sent.kind == "audio_stream_end") {
+        session.reply(final(" What is the weather? "), GENERATION_COMPLETE, activity(END))
+      }
+    }
   }
 }

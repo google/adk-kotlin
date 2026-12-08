@@ -16,7 +16,9 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.annotations.ExperimentalPrewarmingApi
+import com.google.adk.kt.models.CascadeLive
 import com.google.adk.kt.models.Gemini
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
@@ -142,11 +144,13 @@ private fun aggregateTokens(first: Int?, second: Int?): Int? =
  * `gemini`. Python instead reads the backend from the environment (`vertex_ai` in enterprise mode)
  * for every Gemini id and for that last case.
  */
-// Only reads which model a pool wraps, which is not experimental behavior.
-@OptIn(ExperimentalPrewarmingApi::class)
+// Only reads which model a pool or a cascade wraps, which is not experimental behavior.
+@OptIn(ExperimentalPrewarmingApi::class, ExperimentalCascadeLiveApi::class)
 internal fun genAiSystemName(model: Model): String {
   // A pool reports the system of the model whose connections it keeps.
   if (model is PrewarmingLiveModel) return genAiSystemName(model.model)
+  // A cascade reports the system of its reasoning model, which serves its non-live calls.
+  if (model is CascadeLive) return genAiSystemName(model.model)
   val name = model.shortName
   val provider = name.substringBefore('/', missingDelimiterValue = "").lowercase()
   return when {

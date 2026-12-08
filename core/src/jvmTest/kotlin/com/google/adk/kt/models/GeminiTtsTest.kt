@@ -17,10 +17,13 @@
 
 package com.google.adk.kt.models
 
+import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
+import com.google.adk.kt.events.Event
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.PrebuiltVoiceConfig
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SpeechConfig
 import com.google.adk.kt.types.VoiceConfig
 import com.google.common.truth.Truth.assertThat
@@ -48,6 +51,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -58,6 +62,9 @@ import kotlinx.coroutines.yield
 /**
  * Covers [GeminiTts] with the Gemini API faked: each segment is "synthesized" as its UTF-8 bytes,
  * so the audio shows which text was synthesized and in what order it was delivered.
+ *
+ * The Runner-level tests cover the plain end-to-end path through `CascadeLive` and
+ * `InMemoryRunner`, so the other tests here focus on the stage's own behavior.
  */
 class GeminiTtsTest {
 
@@ -487,6 +494,111 @@ class GeminiTtsTest {
       assertThat(speech.texts).containsExactly("One.")
     }
 
+  // --- Through CascadeLive and the Runner ---
+
+  @Test
+  fun cascade_speaksTheReplySentenceBySentence() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(
+              modelText("Hello there. How ", partial = true),
+              modelText("are you?", partial = true),
+              modelText("Hello there. How are you?"),
+            )
+          )
+        )
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(said("hi"))
+
+      val run =
+        runCascadeLive(CascadeLive(reasoner, ScriptedStt(), tts()), queue) { event ->
+          !event.turnComplete
+        }
+
+      assertThat(speech.texts).containsExactly("Hello there.", "How are you?").inOrder()
+      // Each sentence's audio, then its text as spoken; the full reply is stored once.
+      assertThat(run.events.mapNotNull { it.speechStep() })
+        .containsExactly(
+          "audio/pcm;rate=24000: Hello there.",
+          "spoken: Hello there. ",
+          "audio/pcm;rate=24000: How are you?",
+          "spoken: How are you?",
+          "final: Hello there. How are you?",
+        )
+        .inOrder()
+      assertThat(run.session.events.mapNotNull { it.outputTranscription?.text })
+        .containsExactly("Hello there. How are you?")
+    }
+
+  @Test
+  fun cascade_bargeIn_cancelsTheSynthesisInProgress() =
+    runBlocking<Unit> {
+      speech.held["Two."] = CompletableDeferred()
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(modelText("One. Two.")), listOf(modelText("Sure."))))
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(said("hi"))
+
+      val run =
+        runCascadeLive(CascadeLive(reasoner, ScriptedStt(), tts()), queue) { event ->
+          if (event.partial && event.outputTranscription?.text == "One. ") {
+            // The user speaks while the second sentence is still being synthesized.
+            waitUntil { "Two." in speech.texts }
+            queue.sendRealtime(said(SPEECH_ONSET))
+          }
+          if (event.interrupted) queue.sendRealtime(said("and tomorrow"))
+          !event.turnComplete
+        }
+
+      assertThat(speech.closed).contains("Two.")
+      assertThat(run.events.mapNotNull { it.speechStep() })
+        .containsExactly(
+          "audio/pcm;rate=24000: One.",
+          "spoken: One. ",
+          "final: One. ",
+          "interrupted",
+          "audio/pcm;rate=24000: Sure.",
+          "spoken: Sure.",
+          "final: Sure.",
+        )
+        .inOrder()
+      // History keeps only the sentence that was spoken.
+      assertThat(
+          reasoner.requests[1]
+            .contents
+            .filter { it.role == Role.MODEL }
+            .flatMap { content -> content.parts.mapNotNull { it.text } }
+        )
+        .containsExactly("One. ")
+    }
+
+  /** A client audio frame that [ScriptedStt] reads as [text]. */
+  private fun said(text: String) =
+    RealtimeInput.Audio(Blob(mimeType = "audio/pcm", data = text.encodeToByteArray()))
+
+  /** What this event plays or records: an audio chunk, a spoken sentence, or the interruption. */
+  private fun Event.speechStep(): String? {
+    val audio = content?.parts?.firstNotNullOfOrNull { it.inlineData }
+    val transcription = outputTranscription
+    return when {
+      audio != null -> "${audio.mimeType}: ${audio.data?.decodeToString()}"
+      transcription != null -> "${if (partial) "spoken" else "final"}: ${transcription.text}"
+      interrupted -> "interrupted"
+      else -> null
+    }
+  }
+
+  /** Reads [SPEECH_ONSET] as speech onset and any other audio frame as a finished user turn. */
+  private class ScriptedStt : SpeechToText {
+    override fun transcribe(audio: Flow<AudioChunk>): Flow<SttEvent> = audio.map { chunk ->
+      val text = chunk.blob.data!!.decodeToString()
+      if (text == SPEECH_ONSET) SttEvent.SpeechStarted
+      else SttEvent.Transcript(text, partial = false)
+    }
+  }
+
   // --- Relabeling the audio ---
 
   @Test
@@ -608,6 +720,9 @@ class GeminiTtsTest {
   companion object {
     /** An emoji outside the Basic Multilingual Plane: one code point, a surrogate pair of chars. */
     private const val EMOJI = "\uD83D\uDE00"
+
+    /** The audio [ScriptedStt] reads as the user starting to speak. */
+    private const val SPEECH_ONSET = "<speech onset>"
 
     private fun l16(text: String) =
       Blob(mimeType = "audio/l16; rate=24000; channels=1", data = text.encodeToByteArray())
