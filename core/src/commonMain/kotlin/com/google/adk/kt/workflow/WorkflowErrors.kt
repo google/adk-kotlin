@@ -61,9 +61,9 @@ class WorkflowConfigurationException(message: String) : IllegalArgumentException
 
 /**
  * Thrown when a node run outside a node activation, such as under a tool a model calls, does what
- * such a run can't support yet: it pauses for input or is left waiting on the user, a `raiseOnWait`
- * child ends without an output, or it requests a `transfer_to_agent` handoff or hands off out of
- * the run. Like [WorkflowConfigurationException], it is never retried.
+ * such a run can't support yet: it pauses for input or is left waiting on the user, or a
+ * `raiseOnWait` child ends without an output. Like [WorkflowConfigurationException], it is never
+ * retried.
  */
 internal class UnsupportedWorkflowException(message: String) : IllegalStateException(message)
 
