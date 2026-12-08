@@ -24,7 +24,8 @@ import kotlinx.coroutines.flow.Flow
  *
  * The returned flow must complete once its text flow completes and the audio is emitted, because
  * the turn ends only then; when the user interrupts, `CascadeLive` cancels its collection, so
- * implementations stop in-flight synthesis on cancellation.
+ * implementations stop in-flight synthesis on cancellation. To implement a stage in Java, extend
+ * `BasePublisherTextToSpeech`.
  */
 @ExperimentalCascadeLiveApi
 fun interface TextToSpeech {

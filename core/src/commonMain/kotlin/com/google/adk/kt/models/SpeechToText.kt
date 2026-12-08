@@ -26,7 +26,7 @@ import kotlinx.coroutines.flow.Flow
  *
  * A segment ends when the client signals the end of its activity or audio stream; the returned flow
  * must complete once its audio flow completes and its last events are emitted, because the next
- * segment waits for it.
+ * segment waits for it. To implement a stage in Java, extend `BasePublisherSpeechToText`.
  */
 @ExperimentalCascadeLiveApi
 fun interface SpeechToText {
