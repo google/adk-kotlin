@@ -1,0 +1,34 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.google.adk.kt.models
+
+import com.google.common.truth.Truth.assertThat
+import kotlin.test.Test
+
+/** Covers which HTTP status codes warrant retrying a request. */
+class HttpErrorCodesTest {
+
+  @Test
+  fun transientStatuses_areTransientHttpErrorCodes() {
+    for (code in listOf(408, 429, 500, 502, 503, 504, 529)) {
+      assertThat(code.isTransientHttpErrorCode()).isTrue()
+    }
+    for (code in listOf(200, 400, 401, 403, 404, 501)) {
+      assertThat(code.isTransientHttpErrorCode()).isFalse()
+    }
+  }
+}

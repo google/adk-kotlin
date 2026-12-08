@@ -118,6 +118,20 @@ internal constructor(
   }
 
   /**
+   * Opens a live session on this model with a [config] the caller built, such as [GeminiStt]'s
+   * transcription-only one. Unlike [connect], it returns once the setup is sent, without waiting
+   * for the server to confirm it.
+   */
+  internal suspend fun openLiveSession(config: GenAiLiveConnectConfig): LiveSessionHandle =
+    openHandle(
+      name,
+      config.copy(httpOptions = requestHttpOptions.withApiVersion(requestApiVersion)),
+      currentCoroutineContext().minusKey(Job),
+      // A transport cancellation is a drop, which GeminiStt opens again like any other.
+      openCancelled = ::SessionClosedException,
+    )
+
+  /**
    * Creates a [Gemini] instance from a preconfigured GenAI SDK [Client] for callers that need a
    * custom transport or auth. Each generate request and live connection appends ADK's tracking tag
    * to the client's `user-agent` and `x-goog-api-client` headers, naming the detected hosting
@@ -268,12 +282,16 @@ internal constructor(
 
   /**
    * Opens the live session off the caller's cancellation, so a cancelled open closes the socket the
-   * SDK would otherwise orphan instead of leaking it.
+   * SDK would otherwise orphan instead of leaking it. If the open itself is cancelled while the
+   * caller is active, [openCancelled] builds the exception to throw.
    */
   private suspend fun openHandle(
     modelName: String,
     config: GenAiLiveConnectConfig,
     callerContext: CoroutineContext,
+    openCancelled: (CancellationException) -> Exception = {
+      IllegalStateException("The live session failed to open.", it)
+    },
   ): LiveSessionHandle {
     val opener = live
     @Suppress("UnsafeCoroutineCrossing") // Only locals the caller hands over cross the scope.
@@ -283,9 +301,7 @@ internal constructor(
       opening.await().also { currentCoroutineContext().ensureActive() }
     } catch (e: CancellationException) {
       // The open's own cancellation must not cancel an active caller; wrap it as the pump does.
-      if (currentCoroutineContext().isActive) {
-        throw IllegalStateException("The live session failed to open.", e)
-      }
+      if (currentCoroutineContext().isActive) throw openCancelled(e)
       // Closed once it opens; cancelling the open instead is what loses the socket.
       @Suppress("UnsafeCoroutineCrossing") // Same reason as above.
       val unusedCloser =
