@@ -792,9 +792,15 @@ internal class LiveStreamingTools(
     currentCoroutineContext().ensureActive()
     val content = answer.content ?: return
     val request = LiveRequest(ContentInput(content))
+    // A pending answer whose stream starts after it is never held, so the stream's values follow
+    // it.
+    val ids = content.parts.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }
+    val holdable = active.load().none { !it.inBackground && it.callId in ids }
     // A background answer can land after later turns, which the next run's history must keep.
     val marked = answer.customMetadata.orEmpty() + (OUT_OF_TURN_ANSWER_KEY to true)
     val delivered = ToolEvent(answer.copy(customMetadata = marked), taken = ready)
+    // Only a live node's round reads these, while it holds; its end clears them.
+    if (!holdable) queue.markAnswerUnheld(answer.id)
     val job = currentCoroutineContext().job
     val enqueuing = AtomicBoolean(false)
     val queued = CompletableDeferred<Unit>()
@@ -808,7 +814,7 @@ internal class LiveStreamingTools(
         queuedAnswers.mutate { answers -> answers + queuedAnswer }
         // Drop or untrack the answer if the queue closed or a stop cancelled the call.
         when {
-          !queue.enqueue(request, ownAnswer = true) -> {
+          !queue.enqueue(request, ownAnswer = true, holdable = holdable) -> {
             queuedAnswers.mutate { answers -> answers - queuedAnswer }
           }
           !job.isActive -> {

@@ -2731,20 +2731,16 @@ internal class LlmAgentTurn(
     }
   }
 
-  @OptIn(FrameworkInternalApi::class)
   private suspend fun handleFunctionCalls(
     actionEvent: Event,
     tools: Map<String, BaseTool>,
     emitEvent: suspend (Event) -> Unit,
   ): Event? {
     val calls = actionEvent.functionCalls()
-    // Ordinary calls beside a handover or a finish, or in a live chat node, answer in their turn.
+    // Ordinary calls beside a handover or a finish answer in their turn.
     val hasHandover = calls.any { it.name in tools && it.name in TURN_STEERING_TOOL_NAMES }
-    val chatNode =
-      context.frameworkData.nodeContext != null && agent.nodeMode(context) == AgentMode.CHAT
-    val nonBlockingOnly = hasHandover || chatNode
     val (background, functionCalls) =
-      calls.partition { liveTools != null && runsInBackground(tools[it.name], nonBlockingOnly) }
+      calls.partition { liveTools != null && runsInBackground(tools[it.name], hasHandover) }
     val liveSessionId = actionEvent.liveSessionId
     val sequential = context.runConfig?.toolExecutionMode == ToolExecutionMode.SEQUENTIAL
     if (liveTools != null && background.isNotEmpty()) {

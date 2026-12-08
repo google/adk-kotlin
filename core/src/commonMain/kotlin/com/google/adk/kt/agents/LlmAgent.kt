@@ -45,6 +45,7 @@ import com.google.adk.kt.processors.IdentityProcessor
 import com.google.adk.kt.processors.InstructionsProcessor
 import com.google.adk.kt.processors.LlmRequestProcessor
 import com.google.adk.kt.processors.LlmResponseProcessor
+import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.processors.OutputSchemaProcessor
 import com.google.adk.kt.processors.RequestConfirmationProcessor
 import com.google.adk.kt.processors.RequestCredentialProcessor
@@ -73,6 +74,7 @@ import com.google.adk.kt.workflow.unsupportedLiveTaskDelegation
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmStatic
 import kotlin.jvm.JvmSynthetic
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -560,10 +562,15 @@ class LlmAgent(
           emitAll(
             events.transformWhile { event ->
               if (round.live && event.hasFileData()) round.recordingIds += event.id
-              emitRoundEvent(context, event, round, finish, toolsByName)
+              emitRoundEvent(context, event, round, finish, toolsByName).also { goesOn ->
+                if (goesOn && liveRun != null) updateAnswerHold(liveRun, round)
+              }
             }
           )
         } finally {
+          // Dropped before another live node can claim the queue; the session keeps their events.
+          if (round.hold != null) liveRun?.requestQueue?.dropHeldAnswers()
+          liveRun?.requestQueue?.clearUnheldAnswers()
           claim?.release()
         }
         // Only now has a live round's connection closed; see DelegationRound.heldEvents.
@@ -613,6 +620,49 @@ class LlmAgent(
       if (!canStartNextRound(round, agentContext)) return@flow
     }
   }
+
+  /**
+   * Holds this agent's background tool answers from the model while [round]'s delegating step,
+   * whose calls came in several model messages, still waits on calls the caller doesn't answer. A
+   * live model that hears only some of them may call again, which ends the step and stops the rest;
+   * the step's end keeps their answers for the next round. A chat that can delegate also holds them
+   * while the model's turn that called tools is open, for at most a second, as it may still
+   * delegate or call more in a later message.
+   */
+  private fun updateAnswerHold(liveRun: LiveRun, round: DelegationRound) {
+    val waitsOnOwnCalls =
+      round.splitStep &&
+        round.delegations.isNotEmpty() &&
+        !round.pendingLongRunningCalls.containsAll(round.callsDue)
+    val turnOpen =
+      round.trackSplitTurns && round.turnCalls.isNotEmpty() && !round.turnEnded && delegatesToTasks
+    val hold =
+      when {
+        waitsOnOwnCalls -> STEP_HOLD
+        turnOpen -> round.turns
+        else -> null
+      }
+    if (hold == round.hold) return
+    val queue = liveRun.requestQueue
+    // A new turn's hold first lets the answers held for the one before it through.
+    if (hold == null || (hold != STEP_HOLD && round.hold != null)) queue.releaseHeldAnswers()
+    when (hold) {
+      null -> {}
+      STEP_HOLD -> queue.holdBackgroundAnswers()
+      else -> queue.holdBackgroundAnswersForTurn()
+    }
+    round.turnHoldEnds =
+      if (hold == null || hold == STEP_HOLD) null
+      else TimeSource.Monotonic.markNow() + LiveRequestQueue.TURN_HOLD
+    round.hold = hold
+  }
+
+  /** Whether [event] carries a background answer [round]'s hold keeps from the model for now. */
+  private fun isHeldAnswer(context: Context, event: Event, round: DelegationRound): Boolean =
+    round.holdsAnswers &&
+      event.functionResponses().isNotEmpty() &&
+      event.customMetadata?.get(OUT_OF_TURN_ANSWER_KEY) == true &&
+      context.invocationContext.liveRun?.requestQueue?.isAnswerUnheld(event.id) != true
 
   /** What one round of [runWithDelegations], [live] or turn-based, has seen so far. */
   private class DelegationRound(
@@ -701,6 +751,28 @@ class LlmAgent(
      * Whether a live round ended at a `transfer_to_agent` handoff, which the dispatch loop runs.
      */
     var handedOff = false
+
+    /** What holds its agent's background answers: [STEP_HOLD], a turn's number, or nothing. */
+    var hold: Int? = null
+
+    /** Whether this live round holds its agent's background tool answers from the model. */
+    val holdsAnswers: Boolean
+      get() = hold != null && !turnHoldExpired()
+
+    /** When the queue lets a turn's held answers through by itself; null outside a turn's hold. */
+    var turnHoldEnds: TimeSource.Monotonic.ValueTimeMark? = null
+
+    /** Whether an answer the model has not heard yet kept the turn open. */
+    var heldAnswerUnheard = false
+
+    /** Whether the queue has let this turn's held answers through. */
+    fun turnHoldExpired(): Boolean = turnHoldEnds?.hasPassedNow() == true
+
+    /** How many model turns this round has started after its first. */
+    var turns = 0
+
+    /** Whether this round's delegating step has calls from more than one model message. */
+    var splitStep = false
 
     /** Whether a tool in this round paused the run with [NodeInterruptedException]. */
     var paused = false
@@ -1156,6 +1228,11 @@ class LlmAgent(
     }
     if (answeredIds.isNotEmpty()) round.answerEventCalls[event.id] = answeredIds
     val branch = context.invocationContext.branch
+    // The queue let the answers held for this turn through at its limit, so the model heard them.
+    if (round.heldAnswerUnheard && round.turnHoldExpired()) round.turnEnded = true
+    if (round.holdsAnswers && round.delegations.isEmpty() && isHeldAnswer(context, event, round)) {
+      round.heldAnswerUnheard = true
+    }
     if (round.trackSplitTurns && round.delegations.isEmpty()) {
       trackTurnCalls(event, round, branch, toolsByName)
     }
@@ -1207,6 +1284,7 @@ class LlmAgent(
       // on.
       if (round.trackSplitTurns) {
         round.stepCalls = round.turnCalls.toSet()
+        round.splitStep = !waitedCallIds(event, toolsByName).containsAll(round.stepCalls)
         round.callsDue += round.stepCalls - round.answeredCalls
         round.unwrittenCalls += round.stepCalls - round.writtenCalls
       } else {
@@ -1265,6 +1343,7 @@ class LlmAgent(
             round.deferredTransfer = deferredTransferIn(event, toolsByName)
           }
           val added = waitedCallIds(event, toolsByName)
+          round.splitStep = true
           if (added.isNotEmpty()) {
             recordTurnCalls(round, event, added)
             round.stepCalls += added
@@ -1286,7 +1365,11 @@ class LlmAgent(
           return true
         }
       }
-      if (event.functionResponses().isNotEmpty()) round.turnEnded = true
+      // A held answer, unheard by the model, leaves its turn open for the turn's later messages.
+      if (event.functionResponses().isNotEmpty()) {
+        val held = !round.waitsOnTheCaller && isHeldAnswer(context, event, round)
+        if (held) round.heldAnswerUnheard = true else round.turnEnded = true
+      }
     }
     if (startsModelRound(event, branch, round)) return false
     // The handoff waits for the delegated tasks, as in Python, so its response comes later.
@@ -1316,13 +1399,42 @@ class LlmAgent(
     if (withoutTransfer.content == null || withoutTransfer.content.parts.isNotEmpty()) {
       val rejected = withFinishTaskRejected(withoutTransfer)
       // Speech goes out now after what was held; the rest waits unless only the caller can answer.
-      if (continues && (round.waitsOnTheCaller || carriesSpeech(rejected))) {
+      val goesOutNow = continues && (round.waitsOnTheCaller || carriesSpeech(rejected))
+      if (round.live && rejected.functionResponses().isNotEmpty()) {
+        holdBeforeDelegation(round, rejected, toolsByName)
+        if (goesOutNow) {
+          context.invocationContext.liveRun?.let { emitHeldEvents(context, it, round) }
+        }
+      } else if (goesOutNow) {
         emitAfterHeld(context, round, rejected)
       } else {
         emitEnding(context, round, rejected)
       }
     }
     return continues
+  }
+
+  /**
+   * Holds [answer] ahead of [round]'s held delegation when an earlier message made the calls it
+   * answers. A live model reads its history in stored order, and one that sees its task called
+   * before these answers may call everything again. An answer recording a deferred handoff stays
+   * after the delegation, which would otherwise clear the handoff for a resume.
+   */
+  private fun holdBeforeDelegation(
+    round: DelegationRound,
+    answer: Event,
+    toolsByName: Map<String, BaseTool>,
+  ) {
+    val answered = answer.functionResponses().mapNotNullTo(mutableSetOf()) { it.id }
+    val delegation =
+      round.heldEvents.indexOfFirst { taskDelegationsIn(it, toolsByName).isNotEmpty() }
+    val callsLater =
+      delegation < 0 ||
+        answer.customMetadata?.containsKey(DEFERRED_HANDOFF_KEY) == true ||
+        round.heldEvents.drop(delegation).any { held ->
+          held.functionCalls().any { it.id in answered }
+        }
+    if (callsLater) round.heldEvents += answer else round.heldEvents.add(delegation, answer)
   }
 
   /**
@@ -1351,6 +1463,8 @@ class LlmAgent(
         round.writtenCalls.clear()
         round.answerEventCalls.clear()
         round.turnEnded = false
+        round.heldAnswerUnheard = false
+        round.turns++
       }
       recordTurnCalls(round, event, waitedCallIds(event, toolsByName))
     }
@@ -1980,6 +2094,9 @@ class LlmAgent(
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
 
     private val logger = LoggerFactory.getLogger(LlmAgent::class)
+
+    /** [DelegationRound.hold] while a delegating step waits on its own calls. */
+    private const val STEP_HOLD = -1
 
     /**
      * Throws [IllegalArgumentException] if [agent] runs as a child node, as a task or single-turn

@@ -33,16 +33,19 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Bounds a receive whose failure mode is a hang. */
 private val GUARD_TIMEOUT = 10.seconds
@@ -466,9 +469,109 @@ class LiveRequestQueueTest {
       assertSame(earlier, queue.receiveAll().single())
     }
   }
+
+  @Test
+  fun holdBackgroundAnswers_untilReleased_passesOtherInputAndKeepsHoldableAnswersInOrder() =
+    runBlocking {
+      val queue = LiveRequestQueue()
+      queue.holdBackgroundAnswers()
+
+      assertTrue(queue.sendHoldable("lookup", "c1"))
+      queue.sendContent(userFunctionResponse("approve", "c2", mapOf("ok" to true)))
+      queue.sendOwnAnswer(userFunctionResponse("ticker", "c3", mapOf("tick" to 1)))
+      assertTrue(queue.sendHoldable("notify", "c4"))
+      queue.sendContent(userMessage("hello"))
+      queue.releaseHeldAnswers()
+      queue.close()
+
+      val received = queue.receiveAll().map { it.answerIdOrText() }
+      assertEquals(listOf("c2", "c3", "hello", "c1", "c4"), received)
+    }
+
+  @Test
+  fun holdBackgroundAnswers_dropOrDiscard_dropsHeldAnswers() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdBackgroundAnswers()
+    val notify = LiveRequest(ContentInput(userFunctionResponse("notify", "c2", mapOf("n" to 2))))
+    assertTrue(queue.sendHoldable("lookup", "c1"))
+    assertTrue(queue.enqueue(notify, ownAnswer = true, holdable = true))
+    assertTrue(queue.sendHoldable("cache", "c3"))
+    queue.sendContent(userMessage("hello"))
+    // Reading the caller's turn first leaves the three answers held when the discards come.
+    assertEquals("hello", queue.receiveRequest()?.text())
+
+    queue.discardAnswersTo(listOf("c1"))
+    queue.discardRequests(listOf(notify))
+    queue.releaseHeldAnswers()
+    queue.holdBackgroundAnswers()
+    assertTrue(queue.sendHoldable("watch", "c4"))
+    queue.dropHeldAnswers()
+    assertTrue(queue.sendHoldable("ping", "c5"))
+    queue.close()
+
+    assertEquals(listOf("c3", "c5"), queue.receiveAll().map { it.answerIdOrText() })
+  }
+
+  @Test
+  fun holdBackgroundAnswersForTurn_withNothingElseQueued_releasesThemAtItsLimit() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdBackgroundAnswersForTurn()
+    assertTrue(queue.sendHoldable("lookup", "c1"))
+
+    assertNull(withTimeoutOrNull(500.milliseconds) { queue.receiveRequest() })
+    assertEquals("c1", withTimeout(2.seconds) { queue.receiveRequest() }?.answerIdOrText())
+  }
+
+  @Test
+  fun holdBackgroundAnswersForTurn_thenAStepHold_keepsThemPastItsLimit() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdBackgroundAnswersForTurn()
+    assertTrue(queue.sendHoldable("lookup", "c1"))
+    queue.holdBackgroundAnswers()
+    queue.sendContent(userMessage("hello"))
+    assertEquals("hello", queue.receiveRequest()?.text())
+
+    assertNull(withTimeoutOrNull(1500.milliseconds) { queue.receiveRequest() })
+    queue.releaseHeldAnswers()
+    assertEquals("c1", queue.receiveRequest()?.answerIdOrText())
+  }
+
+  @Test
+  fun holdBackgroundAnswersForTurn_dropQueuedBeforeItsLimit_dropsThem() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdBackgroundAnswersForTurn()
+    assertTrue(queue.sendHoldable("lookup", "c1"))
+    queue.sendContent(userMessage("first"))
+    assertEquals("first", queue.receiveRequest()?.text())
+    queue.dropHeldAnswers()
+    queue.sendContent(userMessage("hello"))
+
+    delay(1100.milliseconds)
+
+    assertEquals("hello", queue.receiveRequest()?.text())
+  }
+
+  @Test
+  fun holdBackgroundAnswers_closedWhileHolding_dropsTheHeldAnswers() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.holdBackgroundAnswers()
+    assertTrue(queue.sendHoldable("lookup", "c1"))
+    queue.sendContent(userMessage("hello"))
+    queue.close()
+
+    val queued = queue.sendHoldable("notify", "c2")
+    queue.releaseHeldAnswers()
+
+    assertFalse(queued)
+    assertEquals(listOf("hello"), queue.receiveAll().map { it.answerIdOrText() })
+  }
 }
 
 private fun LiveRequest.text(): String? = (input as? ContentInput)?.content?.parts?.single()?.text
+
+/** The id of the call this request answers, or else its text. */
+private fun LiveRequest.answerIdOrText(): String? =
+  (input as? ContentInput)?.content?.parts?.single()?.functionResponse?.id ?: text()
 
 /** Receives until the queue ends, as the live flow's sender does. */
 private suspend fun LiveRequestQueue.receiveAll(): List<LiveRequest> {
@@ -476,3 +579,14 @@ private suspend fun LiveRequestQueue.receiveAll(): List<LiveRequest> {
   while (true) requests += receiveRequest() ?: break
   return requests
 }
+
+/**
+ * Queues the agent's own answer to [id] / [name] as one [LiveRequestQueue.holdBackgroundAnswers]
+ * holds.
+ */
+private fun LiveRequestQueue.sendHoldable(name: String, id: String): Boolean =
+  enqueue(
+    LiveRequest(ContentInput(userFunctionResponse(name, id, mapOf("n" to id)))),
+    ownAnswer = true,
+    holdable = true,
+  )

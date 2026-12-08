@@ -24,6 +24,8 @@ import com.google.adk.kt.types.Content
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmOverloads
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -33,12 +35,17 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A [LiveRequest] taken off a [LiveRequestQueue], paired with whether the agent queued it as its
- * own tool answer rather than the caller sending it.
+ * own tool answer rather than the caller sending it, and whether that answer may be held.
  */
-internal data class QueuedLiveRequest(val request: LiveRequest, val ownAnswer: Boolean = false)
+internal data class QueuedLiveRequest(
+  val request: LiveRequest,
+  val ownAnswer: Boolean = false,
+  val holdable: Boolean = false,
+)
 
 /**
  * The input side of a live conversation: everything the user sends reaches the agent through one of
@@ -86,6 +93,33 @@ class LiveRequestQueue : AutoCloseable {
 
   private val discards = AtomicReference<List<Discard>>(emptyList())
 
+  // The ids of background answer events whose answers no hold keeps from the model.
+  private val unheldAnswerEvents = AtomicReference(emptySet<String>())
+
+  /** Notes that no hold keeps the background answer [eventId] carries from the model. */
+  internal fun markAnswerUnheld(eventId: String) = unheldAnswerEvents.mutate { it + eventId }
+
+  /** Whether [markAnswerUnheld] noted [eventId] since the last [clearUnheldAnswers]. */
+  internal fun isAnswerUnheld(eventId: String): Boolean = eventId in unheldAnswerEvents.load()
+
+  /** Forgets the answers [markAnswerUnheld] noted, once the live node that read them is done. */
+  internal fun clearUnheldAnswers() {
+    unheldAnswerEvents.store(emptySet())
+  }
+
+  // Queued by the hold, release and drop calls, so the reader applies each in order.
+  private val holdMark = QueuedLiveRequest(LiveRequest())
+  private val turnHoldMark = QueuedLiveRequest(LiveRequest())
+  private val releaseMark = QueuedLiveRequest(LiveRequest())
+  private val dropMark = QueuedLiveRequest(LiveRequest())
+
+  // Used only under [receiving]: whether holdable answers are held, those held, and those
+  // released but not yet returned.
+  private var holding = false
+  private var holdEnds: TimeSource.Monotonic.ValueTimeMark? = null
+  private val heldAnswers = ArrayDeque<QueuedLiveRequest>()
+  private val releasedAnswers = ArrayDeque<QueuedLiveRequest>()
+
   /** Whether the caller has closed the queue. */
   internal val isClosed: Boolean
     get() = _closed.isCompleted
@@ -121,7 +155,7 @@ class LiveRequestQueue : AutoCloseable {
    * one at a time: a call that is already cancelled takes nothing, and a request taken by a call
    * cancelled while it waited is returned by the next one. A returned request never has
    * [LiveRequest.close] set, and one whose [LiveRequest.input] is null carries only a
-   * [LiveRequest.stateDelta], which may be empty.
+   * [LiveRequest.stateDelta], which may be empty. Held answers come once released.
    */
   internal suspend fun receiveRequest(): LiveRequest? = receiveQueued()?.request
 
@@ -154,13 +188,43 @@ class LiveRequestQueue : AutoCloseable {
     while (true) {
       // A queued request returns without suspending, so check for cancellation here.
       currentCoroutineContext().ensureActive()
-      val queued = redelivery.exchange(null) ?: channel.receiveCatching().getOrNull()
+      val queued =
+        releasedAnswers.removeFirstOrNull() ?: redelivery.exchange(null) ?: receiveWhileHolding()
       val passed = discards.load().find { it.mark === queued }
       when {
-        passed != null -> discards.mutate { it - passed }
-        queued == null || !isDiscarded(queued.request) -> return queued
+        queued === holdMark || queued === turnHoldMark -> {
+          holding = true
+          holdEnds =
+            if (queued === turnHoldMark) TimeSource.Monotonic.markNow() + TURN_HOLD else null
+        }
+        queued === releaseMark || queued === dropMark -> {
+          if (queued === releaseMark) releasedAnswers += heldAnswers
+          heldAnswers.clear()
+          holding = false
+          holdEnds = null
+        }
+        passed != null -> {
+          // Held answers were queued before the mark, so the discard drops them too.
+          heldAnswers.removeAll { isDiscarded(it.request) }
+          discards.mutate { it - passed }
+        }
+        queued == null -> return null
+        isDiscarded(queued.request) -> {}
+        holding && queued.holdable -> heldAnswers += queued
+        else -> return queued
       }
     }
+  }
+
+  // A turn's hold lets its answers through at its limit, so a model that waits for them gets them.
+  private suspend fun receiveWhileHolding(): QueuedLiveRequest? {
+    val ends = holdEnds
+    if (ends == null || heldAnswers.isEmpty()) return channel.receiveCatching().getOrNull()
+    // What is already queued comes first, so a drop or close queued before the limit still applies.
+    val buffered = channel.tryReceive()
+    if (buffered.isSuccess || buffered.isClosed) return buffered.getOrNull()
+    val result = withTimeoutOrNull(-ends.elapsedNow()) { channel.receiveCatching() }
+    return if (result == null) releaseMark else result.getOrNull()
   }
 
   private fun isDiscarded(request: LiveRequest): Boolean {
@@ -169,6 +233,32 @@ class LiveRequestQueue : AutoCloseable {
     val parts = (request.input as? ContentInput)?.content?.parts ?: return false
     val ids = current.flatMapTo(mutableSetOf()) { it.callIds }
     return request.stateDelta.isEmpty() && parts.all { it.functionResponse?.id in ids }
+  }
+
+  /**
+   * Holds back the holdable answers queued from now on, so the model hears none of them until
+   * [releaseHeldAnswers] or [dropHeldAnswers]; everything else still goes through.
+   */
+  internal fun holdBackgroundAnswers() {
+    val unused = channel.trySend(holdMark)
+  }
+
+  /**
+   * Holds back the holdable answers queued from now on, as [holdBackgroundAnswers] does, but for at
+   * most a second, in case the model waits for them to end its turn.
+   */
+  internal fun holdBackgroundAnswersForTurn() {
+    val unused = channel.trySend(turnHoldMark)
+  }
+
+  /** Lets the held answers through, in the order they came, and stops holding. */
+  internal fun releaseHeldAnswers() {
+    val unused = channel.trySend(releaseMark)
+  }
+
+  /** Drops the held answers, and stops holding. */
+  internal fun dropHeldAnswers() {
+    val unused = channel.trySend(dropMark)
   }
 
   /**
@@ -192,12 +282,16 @@ class LiveRequestQueue : AutoCloseable {
 
   /**
    * Queues [request] itself rather than a copy, so [discardRequests] can find it; [ownAnswer] marks
-   * tool answers the agent made itself rather than the caller sending them.
+   * tool answers the agent made itself rather than the caller sending them, and [holdable] those
+   * [holdBackgroundAnswers] may hold, whose events the session already keeps.
    *
    * @return whether the request was queued; false only once the queue is closed.
    */
-  internal fun enqueue(request: LiveRequest, ownAnswer: Boolean = false): Boolean =
-    channel.trySend(QueuedLiveRequest(request, ownAnswer)).isSuccess
+  internal fun enqueue(
+    request: LiveRequest,
+    ownAnswer: Boolean = false,
+    holdable: Boolean = false,
+  ): Boolean = channel.trySend(QueuedLiveRequest(request, ownAnswer, holdable)).isSuccess
 
   /**
    * Sends [content], tool answers the agent made itself, marked so the live flow can tell them from
@@ -279,5 +373,10 @@ class LiveRequestQueue : AutoCloseable {
     val unused = channel.close()
     // Idempotent: a second close completes nothing new.
     _closed.complete(Unit)
+  }
+
+  internal companion object {
+    /** How long a turn's hold keeps answers at most, should the model wait for them. */
+    val TURN_HOLD = 1.seconds
   }
 }

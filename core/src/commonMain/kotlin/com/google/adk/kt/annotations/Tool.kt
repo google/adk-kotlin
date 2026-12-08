@@ -57,8 +57,8 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * @property behavior How a live run declares the tool to the model: [Behavior.NON_BLOCKING] lets
  *   the model keep the conversation going while a call is pending, and [Behavior.BLOCKING] makes it
  *   wait for the response. Only live runs use it; non-streaming calls run in the background except
- *   ordinary calls beside a handover or in a live workflow chat node. A function that returns a
- *   Flow or a streaming Publisher is always declared non-blocking.
+ *   ordinary calls beside a handover or `finish_task`. A function that returns a Flow or a
+ *   streaming Publisher is always declared non-blocking.
  * @property responseScheduling Controls when a live model reacts to the tool's responses:
  *   [FunctionResponseScheduling.SILENT] only adds them to the model's context,
  *   [FunctionResponseScheduling.WHEN_IDLE] waits until the model is idle to react, and
