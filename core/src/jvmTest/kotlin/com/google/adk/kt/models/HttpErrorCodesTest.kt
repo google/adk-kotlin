@@ -17,6 +17,11 @@
 package com.google.adk.kt.models
 
 import com.google.common.truth.Truth.assertThat
+import com.google.genai.kotlin.ClientException
+import com.google.genai.kotlin.GenAiApiException
+import com.google.genai.kotlin.ServerException
+import java.io.IOException
+import java.net.SocketTimeoutException
 import kotlin.test.Test
 
 /** Covers which HTTP status codes warrant retrying a request. */
@@ -30,5 +35,28 @@ class HttpErrorCodesTest {
     for (code in listOf(200, 400, 401, 403, 404, 501)) {
       assertThat(code.isTransientHttpErrorCode()).isFalse()
     }
+  }
+
+  @Test
+  fun transientStatusesAndIoExceptions_areTransientHttpFailures() {
+    for (code in listOf(408, 429)) {
+      assertThat(ClientException(code, "ERROR", "failed").isTransientHttpFailure()).isTrue()
+    }
+    for (code in listOf(500, 502, 503, 504, 529)) {
+      assertThat(ServerException(code, "ERROR", "failed").isTransientHttpFailure()).isTrue()
+    }
+    assertThat(IOException("connection reset").isTransientHttpFailure()).isTrue()
+    assertThat(SocketTimeoutException().isTransientHttpFailure()).isTrue()
+  }
+
+  @Test
+  fun refusalsAndBugs_areNotTransientHttpFailures() {
+    for (code in listOf(400, 401, 403, 404)) {
+      assertThat(ClientException(code, "ERROR", "failed").isTransientHttpFailure()).isFalse()
+    }
+    assertThat(ServerException(501, "ERROR", "failed").isTransientHttpFailure()).isFalse()
+    assertThat(GenAiApiException(1008, "ConnectionClosed", "policy").isTransientHttpFailure())
+      .isFalse()
+    assertThat(IllegalStateException("bug").isTransientHttpFailure()).isFalse()
   }
 }
