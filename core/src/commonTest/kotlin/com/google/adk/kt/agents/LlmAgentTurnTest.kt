@@ -4270,6 +4270,50 @@ class LlmAgentTurnTest {
     return checkNotNull(sessionService.getSession(key))
   }
 
+  @Test
+  fun runLive_callbackTransferHeldForTrackedSpeech_bareInterruptionWaitsForTheFinishedSpeech() =
+    runTest {
+      val queue = LiveRequestQueue()
+      // A tracking connection that sends the finished speech after a bare interruption.
+      val parentConn =
+        ScriptedConn("parent") {
+          emit(inputTranscription("hi", finished = false))
+          emit(LlmResponse(content = modelMessage("ok"), outputTranscription = Transcription("ok")))
+          emit(LlmResponse(interrupted = true))
+          emit(LlmResponse(inputTranscription = Transcription("hi there", finished = true)))
+          emit(turnComplete())
+          it.closed.await()
+        }
+      val childConn =
+        ScriptedConn("child") {
+          emit(LlmResponse(content = modelMessage("child here"), turnComplete = true))
+          queue.close()
+          it.closed.await()
+        }
+      val child = LlmAgent(name = "child", description = "c", model = RecordingLiveModel(childConn))
+      val parent =
+        LlmAgent(
+          name = "parent",
+          model = RecordingLiveModel(parentConn),
+          subAgents = listOf(child),
+          beforeModelCallbacks = listOf(slowScreening()),
+          afterModelCallbacks =
+            listOf(
+              AfterModelCallback { ctx, response ->
+                ctx.actions.transferToAgent = "child"
+                response
+              }
+            ),
+        )
+
+      val events = parent.runLive(liveContextFor(parent, queue)).toList()
+
+      // The held transfer still waits for the finished speech, which is emitted first.
+      val finished = events.indexOfFirst { it.inputTranscription?.text == "hi there" }
+      val transfer = events.indexOfFirst { it.actions.transferToAgent == "child" }
+      assertThat(finished).isIn(0 until transfer)
+    }
+
   private suspend fun liveContextFor(
     agent: BaseAgent,
     queue: LiveRequestQueue = LiveRequestQueue(),

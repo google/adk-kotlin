@@ -27,7 +27,9 @@ import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.reactivestreams.Publisher;
 
-/** Builds a {@link CascadeLive} from plain Java with its builder. */
+/**
+ * Builds a {@link CascadeLive} from plain Java using its builder, with or without text-to-speech.
+ */
 @RunWith(JUnit4.class)
 public final class CascadeLiveJavaInteropTest {
 
@@ -89,12 +91,18 @@ public final class CascadeLiveJavaInteropTest {
   }
 
   @Test
-  public void builder_noTts_throwsNamingTts() {
-    CascadeLive.Builder builder =
-        CascadeLive.builder().model(new UnusedModel()).stt(new UnusedStt());
+  public void builder_noTts_buildsAListenOnlyCascade() {
+    CascadeLive cascade =
+        CascadeLive.builder().model(new UnusedModel()).stt(new UnusedStt()).build();
 
-    IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
+    assertThat(cascade.getName()).isEqualTo("unused-model");
+  }
 
-    assertThat(e).hasMessageThat().contains("tts");
+  @Test
+  public void builder_nullTts_buildsAListenOnlyCascade() {
+    CascadeLive cascade =
+        CascadeLive.builder().model(new UnusedModel()).stt(new UnusedStt()).tts(null).build();
+
+    assertThat(cascade.getName()).isEqualTo("unused-model");
   }
 }
