@@ -71,6 +71,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -418,9 +419,9 @@ class LlmAgentLiveTest {
   }
 
   @Test
-  fun runLive_withSaveLiveBlob_emitsTheRecordingAfterTheControlEventAndLeavesBothIntact(): Unit =
+  fun runLive_withSaveLiveBlob_emitsTheRecordingBeforeTheTurnEndAndLeavesBothIntact(): Unit =
     runBlocking {
-      // The turn boundary goes out before the save, so the recording comes after it.
+      // The turn's audio is saved before its turn boundary goes out.
       val events = runOneSpokenTurn(RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
 
       val audio = events.indexOfFirst { e ->
@@ -442,8 +443,8 @@ class LlmAgentLiveTest {
         )
         .that(control)
         .isAtLeast(0)
-      assertWithMessage("expected audio < control < recording, got $audio, $control, $recording")
-        .that(audio < control && control < recording)
+      assertWithMessage("expected audio < recording < control, got $audio, $recording, $control")
+        .that(audio < recording && recording < control)
         .isTrue()
     }
 
@@ -465,41 +466,62 @@ class LlmAgentLiveTest {
   }
 
   @Test
-  fun runLive_withSaveLiveBlob_savesTheFramesAfterTheTurnCompleteAndTheAudio(): Unit = runBlocking {
-    // The second turn waits on a reply to the frames, so only the first turn's end can save them.
-    val script =
-      listOf(
-        frameSent,
-        audioFrame(),
-        turnCompleteStep(),
-        AwaitSent("the caller's reply") { it is ContentInput },
-        turnCompleteStep(),
-      )
-    val queue = queueWithAudioAndAFrame()
-    var turnEnds = 0
+  fun runLive_withSaveLiveBlob_callerStoppingAtTheTurnEnd_stillGetsTheTurnsRecordings(): Unit =
+    runBlocking {
+      val runner = runnerFor(DummyLiveModel(listOf(frameSent, audioFrame(), turnCompleteStep())))
+      val runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true))
 
-    val events =
-      runnerFor(DummyLiveModel(script))
-        .runLive("u", "s", queue, RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
-        .onEach {
-          if (it.content?.parts?.singleOrNull()?.fileData?.mimeType == "application/zip") {
-            queue.sendContent(userMessage("next"))
+      // The caller stops reading at the turn's end, as a turn-by-turn client does.
+      val events =
+        runner
+          .runLive("u", "s", queueWithAudioAndAFrame(), runConfig)
+          .transformWhile {
+            emit(it)
+            !it.turnComplete
           }
-          if (it.turnComplete && ++turnEnds == 2) queue.close()
-        }
-        .toList()
+          .toList()
 
-    assertThat(events.recordings())
-      .containsExactly(
-        Role.USER to "audio/pcm;rate=16000",
-        "replier" to "audio/pcm;rate=24000",
-        Role.USER to "application/zip",
-      )
-      .inOrder()
-    // The turn's end goes out before its recordings, frames included.
-    val firstRecording = events.indexOfFirst { it.content?.parts?.singleOrNull()?.fileData != null }
-    assertThat(events.indexOfFirst { it.turnComplete }).isIn(0 until firstRecording)
-  }
+      val turnsRecordings =
+        listOf(
+          Role.USER to "audio/pcm;rate=16000",
+          "replier" to "audio/pcm;rate=24000",
+          Role.USER to "application/zip",
+        )
+      assertThat(events.recordings()).containsExactlyElementsIn(turnsRecordings).inOrder()
+      assertThat(runner.storedEvents().recordings())
+        .containsExactlyElementsIn(turnsRecordings)
+        .inOrder()
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_interruptionEndingTheTurn_savesTheModelsAudioBeforeIt(): Unit =
+    runBlocking {
+      val script =
+        listOf(
+          frameSent,
+          audioFrame(),
+          Respond(LlmResponse(interrupted = true, turnComplete = true)),
+          turnCompleteStep(),
+        )
+
+      val events =
+        runUntilTurnsComplete(
+          runnerFor(DummyLiveModel(script)),
+          queueWithAudioAndAFrame(),
+          RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          turns = 2,
+        )
+
+      // The model's audio goes out before the turn's end; the caller's audio and frames wait for
+      // the next one, since the caller is mid-sentence.
+      val order = events.mapNotNull { event ->
+        event.content?.parts?.singleOrNull()?.fileData?.let { event.author }
+          ?: "turn end".takeIf { event.turnComplete }
+      }
+      assertThat(order)
+        .containsExactly("replier", "turn end", Role.USER, Role.USER, "turn end")
+        .inOrder()
+    }
 
   @Test
   fun runLive_withSaveLiveBlob_callerHangsUpBeforeTheTurnEnds_stillSavesTheFrames(): Unit =
@@ -519,7 +541,8 @@ class LlmAgentLiveTest {
 
   @Test
   fun runLive_withSaveLiveBlob_interruption_keepsTheFramesForTheTurnsEnd(): Unit = runBlocking {
-    val script = listOf(frameSent, Respond(LlmResponse(interrupted = true)), turnCompleteStep())
+    val script =
+      listOf(frameSent, audioFrame(), Respond(LlmResponse(interrupted = true)), turnCompleteStep())
 
     val events =
       runUntilTurnsComplete(
@@ -532,9 +555,16 @@ class LlmAgentLiveTest {
     val frames = events.indexOfFirst {
       it.content?.parts?.singleOrNull()?.fileData?.mimeType == "application/zip"
     }
-    assertThat(frames).isGreaterThan(events.indexOfFirst { it.turnComplete })
+    val interruptedAt = events.indexOfFirst { it.interrupted }
+    assertThat(interruptedAt).isAtLeast(0)
+    assertThat(frames).isIn(interruptedAt + 1 until events.indexOfFirst { it.turnComplete })
+    // The barge-in's save holds only the model's audio; the turn end's holds the caller's.
     assertThat(events.recordings())
-      .containsExactly(Role.USER to "audio/pcm;rate=16000", Role.USER to "application/zip")
+      .containsExactly(
+        "replier" to "audio/pcm;rate=24000",
+        Role.USER to "audio/pcm;rate=16000",
+        Role.USER to "application/zip",
+      )
       .inOrder()
   }
 

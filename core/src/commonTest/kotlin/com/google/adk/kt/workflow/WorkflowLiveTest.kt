@@ -6082,8 +6082,8 @@ class WorkflowLiveTest {
 
   @Test
   fun chatNode_recordingSavedWhileADelegatingStepWaitsOnTheCaller_reachesTheCaller() = runBlocking {
-    // Arrange: the chat speaks, then delegates beside a deferred call; its speech saves slowly,
-    // so the recording arrives while the step waits on the caller.
+    // Arrange: the chat speaks and is barged in on, then delegates beside a deferred call; its
+    // speech saves in the background, so the recording arrives while the step waits on the caller.
     val log = mutableListOf<String>()
     val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
     val turn =
@@ -6094,7 +6094,10 @@ class WorkflowLiveTest {
     val chatModel =
       LiveNodeModel(
         "planner",
-        listOf(listOf(audio(), turn, modelMessage("Approved.")), listOf(modelMessage("Booked."))),
+        listOf(
+          listOf(partOfTurn(audio()), INTERRUPTED, turn, modelMessage("Approved.")),
+          listOf(modelMessage("Booked.")),
+        ),
         log,
       )
     val planner =
@@ -6105,12 +6108,13 @@ class WorkflowLiveTest {
         tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
         mode = AgentMode.CHAT,
       )
-    val slowStore = SaveHookArtifactService { delay(200) }
+    val waitingOnCaller = CompletableDeferred<Unit>()
+    val slowStore = SaveHookArtifactService { waitingOnCaller.await() }
     val queue = LiveRequestQueue()
     queue.sendContent(userMessage("book"))
     var approveId: String? = null
 
-    // Act: the caller goes on after the speech, and answers the deferred call once it gets the
+    // Act: the caller goes on after the barge-in, and answers the deferred call once it gets the
     // recording.
     val events =
       withTimeout(10.seconds) {
@@ -6121,10 +6125,16 @@ class WorkflowLiveTest {
           artifactService = slowStore,
         ) { event ->
           if (event.contentText() == "Booked.") queue.close()
-          if (event.author == "planner" && event.hasAudio()) {
+          if (event.author == "planner" && event.interrupted) {
             queue.sendContent(userMessage("go on"))
           }
-          event.functionCalls().firstOrNull { it.name == "approve" }?.let { approveId = it.id }
+          event
+            .functionCalls()
+            .firstOrNull { it.name == "approve" }
+            ?.let {
+              approveId = it.id
+              waitingOnCaller.complete(Unit)
+            }
           if (
             event.author == "planner" && event.content?.parts?.any { it.fileData != null } == true
           ) {

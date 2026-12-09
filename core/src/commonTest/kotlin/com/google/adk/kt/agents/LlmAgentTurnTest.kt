@@ -145,6 +145,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -8085,6 +8086,8 @@ class LlmAgentTurnTest {
     parentConn: ScriptedConn,
     beforeModelCallbacks: List<BeforeModelCallback>,
     tools: List<BaseTool> = emptyList(),
+    runConfig: RunConfig? = null,
+    artifactService: ArtifactService? = null,
     onChildConnect: () -> Unit = {},
   ): Pair<List<Event>, Pair<Int, Int>> {
     val parentModel =
@@ -8112,7 +8115,9 @@ class LlmAgentTurnTest {
             }
           ),
       )
-    val events = parent.runLive(liveContextFor(parent, queue)).toList()
+    val context =
+      liveContextFor(parent, queue, runConfig = runConfig, artifactService = artifactService)
+    val events = parent.runLive(context).toList()
     return events to (parentModel.connectCalls to childModel.connectCalls)
   }
 
@@ -9485,6 +9490,271 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun runLive_withSaveLiveBlob_blockedOutput_savesBeforeTheBlockedTurnEnd() = runBlocking {
+    val artifacts = InMemoryArtifactService()
+    val model =
+      RecordingLiveModel(
+        RecordingLiveConnection(
+          listOf(
+            LlmResponse(content = modelAudio(1, 2)),
+            LlmResponse(outputTranscription = Transcription(text = "secret")),
+          )
+        )
+      )
+    val agent =
+      LlmAgent(name = "LiveAgent", model = model, afterModelCallbacks = listOf(blockSecret()))
+    val context =
+      liveContextFor(
+        agent,
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        artifactService = artifacts,
+      )
+
+    // A caller that stops reading at the turn's end.
+    val events =
+      agent
+        .runLive(context)
+        .transformWhile {
+          emit(it)
+          !it.turnComplete
+        }
+        .toList()
+
+    val recorded =
+      events
+        .filter { it.content?.parts?.firstOrNull()?.fileData != null }
+        .map { artifacts.storedBytes(it, context.session.key)?.toList() }
+    // The blocked turn's end follows its recording, so that caller still has it.
+    assertEquals(listOf(listOf<Byte>(1, 2)), recorded)
+    assertTrue(events.last().turnComplete)
+    assertEquals("x", events.last().content?.parts?.singleOrNull()?.text)
+  }
+
+  @Test
+  fun runLive_withSaveLiveBlob_blockedInput_savesBeforeTheBlockedTurnEnd() = runBlocking {
+    val artifacts = InMemoryArtifactService()
+    val queue = LiveRequestQueue()
+    queue.sendRealtime(
+      RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = byteArrayOf(9)))
+    )
+    val sent9 = CompletableDeferred<Unit>()
+    val connection =
+      ScriptedConn("c0") {
+        // Nothing until [9] is cached; then a finished input transcription the callback blocks.
+        sent9.await()
+        emit(inputTranscription("forbidden", finished = true))
+        it.closed.await()
+      }
+    connection.onSendRealtime = { sent9.complete(Unit) }
+    val agent =
+      LlmAgent(
+        name = "a",
+        model = RecordingLiveModel(connection),
+        beforeModelCallbacks = listOf(blockText("forbidden", modelMessage("not allowed"))),
+      )
+    val context =
+      liveContextFor(
+        agent,
+        queue,
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        artifactService = artifacts,
+      )
+
+    // A caller that stops reading at the turn's end.
+    val events =
+      agent
+        .runLive(context)
+        .transformWhile {
+          emit(it)
+          !it.turnComplete
+        }
+        .toList()
+
+    val recorded =
+      events
+        .filter { it.content?.parts?.firstOrNull()?.fileData != null }
+        .map { artifacts.storedBytes(it, context.session.key)?.toList() }
+    // The user's blocked sentence is saved before the blocked turn's end.
+    assertEquals(listOf(listOf<Byte>(9)), recorded)
+    assertTrue(events.last().turnComplete)
+    assertEquals("not allowed", events.last().content?.parts?.singleOrNull()?.text)
+  }
+
+  @Test
+  fun runLive_withSaveLiveBlob_typedTurnDuringABlockedTurnsSave_goesToTheRestartedSession() =
+    runTest {
+      // runTest: virtual time covers the slow save the caller types during.
+      val artifacts = InMemoryArtifactService()
+      val queue = LiveRequestQueue()
+      val firstTexts = mutableListOf<String>()
+      val first =
+        ScriptedConn("c0") {
+          emit(LlmResponse(content = modelAudio(1, 2)))
+          emit(LlmResponse(outputTranscription = Transcription(text = "secret")))
+          it.closed.await()
+        }
+      first.onSendContent = { content -> firstTexts += content.parts.mapNotNull { it.text } }
+      val secondGotHi = CompletableDeferred<Unit>()
+      val second =
+        ScriptedConn("c1") {
+          withTimeoutOrNull(5_000) { secondGotHi.await() }
+          emit(turnComplete())
+          queue.close()
+          it.closed.await()
+        }
+      second.onSendContent = { content ->
+        if (content.parts.any { it.text == "hi" }) secondGotHi.complete(Unit)
+      }
+      val agent =
+        LlmAgent(
+          name = "a",
+          model = RecordingLiveModel(first, second),
+          afterModelCallbacks = listOf(blockSecret()),
+        )
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          // The caller types while the blocked turn's end waits for this save.
+          artifactService =
+            SaveHookArtifactService(artifacts) {
+              if (it == 0) queue.sendContent(userMessage("hi"))
+              delay(1_500)
+            },
+        )
+
+      val events = agent.runLive(context).toList()
+
+      val order = events.mapNotNull { event ->
+        event.content?.parts?.firstOrNull()?.fileData?.let {
+          artifacts.storedBytes(event, context.session.key)?.toList().toString()
+        } ?: "turn end".takeIf { event.turnComplete }
+      }
+      // The typed turn reaches the restarted session, not the one closing for the block.
+      assertEquals(listOf("[1, 2]", "turn end", "turn end"), order)
+      assertEquals(emptyList<String>(), firstTexts)
+      assertTrue(secondGotHi.isCompleted)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_heldTransferForBlockedSpeech_savesBeforeTheBlockedTurnEnd(): Unit =
+    runBlocking {
+      val conn =
+        ScriptedConn("parent") {
+          emit(handleUpdate("h-1"))
+          emit(inputTranscription("hi", finished = false))
+          emit(LlmResponse(content = modelAudio(1, 2)))
+          emit(LlmResponse(content = modelMessage("ok"), outputTranscription = Transcription("ok")))
+          // The drop ends the connection before the speech finishes, so the block comes after it.
+          throw connectionDrop()
+        }
+
+      val (events, connects) =
+        runTransferringParent(
+          LiveRequestQueue(),
+          conn,
+          listOf(slowScreening(block = true)),
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          artifactService = InMemoryArtifactService(),
+        )
+
+      val order = events.mapNotNull { event ->
+        "recording".takeIf { event.content?.parts?.firstOrNull()?.fileData != null }
+          ?: "turn end".takeIf { event.turnComplete }
+      }
+      // The blocked turn's end follows its recording, and the session restarts without a handover.
+      assertEquals(listOf("recording", "turn end"), order)
+      assertEquals(2 to 0, connects)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_transferAndABlockedInputInOneResponse_savesBeforeTheBlockedTurnAndTransfers() =
+    runBlocking {
+      val artifacts = InMemoryArtifactService()
+      val queue = LiveRequestQueue()
+      val parentConn =
+        ScriptedConn("parent") {
+          emit(LlmResponse(content = modelAudio(1, 2)))
+          emit(transferWithHeardInput())
+          it.closed.await()
+        }
+      val restarted = ScriptedConn("restarted") { it.closed.await() }
+      val parentModel = RecordingLiveModel(parentConn, restarted) { n -> if (n == 2) queue.close() }
+      val childModel =
+        RecordingLiveModel(
+          ScriptedConn("child") { it.closed.await() },
+          onConnect = { queue.close() },
+        )
+      val child = LlmAgent(name = "child", description = "c", model = childModel)
+      val parent =
+        LlmAgent(
+          name = "parent",
+          model = parentModel,
+          subAgents = listOf(child),
+          beforeModelCallbacks = listOf(slowScreening(block = true)),
+        )
+      val context =
+        liveContextFor(
+          parent,
+          queue,
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          artifactService = artifacts,
+        )
+
+      val events = parent.runLive(context).toList()
+
+      val order = events.mapNotNull { event ->
+        event.content?.parts?.firstOrNull()?.fileData?.let {
+          artifacts.storedBytes(event, context.session.key)?.toList().toString()
+        } ?: event.content?.parts?.firstOrNull()?.text?.takeIf { event.turnComplete }
+      }
+      // The blocked turn's end follows its recording, and the recorded handover still wins.
+      assertEquals(listOf("[1, 2]", "no"), order)
+      assertEquals(1, childModel.connectCalls)
+      assertEquals(1, parentModel.connectCalls)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_backgroundHandoverDuringTurnEndSave_dropsOldTurnEnd() = runTest {
+    val saveStarted = CompletableDeferred<Unit>()
+    val taskCompleted =
+      nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+        saveStarted.await()
+        "done"
+      }
+    val conn =
+      ScriptedConn("c0") {
+        emit(modelFunctionCallResponse(TASK_COMPLETED_TOOL_NAME, id = "tc1"))
+        emit(LlmResponse(content = modelAudio(1, 2)))
+        emit(turnComplete())
+        it.closed.await()
+      }
+    val agent =
+      LlmAgent(name = "a", model = RecordingLiveModel(conn), tools = listOf(taskCompleted))
+    val context =
+      liveContextFor(
+        agent,
+        LiveRequestQueue(),
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        artifactService =
+          SaveHookArtifactService(InMemoryArtifactService()) {
+            saveStarted.complete(Unit)
+            delay(1_000)
+          },
+      )
+
+    val events = agent.runLive(context).toList()
+
+    val handover = events.indexOfFirst { e ->
+      e.functionResponses().any { it.name == TASK_COMPLETED_TOOL_NAME }
+    }
+    val recording = events.indexOfFirst { it.content?.parts?.firstOrNull()?.fileData != null }
+    assertTrue(handover in 0 until recording)
+    assertTrue(events.none { it.turnComplete })
+  }
+
+  @Test
   fun runLive_withSaveLiveBlob_runCancelledMidSave_cancelsTheSave() = runTest {
     val saving = CompletableDeferred<Unit>()
     val cancelled = CompletableDeferred<Unit>()
@@ -9501,7 +9771,7 @@ class LlmAgentTurnTest {
     val connection =
       ScriptedConn("model") {
         emit(LlmResponse(content = modelAudio(1)))
-        // Starts a background save that then hangs; the connection stays open.
+        // Starts a save that hangs while the turn's end waits on it; the connection stays open.
         emit(turnComplete())
         it.closed.await()
       }
@@ -9716,8 +9986,8 @@ class LlmAgentTurnTest {
     val first =
       ScriptedConn("c0") {
         emit(LlmResponse(content = modelAudio(1, 2)))
-        emit(turnComplete())
-        // Sent while the turn's recording is still saving; writing it drops the connection.
+        emit(LlmResponse(interrupted = true))
+        // Sent while the barge-in's recording is still saving; writing it drops the connection.
         queue.sendContent(userMessage("hi"))
         it.closed.await()
       }
@@ -9753,6 +10023,106 @@ class LlmAgentTurnTest {
     // A drop the send side sees must not cancel a save either.
     assertEquals(listOf(listOf<Byte>(1, 2)), recorded)
   }
+
+  @Test
+  fun runLive_withSaveLiveBlob_dropOnTheSendSideDuringATurnEndsSave_stillDeliversTheTurnEnd() =
+    runTest {
+      val artifacts = InMemoryArtifactService()
+      val queue = LiveRequestQueue()
+      val first =
+        ScriptedConn("c0") {
+          emit(LlmResponse(content = modelAudio(1, 2)))
+          emit(turnComplete())
+          it.closed.await()
+        }
+      first.onSendContent = { throw connectionDrop() }
+      val second =
+        ScriptedConn("c1") {
+          emit(turnComplete())
+          queue.close()
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "a", model = RecordingLiveModel(first, second))
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig =
+            RunConfig(
+              live =
+                LiveRunConfig(
+                  saveLiveBlob = true,
+                  sessionResumption = SessionResumptionConfig(handle = "h-1"),
+                )
+            ),
+          // The caller writes while the turn's end waits for this save, and the write drops.
+          artifactService =
+            SaveHookArtifactService(artifacts) {
+              if (it == 0) queue.sendContent(userMessage("hi"))
+              delay(1_500)
+            },
+        )
+
+      val events = agent.runLive(context).toList()
+
+      val order = events.mapNotNull { event ->
+        event.content?.parts?.firstOrNull()?.fileData?.let {
+          artifacts.storedBytes(event, context.session.key)?.toList().toString()
+        } ?: "turn end".takeIf { event.turnComplete }
+      }
+      // The first turn's end still follows its recording, and the run then resumes.
+      assertEquals(listOf("[1, 2]", "turn end", "turn end"), order)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_receiveSideDropDuringATurnEndsSave_stillDeliversTheTurnEnd() =
+    runTest {
+      val artifacts = InMemoryArtifactService()
+      val queue = LiveRequestQueue()
+      val first =
+        ScriptedConn("c0") {
+          emitAll(
+            channelFlow {
+              send(LlmResponse(content = modelAudio(1, 2)))
+              send(turnComplete())
+              // The connection drops while the turn's end waits for its save.
+              delay(200)
+              throw connectionDrop()
+            }
+          )
+        }
+      val second =
+        ScriptedConn("c1") {
+          emit(turnComplete())
+          queue.close()
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "a", model = RecordingLiveModel(first, second))
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig =
+            RunConfig(
+              live =
+                LiveRunConfig(
+                  saveLiveBlob = true,
+                  sessionResumption = SessionResumptionConfig(handle = "h-1"),
+                )
+            ),
+          artifactService = slowArtifactService(artifacts),
+        )
+
+      val events = agent.runLive(context).toList()
+
+      val order = events.mapNotNull { event ->
+        event.content?.parts?.firstOrNull()?.fileData?.let {
+          artifacts.storedBytes(event, context.session.key)?.toList().toString()
+        } ?: "turn end".takeIf { event.turnComplete }
+      }
+      // The first turn's end still follows its recording, and the run then resumes.
+      assertEquals(listOf("[1, 2]", "turn end", "turn end"), order)
+    }
 
   @Test
   fun runLive_withSaveLiveBlob_dropWithNoHandle_savesTheAudioBeforeFailing() = runTest {
@@ -9934,8 +10304,8 @@ class LlmAgentTurnTest {
     val connection =
       ScriptedConn("model") {
         emit(LlmResponse(content = modelAudio(1)))
-        // This turn's background save starts and blocks uncancellably.
-        emit(turnComplete())
+        // This barge-in's background save starts and blocks uncancellably.
+        emit(LlmResponse(interrupted = true))
         queue.close()
         it.closed.await()
       }
@@ -10015,9 +10385,10 @@ class LlmAgentTurnTest {
 
     val events = withTimeoutOrNull(60_000) { agent.runLive(context).toList() }
 
-    // A stuck store costs the recording, not the restart.
-    assertNotNull(events)
-    assertTrue(checkNotNull(events).any { it.turnComplete })
+    // A stuck store costs the recording, not the blocked turn's event or the restart.
+    val list = checkNotNull(events)
+    assertTrue(list.any { it.turnComplete && it.content?.parts?.singleOrNull()?.text == "x" })
+    assertEquals(2, list.count { it.turnComplete })
   }
 
   @Test
@@ -10028,7 +10399,7 @@ class LlmAgentTurnTest {
     val parentConn =
       ScriptedConn("parent") {
         emit(LlmResponse(content = modelAudio(1)))
-        // This turn's save starts in the background and never finishes.
+        // This turn's save never finishes, so its end waits out the bound.
         emit(turnComplete())
         emit(LlmResponse(content = modelAudio(2)))
         emit(modelTransferToAgentResponse("child"))
@@ -10076,8 +10447,8 @@ class LlmAgentTurnTest {
     val connection =
       ScriptedConn("model") {
         emit(LlmResponse(content = modelAudio(1)))
-        // This turn's save starts in the background and never finishes.
-        emit(turnComplete())
+        // This barge-in's save starts in the background and never finishes.
+        emit(LlmResponse(interrupted = true))
         emit(LlmResponse(content = modelAudio(2)))
         queue.close()
         it.closed.await()
@@ -10102,13 +10473,261 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun runLive_withSaveLiveBlob_turnEndsWithAHungStore_waitOneSaveTimeoutInTotal() = runTest {
+    val connection =
+      ScriptedConn("model") {
+        emit(LlmResponse(content = modelAudio(1)))
+        // This turn's save never finishes, so its end waits out the bound.
+        emit(turnComplete())
+        emit(LlmResponse(content = modelAudio(2)))
+        emit(turnComplete())
+        it.closed.await()
+      }
+    val agent = LlmAgent(name = "a", model = RecordingLiveModel(connection))
+    val context =
+      liveContextFor(
+        agent,
+        LiveRequestQueue(),
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        artifactService = hungArtifactService(),
+      )
+    val turnEndsAt = mutableListOf<Long>()
+    backgroundScope.launch {
+      agent.runLive(context).collect { event ->
+        if (event.turnComplete) turnEndsAt += testScheduler.currentTime
+      }
+    }
+
+    testScheduler.advanceTimeBy(60_000)
+
+    // The store already timed out, so the second turn's end does not wait again.
+    assertEquals(listOf(10_000L, 10_000L), turnEndsAt)
+  }
+
+  @Test
+  fun runLive_withSaveLiveBlob_dropMidTurnEndWaitWithAHungStore_waitsOneSaveTimeoutInTotal() =
+    runTest {
+      val queue = LiveRequestQueue()
+      val first =
+        ScriptedConn("c0") {
+          emit(LlmResponse(content = modelAudio(1, 2)))
+          // This turn's save never finishes; a send-side drop cuts the wait short at 7 s.
+          emit(turnComplete())
+          it.closed.await()
+        }
+      first.onSendContent = { throw connectionDrop() }
+      val second =
+        ScriptedConn("c1") {
+          emit(turnComplete())
+          queue.close()
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "a", model = RecordingLiveModel(first, second))
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig =
+            RunConfig(
+              live =
+                LiveRunConfig(
+                  saveLiveBlob = true,
+                  sessionResumption = SessionResumptionConfig(handle = "h-1"),
+                )
+            ),
+          artifactService = hungArtifactService(),
+        )
+      backgroundScope.launch {
+        delay(7_000)
+        queue.sendContent(userMessage("hi"))
+      }
+      val turnEndsAt = mutableListOf<Long>()
+      agent.runLive(context).collect { event ->
+        if (event.turnComplete) turnEndsAt += testScheduler.currentTime
+      }
+
+      // Finishing after the mid-wait drop reuses the remaining budget, so the turn end still lands
+      // at 10 s instead of waiting another full timeout.
+      assertEquals(10_000L, turnEndsAt.first())
+      assertEquals(2, turnEndsAt.size)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_slowCallerDuringMultiRecordingTurn_keepsRecordingsBeforeTurnEnd() =
+    runTest {
+      val artifacts = InMemoryArtifactService()
+      val queue = LiveRequestQueue()
+      val userAudioSent = CompletableDeferred<Unit>()
+      val connection =
+        ScriptedConn("model") {
+          userAudioSent.await()
+          emit(LlmResponse(content = modelAudio(1)))
+          emit(turnComplete())
+          queue.close()
+          it.closed.await()
+        }
+      connection.onSendRealtime = { userAudioSent.complete(Unit) }
+      queue.sendRealtime(
+        RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = byteArrayOf(9)))
+      )
+      val agent = LlmAgent(name = "a", model = RecordingLiveModel(connection))
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          artifactService = artifacts,
+        )
+      val order = mutableListOf<String>()
+      var slowed = false
+      agent.runLive(context).collect { event ->
+        val recorded =
+          event.content?.parts?.firstOrNull()?.fileData?.let {
+            artifacts.storedBytes(event, context.session.key)?.toList().toString()
+          }
+        if (recorded != null) {
+          order += recorded
+          // Slow caller backpressure (> SAVE_TIMEOUT) must not let turnComplete overtake the rest.
+          if (!slowed) {
+            slowed = true
+            delay(15_000)
+          }
+        } else if (event.turnComplete) {
+          order += "turn end"
+        }
+      }
+
+      assertEquals(listOf("[9]", "[1]", "turn end"), order)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_receiveAndSendDropMidTurnEndWaitWithAHungStore_waitsOneTimeout() =
+    runTest {
+      val queue = LiveRequestQueue()
+      val first =
+        ScriptedConn("c0") {
+          emitAll(
+            channelFlow {
+              send(LlmResponse(content = modelAudio(1, 2)))
+              // Receive-side drop at 5 s enters receiver's finish; send-side drop at 7 s cancels
+              // it so collectLiveTurns runs finish a second time on the remaining budget.
+              send(turnComplete())
+              delay(5_000)
+              throw connectionDrop()
+            }
+          )
+        }
+      first.onSendContent = { throw connectionDrop() }
+      val second =
+        ScriptedConn("c1") {
+          emit(turnComplete())
+          queue.close()
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "a", model = RecordingLiveModel(first, second))
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig =
+            RunConfig(
+              live =
+                LiveRunConfig(
+                  saveLiveBlob = true,
+                  sessionResumption = SessionResumptionConfig(handle = "h-1"),
+                )
+            ),
+          artifactService = hungArtifactService(),
+        )
+      backgroundScope.launch {
+        delay(7_000)
+        queue.sendContent(userMessage("hi"))
+      }
+      val turnEndsAt = mutableListOf<Long>()
+      agent.runLive(context).collect { event ->
+        if (event.turnComplete) turnEndsAt += testScheduler.currentTime
+      }
+
+      assertEquals(10_000L, turnEndsAt.first())
+      assertEquals(2, turnEndsAt.size)
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_emptyTurnEndAfterBargeIn_doesNotWaitForBargeInSave() = runTest {
+    val connection =
+      ScriptedConn("model") {
+        emit(LlmResponse(content = modelAudio(1)))
+        // Barge-in starts a background save that hangs; the next turn caches nothing.
+        emit(LlmResponse(interrupted = true))
+        emit(turnComplete())
+        it.closed.await()
+      }
+    val agent = LlmAgent(name = "a", model = RecordingLiveModel(connection))
+    val context =
+      liveContextFor(
+        agent,
+        LiveRequestQueue(),
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        artifactService = hungArtifactService(),
+      )
+    val turnEndsAt = mutableListOf<Long>()
+    backgroundScope.launch {
+      agent.runLive(context).collect { event ->
+        if (event.turnComplete) turnEndsAt += testScheduler.currentTime
+      }
+    }
+
+    testScheduler.advanceTimeBy(1_000)
+
+    assertEquals(listOf(0L), turnEndsAt)
+  }
+
+  @Test
+  fun runLive_withSaveLiveBlob_storeRecoveringAfterATurnEndTimeout_waitsAgainAndKeepsTheRest() =
+    runTest {
+      val artifacts = InMemoryArtifactService()
+      val queue = LiveRequestQueue()
+      val connection =
+        ScriptedConn("model") {
+          emit(LlmResponse(content = modelAudio(1)))
+          // This turn's save outlasts the bound, so its end goes out first.
+          emit(turnComplete())
+          emit(LlmResponse(content = modelAudio(2)))
+          // By now that save has finished, so the store is fast again.
+          delay(2_000)
+          emit(turnComplete())
+          emit(LlmResponse(content = modelAudio(3)))
+          queue.close()
+          it.closed.await()
+        }
+      val agent = LlmAgent(name = "a", model = RecordingLiveModel(connection))
+      val context =
+        liveContextFor(
+          agent,
+          queue,
+          runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+          artifactService = slowArtifactService(artifacts, listOf(11_000, 0)),
+        )
+
+      val events = agent.runLive(context).toList()
+
+      val order = events.mapNotNull { event ->
+        event.content?.parts?.firstOrNull()?.fileData?.let {
+          artifacts.storedBytes(event, context.session.key)?.toList().toString()
+        } ?: "turn end".takeIf { event.turnComplete }
+      }
+      // The second turn's end waits for its recording again, and the close still saves the rest.
+      assertEquals(listOf("turn end", "[1]", "[2]", "turn end", "[3]"), order)
+    }
+
+  @Test
   fun runLive_withSaveLiveBlob_laterSaveDoneWhileAnEarlierOneHangs_stillDeliversIt() = runTest {
     val artifacts = InMemoryArtifactService()
     val queue = LiveRequestQueue()
     val connection =
       ScriptedConn("model") {
         emit(LlmResponse(content = modelAudio(1)))
-        // This turn's save starts in the background and never finishes.
+        // This turn's save never finishes, so its end goes out at the bound.
         emit(turnComplete())
         emit(LlmResponse(content = modelAudio(2)))
         // This turn's save finishes at once, then waits for the first to keep turn order.
@@ -10169,7 +10788,7 @@ class LlmAgentTurnTest {
         checkNotNull(events)
           .filter { it.content?.parts?.firstOrNull()?.fileData != null }
           .map { it.author to artifacts.storedBytes(it, context.session.key)?.toList() }
-      // A background save that times out still reports the recording it stored.
+      // A save that times out still reports the recording it stored.
       assertEquals(listOf(Role.USER to listOf<Byte>(9)), recorded)
     }
 
@@ -10182,8 +10801,8 @@ class LlmAgentTurnTest {
         emitAll(
           channelFlow {
             send(LlmResponse(content = modelAudio(1)))
-            // This turn's save starts in the background and never finishes.
-            send(turnComplete())
+            // This barge-in's save starts in the background and never finishes.
+            send(LlmResponse(interrupted = true))
             send(LlmResponse(content = modelAudio(2)))
             send(modelTransferToAgentResponse("child"))
             // The connection drops during the handover pause.
@@ -10266,8 +10885,8 @@ class LlmAgentTurnTest {
     val connection =
       ScriptedConn("model") {
         emit(LlmResponse(content = modelAudio(1)))
-        // This turn's save takes 1.5 s; the server then ends the session with no handle.
-        emit(turnComplete())
+        // This barge-in's save takes 1.5 s; the server ends the session with no handle meanwhile.
+        emit(LlmResponse(interrupted = true))
       }
     val agent = LlmAgent(name = "a", model = RecordingLiveModel(connection))
     val context =
@@ -10295,7 +10914,7 @@ class LlmAgentTurnTest {
         RecordingLiveConnection(
           listOf(
             LlmResponse(content = modelAudio(1)),
-            // This turn's save starts in the background and never finishes.
+            // This turn's save never finishes, so its end waits out the bound.
             turnComplete(),
             LlmResponse(content = modelAudio(2)),
             taskCompletedCall("tc1"),

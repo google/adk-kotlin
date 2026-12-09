@@ -59,12 +59,18 @@ import kotlin.time.Duration.Companion.seconds
  * @property contextWindowCompression Keeps the session's context below a given length.
  * @property saveLiveBlob Whether to save the live input and output audio, and the caller's `image/`
  *   frames sent as [com.google.adk.kt.models.RealtimeInput.Video] (the newest 600 of each turn), as
- *   artifacts, each referenced from an event the run emits. ADK never deletes these recordings, not
- *   even with the session, so prefer an artifact service backed by durable storage over an
- *   in-memory one for anything but short sessions. Other blobs sent as realtime input or returned
- *   by the model, such as `video/mp4` frames, are not saved, and the first of each kind logs a
- *   warning. Packing image frames runs on the collector's coroutine dispatcher, so collect on a
- *   background dispatcher to avoid work on a UI or main thread.
+ *   artifacts, each referenced from an event the run emits. The recordings saved when the model
+ *   ends a turn are emitted before its turn-complete event, or after it when saving takes longer
+ *   than 10 seconds; waiting for those turn-end saves delays the turn-complete event and further
+ *   events on that connection until saving finishes or times out. An interruption that leaves the
+ *   turn open goes out before the model audio it cut off. When a callback blocks the model's output
+ *   or the user's speech, the turn's recordings also go out first, and any still saving after 10
+ *   seconds are dropped. ADK never deletes these recordings, not even with the session, so prefer
+ *   an artifact service backed by durable storage over an in-memory one for anything but short
+ *   sessions. Other blobs sent as realtime input or returned by the model, such as `video/mp4`
+ *   frames, are not saved, and the first of each kind logs a warning. Packing image frames runs on
+ *   the collector's coroutine dispatcher, so collect on a background dispatcher to avoid work on a
+ *   UI or main thread.
  * @property avatarConfig The avatar the model renders its replies as.
  * @property toolFinishTimeout How long a live run ending normally waits for running background tool
  *   calls to answer before stopping them, 10 seconds by default. [Duration.ZERO] skips the wait and

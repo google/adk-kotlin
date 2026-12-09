@@ -1322,12 +1322,12 @@ class RunLiveTest {
   }
 
   @Test
-  fun runLive_recordingSavedAfterTheTurnEnd_isFlushedByTheRunEnd(): Unit = runBlocking {
-    // A recording is saved in the background after its turn ends, so the next flush covers it.
+  fun runLive_recordingSavedBeforeTheTurnEnd_isFlushedWithTheTurn(): Unit = runBlocking {
+    // A recording is saved before its turn ends, so the turn's own flush covers it.
     val calls = flushCallsFor(spokenTurn(), RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
 
     assertThat(calls)
-      .isEqualTo(listOf("append", "append", "append", "append", "flush", "append", "flush"))
+      .isEqualTo(listOf("append", "append", "append", "append", "append", "flush", "flush"))
   }
 
   @Test

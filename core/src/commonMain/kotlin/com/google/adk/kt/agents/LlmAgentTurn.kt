@@ -223,6 +223,24 @@ internal class LlmAgentTurn(
   @Volatile private var storeTimedOut = false
 
   /**
+   * The save of a turn end that outlasted [AudioCacheManager.SAVE_TIMEOUT] on this connection.
+   * While it runs, the store counts as hung and no later save on this connection waits.
+   */
+  @Volatile private var hungTurnEndSave: Job? = null
+
+  /**
+   * The turn-end event held while its recordings save, so a drop that cuts the wait short still
+   * delivers it after them.
+   */
+  private val pendingTurnEnd = AtomicReference<Event?>(null)
+
+  /**
+   * The completed turn a callback put in place of blocked output or speech in a run that records,
+   * held until the connection has closed and the turn's recordings are saved, so it follows them.
+   */
+  private val pendingBlockedTurn = AtomicReference<Event?>(null)
+
+  /**
    * The model's output transcription so far in this turn, which the after-model callbacks screen.
    */
   @Volatile private var spoken = ""
@@ -625,8 +643,10 @@ internal class LlmAgentTurn(
       // A tool that paused between connections pauses the run before another one opens.
       liveTools?.throwIfPaused()
       liveTools?.onBeforeConnect()
-      // A timeout at the last connection's end says nothing about this connection's saves.
+      // A timeout on the last connection says nothing about this connection's saves.
       storeTimedOut = false
+      hungTurnEndSave = null
+      pendingTurnEnd.store(null)
       val handle = resumptionHandle.load()
       val attemptRequest = if (handle == null) request else request.resumingFrom(handle)
       val result = connectAndCollect(attemptRequest, fresh = handle == null, queue, collector)
@@ -635,14 +655,15 @@ internal class LlmAgentTurn(
       val failure = droppedBy ?: result.writeFailure
       // Deliver any blocked reply the sender could not finish emitting before branching.
       pendingBlockedReply.exchange(null)?.let { collector.emit(it) }
+      // A blocked turn's recordings save here, so later input goes to the next session or agent.
+      val emittedBlocked = emitBlockedTurn(collector)
       // A stream that paused as the connection closed pauses the run before it goes on or ends.
       liveTools?.throwIfPaused()
 
       // A blocked turn starts a fresh session; it is not a drop. A recorded handover wins.
-      if (result.end == LiveTurnsEnd.BLOCKED && pendingHandover.load() == null) {
-        // Save the recordings from before the block, so the blocked sentence is its own
-        // recording rather than joined with the next turn's; the next turn then starts clean.
-        emitRecordingsNow(collector, "a blocked turn")
+      if (
+        (emittedBlocked || result.end == LiveTurnsEnd.BLOCKED) && pendingHandover.load() == null
+      ) {
         return true
       }
 
@@ -664,10 +685,7 @@ internal class LlmAgentTurn(
       }
 
       // A held transfer: screen its speech so far once, then hand over, or restart on a block.
-      if (screenHeldTransfer(attemptRequest, queue, collector)) {
-        emitRecordingsNow(collector, "a blocked turn")
-        return true
-      }
+      if (screenHeldTransfer(attemptRequest, queue, collector)) return true
 
       // Transfer before the drop rethrow, so a drop during the handover still hands over.
       if (applyHandover(collector, connectionFailed = result.connectionFailed)) return false
@@ -848,6 +866,7 @@ internal class LlmAgentTurn(
       speech.isNotEmpty() &&
         emitAsFinishedInput(request, speech, LlmResponse(), queue, collector::emit)
     ) {
+      val unused = emitBlockedTurn(collector)
       liveTools?.throwIfPaused()
       return true
     }
@@ -1078,7 +1097,13 @@ internal class LlmAgentTurn(
                 )
               }
               // A drop or error cancels this scope; finish running saves first.
-              if (!saves.finish()) storeTimedOut = true
+              if (!saves.finish(saveWaitLeft())) storeTimedOut = true
+              // Then the turn end whose wait a concurrently failing receive flow cut short,
+              // unless a background handover already went out ahead of it.
+              val turnEnd = pendingTurnEnd.exchange(null)
+              if (turnEnd != null && pendingHandover.load()?.inBackground != true) {
+                deliver(turnEnd)
+              }
             }
             throw e
           }
@@ -1256,8 +1281,12 @@ internal class LlmAgentTurn(
         sender.cancelAndJoin()
         toolEvents?.cancelAndJoin()
         // Recordings still saving go out before a transfer, restart, reconnect or the run's end.
-        if (!saves.finish()) storeTimedOut = true
+        if (!saves.finish(saveWaitLeft())) storeTimedOut = true
         recordingSaves.store(null)
+        // A turn end whose save wait a cancelled read cut short goes out after its recordings,
+        // unless a background handover already went out ahead of it.
+        val turnEnd = pendingTurnEnd.exchange(null)
+        if (turnEnd != null && pendingHandover.load()?.inBackground != true) deliver(turnEnd)
         // Surfaced after the saves, so a send-side drop fails or resumes as a receive-side one
         // does.
         sendDrop?.let { throw it }
@@ -1639,10 +1668,12 @@ internal class LlmAgentTurn(
     if (screenedOutput != null) {
       val blockedOutput = screenModelOutput(request, response, screenedOutput, callbackContext)
       if (blockedOutput != null) {
-        emitEvent(blockedOutput)
+        emitOrHoldBlockedTurn(blockedOutput, emitEvent)
         return true
       }
     }
+    // Set once this response's turn end saved the turn's recordings ahead of its event.
+    var savedBeforeTurnEnd = false
     emitLiveResponse(request, response, callbackContext) { emitted ->
       val target = emitted.actions.transferToAgent
       // Only a callback's transfer is held; a tool's already follows its screened speech.
@@ -1670,17 +1701,27 @@ internal class LlmAgentTurn(
       // Before the emit, which a handoff can end the turn at.
       cacheModelAudio(kept)
       liveRun().markLiveModelMedia(nodePath(), kept)
+      // Saved first, so a caller that stops reading at the turn's end still has its recordings.
+      if (response.turnComplete == true && kept.turnComplete && !savedBeforeTurnEnd) {
+        savedBeforeTurnEnd = true
+        pendingTurnEnd.store(kept)
+        flushRecordingsOnControlEvent(response, emitEvent, beforeTurnEnd = true)
+        // Cleared before the emit, so a cancel during the hand-over cannot deliver it twice.
+        pendingTurnEnd.store(null)
+      }
       emitEvent(kept)
       // Once a background answer's handover won, nothing else reaches the model.
       if (!lost && pendingHandover.load()?.inBackground != true) sendToolResponse(queue, kept)
     }
+    // A barge-in, or a turn end whose event a response processor dropped, saves after its events.
+    if (!savedBeforeTurnEnd) flushRecordingsOnControlEvent(response, emitEvent)
     val heard = response.inputTranscription
     if (heard?.finished == true && !heard.text.isNullOrEmpty()) {
       // Screened after its own event is emitted, so the user's words still reach the caller.
       val spokenInput = Content(Role.USER, listOf(Part(text = heard.text)))
       val screened = screenUserContent(request, spokenInput)
       if (screened is CallbackChoice.Break) {
-        emitEvent(screened.value)
+        emitOrHoldBlockedTurn(screened.value, emitEvent)
         return true
       }
     }
@@ -1708,6 +1749,25 @@ internal class LlmAgentTurn(
     if (target == null && !event.signalsTaskCompleted()) return pendingHandover.load() == null
     val handover = PendingHandover(event.content, event, target, inBackground = true)
     return pendingHandover.compareAndSet(null, handover)
+  }
+
+  /**
+   * Emits [blocked], the turn a callback put in place of blocked output or speech, unless the run
+   * records: then it is held for [emitBlockedTurn], so it follows the turn's recordings.
+   */
+  private suspend fun emitOrHoldBlockedTurn(blocked: Event, emitEvent: suspend (Event) -> Unit) {
+    if (audioCache == null) emitEvent(blocked) else pendingBlockedTurn.store(blocked)
+  }
+
+  /**
+   * Emits the turn a callback blocked, if one is held, after saving the turn's recordings, and
+   * returns whether one was emitted.
+   */
+  private suspend fun emitBlockedTurn(collector: FlowCollector<Event>): Boolean {
+    val blocked = pendingBlockedTurn.exchange(null) ?: return false
+    emitRecordingsNow(collector, "a blocked turn")
+    collector.emit(blocked)
+    return true
   }
 
   /**
@@ -2174,14 +2234,18 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Writes the recorded audio and frames out when a turn ends, emitting one event per recording
-   * after the control event, whose own audio is already recorded. An interruption flushes only the
-   * model's audio, since the caller is mid-sentence, and emits the `interrupted` event first so a
-   * slow artifact save cannot delay a barge-in.
+   * Writes the recorded audio and frames out when a turn ends, emitting one event per recording;
+   * the control event's own audio is already recorded, and an interruption flushes only the model's
+   * audio, since the caller is mid-sentence. [beforeTurnEnd] waits up to
+   * [AudioCacheManager.SAVE_TIMEOUT] for them to save, then emits them, so a caller that stops
+   * reading at the turn's end still has them, and skips waiting while an earlier turn end's save on
+   * this connection is still past that bound. Otherwise they follow from the background, so a slow
+   * artifact save cannot delay a barge-in.
    */
   private suspend fun flushRecordingsOnControlEvent(
     response: LlmResponse,
     emitEvent: suspend (Event) -> Unit,
+    beforeTurnEnd: Boolean = false,
   ) {
     val cache = audioCache ?: return
     val turnEnded =
@@ -2190,22 +2254,44 @@ internal class LlmAgentTurn(
         response.turnComplete == true -> true
         else -> return
       }
-    // Taken now, so the turn ends here; the save runs in the background when a connection is read.
+    // Taken now, so the turn ends here.
     val taken =
       cache.take(flushUserAudio = turnEnded, flushModelAudio = true, flushUserVisual = turnEnded)
+    if (taken.isEmpty) return
     val saves = recordingSaves.load()
-    if (saves != null && saves.isActive) saves.start(cache, taken)
-    else cache.write(taken, emitEvent)
+    if (saves == null || !saves.isActive) {
+      cache.write(taken, emitEvent)
+      return
+    }
+    // Started behind any earlier save, so the recordings still go out in turn order.
+    val handle = saves.start(cache, taken)
+    // A store still hung on an earlier save is not waited for again; these follow the event.
+    if (!beforeTurnEnd || storeHung()) return
+    val timeout = AudioCacheManager.SAVE_TIMEOUT
+    if (!saves.awaitBeforeTurnEnd(handle, timeout)) {
+      hungTurnEndSave = handle.saveDone
+      logger.error { "Live recordings still saving after $timeout follow their turn's end." }
+    }
   }
 
+  /** Whether an earlier turn end's save on this connection is still running past its bound. */
+  private fun storeHung(): Boolean = hungTurnEndSave?.isActive == true
+
+  /** How long a connection's end still waits for its saves: nothing while the store is hung. */
+  private fun saveWaitLeft(): Duration =
+    if (storeHung()) Duration.ZERO else AudioCacheManager.SAVE_TIMEOUT
+
   /**
-   * Saves recordings off the receive loop, so a slow artifact store delays no other event; each is
-   * delivered once saved, in turn order. [finish] waits up to [AudioCacheManager.SAVE_TIMEOUT],
-   * then leaves a still-running save to finish detached: its artifact still lands in the store, but
-   * its event is dropped, so nothing is delivered after the run moved on. A store that ignores
-   * cancellation can leave such detached saves running across reconnects until it returns; a
-   * cancellable one is cancelled when this connection's scope ends, unless a workflow node's round
-   * ended it: the saves it cut off then go to [LiveRun.strandSaves] for that round to finish.
+   * Saves recordings off the receive loop and delivers each once saved, in turn order. Barge-in
+   * saves run in the background, whereas [awaitBeforeTurnEnd] pauses the receive loop for up to its
+   * bound while a turn end's save finishes and then joins its delivery, delaying further reads on
+   * this connection until it completes or times out. [finish] waits up to the time it is given (or
+   * what remains of an interrupted turn-end wait), then leaves a still-running save to finish
+   * detached: its artifact still lands in the store, but its event is dropped, so nothing is
+   * delivered after the run moved on. A store that ignores cancellation can leave such detached
+   * saves running across reconnects until it returns; a cancellable one is cancelled when this
+   * connection's scope ends, unless a workflow node's round ended it: the saves it cut off then go
+   * to [LiveRun.strandSaves] for that round to finish.
    */
   private class RecordingSaves(
     private val scope: CoroutineScope,
@@ -2213,17 +2299,25 @@ internal class LlmAgentTurn(
     private val liveRun: LiveRun,
     private val nodePath: String?,
   ) {
+    /**
+     * One started save: [saveDone] completes once writing ends; [delivery] once events are sent.
+     */
+    class SaveHandle(val saveDone: Job, val delivery: Job)
+
     // Saves run here, detached from [scope], so a store that ignores cancellation cannot hold the
     // run open past [finish]; the dispatcher is [scope]'s, the job an independent supervisor.
     private val saveScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
-    // The delivery jobs, children of [scope] so [finish] can bound them; read once [finish]
+    // The started saves, children of [scope] so [finish] can bound them; read once [finish]
     // stopped.
-    private val jobs = mutableListOf<Job>()
+    private val handles = mutableListOf<SaveHandle>()
     // Set once a delivery cut off by a workflow node's round left its save to that round.
     private val stranded = AtomicBoolean(false)
     // Completed by [finish] when it gives up waiting, so a delivery job stops waiting for a save
     // still running and emits only what that save has already stored.
     private val cutOff = CompletableDeferred<Unit>()
+    // Remaining budget of an in-flight turn-end wait, so a drop mid-wait does not wait a full
+    // timeout again in [finish].
+    @Volatile private var turnEndBudget: Job? = null
 
     init {
       // Cancel the detached saves whenever this connection's scope ends, including the abnormal
@@ -2233,27 +2327,35 @@ internal class LlmAgentTurn(
       scope.coroutineContext.job.invokeOnCompletion { if (!stranded.load()) saveScope.cancel() }
     }
 
+    /** Saves [taken]; the returned handle tracks save completion and event delivery separately. */
     // The caches lock, writes go to the artifact service, and taken recordings never change. Each
     // save publishes an immutable snapshot as it stores each recording, so a delivery cut short
     // still sees what was saved before the cut-off without racing the save.
     @Suppress("UnsafeCoroutineCrossing")
-    fun start(cache: AudioCacheManager, taken: AudioCacheManager.TakenBlobs) {
-      val previous = jobs.lastOrNull()
+    fun start(cache: AudioCacheManager, taken: AudioCacheManager.TakenBlobs): SaveHandle {
+      val previous = handles.lastOrNull()
       val saved = AtomicReference(emptyList<Event>())
+      val savedDone = CompletableDeferred<Unit>()
       // Detached, so a stuck save never blocks the run.
       val write = cache.launchSave(saveScope, taken, saved)
       // Undispatched, so the finally below runs even if the scope ends before the job is started.
-      jobs +=
+      val delivery =
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
           var delivered = false
           try {
-            // Wait for the save, unless [finish] cuts the wait short first.
-            select {
-              write.onJoin {}
-              cutOff.onAwait {}
+            try {
+              // Wait for the save, unless [finish] cuts the wait short first.
+              select {
+                write.onJoin {}
+                cutOff.onAwait {}
+              }
+              // Earlier saves must finish saving before this turn end counts as saved.
+              previous?.saveDone?.join()
+            } finally {
+              savedDone.complete(Unit)
             }
             // A later turn's save can finish first; its recordings still wait for this one.
-            previous?.join()
+            previous?.delivery?.join()
             // All of it on a normal finish, what was stored so far on a cut-off.
             for (recording in saved.load()) deliver(recording)
             delivered = true
@@ -2269,6 +2371,30 @@ internal class LlmAgentTurn(
             }
           }
         }
+      val handle = SaveHandle(savedDone, delivery)
+      handles += handle
+      return handle
+    }
+
+    /**
+     * Waits up to [timeout] for [handle]'s save (and earlier saves) to finish, then joins its
+     * delivery so caller backpressure never lets a turn end overtake already-saved recordings.
+     *
+     * @return whether the saves finished within [timeout].
+     */
+    suspend fun awaitBeforeTurnEnd(handle: SaveHandle, timeout: Duration): Boolean {
+      val budget = scope.launch { delay(timeout) }
+      turnEndBudget = budget
+      val finished = select {
+        handle.saveDone.onJoin { true }
+        budget.onJoin { false }
+      }
+      // Only reached when not cancelled; a drop leaves [turnEndBudget] running for [finish].
+      turnEndBudget = null
+      budget.cancel()
+      if (!finished) return false
+      handle.delivery.join()
+      return true
     }
 
     /** Whether recordings can still be started here; false once this connection's scope ended. */
@@ -2276,30 +2402,61 @@ internal class LlmAgentTurn(
       get() = scope.isActive
 
     /**
-     * Waits up to [AudioCacheManager.SAVE_TIMEOUT] for the saves to finish and deliver in turn
-     * order. On timeout it stops waiting and returns false: each delivery then emits only what its
-     * save had already stored, and a save that ignores cancellation is left to finish detached, its
-     * later recordings dropped, so it cannot hold the run open.
+     * Waits up to [wait] (or the remaining budget of a cut-short turn-end wait) for the saves to
+     * finish and deliver in turn order. On timeout it stops waiting and returns false: each
+     * delivery then emits only what its save had already stored, and a save that ignores
+     * cancellation is left to finish detached, its later recordings dropped, so it cannot hold the
+     * run open.
      */
-    suspend fun finish(): Boolean {
-      val running = jobs.filter { it.isActive }
-      if (running.isEmpty()) {
+    // running is a freshly created, unmutated snapshot of active delivery jobs.
+    @Suppress("UnsafeCoroutineCrossing")
+    suspend fun finish(wait: Duration): Boolean {
+      val budget = turnEndBudget
+      var cancelled = false
+      try {
+        val running = handles.map { it.delivery }.filter { it.isActive }
+        if (running.isEmpty()) {
+          saveScope.cancel()
+          return true
+        }
+        val completed =
+          if (budget != null && wait.isPositive()) {
+            val waiter = scope.launch { running.joinAll() }
+            try {
+              select {
+                waiter.onJoin { true }
+                budget.onJoin { false }
+              }
+            } finally {
+              waiter.cancel()
+            }
+          } else {
+            withTimeoutOrNull(wait) { running.joinAll() } != null
+          }
+        if (completed) {
+          saveScope.cancel()
+          return true
+        }
+        val after = if (wait.isPositive()) " after $wait" else ""
+        logger.error { "Cut off ${running.size} live recording save(s) still running$after." }
+        // Release the delivery jobs to emit what was stored so far; they are bounded now, so join
+        // them, then stop any lingering save (best effort; a non-cancellable one finishes
+        // detached).
+        cutOff.complete(Unit)
+        running.joinAll()
         saveScope.cancel()
-        return true
+        return false
+      } catch (e: CancellationException) {
+        // Leave [turnEndBudget] intact if a concurrent drop cancels this wait so a follow-up
+        // [finish] reuses the remaining budget; a cancelled [scope] cancels [budget] itself.
+        cancelled = true
+        throw e
+      } finally {
+        if (!cancelled) {
+          turnEndBudget = null
+          budget?.cancel()
+        }
       }
-      if (withTimeoutOrNull(AudioCacheManager.SAVE_TIMEOUT) { running.joinAll() } != null) {
-        saveScope.cancel()
-        return true
-      }
-      logger.error {
-        "Cut off live recording save(s) still running after ${AudioCacheManager.SAVE_TIMEOUT}."
-      }
-      // Release the delivery jobs to emit what was stored so far; they are bounded now, so join
-      // them, then stop any lingering save (best effort; a non-cancellable one finishes detached).
-      cutOff.complete(Unit)
-      running.joinAll()
-      saveScope.cancel()
-      return false
     }
   }
 
@@ -2317,9 +2474,8 @@ internal class LlmAgentTurn(
       createModelResponseEvent()
         .copy(author = liveAuthorFor(response))
         .withActionsFrom(callbackContext)
-    // Live runs record no call_llm span, as in ADK Python.
+    // Live runs record no call_llm span.
     processModelResponse(request, response, baseEvent, span = NoOpSpan, emitEvent = emitEvent)
-    flushRecordingsOnControlEvent(response, emitEvent)
   }
 
   /**
