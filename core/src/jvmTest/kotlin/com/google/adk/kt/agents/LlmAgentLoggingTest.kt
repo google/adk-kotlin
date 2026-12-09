@@ -19,20 +19,25 @@ package com.google.adk.kt.agents
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
+import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
 import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.capturingLogs
 import com.google.adk.kt.testing.goAway
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
+import com.google.adk.kt.testing.turnComplete
 import com.google.adk.kt.testing.turnCompleteStep
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import com.google.adk.kt.workflow.Edge
@@ -162,6 +167,48 @@ class LlmAgentLoggingTest {
 
     assertEquals(0, model.connections.size)
     assertEquals(emptyList(), warnings)
+  }
+
+  @Test
+  fun runLive_saveLiveBlobWithUnsavedBlobs_warnsOncePerKindAcrossARestart(): Unit = runBlocking {
+    // Arrange: each connection gets a caller's frame and the model's video. A go-away with no
+    // handle restarts the turn, which makes a new recording manager.
+    val queue = LiveRequestQueue()
+    val frame = RealtimeInput.Video(Blob(mimeType = "image/jpeg", data = byteArrayOf(1)))
+    val video = Blob(mimeType = "video/mp4", data = byteArrayOf(2))
+    fun connection(end: LlmResponse) =
+      listOf(
+        AwaitSent("the caller's frame") { it is RealtimeInput.Video },
+        Respond(LlmResponse(content = modelMessage(Part(inlineData = video)))),
+        Respond(end),
+      )
+    val model =
+      DummyLiveModel.perConnection(
+        listOf(connection(goAway()), connection(turnComplete())),
+        onConnect = { queue.sendRealtime(frame) },
+      )
+    val runner = InMemoryRunner(agent = LlmAgent(name = "agent", model = model))
+
+    // Act
+    val (_, records) =
+      capturingLogs(AudioCacheManager::class.java.name, Level.WARNING) {
+        withTimeout(5.seconds) {
+          runner
+            .runLive("u", "s", queue, RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
+            .onEach { if (it.turnComplete) queue.close() }
+            .toList()
+        }
+      }
+
+    // Assert: the restart opened a second connection, which repeated neither warning.
+    assertEquals(2, model.connections.size)
+    assertEquals(
+      listOf(
+        "Not saving RealtimeInput.Video live blobs of media type image",
+        "Not saving model live blobs of media type video",
+      ),
+      records.map { it.message.orEmpty().substringBefore(':') },
+    )
   }
 
   /** The warnings [agent] logs on a live run that hangs up on [queue] once a turn completes. */

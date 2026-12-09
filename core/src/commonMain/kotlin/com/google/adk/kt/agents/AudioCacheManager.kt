@@ -82,12 +82,23 @@ internal class RealtimeCache {
   }
 }
 
+/** Where a live blob [AudioCacheManager] does not save came from, as its warning names it. */
+internal enum class BlobSource(val label: String) {
+  AUDIO_INPUT("RealtimeInput.Audio"),
+  VIDEO_INPUT("RealtimeInput.Video"),
+  MODEL_OUTPUT("model"),
+}
+
+/** A kind of live blob that is not saved, which [AudioCacheManager] warns about once per run. */
+internal data class UnsavedBlobKind(val source: BlobSource, val mediaType: String)
+
 /**
  * Collects a live run's audio and writes it to the artifact service a turn at a time, as
  * [LiveRunConfig.saveLiveBlob] asks.
  *
- * Chunks accumulate on the live run's [RealtimeCache]s. When a turn ends, [flush] joins each side's
- * chunks into one artifact and returns an event that references it.
+ * Chunks accumulate on the live run's [RealtimeCache]s, and when a turn ends, [flush] joins each
+ * side's chunks into one artifact and returns an event that references it. Other blobs are not
+ * saved, and the first of each kind in a run logs a warning.
  */
 internal class AudioCacheManager(
   private val context: InvocationContext,
@@ -97,13 +108,17 @@ internal class AudioCacheManager(
   private val liveRun: LiveRun = checkNotNull(context.liveRun) { "only a live run records audio" }
 
   /**
-   * Caches a chunk the caller sent; a chunk without a mime type is recorded as
-   * [DEFAULT_AUDIO_INPUT_MIME_TYPE], the format it is sent to the model as.
+   * Caches a chunk the caller sent as audio; a chunk without a mime type is recorded as
+   * [DEFAULT_AUDIO_INPUT_MIME_TYPE], the format it is sent to the model as. A chunk of another
+   * media type is not saved, since the recording is one audio file.
    */
   suspend fun cacheInput(blob: Blob) {
     // Only audio input reaches here, so unlike Python a missing mime type still means audio.
     val mimeType = blob.mimeType?.takeIf { it.isNotBlank() } ?: DEFAULT_AUDIO_INPUT_MIME_TYPE
-    if (!mimeType.startsWith("audio/")) return
+    if (!mimeType.startsWith("audio/")) {
+      warnNotSaved(BlobSource.AUDIO_INPUT, blob.mimeType)
+      return
+    }
     // A copy, since callers often refill one capture buffer for every chunk.
     liveRun.inputRealtimeCache.add(
       Role.USER,
@@ -111,11 +126,47 @@ internal class AudioCacheManager(
     )
   }
 
-  /** Caches a chunk the model spoke. */
+  /**
+   * Takes a frame the caller sent as video. No recording keeps video frames, so none is saved, and
+   * the first of each media type logs a warning.
+   */
+  fun cacheVideoInput(blob: Blob) {
+    warnNotSaved(BlobSource.VIDEO_INPUT, blob.mimeType)
+  }
+
+  /** Caches a chunk the model spoke; anything else the model sends, such as video, is not saved. */
   suspend fun cacheOutput(blob: Blob) {
     // Audio only: every downstream step names and joins the cache as one audio file.
-    if (blob.mimeType?.startsWith("audio/") != true) return
+    if (blob.mimeType?.startsWith("audio/") != true) {
+      warnNotSaved(BlobSource.MODEL_OUTPUT, blob.mimeType)
+      return
+    }
     liveRun.outputRealtimeCache.add(Role.MODEL, blob)
+  }
+
+  /**
+   * Warns that blobs like this one from [source] are not saved, once per kind in the live run. A
+   * live avatar streams many frames a second, so a warning per blob would flood the log.
+   */
+  private fun warnNotSaved(source: BlobSource, mimeType: String?) {
+    val kind = UnsavedBlobKind(source, mediaTypeOf(mimeType))
+    if (!liveRun.claimUnsavedBlobWarning(kind)) return
+    logger.warn {
+      "Not saving ${source.label} live blobs of media type ${kind.mediaType}: saveLiveBlob saves " +
+        "only audio sent as RealtimeInput.Audio and the model's audio. Later blobs of this kind " +
+        "are skipped without a warning."
+    }
+  }
+
+  /**
+   * The top-level type of [mimeType] for a log: "none" without one, and "other" for a type outside
+   * [REGISTERED_MEDIA_TYPES], since the rest of a mime type is caller-chosen text.
+   */
+  private fun mediaTypeOf(mimeType: String?): String {
+    if (mimeType.isNullOrBlank()) return "none"
+    // Case-sensitive like the checks for saved types, so AUDIO/PCM is not logged as audio.
+    val type = mimeType.substringBefore('/', missingDelimiterValue = "")
+    return if (type in REGISTERED_MEDIA_TYPES) type else "other"
   }
 
   /**
@@ -263,6 +314,21 @@ internal class AudioCacheManager(
 
     private const val INPUT_AUDIO = "input_audio"
     private const val OUTPUT_AUDIO = "output_audio"
+
+    /** The top-level media types a warning may name; any other is logged as "other". */
+    private val REGISTERED_MEDIA_TYPES =
+      setOf(
+        "application",
+        "audio",
+        "font",
+        "image",
+        "message",
+        "model",
+        "multipart",
+        "text",
+        "video",
+      )
+
     private val defaultLogger = LoggerFactory.getLogger(AudioCacheManager::class)
   }
 }

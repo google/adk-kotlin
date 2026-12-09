@@ -253,6 +253,121 @@ class AudioCacheManagerTest {
   }
 
   @Test
+  fun cacheVideoInputOrOutput_unsavedKindsSentTwice_warnOncePerKindInOrder() = runBlocking {
+    val logged = RecordingLogger()
+    val manager = AudioCacheManager(context(), logged)
+    repeat(2) {
+      manager.cacheOutput(Blob(mimeType = "video/mp4", data = byteArrayOf(1)))
+      manager.cacheVideoInput(Blob(data = byteArrayOf(2)))
+      manager.cacheOutput(Blob(mimeType = "image/png", data = byteArrayOf(3)))
+      manager.cacheVideoInput(Blob(mimeType = "image/jpeg", data = byteArrayOf(4)))
+    }
+    manager.cacheInput(pcm(5))
+
+    assertEquals(
+      "Not saving model live blobs of media type video: saveLiveBlob saves only audio sent as " +
+        "RealtimeInput.Audio and the model's audio. Later blobs of this kind are skipped without " +
+        "a warning.",
+      logged.warnings.first(),
+    )
+    assertEquals(
+      listOf(
+        "Not saving model live blobs of media type video",
+        "Not saving RealtimeInput.Video live blobs of media type none",
+        "Not saving model live blobs of media type image",
+        "Not saving RealtimeInput.Video live blobs of media type image",
+      ),
+      logged.warnings.map { it.substringBefore(':') },
+    )
+  }
+
+  @Test
+  fun cacheInputOrVideoInput_blobOfTheOtherArm_warnsAndSavesNothing() = runBlocking {
+    // The arm a blob arrives on decides what it may join, so video sent as audio is not saved.
+    val logged = RecordingLogger()
+    val manager = AudioCacheManager(context(), logged)
+    manager.cacheInput(Blob(mimeType = "image/jpeg", data = byteArrayOf(1)))
+    manager.cacheVideoInput(pcm(2))
+
+    assertEquals(emptyList(), manager.flush(flushUserAudio = true, flushModelAudio = true))
+    assertEquals(
+      listOf(
+        "Not saving RealtimeInput.Audio live blobs of media type image",
+        "Not saving RealtimeInput.Video live blobs of media type audio",
+      ),
+      logged.warnings.map { it.substringBefore(':') },
+    )
+  }
+
+  @Test
+  fun cacheOutput_nullOrBlankMimeType_warnsOnceWithMediaTypeNone() = runBlocking {
+    val logged = RecordingLogger()
+    val manager = AudioCacheManager(context(), logged)
+    manager.cacheOutput(Blob(data = byteArrayOf(1)))
+    manager.cacheOutput(Blob(mimeType = "   ", data = byteArrayOf(2)))
+
+    assertEquals(emptyList(), manager.flush(flushUserAudio = true, flushModelAudio = true))
+    assertEquals(
+      listOf("Not saving model live blobs of media type none"),
+      logged.warnings.map { it.substringBefore(':') },
+    )
+  }
+
+  @Test
+  fun cacheVideoInput_managerOfARestartedTurn_doesNotRepeatTheRunsWarnings() = runBlocking {
+    // A restarted turn makes a new manager over a copy of the context that shares the live run.
+    val context = context()
+    val logged = RecordingLogger()
+    val first = AudioCacheManager(context, logged)
+    first.cacheVideoInput(Blob(mimeType = "image/jpeg", data = byteArrayOf(1)))
+    val restartContext = context.copy(runConfig = context.runConfig?.forNewLiveSession())
+    val restarted = AudioCacheManager(restartContext, logged)
+
+    restarted.cacheVideoInput(Blob(mimeType = "image/png", data = byteArrayOf(2)))
+    restarted.cacheVideoInput(Blob(mimeType = "video/mp4", data = byteArrayOf(3)))
+
+    assertEquals(
+      listOf(
+        "Not saving RealtimeInput.Video live blobs of media type image",
+        "Not saving RealtimeInput.Video live blobs of media type video",
+      ),
+      logged.warnings.map { it.substringBefore(':') },
+    )
+  }
+
+  @Test
+  fun cacheVideoInput_warning_namesOnlyTheTopLevelMediaType() = runBlocking {
+    // The rest of a mime type, such as its parameters, is caller-chosen text a log must not carry.
+    suspend fun warningFor(mimeType: String): String {
+      val logged = RecordingLogger()
+      val manager = AudioCacheManager(context(), logged)
+      manager.cacheVideoInput(Blob(mimeType = mimeType, data = byteArrayOf(1)))
+      assertEquals(emptyList(), manager.flush(flushUserAudio = true, flushModelAudio = true))
+      return assertNotNull(logged.warnings.singleOrNull(), "expected exactly one warning")
+    }
+
+    val withParameters = warningFor("video/mp4;codecs=secret-codec")
+    assertEquals(
+      "Not saving RealtimeInput.Video live blobs of media type video",
+      withParameters.substringBefore(':'),
+    )
+    assertFalse("mp4" in withParameters || "secret" in withParameters, "names more than the type")
+    assertEquals(
+      "Not saving RealtimeInput.Video live blobs of media type other",
+      warningFor("x-custom/thing").substringBefore(':'),
+    )
+    assertEquals(
+      "Not saving RealtimeInput.Video live blobs of media type other",
+      warningFor("video").substringBefore(':'),
+    )
+    // Matched case-sensitively, as the saved types are.
+    assertEquals(
+      "Not saving RealtimeInput.Video live blobs of media type other",
+      warningFor("IMAGE/JPEG").substringBefore(':'),
+    )
+  }
+
+  @Test
   fun cacheInput_audioWithoutMimeType_isRecordedAsSentToGemini() = runBlocking {
     val manager = AudioCacheManager(context())
     manager.cacheInput(Blob(data = byteArrayOf(7)))
@@ -560,12 +675,14 @@ class AudioCacheManagerTest {
   }
 }
 
-/** Keeps the error messages logged, so a test can check what a class reports. */
+/** Keeps the warning and error messages logged, so a test can check what a class reports. */
 private class RecordingLogger : SafeLogger() {
   override val name = "RecordingLogger"
+  val warnings = mutableListOf<String>()
   val errors = mutableListOf<String>()
 
   override fun doLog(level: Level, cause: Throwable?, msg: () -> String) {
+    if (level == Level.WARN) warnings += msg()
     if (level == Level.ERROR) errors += msg()
   }
 }

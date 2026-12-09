@@ -1959,6 +1959,7 @@ internal class LlmAgentTurn(
     val liveRequest = pending.request
     val input = liveRequest.input
     if (input is RealtimeInput.Audio) audioCache?.cacheInput(input.blob)
+    if (input is RealtimeInput.Video) audioCache?.cacheVideoInput(input.blob)
     val storedTurn = persistUserTurn(pending)
     // A state delta reaches the session even when nothing was said to carry it.
     if (!storedTurn) persistStateDeltaOnly(liveRequest)

@@ -104,6 +104,21 @@ internal class LiveRun(
   /** The audio the model has spoken since the last flush. See [inputRealtimeCache]. */
   val outputRealtimeCache = RealtimeCache()
 
+  /**
+   * The kinds of blob [AudioCacheManager] warned it does not save, kept on the run like the caches,
+   * so a restarted turn does not warn again.
+   */
+  private val unsavedBlobKinds = AtomicReference(emptySet<UnsavedBlobKind>())
+
+  /** Claims the warning that [kind] is not saved: true the first time in this run, false after. */
+  fun claimUnsavedBlobWarning(kind: UnsavedBlobKind): Boolean {
+    while (true) {
+      val warned = unsavedBlobKinds.load()
+      if (kind in warned) return false
+      if (unsavedBlobKinds.compareAndSet(warned, warned + kind)) return true
+    }
+  }
+
   /** Whether a live session of this run has claimed the caller's; see [claimCallersSession]. */
   private val callersSessionClaimed = AtomicBoolean(false)
 

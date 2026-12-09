@@ -60,7 +60,8 @@ import kotlin.time.Duration.Companion.seconds
  * @property saveLiveBlob Whether to save the live input and output audio as artifacts, each
  *   referenced from an event the run emits. ADK never deletes these recordings, not even with the
  *   session, so prefer an artifact service backed by durable storage over an in-memory one for
- *   anything but short sessions.
+ *   anything but short sessions. Other blobs sent as realtime input or returned by the model, such
+ *   as video frames, are not saved, and the first of each kind logs a warning.
  * @property avatarConfig The avatar the model renders its replies as.
  * @property toolFinishTimeout How long a live run ending normally waits for running background tool
  *   calls to answer before stopping them, 10 seconds by default. [Duration.ZERO] skips the wait and
