@@ -70,6 +70,18 @@ tasks.register<JavaExec>("runJavaExample") {
   standardInput = System.`in`
 }
 
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples-java:runCascadeLiveDemoJava
+tasks.register<JavaExec>("runCascadeLiveDemoJava") {
+  group = "application"
+  description =
+    "Holds a spoken conversation with a text model through speech-to-text and text-to-speech " +
+      "stages until Enter."
+  mainClass.set("com.google.adk.kt.examples.live.CascadeLiveDemoJava")
+  classpath = sourceSets["main"].runtimeClasspath
+  // Enter stops the demo, so the terminal's input must reach it.
+  standardInput = System.`in`
+}
+
 // e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples-java:runLiveAgentDemoJava
 tasks.register<JavaExec>("runLiveAgentDemoJava") {
   group = "application"

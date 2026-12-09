@@ -93,6 +93,17 @@ public final class LiveAgentDemoJava {
                     + " getWeather for any question about the weather.")
             .tools(ReflectiveTools.fromMethod(new WeatherTools(), "getWeather"))
             .build();
+    // The model client's HTTP threads would otherwise keep the JVM up for about a minute.
+    System.exit(converse(agent, "live_agent_demo"));
+  }
+
+  /**
+   * Holds a spoken conversation with {@code agent} until the user presses Enter, and returns the
+   * exit status: 0, or 1 after a failure.
+   */
+  // Kotlin code can throw undeclared checked exceptions; log anything else as a bug.
+  @SuppressWarnings("CatchingUnchecked")
+  static int converse(BaseAgent agent, String appName) {
     RunConfig config =
         RunConfig.builder()
             .live(
@@ -100,20 +111,12 @@ public final class LiveAgentDemoJava {
                     .responseModalities(Collections.singletonList(Modality.AUDIO))
                     .build())
             .build();
-    // The model client's HTTP threads would otherwise keep the JVM up for about a minute.
-    System.exit(converse(agent, config));
-  }
-
-  /** Holds the conversation until Enter and returns the exit status: 0, or 1 after a failure. */
-  // Kotlin code can throw undeclared checked exceptions; log anything else as a bug.
-  @SuppressWarnings("CatchingUnchecked")
-  private static int converse(BaseAgent agent, RunConfig config) {
     AudioRecorderJava recorder = new AudioRecorderJava();
     AtomicReference<Throwable> failure = new AtomicReference<>();
     // Set before the queue closes; unset at the end means the session ended without Enter.
     AtomicBoolean enterPressed = new AtomicBoolean();
     try {
-      try (PublisherRunner runner = PublisherRunner.inMemory(agent, "live_agent_demo");
+      try (PublisherRunner runner = PublisherRunner.inMemory(agent, appName);
           // Carries the microphone's audio to the agent; closing it ends the run.
           LiveRequestQueue queue = new LiveRequestQueue();
           AudioPlayerJava player =
@@ -208,7 +211,10 @@ public final class LiveAgentDemoJava {
     }
   }
 
-  /** Prints what each side said, the agent's tool calls and their results, and interruptions. */
+  /**
+   * Prints what each side said, the agent's tool calls and their results, interruptions, and
+   * errors.
+   */
   private static void printEvent(Event event) {
     Transcription heard = event.getInputTranscription();
     if (heard != null && isFinishedSpeech(heard)) {
@@ -226,6 +232,10 @@ public final class LiveAgentDemoJava {
     }
     if (event.getInterrupted()) {
       System.out.println("[interrupted]");
+    }
+    String error = event.getErrorMessage() != null ? event.getErrorMessage() : event.getErrorCode();
+    if (error != null) {
+      System.out.println("error: " + error);
     }
   }
 

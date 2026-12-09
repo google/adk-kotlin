@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.examples.live
 
+import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LiveRunConfig
@@ -84,49 +85,53 @@ fun main(): Unit = runBlocking {
         ),
       tools = WeatherTools().generatedTools(),
     )
+  // The model client's HTTP threads would otherwise keep the JVM up for about a minute.
+  exitProcess(holdVoiceConversation(agent, appName = "live_agent_demo"))
+}
 
-  val exitStatus =
-    try {
-      InMemoryRunner(agent = agent, appName = "live_agent_demo").use { runner ->
-        // Carries the microphone's audio to the agent; closing it ends the run.
-        LiveRequestQueue().use { queue ->
-          AudioPlayer().use { player ->
-            println(
-              "Talk to the agent; press Enter to stop. Use headphones: there's no echo " +
-                "cancellation."
-            )
-            // Set before the queue closes; unset at the end means the session ended without Enter.
-            val enterPressed = AtomicBoolean()
-            // Daemon: a blocked read can't be cancelled and must not keep the JVM up.
-            thread(isDaemon = true, name = "stop-on-enter") {
-              try {
-                if (readlnOrNull() != null) enterPressed.set(true)
-              } finally {
-                queue.close()
-              }
+/**
+ * Holds a spoken conversation with [agent] until the user presses Enter, and returns the exit
+ * status: 0, or 1 after a failure.
+ */
+internal suspend fun holdVoiceConversation(agent: BaseAgent, appName: String): Int =
+  try {
+    InMemoryRunner(agent = agent, appName = appName).use { runner ->
+      // Carries the microphone's audio to the agent; closing it ends the run.
+      LiveRequestQueue().use { queue ->
+        AudioPlayer().use { player ->
+          println(
+            "Talk to the agent; press Enter to stop. Use headphones: there's no echo " +
+              "cancellation."
+          )
+          // Set before the queue closes; unset at the end means the session ended without Enter.
+          val enterPressed = AtomicBoolean()
+          // Daemon: a blocked read can't be cancelled and must not keep the JVM up.
+          thread(isDaemon = true, name = "stop-on-enter") {
+            try {
+              if (readlnOrNull() != null) enterPressed.set(true)
+            } finally {
+              queue.close()
             }
-            converse(runner, queue, player)
-            if (!enterPressed.get()) println("The live session ended.")
           }
+          converse(runner, queue, player)
+          if (!enterPressed.get()) println("The live session ended.")
         }
       }
-      0
-    } catch (e: AudioDeviceException) {
-      println("No usable microphone or speaker: ${e.message}. Run this on a machine with audio.")
-      1
-    } catch (e: Exception) {
-      when (e) {
-        is GenAiApiException,
-        is IOException,
-        is IllegalStateException -> println("The live session failed: ${e.innermostMessage()}")
-        // Anything else is a bug: log it in full, and still exit below.
-        else -> logger.log(Level.SEVERE, "The live demo failed unexpectedly", e)
-      }
-      1
     }
-  // The model client's HTTP threads would otherwise keep the JVM up for about a minute.
-  exitProcess(exitStatus)
-}
+    0
+  } catch (e: AudioDeviceException) {
+    println("No usable microphone or speaker: ${e.message}. Run this on a machine with audio.")
+    1
+  } catch (e: Exception) {
+    when (e) {
+      is GenAiApiException,
+      is IOException,
+      is IllegalStateException -> println("The live session failed: ${e.innermostMessage()}")
+      // Anything else is a bug: log it in full, and still exit below.
+      else -> logger.log(Level.SEVERE, "The live demo failed unexpectedly", e)
+    }
+    1
+  }
 
 /** Streams the microphone to the agent, prints the conversation and plays the agent's voice. */
 private suspend fun converse(
@@ -187,13 +192,16 @@ private suspend fun converse(
 /** A chunk of the agent's voice and the number of the reply it belongs to. */
 private class SpeechChunk(val reply: Int, val pcm: ByteArray)
 
-/** Prints what each side said, the agent's tool calls and their results, and interruptions. */
+/**
+ * Prints what each side said, the agent's tool calls and their results, interruptions, and errors.
+ */
 private fun printEvent(event: Event) {
   event.inputTranscription?.takeIf { it.isFinishedSpeech() }?.let { println("you: ${it.text}") }
   for (call in event.functionCalls()) println("agent calls ${call.name}(${call.args})")
   for (result in event.functionResponses()) println("${result.name} returned ${result.response}")
   event.outputTranscription?.takeIf { it.isFinishedSpeech() }?.let { println("agent: ${it.text}") }
   if (event.interrupted) println("[interrupted]")
+  (event.errorMessage ?: event.errorCode)?.let { println("error: $it") }
 }
 
 /** Whether this is a finished transcription with words in it; a tool-call turn can end blank. */

@@ -16,6 +16,8 @@
 
 package com.google.adk.kt.types
 
+import com.google.adk.kt.annotations.AdkJavaInteropApi
+import kotlin.jvm.JvmStatic
 import kotlinx.serialization.Serializable
 
 /**
@@ -34,4 +36,51 @@ data class ThinkingConfig(
   val includeThoughts: Boolean? = null,
   val thinkingBudget: Int? = null,
   val thinkingLevel: ThinkingLevel? = null,
-)
+) {
+  /**
+   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
+   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
+   * changes whenever a property is added.
+   */
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder =
+    Builder()
+      .includeThoughts(includeThoughts)
+      .thinkingBudget(thinkingBudget)
+      .thinkingLevel(thinkingLevel)
+
+  /**
+   * Fluent builder for [ThinkingConfig], provided primarily for Java callers. Any property left
+   * unset falls back to the same default as the constructor.
+   */
+  @AdkJavaInteropApi
+  @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
+  class Builder {
+    private var includeThoughts: Boolean? = null
+    private var thinkingBudget: Int? = null
+    private var thinkingLevel: ThinkingLevel? = null
+
+    fun includeThoughts(includeThoughts: Boolean?): Builder = apply {
+      this.includeThoughts = includeThoughts
+    }
+
+    fun thinkingBudget(thinkingBudget: Int?): Builder = apply {
+      this.thinkingBudget = thinkingBudget
+    }
+
+    fun thinkingLevel(thinkingLevel: ThinkingLevel?): Builder = apply {
+      this.thinkingLevel = thinkingLevel
+    }
+
+    fun build(): ThinkingConfig =
+      ThinkingConfig(
+        includeThoughts = includeThoughts,
+        thinkingBudget = thinkingBudget,
+        thinkingLevel = thinkingLevel,
+      )
+  }
+
+  companion object {
+    @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+  }
+}

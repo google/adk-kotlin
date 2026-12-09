@@ -389,6 +389,19 @@ export GOOGLE_CLOUD_PROJECT=your-project
 
 Some projects that work for text generation are refused a live session.
 
+`CascadeLiveDemo` holds the same conversation with a text model instead of a
+live one. `CascadeLive` wraps `gemini-4-hydrogen` in speech-to-text and
+text-to-speech stages, so your speech is transcribed for the model and its reply
+is spoken. It sets `LOW` thinking so replies start quickly. This API is
+experimental. The demo calls Vertex AI's `global` location with the same
+credentials and project, and its speech-to-text stage also opens a live session.
+Its Java port is `CascadeLiveDemoJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runCascadeLiveDemo
+./gradlew :google-adk-kotlin-examples-java:runCascadeLiveDemoJava
+```
+
 `LiveServerMain` serves one live agent together with the bundled dev UI:
 
 ```shell
