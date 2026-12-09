@@ -26,6 +26,7 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.RealtimeInput
+import com.google.adk.kt.models.SentMessageCount
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.SessionKey
@@ -104,7 +105,7 @@ class LlmAgentLiveReconnectTest {
     private val inner: DummyLiveConnection,
     private val beforeFrame: suspend (LlmResponse) -> Unit,
     private val brokenClose: Boolean,
-  ) : LiveConnection {
+  ) : LiveConnection, SentMessageCount {
     // Recorded before the send is passed on, so a send the script fails or the fake rejects still
     // counts.
     private val historySends = mutableListOf<List<Content>>()
@@ -126,20 +127,39 @@ class LlmAgentLiveReconnectTest {
 
     fun sentTexts(): List<String> = sentContent.mapNotNull { it.parts.singleOrNull()?.text }
 
+    /** Counted once a send returns, as the real connection counts them. */
+    override var sentMessages = 0L
+      private set
+
+    /** Texts, tool answers as "answer:<id>", and audio as "audio:<first byte>", in send order. */
+    fun sentInOrder(): List<String> =
+      inner.sent.mapNotNull { message ->
+        when (message) {
+          is ContentInput ->
+            message.content.parts.single().let { it.text ?: "answer:${it.functionResponse?.id}" }
+          is RealtimeInput.Audio -> "audio:${message.blob.data?.first()}"
+          else -> null
+        }
+      }
+
     override suspend fun sendHistory(history: List<Content>) {
       historySends.add(history)
       inner.sendHistory(history)
+      sentMessages++
     }
 
     override suspend fun sendContent(content: Content, partial: Boolean) {
       contentSends += content
       inner.sendContent(content, partial)
+      sentMessages++
       if (content.parts.any { it.functionResponse != null }) answered.complete(Unit)
     }
 
     override suspend fun sendRealtime(input: RealtimeInput) {
       realtimeSends += input
       inner.sendRealtime(input)
+      // Video stands in for media the model refuses, which sends no message.
+      if (input !is RealtimeInput.Video) sentMessages++
     }
 
     override fun receive(): Flow<LlmResponse> = flow {
@@ -221,6 +241,7 @@ class LlmAgentLiveReconnectTest {
     val queue: LiveRequestQueue = LiveRequestQueue(),
     private val beforeFrame: suspend (LlmResponse) -> Unit = {},
     private val brokenClose: Boolean = false,
+    private val wrapsConnections: Boolean = false,
   ) : Model {
     override val name = "scripted-live"
 
@@ -286,7 +307,8 @@ class LlmAgentLiveReconnectTest {
         checkedConnections += connection
         checkedRequests += request
       }
-      return connection
+      // A caller's wrapper hides the count of messages the connection sent.
+      return if (wrapsConnections) object : LiveConnection by connection {} else connection
     }
 
     private companion object {
@@ -911,6 +933,321 @@ class LlmAgentLiveReconnectTest {
     assertWithMessage("the request the drop cut off must reach the resumed session")
       .that(model.connections[1].sentTexts())
       .isEqualTo(listOf("only once"))
+  }
+
+  /** A handle that covers the connection's messages up to [lastConsumed], as a transparent one. */
+  private fun indexedHandle(handle: String, lastConsumed: Long?) =
+    LlmResponse(
+      liveSessionResumptionUpdate =
+        LiveServerSessionResumptionUpdate(
+          newHandle = handle,
+          resumable = true,
+          lastConsumedClientMessageIndex = lastConsumed,
+        )
+    )
+
+  /**
+   * A model whose first connection sends [handle], then, before its last frame, runs
+   * [afterTheHandle], waits for "second" to be written, and drops; the second connection answers.
+   */
+  private fun droppingAfterSecond(
+    queue: LiveRequestQueue,
+    handle: LlmResponse = indexedHandle("h-1", lastConsumed = 1),
+    wrapsConnections: Boolean = false,
+    resumed: ScriptedTurn = listOf(text("resumed"), turnComplete()),
+    onSendSecond: () -> Unit = {},
+    afterTheHandle: suspend () -> Unit = { queue.sendContent(userMessage("second")) },
+  ): ReconnectingLiveModel {
+    val held = text("answering")
+    val secondWritten = CompletableDeferred<Unit>()
+    return ReconnectingLiveModel(
+      listOf(dropAfter(handle, held), listOf(resumed)),
+      onSendContent = {
+        if (it.parts.single().text == "second") {
+          secondWritten.complete(Unit)
+          onSendSecond()
+        }
+      },
+      queue = queue,
+      beforeFrame = {
+        if (it === held) {
+          afterTheHandle()
+          secondWritten.await()
+        }
+      },
+      wrapsConnections = wrapsConnections,
+    )
+  }
+
+  @Test
+  fun runLive_resumeFromAnIndexedHandle_resendsTheInputItDoesNotCover(): Unit = runTest {
+    // The handle covers "first" (the video sends no message); "second" went out after it.
+    val queue = LiveRequestQueue()
+    val model = droppingAfterSecond(queue)
+    queue.sendRealtime(RealtimeInput.Video(Blob(mimeType = "video/mp4", data = byteArrayOf(1))))
+    queue.sendContent(userMessage("first"))
+    val runner = runnerFor(model)
+
+    val unused = runner.runLive("u", "s", queue, TRANSPARENT).toList()
+
+    assertThat(resumptionHandles(model)).isEqualTo(listOf(null, "h-1"))
+    assertThat(model.connections[0].sentTexts()).isEqualTo(listOf("first", "second"))
+    assertWithMessage("the resumed session gets what the handle does not cover, once")
+      .that(model.connections[1].sentTexts())
+      .isEqualTo(listOf("second"))
+    assertThat(storedUserTexts(runner)).isEqualTo(listOf("first", "second"))
+  }
+
+  @Test
+  fun runLive_secondResume_resendsOnlyWhatTheNewestHandleDoesNotCover(): Unit = runTest {
+    // Each connection numbers from 1; a handle with no index (an omitted 0) covers none of them.
+    val cases =
+      mapOf(
+        indexedHandle("h-2", lastConsumed = 1) to listOf("third"),
+        handleUpdate("h-2") to listOf("second", "third"),
+      )
+    for ((secondHandle, resent) in cases) {
+      val queue = LiveRequestQueue()
+      // Before each connection's last frame, one more question goes out.
+      val asks = mapOf(text("answering") to "second", text("answering again") to "third")
+      val written = asks.values.associateWith { CompletableDeferred<Unit>() }
+      val (beforeFirstDrop, beforeSecondDrop) = asks.keys.toList()
+      val model =
+        ReconnectingLiveModel(
+          listOf(
+            dropAfter(indexedHandle("h-1", lastConsumed = 1), beforeFirstDrop),
+            dropAfter(secondHandle, beforeSecondDrop),
+            listOf(listOf(text("resumed"), turnComplete())),
+          ),
+          onSendContent = { written[it.parts.single().text]?.complete(Unit) },
+          queue = queue,
+          beforeFrame = { frame ->
+            asks[frame]?.let {
+              queue.sendContent(userMessage(it))
+              written.getValue(it).await()
+            }
+          },
+        )
+      queue.sendContent(userMessage("first"))
+
+      val unused = runnerFor(model).runLive("u", "s", queue, TRANSPARENT).toList()
+
+      assertThat(resumptionHandles(model)).isEqualTo(listOf(null, "h-1", "h-2"))
+      assertThat(model.connections[1].sentTexts()).isEqualTo(listOf("second", "third"))
+      assertThat(model.connections[2].sentTexts()).isEqualTo(resent)
+    }
+  }
+
+  @Test
+  fun runLive_resumeAfterAConnectionThatSentHistory_numbersTheHistoryToo(): Unit = runTest {
+    // The history is the connection's first message, so "first" is the second the handle counts.
+    val queue = LiveRequestQueue()
+    val model = droppingAfterSecond(queue, indexedHandle("h-1", lastConsumed = 2))
+    val runner = runnerFor(model)
+    val unused =
+      runner.sessionService.appendEvent(
+        runner.sessionService.createSession(SessionKey(runner.appName, "u", "s")),
+        Event(author = Role.USER, content = userMessage("earlier")),
+      )
+    queue.sendContent(userMessage("first"))
+
+    val unusedEvents = runner.runLive("u", "s", queue, TRANSPARENT).toList()
+
+    assertThat(model.connections[0].sentHistory).hasSize(1)
+    assertThat(model.connections[1].sentTexts()).isEqualTo(listOf("second"))
+  }
+
+  @Test
+  fun runLive_resumeFromAnIndexedHandle_resendsEachUncoveredInputOnceInOrder(): Unit = runTest {
+    // Audio and a typed turn went out after the handle, and the drop cut off the tool answer.
+    val queue = LiveRequestQueue()
+    val call = toolCall("c1")
+    val typedWritten = CompletableDeferred<Unit>()
+    var answerHeld = false
+    val model =
+      ReconnectingLiveModel(
+        listOf(
+          dropAfter(indexedHandle("h-1", lastConsumed = 1), call),
+          listOf(listOf(text("resumed"), turnComplete())),
+        ),
+        onSendContent = { content ->
+          if (content.parts.single().text == "typed") typedWritten.complete(Unit)
+          // The first answer's write never returns, so the drop cuts it off with input queued.
+          if (content.parts.single().functionResponse != null && !answerHeld) {
+            answerHeld = true
+            queue.sendContent(userMessage("queued"))
+            awaitCancellation()
+          }
+        },
+        queue = queue,
+        beforeFrame = {
+          if (it === call) {
+            queue.sendRealtime(RealtimeInput.Audio(Blob("audio/pcm", data = byteArrayOf(7))))
+            queue.sendContent(userMessage("typed"))
+            typedWritten.await()
+          }
+        },
+      )
+    queue.sendContent(userMessage("first"))
+    val runner = runnerFor(model)
+
+    val unused = runner.runLive("u", "s", queue, TRANSPARENT).toList()
+
+    assertWithMessage("each uncovered input reaches the resumed session once, in order")
+      .that(model.connections[1].sentInOrder())
+      .isEqualTo(listOf("audio:7", "typed", "answer:c1", "queued"))
+    assertThat(storedUserTexts(runner)).isEqualTo(listOf("first", "typed", "queued"))
+    assertThat(weatherRuns).isEqualTo(1)
+  }
+
+  @Test
+  fun runLive_resumeWithoutAConsumedIndex_resendsNothingAlreadyWritten(): Unit = runTest {
+    // Without the index, or a count of what the connection sent first, re-sending could repeat.
+    val indexed = indexedHandle("h-1", lastConsumed = 1)
+    val cases =
+      mapOf(
+        "a handle with no index" to Triple(TRANSPARENT, handleUpdate("h-1"), false),
+        "a session that is not transparent" to Triple(RESUMING, indexed, false),
+        "a first connection that can't count" to Triple(TRANSPARENT, indexed, true),
+      )
+    for ((kind, setup) in cases) {
+      val (config, handle, wrapped) = setup
+      val queue = LiveRequestQueue()
+      val model = droppingAfterSecond(queue, handle, wrapsConnections = wrapped)
+      queue.sendContent(userMessage("first"))
+
+      val unused = runnerFor(model).runLive("u", "s", queue, config).toList()
+
+      assertWithMessage("after $kind, the resumed session gets nothing already written")
+        .that(model.connections[1].sentTexts())
+        .isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_uncoveredInputPastTheBound_resendsNone(): Unit = runTest {
+    // Re-sending only part of it could leave the model a later message without the one before.
+    val half = (MAX_REPLAY_BYTES / 2).toInt()
+    val cases =
+      mapOf(
+        "bytes" to List(3) { Blob("audio/pcm", data = ByteArray(half)) },
+        "messages" to List(MAX_REPLAY_MESSAGES + 1) { Blob("audio/pcm", data = byteArrayOf(1)) },
+      )
+    for ((bound, chunks) in cases) {
+      val queue = LiveRequestQueue()
+      val model =
+        droppingAfterSecond(queue) {
+          for (chunk in chunks) queue.sendRealtime(RealtimeInput.Audio(chunk))
+          queue.sendContent(userMessage("second"))
+        }
+      queue.sendContent(userMessage("first"))
+
+      val unused = runnerFor(model).runLive("u", "s", queue, TRANSPARENT).toList()
+
+      assertWithMessage("past the $bound bound, the resumed session gets none of it")
+        .that(model.connections[1].sentInOrder())
+        .isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_handleAfterDroppedInput_resendsOnlyIfItCoversThatInput(): Unit = runTest {
+    // Re-sending input after a gap would leave the model a later message without the one before.
+    val askSecond = text("answering")
+    val askThird = text("answering again")
+    val chunks = List(3) { Blob("audio/pcm", data = ByteArray((MAX_REPLAY_BYTES / 2).toInt())) }
+    val first = indexedHandle("h-1", lastConsumed = 1)
+    // "first", the chunks and "second" are messages 1 to 5; the third chunk overflows the bound.
+    val cases =
+      mapOf(
+        "covers the overflow" to
+          Triple(listOf(first, askSecond, indexedHandle("h-2", 5)), chunks, listOf("third")),
+        "falls short of the overflow" to
+          Triple(listOf(first, askSecond, indexedHandle("h-2", 3)), chunks, emptyList()),
+        "falls short of a handle with no index" to
+          Triple(
+            listOf(askSecond, handleUpdate("h-1"), indexedHandle("h-2", 1)),
+            emptyList(),
+            emptyList(),
+          ),
+        "falls below an earlier handle" to
+          Triple(
+            listOf(askSecond, indexedHandle("h-1", 2), indexedHandle("h-2", 1)),
+            emptyList(),
+            emptyList(),
+          ),
+      )
+    for ((kind, setup) in cases) {
+      val (frames, audio, expected) = setup
+      val queue = LiveRequestQueue()
+      val written = mapOf("second" to CompletableDeferred<Unit>(), "third" to CompletableDeferred())
+      val model =
+        ReconnectingLiveModel(
+          listOf(
+            dropAfter(*(frames + askThird).toTypedArray()),
+            listOf(listOf(text("resumed"), turnComplete())),
+          ),
+          onSendContent = { written[it.parts.single().text]?.complete(Unit) },
+          queue = queue,
+          beforeFrame = { frame ->
+            val ask =
+              if (frame === askSecond) "second" else if (frame === askThird) "third" else null
+            if (ask != null) {
+              if (ask == "second") {
+                for (chunk in audio) queue.sendRealtime(RealtimeInput.Audio(chunk))
+              }
+              queue.sendContent(userMessage(ask))
+              written.getValue(ask).await()
+            }
+          },
+        )
+      queue.sendContent(userMessage("first"))
+
+      val unused = runnerFor(model).runLive("u", "s", queue, TRANSPARENT).toList()
+
+      assertWithMessage("a handle that $kind")
+        .that(model.connections[1].sentInOrder())
+        .isEqualTo(expected)
+    }
+  }
+
+  @Test
+  fun runLive_dropBeforeAnyHandleAfterResumingTheCallersHandle_resendsAllInput(): Unit = runTest {
+    // The caller's handle predates everything this run sent, so all of it goes again.
+    val queue = LiveRequestQueue()
+    val model = droppingAfterSecond(queue, text("hello"))
+    queue.sendContent(userMessage("first"))
+    val resuming = SessionResumptionConfig(handle = "h-0", transparent = true)
+
+    val unused =
+      runnerFor(model)
+        .runLive("u", "s", queue, RunConfig(live = LiveRunConfig(sessionResumption = resuming)))
+        .toList()
+
+    assertThat(resumptionHandles(model)).isEqualTo(listOf("h-0", "h-0"))
+    assertThat(model.connections[1].sentTexts()).isEqualTo(listOf("first", "second"))
+  }
+
+  @Test
+  fun runLive_failedResendOfAStoredTurn_failsTheRunWhenTheSessionEnds(): Unit = runTest {
+    // The turn is in the session but never reached the model, so the run must not end quietly.
+    val queue = LiveRequestQueue()
+    var sends = 0
+    val withdrawn = LiveServerSessionResumptionUpdate(resumable = false)
+    val model =
+      droppingAfterSecond(
+        queue,
+        resumed = listOf(LlmResponse(liveSessionResumptionUpdate = withdrawn)),
+        onSendSecond = { if (++sends == 2) throw IllegalStateException("socket gone") },
+      )
+    queue.sendContent(userMessage("first"))
+
+    val error =
+      assertFailsWith<IllegalStateException> {
+        runnerFor(model).runLive("u", "s", queue, TRANSPARENT).toList()
+      }
+
+    assertThat(error).hasMessageThat().isEqualTo("socket gone")
   }
 
   @Test
@@ -2052,6 +2389,12 @@ class LlmAgentLiveReconnectTest {
     private val SEND_DROP_MARKER = LlmResponse(errorMessage = "__scripted_send_drop__")
     private val SEND_CANCEL_MARKER = LlmResponse(errorMessage = "__scripted_send_cancel__")
     private val STALL_MARKER = LlmResponse(errorMessage = "__scripted_stall__")
+
+    /** Asks the server which client messages each handle covers. */
+    private val TRANSPARENT =
+      RunConfig(
+        live = LiveRunConfig(sessionResumption = SessionResumptionConfig(transparent = true))
+      )
 
     private val RESUMING =
       RunConfig(live = LiveRunConfig(sessionResumption = SessionResumptionConfig()))

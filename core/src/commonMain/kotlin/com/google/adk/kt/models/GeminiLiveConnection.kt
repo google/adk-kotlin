@@ -38,6 +38,7 @@ import com.google.genai.kotlin.types.LiveClientContextUpdate as GenAiLiveClientC
 import com.google.genai.kotlin.types.LiveClientContextUpdateTools as GenAiLiveClientContextUpdateTools
 import com.google.genai.kotlin.types.LiveServerMessage as GenAiLiveServerMessage
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
@@ -165,7 +166,7 @@ internal class GeminiLiveConnection(
   private val vertexAi: Boolean = false,
   // What the model supports, which decides how input is sent and its transcription delivered.
   private val capabilities: LlmCapabilities = LlmCapabilities(),
-) : SingleCollectorLiveConnection(), ContextUpdateRefusalSignal {
+) : SingleCollectorLiveConnection(), ContextUpdateRefusalSignal, SentMessageCount {
 
   private val serverEnded = CompletableDeferred<Unit>()
 
@@ -192,6 +193,16 @@ internal class GeminiLiveConnection(
 
   /** Makes [closeSession] run its teardown once. */
   private val closed = AtomicBoolean(false)
+
+  /** The messages sent so far, each counted once its send returns. */
+  private val sent = AtomicLong(0)
+
+  override val sentMessages: Long
+    get() = sent.load()
+
+  private fun countSent() {
+    val unused = sent.addAndFetch(1)
+  }
 
   /**
    * Frames read off the session by [pump], buffered so a turn boundary never touches the socket.
@@ -554,6 +565,7 @@ internal class GeminiLiveConnection(
     val turnComplete = contents.last().role == Role.USER
     // turnComplete starts the model's reply; an extra "." after it made models reply twice.
     session.sendClientContent(contents.map { it.toGenaiSdk() }, turnComplete)
+    countSent()
   }
 
   override suspend fun sendContent(content: Content, partial: Boolean) {
@@ -563,18 +575,21 @@ internal class GeminiLiveConnection(
     if (functionResponses.isNotEmpty()) {
       // A content made entirely of function responses is a tool response, which has its own frame.
       session.sendToolResponse(functionResponses.map { it.toGenaiSdk() })
+      countSent()
       return
     }
     val text = input.content.parts.singleOrNull()?.text
     if (capabilities.liveRealtimeText && !input.partial && !text.isNullOrEmpty()) {
       // The model takes typed text as realtime input; client content there only seeds context.
       session.sendRealtimeInput(text = text)
+      countSent()
       return
     }
     session.sendClientContent(
       listOf(input.content.forBackend().toGenaiSdk()),
       turnComplete = !input.partial,
     )
+    countSent()
   }
 
   private fun Content.forBackend(): Content = if (vertexAi) withoutPartMetadata() else this
@@ -587,14 +602,14 @@ internal class GeminiLiveConnection(
           input.blob.takeUnless { it.mimeType.isNullOrBlank() }
             ?: input.blob.copy(mimeType = DEFAULT_AUDIO_INPUT_MIME_TYPE)
         if (capabilities.liveMediaByMimeType) {
-          sendByMimeType(blob)
+          if (!sendByMimeType(blob)) return
         } else {
           session.sendRealtimeInput(audio = blob.toGenaiSdk())
         }
       }
       is RealtimeInput.Video -> {
         if (capabilities.liveMediaByMimeType) {
-          sendByMimeType(input.blob)
+          if (!sendByMimeType(input.blob)) return
         } else {
           session.sendRealtimeInput(video = input.blob.toGenaiSdk())
         }
@@ -603,16 +618,21 @@ internal class GeminiLiveConnection(
       RealtimeInput.ActivityStart -> session.sendRealtimeInput(activityStart = GenAiActivityStart())
       RealtimeInput.ActivityEnd -> session.sendRealtimeInput(activityEnd = GenAiActivityEnd())
     }
+    countSent()
   }
 
-  /** Sends audio as audio and images as video; any other media is dropped with a warning. */
-  private suspend fun sendByMimeType(blob: Blob) {
+  /** Sends audio as audio and images as video, or drops other media and returns false. */
+  private suspend fun sendByMimeType(blob: Blob): Boolean {
     val mimeType = blob.mimeType.orEmpty()
     when {
       mimeType.startsWith("audio/") -> session.sendRealtimeInput(audio = blob.toGenaiSdk())
       mimeType.startsWith("image/") -> session.sendRealtimeInput(video = blob.toGenaiSdk())
-      else -> logger.warn { "Dropped realtime media of unsupported mime type '$mimeType'." }
+      else -> {
+        logger.warn { "Dropped realtime media of unsupported mime type '$mimeType'." }
+        return false
+      }
     }
+    return true
   }
 
   override suspend fun sendContextUpdate(systemInstruction: Content?, tools: List<Tool>?) {
@@ -631,6 +651,7 @@ internal class GeminiLiveConnection(
         tools = tools?.let { GenAiLiveClientContextUpdateTools(it.map(Tool::toGenaiSdk)) },
       )
     )
+    countSent()
   }
 
   /** The observable close: the caller ended the conversation, or the run handed the agent over. */
@@ -700,3 +721,11 @@ internal fun Content.withoutReplayOnlyParts(): Content =
 private fun Part.isAudio(): Boolean =
   inlineData?.mimeType?.startsWith("audio/") == true ||
     fileData?.mimeType?.startsWith("audio/") == true
+
+/**
+ * A live connection that reports how many client messages it has sent, the setup excluded, which is
+ * how the server numbers them in a resumption handle's last consumed index.
+ */
+internal interface SentMessageCount {
+  val sentMessages: Long
+}
