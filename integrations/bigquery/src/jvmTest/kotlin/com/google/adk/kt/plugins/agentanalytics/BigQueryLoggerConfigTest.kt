@@ -58,6 +58,7 @@ class BigQueryLoggerConfigTest {
         flushOnRunEnd = false,
         gcsBucketName = "test-bucket",
         connectionId = "us.my-connection",
+        gcsPathPrefix = "custom/prefix",
       )
 
     assertEquals(config.copy(), config.toBuilder().build())
@@ -79,6 +80,7 @@ class BigQueryLoggerConfigTest {
 
     assertNull(config.gcsBucketName)
     assertNull(config.connectionId)
+    assertNull(config.gcsPathPrefix)
   }
 
   @Test
@@ -87,6 +89,36 @@ class BigQueryLoggerConfigTest {
       assertFailsWith<IllegalArgumentException> {
         BigQueryLoggerConfig("p", "d", gcsBucketName = blank)
       }
+    }
+  }
+
+  @Test
+  fun gcsPathPrefix_withAControlCharacterBackslashOrDotSegment_isRejected() {
+    val unsafePrefixes =
+      listOf(
+        "..",
+        ".",
+        "logs/../other",
+        "logs/./a",
+        "logs\nb",
+        "logs\u0000b",
+        "logs\u007Fb",
+        "a\\b",
+      )
+
+    for (prefix in unsafePrefixes) {
+      assertFailsWith<IllegalArgumentException>("prefix of ${prefix.length} characters") {
+        BigQueryLoggerConfig("p", "d", gcsPathPrefix = prefix)
+      }
+    }
+  }
+
+  @Test
+  fun gcsPathPrefix_withSlashesDotsInNamesOrNonAsciiText_isKeptAsGiven() {
+    val safePrefixes = listOf("", "/", "/logs//agents/", "v1.2/.hidden/a..b", "données/日本")
+
+    for (prefix in safePrefixes) {
+      assertEquals(prefix, BigQueryLoggerConfig("p", "d", gcsPathPrefix = prefix).gcsPathPrefix)
     }
   }
 

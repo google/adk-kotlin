@@ -41,10 +41,12 @@ import io.grpc.StatusRuntimeException
 import java.io.IOException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 import java.util.UUID
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.max
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
@@ -61,7 +63,8 @@ internal interface RowStream : AutoCloseable {
 }
 
 /**
- * Writes rows to the events table's default stream with the BigQuery Storage Write API.
+ * Writes rows to the events table's default stream with the BigQuery Storage Write API, packing
+ * them into requests of [softMaxBatchBytes] of JSON and dropping a row over [maxRowBytes].
  *
  * [openStream] opens a stream, blocking on network calls, and is called again once a stream closes.
  * [onClose] releases what the streams share, such as their client, and may run more than once.
@@ -70,32 +73,82 @@ internal class StorageWriteApiWriter(
   private val openStream: () -> RowStream,
   private val onClose: () -> Unit = {},
   private val appendTimeout: Duration = APPEND_TIMEOUT,
+  private val softMaxBatchBytes: Int = SOFT_MAX_BATCH_BYTES,
+  private val maxRowBytes: Int = MAX_ROW_BYTES,
 ) : RowWriter {
   private val lock = Any()
   // Written by the batch writer and by close.
   @Volatile private var stream: RowStream? = null
   @Volatile private var closed = false
 
-  override suspend fun write(rows: List<Map<String, Any?>>): WriteResult {
-    val response =
-      try {
-        val future = currentStream().append(toJsonArray(rows))
-        withTimeoutOrNull(appendTimeout) { future.await() }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        return classify(e, rows.size)
-      }
-    if (response == null) {
-      // The stream still holds the rows and may yet write them, so they are not appended again.
-      release()
-      logger.warn {
-        "BigQuery append of ${rows.size} row(s) timed out after $appendTimeout; dropped them."
-      }
-      // Not retried; Python ADK counts writes that keep timing out as retry_exhausted too.
-      return WriteResult.Dropped(BatchProcessor.RETRY_EXHAUSTED)
+  /** A row, its JSON form and the size of that form in UTF-8 bytes. */
+  private class SerializedRow(val row: Map<String, Any?>, val json: JsonElement, val bytes: Int)
+
+  /** How the rows of a batch of [batchSize] end: written, dropped or left for another attempt. */
+  private class BatchOutcome(private val batchSize: Int) {
+    private val dropped = mutableMapOf<String, Int>()
+    private val retryRows = mutableListOf<Map<String, Any?>>()
+    private var written = 0
+    // Whether a failure that the later requests would meet too has ended the batch.
+    private var isEnded = false
+    // Why the rows not appended by then are dropped, or null if they wait for another attempt.
+    private var restDropReason: String? = null
+
+    /** The number of rows that have not ended yet. */
+    val unsettled: Int
+      get() = batchSize - written - dropped.values.sum() - retryRows.size
+
+    /** Whether no row has ended yet. */
+    val isUntouched: Boolean
+      get() = unsettled == batchSize
+
+    fun markWritten(count: Int) {
+      written += count
     }
-    return WriteResult.Written
+
+    fun drop(reason: String, count: Int) {
+      dropped[reason] = (dropped[reason] ?: 0) + count
+    }
+
+    /**
+     * Ends the batch with a failure of [rows] that the rows not appended yet would meet too: all
+     * are dropped for [dropReason] or, if it is null, left for another attempt.
+     */
+    fun end(rows: List<SerializedRow>, dropReason: String?) {
+      isEnded = true
+      restDropReason = dropReason
+      settle(rows)
+    }
+
+    /** Ends [rows] as the failure that ended the batch says, or returns false if none has. */
+    fun settleIfEnded(rows: List<SerializedRow>): Boolean {
+      if (!isEnded) return false
+      settle(rows)
+      return true
+    }
+
+    private fun settle(rows: List<SerializedRow>) {
+      val reason = restDropReason
+      if (reason == null) for (row in rows) retryRows.add(row.row) else drop(reason, rows.size)
+    }
+
+    /** Returns the result of the batch, partial only if its rows end differently. */
+    fun toWriteResult(): WriteResult =
+      when {
+        dropped.isEmpty() && retryRows.isEmpty() -> WriteResult.Written
+        dropped.isEmpty() && retryRows.size == batchSize -> WriteResult.Retryable
+        retryRows.isEmpty() && dropped.size == 1 && dropped.values.single() == batchSize ->
+          WriteResult.Dropped(dropped.keys.single())
+        else -> WriteResult.Partial(dropped.toMap(), retryRows.toList())
+      }
+  }
+
+  override suspend fun write(rows: List<Map<String, Any?>>): WriteResult {
+    val outcome = BatchOutcome(rows.size)
+    for (request in packRequests(serialize(rows, outcome))) {
+      appendRequest(request, allowRowIsolation = true, outcome)
+    }
+    return outcome.toWriteResult()
   }
 
   // Closing waits for any request the stream still holds, which can take minutes.
@@ -109,6 +162,144 @@ internal class StorageWriteApiWriter(
     closed = true
     takeStream()?.closeQuietly()
     onClose()
+  }
+
+  // Serializes each row once and drops the rows that no request can hold.
+  private fun serialize(rows: List<Map<String, Any?>>, outcome: BatchOutcome): List<SerializedRow> {
+    val serialized = ArrayList<SerializedRow>(rows.size)
+    var tooLarge = 0
+    var largestBytes = 0L
+    for (row in rows) {
+      val json = toJson(row)
+      val bytes = utf8ByteLength(json.toString())
+      // The limit bounds a request that holds the row alone, so the brackets count.
+      val requestBytes = bytes.toLong() + ARRAY_BRACKET_BYTES
+      if (requestBytes > maxRowBytes) {
+        tooLarge++
+        largestBytes = max(largestBytes, requestBytes)
+      } else {
+        serialized.add(SerializedRow(row, json, bytes))
+      }
+    }
+    if (tooLarge > 0) {
+      outcome.drop(BatchProcessor.ROW_TOO_LARGE, tooLarge)
+      logger.error {
+        "Dropped $tooLarge BigQuery analytics row(s) over the row limit of $maxRowBytes bytes; " +
+          "the largest takes $largestBytes bytes."
+      }
+    }
+    return serialized
+  }
+
+  // Packs the rows in order into JSON arrays of at most softMaxBatchBytes; a larger row is alone.
+  private fun packRequests(rows: List<SerializedRow>): List<List<SerializedRow>> {
+    val requests = mutableListOf<List<SerializedRow>>()
+    var request = mutableListOf<SerializedRow>()
+    var requestBytes = ARRAY_BRACKET_BYTES.toLong()
+    for (row in rows) {
+      // A comma separates the row from the one before it.
+      if (request.isNotEmpty() && requestBytes + 1 + row.bytes > softMaxBatchBytes) {
+        requests.add(request)
+        request = mutableListOf()
+        requestBytes = ARRAY_BRACKET_BYTES.toLong()
+      }
+      requestBytes += row.bytes + if (request.isEmpty()) 0 else 1
+      request.add(row)
+    }
+    if (request.isNotEmpty()) requests.add(request)
+    return requests
+  }
+
+  /**
+   * Appends [rows] in one request and records in [outcome] how they end, unless a failure of an
+   * earlier request already ended the batch for them.
+   *
+   * A request that is rejected for its size is appended as two, and one that is rejected for rows
+   * it names is, if [allowRowIsolation], appended once more without them.
+   */
+  private suspend fun appendRequest(
+    rows: List<SerializedRow>,
+    allowRowIsolation: Boolean,
+    outcome: BatchOutcome,
+  ) {
+    if (outcome.settleIfEnded(rows)) return
+    val response =
+      try {
+        val future = currentStream().append(toJsonArray(rows))
+        withTimeoutOrNull(appendTimeout) { future.await() }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        recover(e, rows, allowRowIsolation, outcome)
+        return
+      }
+    if (response != null) {
+      outcome.markWritten(rows.size)
+      return
+    }
+    // The stream still holds the rows and may yet write them, so they are not appended again.
+    release()
+    logger.warn {
+      "BigQuery append of ${rows.size} row(s) timed out after $appendTimeout; dropped them."
+    }
+    // Not retried, so the rows count as retry_exhausted, like those of writes that keep failing.
+    outcome.drop(BatchProcessor.RETRY_EXHAUSTED, rows.size)
+  }
+
+  // Handles the failed append of [rows] as [appendRequest] describes, without logging the message.
+  private suspend fun recover(
+    error: Exception,
+    rows: List<SerializedRow>,
+    allowRowIsolation: Boolean,
+    outcome: BatchOutcome,
+  ) {
+    if (error is Exceptions.AppendSerializationError) {
+      val invalid = error.rowIndexToErrorMessage.keys
+      val canIsolate =
+        invalid.isNotEmpty() && invalid.size < rows.size && invalid.all { it in rows.indices }
+      if (allowRowIsolation && canIsolate) {
+        logger.error {
+          "BigQuery rejected ${invalid.size} of ${rows.size} row(s) that do not match the table " +
+            "schema; dropped them and appended the others again."
+        }
+        outcome.drop(BatchProcessor.NON_RETRYABLE, invalid.size)
+        val valid = rows.filterIndexed { index, _ -> index !in invalid }
+        appendRequest(valid, allowRowIsolation = false, outcome)
+        return
+      }
+    } else if (isOversizedRequest(error)) {
+      if (rows.size == 1) {
+        val bytes = rows.single().bytes
+        logger.error { "BigQuery rejected a row of $bytes bytes of JSON for its size; dropped it." }
+        outcome.drop(BatchProcessor.ROW_TOO_LARGE, 1)
+        return
+      }
+      logger.warn {
+        "BigQuery rejected a request of ${rows.size} row(s) for its size; appending it as two."
+      }
+      val half = rows.size / 2
+      appendRequest(rows.subList(0, half), allowRowIsolation, outcome)
+      appendRequest(rows.subList(half, rows.size), allowRowIsolation, outcome)
+      return
+    }
+    // The table fails the rows not appended yet too, so its failure counts them as dropped.
+    val isTableFailure = isTableFailure(error)
+    val reason = dropReason(error, if (isTableFailure) outcome.unsettled else rows.size)
+    when {
+      // The next attempt appends the rest of the batch after these rows, in their order.
+      reason == null -> outcome.end(rows, dropReason = null)
+      reason == BatchProcessor.UNEXPECTED_ERROR -> {
+        // Left to the caller while it can still count the whole batch as failed.
+        if (outcome.isUntouched) throw error
+        logger.error {
+          "BigQuery write failed (${error::class.simpleName}); dropped the ${outcome.unsettled} " +
+            "row(s) of the batch that were not written."
+        }
+        outcome.end(rows, reason)
+      }
+      isTableFailure -> outcome.end(rows, reason)
+      else -> outcome.drop(reason, rows.size)
+    }
   }
 
   private fun currentStream(): RowStream {
@@ -156,6 +347,21 @@ internal class StorageWriteApiWriter(
     // Bounds one append or stream open, so that a stalled connection cannot hold up the writer.
     private val APPEND_TIMEOUT = 30.seconds
 
+    // Bounds on the JSON of a request and of a row, kept under the size of request the API takes.
+    private const val SOFT_MAX_BATCH_BYTES = 8 * 1024 * 1024
+    private const val MAX_ROW_BYTES = 9 * 1024 * 1024
+    // The brackets of the JSON array that holds the rows of a request.
+    private const val ARRAY_BRACKET_BYTES = 2
+
+    // Verified gRPC channel/framer/deframer RESOURCE_EXHAUSTED request-size substrings.
+    private val GRPC_OVERSIZED_MARKERS =
+      listOf("larger than max", "message too large", "exceeds maximum size")
+    // Verified client and service INVALID_ARGUMENT request-size substrings.
+    private val OVERSIZED_REQUEST_MARKERS = listOf("too large", "larger than max")
+
+    // Failures of the table, which every request of a batch would meet.
+    private val TABLE_FAILURE_CODES = setOf(Status.Code.PERMISSION_DENIED, Status.Code.NOT_FOUND)
+
     private val RETRYABLE_CODES =
       setOf(
         Status.Code.DEADLINE_EXCEEDED,
@@ -187,39 +393,67 @@ internal class StorageWriteApiWriter(
      */
     fun traceId(): String = "${BigQueryUtils.getVersionHeaderValue()}:${UUID.randomUUID()}"
 
-    // Logs codes, counts and I/O messages, never row content; other errors are rethrown.
-    private fun classify(error: Throwable, rowCount: Int): WriteResult =
-      when (error) {
-        is Exceptions.AppendSerializationError -> {
+    /**
+     * Returns why [error] drops the rows, or null if another attempt may write them; an error that
+     * is no failure of a write drops them as unexpected. Logs codes, counts and I/O messages, never
+     * row content.
+     */
+    private fun dropReason(error: Throwable, rowCount: Int): String? {
+      val code = statusCode(error)
+      return when {
+        error is Exceptions.AppendSerializationError -> {
           logger.error {
             "BigQuery rejected ${error.rowIndexToErrorMessage.size} of $rowCount row(s) that do " +
-              "not match the table schema; dropped the batch."
+              "not match the table schema; dropped all of them."
           }
-          WriteResult.Dropped(BatchProcessor.NON_RETRYABLE)
+          BatchProcessor.NON_RETRYABLE
         }
-        is Exceptions.SchemaMismatchedException -> {
+        error is Exceptions.SchemaMismatchedException -> {
           logger.error {
             "BigQuery schema mismatch: the table lacks columns this plugin writes. Turn on " +
               "autoSchemaUpgrade or add the columns; dropped $rowCount row(s)."
           }
-          WriteResult.Dropped(BatchProcessor.NON_RETRYABLE)
+          BatchProcessor.NON_RETRYABLE
         }
         // The next attempt opens a new stream.
-        is Exceptions.StreamWriterClosedException -> WriteResult.Retryable
-        is StatusRuntimeException -> fromStatus(error.status.code, rowCount)
-        is ApiException -> fromStatus(Status.Code.valueOf(error.statusCode.code.name), rowCount)
+        error is Exceptions.StreamWriterClosedException -> null
+        code != null -> fromStatus(code, rowCount)
         // Such as missing credentials, raised when a write client is created.
-        is IOException -> {
+        error is IOException -> {
           logger.warn { "BigQuery write of $rowCount row(s) failed: $error" }
-          WriteResult.Retryable
+          null
         }
-        else -> throw error
+        // Such as a closed writer; the caller logs it, or leaves it to its own caller.
+        else -> BatchProcessor.UNEXPECTED_ERROR
+      }
+    }
+
+    private fun statusCode(error: Throwable): Status.Code? =
+      when (error) {
+        is StatusRuntimeException -> error.status.code
+        is ApiException -> Status.Code.valueOf(error.statusCode.code.name)
+        else -> null
       }
 
-    // Writes timestamps in epoch microseconds and leaves out null values.
-    private fun toJsonArray(rows: List<Map<String, Any?>>): JsonArray =
-      JsonArray(rows.size).apply { for (row in rows) add(toJson(row)) }
+    // Whether [error] rejects a request for its size, which fewer rows per request can fix.
+    private fun isOversizedRequest(error: Throwable): Boolean {
+      val message = error.message?.lowercase(Locale.ROOT) ?: return false
+      return when (statusCode(error)) {
+        Status.Code.INVALID_ARGUMENT -> OVERSIZED_REQUEST_MARKERS.any { it in message }
+        // Any other exhausted resource, such as quota, is worth another attempt.
+        Status.Code.RESOURCE_EXHAUSTED -> GRPC_OVERSIZED_MARKERS.any { it in message }
+        else -> false
+      }
+    }
 
+    // Whether the table fails the request of [error], as it would the rest of the batch.
+    private fun isTableFailure(error: Throwable): Boolean =
+      error is Exceptions.SchemaMismatchedException || statusCode(error) in TABLE_FAILURE_CODES
+
+    private fun toJsonArray(rows: List<SerializedRow>): JsonArray =
+      JsonArray(rows.size).apply { for (row in rows) add(row.json) }
+
+    // Writes timestamps in epoch microseconds and leaves out null values.
     private fun toJson(value: Any?): JsonElement =
       when (value) {
         null -> JsonNull.INSTANCE
@@ -235,11 +469,12 @@ internal class StorageWriteApiWriter(
         else -> JsonPrimitive(value.toString())
       }
 
-    private fun fromStatus(code: Status.Code, rowCount: Int): WriteResult =
+    // Returns why a failure with [code] drops the rows, or null if another attempt may write them.
+    private fun fromStatus(code: Status.Code, rowCount: Int): String? =
       when (code) {
         in RETRYABLE_CODES -> {
           logger.warn { "BigQuery Write API returned $code for $rowCount row(s)." }
-          WriteResult.Retryable
+          null
         }
         Status.Code.PERMISSION_DENIED -> {
           logger.error {
@@ -247,17 +482,17 @@ internal class StorageWriteApiWriter(
               "$rowCount row(s). The credentials need bigquery.tables.get and " +
               "bigquery.tables.updateData on the table."
           }
-          WriteResult.Dropped(BatchProcessor.PERMISSION_DENIED)
+          BatchProcessor.PERMISSION_DENIED
         }
         Status.Code.NOT_FOUND -> {
           logger.error {
             "BigQuery Write API did not find the table or stream; dropped $rowCount row(s)."
           }
-          WriteResult.Dropped(BatchProcessor.NOT_FOUND)
+          BatchProcessor.NOT_FOUND
         }
         else -> {
           logger.error { "BigQuery Write API returned $code; dropped $rowCount row(s)." }
-          WriteResult.Dropped(BatchProcessor.NON_RETRYABLE)
+          BatchProcessor.NON_RETRYABLE
         }
       }
 

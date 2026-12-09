@@ -67,6 +67,8 @@ import kotlin.time.TimeSource
 import kotlin.time.toKotlinDuration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -104,7 +106,7 @@ internal constructor(
   // -1 means unlimited.
   private val maxContentLength =
     if (config.maxContentLength == -1) Int.MAX_VALUE else config.maxContentLength
-  private val parser = Parser(maxContentLength, config.connectionId)
+  private val parser = Parser(maxContentLength, config.connectionId, config.gcsPathPrefix)
   // Shared by every pipeline, so counts outlive a close; seeded, so its keys never change.
   private val drops = DropCounter().apply { add(SETUP_UNAVAILABLE, count = 0) }
   private val pipelineLock = Any()
@@ -163,7 +165,8 @@ internal constructor(
   ): Content {
     if (!config.enabled) return userMessage
     guarded("onUserMessage") {
-      traceManager.ensureInvocationSpan(invocationContext)
+      val job = currentCoroutineContext()[Job]
+      traceManager.openInvocation(invocationContext, job)
       logEvent(EventType.USER_MESSAGE_RECEIVED, invocationContext, userMessage)
 
       for (part in userMessage.parts) {
@@ -195,7 +198,8 @@ internal constructor(
   ): CallbackChoice<Unit, Content> {
     if (!config.enabled) return CallbackChoice.Continue(Unit)
     guarded("beforeRun") {
-      traceManager.ensureInvocationSpan(invocationContext)
+      val job = currentCoroutineContext()[Job]
+      traceManager.openInvocation(invocationContext, job)
       logEvent(
         EventType.INVOCATION_STARTING,
         invocationContext,
@@ -235,6 +239,11 @@ internal constructor(
         if (functionCall != null) {
           val callName = functionCall.name
           val hitlEvent = HITL_EVENT_TYPES[callName]
+          val isLongRunning = functionCall.id != null && longRunningIds.contains(functionCall.id)
+          // The run that resumes an invocation paused on this call continues its trace.
+          if (hitlEvent != null || isLongRunning) {
+            traceManager.recordPausedInvocation(invocationContext)
+          }
           if (hitlEvent != null) {
             val truncatedResult = smartTruncate(functionCall.args, maxContentLength)
             logEvent(
@@ -245,7 +254,7 @@ internal constructor(
               eventData = EventData(sourceEvent = event),
             )
           }
-          if (functionCall.id != null && longRunningIds.contains(functionCall.id)) {
+          if (isLongRunning) {
             val truncatedResult = smartTruncate(functionCall.args, maxContentLength)
             logEvent(
               eventType = EventType.TOOL_PAUSED,
@@ -340,7 +349,7 @@ internal constructor(
     } finally {
       traceManager.endInvocation(invocationContext)
     }
-    if (config.flushOnRunEnd) flush()
+    if (config.flushOnRunEnd) guarded("afterRun") { flush() }
   }
 
   override suspend fun onRunError(invocationContext: InvocationContext, error: Throwable) {
@@ -360,7 +369,7 @@ internal constructor(
     } finally {
       traceManager.endInvocation(invocationContext)
     }
-    if (config.flushOnRunEnd) flush()
+    if (config.flushOnRunEnd) guarded("onRunError") { flush() }
   }
 
   override suspend fun beforeAgent(
@@ -402,6 +411,7 @@ internal constructor(
   ): CallbackChoice<LlmRequest, LlmResponse> {
     if (!config.enabled) return CallbackChoice.Continue(request)
     guarded("beforeModel") {
+      traceManager.clearModelErrorRecorded(context)
       val generationConfig = request.config
       val llmConfig =
         mapOf(
@@ -447,6 +457,8 @@ internal constructor(
   override suspend fun afterModel(context: CallbackContext, response: LlmResponse): LlmResponse {
     if (!config.enabled) return response
     guarded("afterModel") {
+      // The response answers an error whose row already closed the call, so it gets no row.
+      if (traceManager.consumeModelErrorRecorded(context)) return@guarded
       val invocationContext = context.invocationContext
       val spanId = traceManager.getCurrentSpanId(invocationContext)
       if (spanId != null) traceManager.recordFirstToken(invocationContext, spanId)
@@ -495,6 +507,8 @@ internal constructor(
             popped?.parentSpanId ?: traceManager.getCurrentSpanId(invocationContext),
         )
       logEvent(EventType.LLM_ERROR, invocationContext, content = null, eventData = eventData)
+      // An error row that is filtered out closes no call, so the response row is still due.
+      if (isLogged(EventType.LLM_ERROR)) traceManager.markModelErrorRecorded(context)
     }
     return CallbackChoice.Continue(Unit)
   }
@@ -506,6 +520,7 @@ internal constructor(
   ): CallbackChoice<Map<String, Any?>, Map<String, Any?>> {
     if (!config.enabled) return CallbackChoice.Continue(args)
     guarded("beforeTool") {
+      traceManager.clearToolErrorRecorded(context)
       val opId = toolOperationId(context)
       val truncatedArgs = smartTruncate(args, maxContentLength)
       val contentMap =
@@ -536,6 +551,8 @@ internal constructor(
   ): Map<String, Any?> {
     if (!config.enabled) return result
     guarded("afterTool") {
+      // The result answers an error whose row already closed the call, so it gets no row.
+      if (traceManager.consumeToolErrorRecorded(context)) return@guarded
       val invocationContext = context.invocationContext
       traceManager.ensureInvocationSpan(invocationContext)
       val popped =
@@ -602,6 +619,8 @@ internal constructor(
         isContentTruncated = truncationResult.isTruncated,
         eventData = eventData,
       )
+      // An error row that is filtered out closes no call, so the completion row is still due.
+      if (isLogged(EventType.TOOL_ERROR)) traceManager.markToolErrorRecorded(context)
     }
     return CallbackChoice.Continue(Unit)
   }
@@ -699,6 +718,21 @@ internal constructor(
     return message?.ifEmpty { null } ?: error::class.simpleName ?: error.javaClass.name
   }
 
+  // Appends [note] to [error], which is already cut to the budget, and cuts the two to it again.
+  private fun withFormatterNote(
+    error: JsonFormatter.SanitizedText?,
+    note: String,
+  ): JsonFormatter.SanitizedText {
+    val combined = if (error == null || error.text.isEmpty()) note else "${error.text}; $note"
+    val text = JsonFormatter.truncate(combined, maxContentLength)
+    return JsonFormatter.SanitizedText(text, error?.isChanged == true || text != combined)
+  }
+
+  // Whether the allowlist and the denylist let rows of [eventType] be logged.
+  private fun isLogged(eventType: String): Boolean =
+    (config.eventAllowlist.isEmpty() || eventType in config.eventAllowlist) &&
+      eventType !in config.eventDenylist
+
   private suspend fun logEvent(
     eventType: String,
     invocationContext: InvocationContext,
@@ -707,8 +741,7 @@ internal constructor(
     isContentPreformatted: Boolean = false,
     eventData: EventData = EventData(),
   ) {
-    if (config.eventAllowlist.isNotEmpty() && !config.eventAllowlist.contains(eventType)) return
-    if (config.eventDenylist.contains(eventType)) return
+    if (!isLogged(eventType)) return
 
     val errorMessage =
       eventData.errorMessage?.let { JsonFormatter.sanitizeText(it, maxContentLength) }
@@ -727,13 +760,8 @@ internal constructor(
         formatterNote = "content_formatter raised $failure"
       }
     }
-    val eventError = errorMessage?.text
-    val errorText =
-      when {
-        formatterNote == null -> eventError
-        eventError.isNullOrEmpty() -> formatterNote
-        else -> "$eventError; $formatterNote"
-      }
+    val loggedError =
+      if (formatterNote == null) errorMessage else withFormatterNote(errorMessage, formatterNote)
 
     if (!ensureTableExistsOnce()) {
       drops.add(SETUP_UNAVAILABLE)
@@ -766,7 +794,7 @@ internal constructor(
         "span_id" to spanId,
         "parent_span_id" to (eventData.parentSpanIdOverride ?: currentSpans.parentSpanId),
         "status" to (eventData.status ?: STATUS_OK),
-        "error_message" to errorText,
+        "error_message" to loggedError?.text,
         "latency_ms" to if (latencyMap != null) mapper.writeValueAsString(latencyMap) else null,
         "attributes" to mapper.writeValueAsString(attributes.node),
         "content_parts" to
@@ -779,7 +807,7 @@ internal constructor(
         "is_truncated" to
           (isContentTruncated ||
             parsed.isTruncated ||
-            errorMessage?.isChanged == true ||
+            loggedError?.isChanged == true ||
             attributes.isTruncated),
       )
 

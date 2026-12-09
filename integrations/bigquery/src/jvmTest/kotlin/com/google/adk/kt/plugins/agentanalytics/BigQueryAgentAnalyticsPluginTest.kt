@@ -23,6 +23,8 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
+import com.google.adk.kt.callbacks.OnModelErrorCallback
+import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.CacheMetadata
@@ -94,8 +96,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.joinAll
@@ -1443,7 +1448,8 @@ class BigQueryAgentAnalyticsPluginTest {
   @Test
   @Suppress("CheckReturnValue")
   fun resumedRun_closesTheInvocationSpanOnASubAgentBranch(): Unit = runBlocking {
-    val resumedContext = testInvocationContext(agent = DummyAgent("sub"), branch = "test_agent.sub")
+    val resumedContext =
+      invocationContext.copy(agent = DummyAgent("sub"), branch = "test_agent.sub")
 
     plugin.onUserMessage(invocationContext, userText("approve"))
     plugin.beforeRun(resumedContext)
@@ -2179,6 +2185,474 @@ class BigQueryAgentAnalyticsPluginTest {
     )
   }
 
+  @Test
+  @Suppress("CheckReturnValue")
+  fun runsSharingAnInvocationId_eachCloseTheirOwnSpans(): Unit = runBlocking {
+    val first = testInvocationContext(agent = DummyAgent("agent_a"), invocationId = "inv-shared")
+    val second = testInvocationContext(agent = DummyAgent("agent_b"), invocationId = "inv-shared")
+
+    plugin.beforeRun(first)
+    plugin.beforeAgent(CallbackContext(invocationContext = first))
+    plugin.beforeRun(second)
+    plugin.beforeAgent(CallbackContext(invocationContext = second))
+    plugin.afterAgent(CallbackContext(invocationContext = first))
+    plugin.afterRun(first)
+    plugin.afterAgent(CallbackContext(invocationContext = second))
+    plugin.afterRun(second)
+
+    val rowsByAgent = capturedRows().groupBy { it["agent"] }
+    assertEquals(setOf<Any?>("agent_a", "agent_b"), rowsByAgent.keys)
+    for (rows in rowsByAgent.values) assertCompletionsCloseTheirStartingSpans(rows)
+    assertNotEquals(
+      rowsByAgent.getValue("agent_a").first()["trace_id"],
+      rowsByAgent.getValue("agent_b").first()["trace_id"],
+    )
+  }
+
+  @Test
+  fun runResumingAnInvocationPausedOnALongRunningTool_continuesItsTrace(): Unit = runBlocking {
+    val startJob = FunctionCall(name = "start_job", id = "call-lr")
+    val pausing =
+      Event(
+        author = "test_agent",
+        content = Content(role = "model", parts = listOf(Part(functionCall = startJob))),
+        longRunningToolIds = setOf("call-lr"),
+      )
+
+    val rows = rowsOfTwoRunsOfOneInvocation(firstRunEvent = pausing)
+
+    assertEquals(2, rows.count { it["event_type"] == "INVOCATION_STARTING" })
+    assertEquals(1, rows.map { it["trace_id"] }.toSet().size)
+  }
+
+  @Test
+  fun runResumingAnInvocationPausedOnAConfirmationRequest_continuesItsTrace(): Unit = runBlocking {
+    val request = FunctionCall(name = "adk_request_confirmation", id = "c1")
+    val pausing =
+      Event(
+        author = "test_agent",
+        content = Content(role = "model", parts = listOf(Part(functionCall = request))),
+      )
+
+    val rows = rowsOfTwoRunsOfOneInvocation(firstRunEvent = pausing)
+
+    assertEquals(2, rows.count { it["event_type"] == "INVOCATION_STARTING" })
+    assertEquals(1, rows.map { it["trace_id"] }.toSet().size)
+  }
+
+  @Test
+  fun runResumingAnInvocationWhoseToolPausedRowIsFilteredOut_continuesItsTrace(): Unit =
+    runBlocking {
+      val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("TOOL_PAUSED")))
+      val startJob = FunctionCall(name = "start_job", id = "call-lr")
+      val pausing =
+        Event(
+          author = "test_agent",
+          content = Content(role = "model", parts = listOf(Part(functionCall = startJob))),
+          longRunningToolIds = setOf("call-lr"),
+        )
+
+      val rows = rowsOfTwoRunsOfOneInvocation(firstRunEvent = pausing, plugin = filteringPlugin)
+
+      assertFalse(rows.any { it["event_type"] == "TOOL_PAUSED" })
+      assertEquals(2, rows.count { it["event_type"] == "INVOCATION_STARTING" })
+      assertEquals(1, rows.map { it["trace_id"] }.toSet().size)
+    }
+
+  @Test
+  fun runResumingAnInvocationWhoseConfirmationRequestRowIsFilteredOut_continuesItsTrace(): Unit =
+    runBlocking {
+      val denylist = setOf("HITL_CONFIRMATION_REQUEST")
+      val filteringPlugin = newPlugin(config.copy(eventDenylist = denylist))
+      val request = FunctionCall(name = "adk_request_confirmation", id = "c1")
+      val pausing =
+        Event(
+          author = "test_agent",
+          content = Content(role = "model", parts = listOf(Part(functionCall = request))),
+        )
+
+      val rows = rowsOfTwoRunsOfOneInvocation(firstRunEvent = pausing, plugin = filteringPlugin)
+
+      assertFalse(rows.any { it["event_type"] == "HITL_CONFIRMATION_REQUEST" })
+      assertEquals(2, rows.count { it["event_type"] == "INVOCATION_STARTING" })
+      assertEquals(1, rows.map { it["trace_id"] }.toSet().size)
+    }
+
+  @Test
+  fun runAfterAnInvocationThatDidNotPause_startsANewTrace(): Unit = runBlocking {
+    val answer = Event(author = "test_agent", content = modelText("done"))
+
+    val rows = rowsOfTwoRunsOfOneInvocation(firstRunEvent = answer)
+
+    assertEquals(2, rows.map { it["trace_id"] }.toSet().size)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun rowLoggedOutsideARun_carriesTheUuidOfItsInvocationIdAsItsTraceId(): Unit = runBlocking {
+    val minted =
+      testInvocationContext(
+        agent = mockAgent,
+        invocationId = "e-0AF76519-16CD-43DD-8448-EB211C80319C",
+      )
+
+    plugin.onEvent(minted, Event(author = "test_agent", content = modelText("answer")))
+
+    assertEquals("0af7651916cd43dd8448eb211c80319c", capturedRows().single()["trace_id"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun cancelledRun_leavesNoSpansToTheNextRunOnItsContext(): Unit = runBlocking {
+    val agentStarted = CompletableDeferred<Unit>()
+    val run = launch {
+      plugin.beforeRun(invocationContext)
+      plugin.beforeAgent(CallbackContext(invocationContext = invocationContext))
+      agentStarted.complete(Unit)
+      awaitCancellation()
+    }
+    agentStarted.await()
+
+    run.cancelAndJoin()
+    plugin.beforeRun(invocationContext)
+
+    val starts = capturedRows().filter { it["event_type"] == "INVOCATION_STARTING" }
+    assertEquals(2, starts.size)
+    // A run that found the spans of the cancelled one would start under its agent span.
+    assertNull(starts[1]["parent_span_id"])
+    assertNotEquals(starts[0]["trace_id"], starts[1]["trace_id"])
+  }
+
+  @Test
+  fun afterRun_cancelledWhileItWaitsForTheRowsToBeWritten_isCancelledToo(): Unit = runBlocking {
+    val gate = CompletableDeferred<Unit>()
+    val writer = RecordingRowWriter(gate = gate)
+    val gatedPlugin = newPlugin(writer = writer)
+    var returned = false
+    val run = launch {
+      gatedPlugin.afterRun(invocationContext)
+      returned = true
+    }
+    eventually { writer.rows.isNotEmpty() }
+
+    withTimeout(5.seconds) { run.cancelAndJoin() }
+
+    // The wait is guarded against failures, but not against the cancellation of the run.
+    assertFalse(returned)
+    gate.complete(Unit)
+  }
+
+  @Test
+  fun onRunError_cancelledWhileItWaitsForTheRowsToBeWritten_isCancelledToo(): Unit = runBlocking {
+    val gate = CompletableDeferred<Unit>()
+    val writer = RecordingRowWriter(gate = gate)
+    val gatedPlugin = newPlugin(writer = writer)
+    var returned = false
+    val run = launch {
+      gatedPlugin.onRunError(invocationContext, IllegalStateException("failed"))
+      returned = true
+    }
+    eventually { writer.rows.isNotEmpty() }
+
+    withTimeout(5.seconds) { run.cancelAndJoin() }
+
+    assertFalse(returned)
+    gate.complete(Unit)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun contentFormatterFailure_boundsTheErrorMessageTogetherWithItsNote(): Unit = runBlocking {
+    val failingConfig =
+      config.copy(maxContentLength = 64, contentFormatter = { _, _ -> error("cannot format") })
+    val failingPlugin = newPlugin(failingConfig)
+    val toolContext =
+      ToolContext(invocationContext = invocationContext, functionCallId = "call-123")
+    val longError = RuntimeException("x".repeat(1_000))
+
+    failingPlugin.onToolError(toolContext, DummyTool("my_tool"), emptyMap(), longError)
+
+    val row = capturedRows(failingPlugin).single()
+    val message = row["error_message"] as String
+    assertEquals(64, message.length)
+    assertTrue(message.endsWith(JsonFormatter.TRUNCATION_SUFFIX))
+    assertEquals(true, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun contentFormatterFailure_noteThatOverflowsAnUncutErrorMessage_flagsTheRowAsTruncated(): Unit =
+    runBlocking {
+      val failingConfig =
+        config.copy(maxContentLength = 60, contentFormatter = { _, _ -> error("cannot format") })
+      val failingPlugin = newPlugin(failingConfig)
+      val tool = DummyTool("my_tool")
+      val firstCall = ToolContext(invocationContext = invocationContext, functionCallId = "call-1")
+      val secondCall = ToolContext(invocationContext = invocationContext, functionCallId = "call-2")
+
+      failingPlugin.onToolError(firstCall, tool, emptyMap(), RuntimeException("failed"))
+      failingPlugin.onToolError(secondCall, tool, emptyMap(), RuntimeException("e".repeat(20)))
+
+      val (fitting, overflowing) = capturedRows(failingPlugin)
+      assertEquals(
+        "failed; content_formatter raised IllegalStateException",
+        fitting["error_message"],
+      )
+      assertEquals(false, fitting["is_truncated"])
+      assertEquals(
+        "e".repeat(20) + "; content_formatter raised...[TRUNCATED]",
+        overflowing["error_message"],
+      )
+      assertEquals(true, overflowing["is_truncated"])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersALoggedError_isReturnedAsIsWithoutACompletionRow(): Unit =
+    runBlocking {
+      val tool = DummyTool("my_tool")
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      val answer = mapOf<String, Any?>("status" to "recovered")
+      plugin.beforeTool(toolContext, tool, emptyMap())
+      plugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+      val returned = plugin.afterTool(toolContext, tool, emptyMap(), answer)
+
+      assertSame(answer, returned)
+      assertEquals(
+        listOf<Any?>("TOOL_STARTING", "TOOL_ERROR"),
+        capturedRows().map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_secondResultAfterALoggedError_logsItsCompletion(): Unit = runBlocking {
+    val tool = DummyTool("my_tool")
+    val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    plugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+    plugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+
+    plugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "done"))
+
+    assertEquals(
+      listOf<Any?>("TOOL_ERROR", "TOOL_COMPLETED"),
+      capturedRows().map { it["event_type"] },
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeTool_onAContextWhoseLastCallFailed_letsTheNewCallLogItsCompletion(): Unit =
+    runBlocking {
+      val tool = DummyTool("my_tool")
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      plugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+      plugin.beforeTool(toolContext, tool, emptyMap())
+      plugin.afterTool(toolContext, tool, emptyMap(), emptyMap())
+
+      assertEquals(
+        listOf<Any?>("TOOL_ERROR", "TOOL_STARTING", "TOOL_COMPLETED"),
+        capturedRows().map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersAnErrorTheAllowlistLeavesOut_logsItsCompletion(): Unit =
+    runBlocking {
+      val allowlist = setOf("TOOL_STARTING", "TOOL_COMPLETED")
+      val filteringPlugin = newPlugin(config.copy(eventAllowlist = allowlist))
+      val tool = DummyTool("my_tool")
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      filteringPlugin.beforeTool(toolContext, tool, emptyMap())
+      filteringPlugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+      filteringPlugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+
+      assertEquals(
+        listOf<Any?>("TOOL_STARTING", "TOOL_COMPLETED"),
+        capturedRows(filteringPlugin).map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersAnErrorOnTheDenylist_logsItsCompletion(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("TOOL_ERROR")))
+    val tool = DummyTool("my_tool")
+    val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    filteringPlugin.beforeTool(toolContext, tool, emptyMap())
+    filteringPlugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+    filteringPlugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+
+    assertEquals(
+      listOf<Any?>("TOOL_STARTING", "TOOL_COMPLETED"),
+      capturedRows(filteringPlugin).map { it["event_type"] },
+    )
+  }
+
+  @Test
+  fun toolErrorThatACallbackAnswers_logsTheErrorButNoCompletion(): Unit = runBlocking {
+    val callTool = FunctionCall(name = "flaky_tool", id = "call-flaky")
+    val answer = mapOf<String, Any?>("status" to "recovered")
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model =
+          ScriptedModel(
+            "model",
+            modelResponse(Content(role = "model", parts = listOf(Part(functionCall = callTool)))),
+            modelResponse(modelText("done")),
+          ),
+        tools = listOf(DummyTool("flaky_tool") { _, _ -> throw IllegalStateException("down") }),
+        onToolErrorCallbacks =
+          listOf(OnToolErrorCallback { _, _, _, _ -> CallbackChoice.Break(answer) }),
+      )
+
+    val events =
+      InMemoryRunner(agent, plugins = listOf(plugin)).use { runner ->
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+      }
+
+    val toolRows = capturedRows().filter { (it["event_type"] as String).startsWith("TOOL_") }
+    assertEquals(listOf<Any?>("TOOL_STARTING", "TOOL_ERROR"), toolRows.map { it["event_type"] })
+    assertEquals(answer, events.flatMap { it.functionResponses() }.single().response)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersALoggedError_isReturnedAsIsWithoutAResponseRow(): Unit =
+    runBlocking {
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      val answer = LlmResponse(content = modelText("fallback"))
+      plugin.beforeModel(callbackContext, LlmRequest())
+      plugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      val returned = plugin.afterModel(callbackContext, answer)
+
+      assertSame(answer, returned)
+      assertEquals(
+        listOf<Any?>("LLM_REQUEST", "LLM_ERROR"),
+        capturedRows().map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeModel_onAContextWhoseLastCallFailed_letsTheNewCallLogItsResponse(): Unit = runBlocking {
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    plugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+    plugin.beforeModel(callbackContext, LlmRequest())
+    plugin.afterModel(callbackContext, LlmResponse(content = modelText("answer")))
+
+    assertEquals(
+      listOf<Any?>("LLM_ERROR", "LLM_REQUEST", "LLM_RESPONSE"),
+      capturedRows().map { it["event_type"] },
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersAnErrorTheAllowlistLeavesOut_logsItsResponse(): Unit =
+    runBlocking {
+      val allowlist = setOf("LLM_REQUEST", "LLM_RESPONSE")
+      val filteringPlugin = newPlugin(config.copy(eventAllowlist = allowlist))
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      filteringPlugin.beforeModel(callbackContext, LlmRequest())
+      filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      filteringPlugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+
+      assertEquals(
+        listOf<Any?>("LLM_REQUEST", "LLM_RESPONSE"),
+        capturedRows(filteringPlugin).map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersAnErrorOnTheDenylist_logsItsResponse(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("LLM_ERROR")))
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    filteringPlugin.beforeModel(callbackContext, LlmRequest())
+    filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+    filteringPlugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+
+    assertEquals(
+      listOf<Any?>("LLM_REQUEST", "LLM_RESPONSE"),
+      capturedRows(filteringPlugin).map { it["event_type"] },
+    )
+  }
+
+  @Test
+  fun modelErrorThatACallbackAnswers_logsTheErrorButNoResponse(): Unit = runBlocking {
+    val answerError = OnModelErrorCallback { _, _, _ ->
+      CallbackChoice.Break(modelResponse(modelText("fallback")))
+    }
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model = FailingModel("model"),
+        onModelErrorCallbacks = listOf(answerError),
+      )
+
+    val events =
+      InMemoryRunner(agent, plugins = listOf(plugin)).use { runner ->
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+      }
+
+    val rows = capturedRows()
+    val modelRows = rows.filter { (it["event_type"] as String).startsWith("LLM_") }
+    assertEquals(listOf<Any?>("LLM_REQUEST", "LLM_ERROR"), modelRows.map { it["event_type"] })
+    assertEquals("fallback", events.single().content?.parts?.single()?.text)
+    assertCompletionsCloseTheirStartingSpans(rows)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun gcsOffload_withAPathPrefix_namesTheUploadedObjectsUnderIt(): Unit = runBlocking {
+    val offloader = TestOffloader()
+    val prefixedConfig =
+      config.copy(gcsBucketName = "my-bucket", gcsPathPrefix = "/exports//agents/")
+    val prefixedPlugin = newPlugin(prefixedConfig, createOffloader = { offloader })
+    val imageMessage =
+      Content(
+        role = "user",
+        parts = listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))),
+      )
+
+    prefixedPlugin.onUserMessage(invocationContext, imageMessage)
+
+    val row = capturedRows(prefixedPlugin).single()
+    val objectName =
+      Regex("exports/agents/\\d{4}-\\d{2}-\\d{2}/${row["trace_id"]}/${row["span_id"]}_.+")
+    assertTrue(objectName.matches(offloader.paths.single()))
+  }
+
+  /**
+   * Returns the rows that [plugin] logs for two runs of one invocation, the first of which gets
+   * [firstRunEvent].
+   */
+  @Suppress("CheckReturnValue")
+  private suspend fun rowsOfTwoRunsOfOneInvocation(
+    firstRunEvent: Event,
+    plugin: BigQueryAgentAnalyticsPlugin = this.plugin,
+  ): List<Map<String, Any?>> {
+    val firstRun = testInvocationContext(agent = mockAgent, invocationId = "inv-two-runs")
+    plugin.beforeRun(firstRun)
+    plugin.onEvent(firstRun, firstRunEvent)
+    plugin.afterRun(firstRun)
+    val secondRun = testInvocationContext(agent = mockAgent, invocationId = "inv-two-runs")
+    plugin.beforeRun(secondRun)
+    plugin.afterRun(secondRun)
+    return capturedRows(plugin)
+  }
+
   /** Returns a plugin whose writers come from [createRowWriter], by default [writer]. */
   private fun newPlugin(
     config: BigQueryLoggerConfig = this.config,
@@ -2291,6 +2765,13 @@ private class ScriptedModel(override val name: String, vararg responses: LlmResp
 
   override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
     flowOf(synchronized(script) { script.removeFirst() })
+}
+
+/** A model whose every call fails. */
+private class FailingModel(override val name: String) : Model {
+  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
+    throw IllegalStateException("model unavailable")
+  }
 }
 
 /**

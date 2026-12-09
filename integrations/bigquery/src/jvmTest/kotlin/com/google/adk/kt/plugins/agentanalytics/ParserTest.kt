@@ -45,6 +45,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -57,12 +58,40 @@ class ParserTest {
     vararg parts: Part,
     maxLength: Int = 1000,
     connectionId: String? = null,
+    gcsPathPrefix: String? = null,
     traceId: String = "",
     spanId: String = "",
+    uid: String = "uid1",
     offloader: ContentOffloader? = null,
   ): Parser.ParsedContent = runBlocking {
-    Parser(maxLength, connectionId, dateProvider = { FIXED_DATE }, uidProvider = { "uid1" })
+    Parser(
+        maxLength,
+        connectionId,
+        gcsPathPrefix,
+        dateProvider = { FIXED_DATE },
+        uidProvider = { uid },
+      )
       .parse(Content(role = "user", parts = parts.toList()), traceId, spanId, offloader)
+  }
+
+  /** Returns the object name that an image part is uploaded to. */
+  private fun uploadedImagePath(
+    gcsPathPrefix: String? = null,
+    traceId: String = "tr-1",
+    spanId: String = "sp-2",
+    uid: String = "uid1",
+  ): String {
+    val offloader = RecordingOffloader()
+    val unused =
+      parse(
+        Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))),
+        gcsPathPrefix = gcsPathPrefix,
+        traceId = traceId,
+        spanId = spanId,
+        uid = uid,
+        offloader = offloader,
+      )
+    return offloader.uploads.single().path
   }
 
   private fun fileUriPart(uri: String): JsonNode =
@@ -567,6 +596,104 @@ class ParserTest {
       offloader.uploads.map { "gs://my-bucket/${it.path}" },
       parsed.parts.map { it.get("uri").asText() },
     )
+  }
+
+  @Test
+  fun gcsPathPrefix_startsTheObjectNamesOfUploadedParts() {
+    val offloader = RecordingOffloader()
+
+    val parsed =
+      parse(
+        Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))),
+        Part(text = "x".repeat(40_000)),
+        gcsPathPrefix = "/exports//agents/",
+        traceId = "tr-1",
+        spanId = "sp-2",
+        offloader = offloader,
+      )
+
+    assertEquals(
+      listOf(
+        "exports/agents/2026-11-13/tr-1/sp-2_uid1_c0_p0.png",
+        "exports/agents/2026-11-13/tr-1/sp-2_uid1_c0_p1.txt",
+      ),
+      offloader.uploads.map { it.path },
+    )
+    assertEquals(
+      "gs://my-bucket/exports/agents/2026-11-13/tr-1/sp-2_uid1_c0_p0.png",
+      parsed.parts.first().get("uri").asText(),
+    )
+  }
+
+  @Test
+  fun gcsPathPrefix_withoutAPathSegment_leavesObjectNamesUnprefixed() {
+    for (prefix in listOf(null, "", "/", "///")) {
+      assertEquals("2026-11-13/tr-1/sp-2_uid1_c0_p0.png", uploadedImagePath(gcsPathPrefix = prefix))
+    }
+  }
+
+  @Test
+  fun gcsPathPrefix_withADotSegment_isRejectedWhenTheParserIsCreated() {
+    assertFailsWith<IllegalArgumentException> { Parser(maxLength = 1000, gcsPathPrefix = "a/../b") }
+  }
+
+  @Test
+  fun overlongIds_areCutToEndInAHashOfTheWholeId() {
+    val path =
+      uploadedImagePath(traceId = "t".repeat(300), spanId = "s".repeat(300), uid = "u".repeat(100))
+
+    // The trace and span ids keep 128 bytes and the uid 64, hash included.
+    assertEquals(
+      "2026-11-13/${"t".repeat(111)}_0afa5eb0871c38e7/" +
+        "${"s".repeat(111)}_2955c7328c57ca39_${"u".repeat(47)}_aae37f9f7de39641_c0_p0.png",
+      path,
+    )
+  }
+
+  @Test
+  fun overlongIdsThatStartAlike_keepDistinctObjectNames() {
+    assertNotEquals(
+      uploadedImagePath(traceId = "t".repeat(300)),
+      uploadedImagePath(traceId = "t".repeat(299) + "a"),
+    )
+  }
+
+  @Test
+  fun longestPrefix_leavesRoomForATraceIdOf32CharactersInAFolderOf512Bytes() {
+    val prefix = "p".repeat(467)
+    val traceId = "0af7651916cd43dd8448eb211c80319c"
+
+    val path = uploadedImagePath(gcsPathPrefix = prefix, traceId = traceId)
+
+    assertEquals("$prefix/2026-11-13/$traceId/sp-2_uid1_c0_p0.png", path)
+    assertEquals(512, utf8ByteLength(path.substringBeforeLast('/') + "/"))
+  }
+
+  @Test
+  fun longestPrefix_cutsALongerTraceIdToKeepTheFolderWithin512Bytes() {
+    val prefix = "p".repeat(467)
+
+    val path =
+      uploadedImagePath(gcsPathPrefix = prefix, traceId = "0af7651916cd43dd8448eb211c80319cf")
+
+    assertEquals("$prefix/2026-11-13/0af7651916cd43d_bc1d069e4c6e7008/sp-2_uid1_c0_p0.png", path)
+  }
+
+  @Test
+  fun overlongPrefixAndIds_keepTheFolderWithin512BytesAndTheObjectNameWithin1024() {
+    val path =
+      uploadedImagePath(
+        gcsPathPrefix = "é".repeat(1_000),
+        traceId = "t".repeat(2_000),
+        spanId = "s".repeat(2_000),
+        uid = "ü".repeat(2_000),
+      )
+
+    val folderBytes = utf8ByteLength(path.substringBeforeLast('/') + "/")
+    val pathBytes = utf8ByteLength(path)
+    assertTrue(folderBytes <= 512, "folder of $folderBytes bytes")
+    assertTrue(pathBytes <= 1024, "object name of $pathBytes bytes")
+    assertTrue(path.endsWith("_c0_p0.png"))
   }
 
   @Test

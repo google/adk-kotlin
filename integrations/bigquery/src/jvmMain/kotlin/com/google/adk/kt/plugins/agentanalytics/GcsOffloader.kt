@@ -23,6 +23,9 @@ import com.google.cloud.storage.BlobId
 import com.google.cloud.storage.BlobInfo
 import com.google.cloud.storage.Storage
 import com.google.cloud.storage.StorageOptions
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.Locale
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.runInterruptible
@@ -49,19 +52,27 @@ internal class GcsOffloader(
   private val storage: Storage by lazy(openStorage)
 
   @Suppress("KotlinArray")
-  override suspend fun uploadContent(data: ByteArray, contentType: String, path: String): String =
-    runInterruptible(ioContext) {
+  override suspend fun uploadContent(data: ByteArray, contentType: String, path: String): String {
+    // Reports the length, not the name, which can hold ids the caller provides.
+    val pathBytes = utf8ByteLength(path)
+    require(path.isNotBlank() && pathBytes <= MAX_OBJECT_NAME_BYTES) {
+      "An object name must not be blank or over $MAX_OBJECT_NAME_BYTES UTF-8 bytes, got $pathBytes."
+    }
+    return runInterruptible(ioContext) {
       val blob =
         BlobInfo.newBuilder(BlobId.of(bucketName, path)).setContentType(contentType).build()
       // Object names are unique per part, so an existing object is a collision to fail on.
       val unused = storage.create(blob, data, Storage.BlobTargetOption.doesNotExist())
       "gs://$bucketName/$path"
     }
+  }
 
   companion object {
     private const val DEFAULT_EXTENSION = ".bin"
     private const val MAX_ATTEMPTS = 1
     private const val SOCKET_TIMEOUT_MILLIS = 10_000
+    // Cloud Storage rejects longer object names.
+    private const val MAX_OBJECT_NAME_BYTES = 1024
 
     private val EXTENSIONS =
       mapOf(
@@ -145,3 +156,72 @@ internal class GcsOffloader(
       EXTENSIONS[mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)] ?: DEFAULT_EXTENSION
   }
 }
+
+// Keeps `<prefix>/<date>/<32-character trace id>/` within the 512 bytes a folder path may take.
+private const val MAX_PATH_PREFIX_BYTES = 467
+private const val SHA256_HEX_CHARS = 64
+// Leaves room for `~` and the hash.
+private const val MAX_HASHED_PREFIX_HEAD_BYTES = MAX_PATH_PREFIX_BYTES - 1 - SHA256_HEX_CHARS
+
+/** Whether [prefix] has no control characters, backslashes, or `.` and `..` segments. */
+internal fun isSafePathPrefix(prefix: String): Boolean =
+  prefix.none { it.code <= 0x1F || it.code == 0x7F || it == '\\' } &&
+    prefix.split('/').none { it == "." || it == ".." }
+
+/**
+ * Returns [prefix] as the folder path that object names start with, without empty segments, or `""`
+ * if it has none.
+ *
+ * A path over 467 UTF-8 bytes is cut at a character boundary and ends in `~` and its SHA-256, so
+ * that the folders named under it fit a bucket with a hierarchical namespace.
+ */
+internal fun normalizePathPrefix(prefix: String?): String {
+  if (prefix.isNullOrEmpty()) return ""
+  require(isSafePathPrefix(prefix)) {
+    "A path prefix must not have control characters, backslashes, or '.' or '..' segments."
+  }
+  val path = prefix.split('/').filter { it.isNotEmpty() }.joinToString("/")
+  if (utf8ByteLength(path) <= MAX_PATH_PREFIX_BYTES) return path
+  val head = truncateUtf8Prefix(path, MAX_HASHED_PREFIX_HEAD_BYTES).trimEnd('/')
+  return "$head~${sha256Hex(path)}"
+}
+
+/** Returns the UTF-8 length of [value] in bytes, capped at [Int.MAX_VALUE], without encoding it. */
+internal fun utf8ByteLength(value: String): Int {
+  var bytes = 0L
+  var index = 0
+  while (index < value.length) {
+    val codePoint = value.codePointAt(index)
+    bytes += utf8Width(codePoint)
+    index += Character.charCount(codePoint)
+  }
+  return minOf(bytes, Int.MAX_VALUE.toLong()).toInt()
+}
+
+/** Returns the longest prefix of [value] that fits [maxBytes] of UTF-8 and splits no character. */
+internal fun truncateUtf8Prefix(value: String, maxBytes: Int): String {
+  var bytes = 0
+  var index = 0
+  while (index < value.length) {
+    val codePoint = value.codePointAt(index)
+    val width = utf8Width(codePoint)
+    if (width > maxBytes - bytes) break
+    bytes += width
+    index += Character.charCount(codePoint)
+  }
+  return value.substring(0, index)
+}
+
+/** Returns the SHA-256 of [value]'s UTF-8 bytes as 64 lowercase hexadecimal characters. */
+internal fun sha256Hex(value: String): String =
+  HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.toByteArray(UTF_8)))
+
+// An unpaired surrogate is encoded as `?`, which takes one byte.
+private fun utf8Width(codePoint: Int): Int =
+  when {
+    codePoint < 0x80 -> 1
+    codePoint < 0x800 -> 2
+    codePoint in Character.MIN_SURROGATE.code..Character.MAX_SURROGATE.code -> 1
+    codePoint < 0x10000 -> 3
+    else -> 4
+  }
