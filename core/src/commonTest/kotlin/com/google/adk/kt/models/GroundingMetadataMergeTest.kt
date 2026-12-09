@@ -19,6 +19,7 @@ package com.google.adk.kt.models
 import com.google.adk.kt.types.GroundingChunk
 import com.google.adk.kt.types.GroundingChunkWeb
 import com.google.adk.kt.types.GroundingMetadata
+import com.google.adk.kt.types.GroundingMetadataSourceFlaggingUri
 import com.google.adk.kt.types.GroundingSupport
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -56,5 +57,53 @@ class GroundingMetadataMergeTest {
       listOf(listOf(0), listOf(1)),
       merged.groundingSupports?.map { it.groundingChunkIndices },
     )
+  }
+
+  @Test
+  fun mergeGroundingMetadata_laterMapsFields_replaceTheEarlierOnes() {
+    val merged =
+      mergeGroundingMetadata(
+        GroundingMetadata(
+          googleMapsWidgetContextToken = "first",
+          sourceFlaggingUris = listOf(GroundingMetadataSourceFlaggingUri(sourceId = "places/1")),
+        ),
+        GroundingMetadata(
+          googleMapsWidgetContextToken = "second",
+          sourceFlaggingUris = listOf(GroundingMetadataSourceFlaggingUri(sourceId = "places/2")),
+        ),
+      )
+
+    assertEquals("second", merged?.googleMapsWidgetContextToken)
+    assertEquals(listOf("places/2"), merged?.sourceFlaggingUris?.map { it.sourceId })
+  }
+
+  @Test
+  fun mergeGroundingMetadata_frameWithoutMapsFields_keepsTheEarlierOnes() {
+    val merged =
+      mergeGroundingMetadata(
+        GroundingMetadata(
+          googleMapsWidgetContextToken = "first",
+          sourceFlaggingUris = listOf(GroundingMetadataSourceFlaggingUri(sourceId = "places/1")),
+        ),
+        GroundingMetadata(webSearchQueries = listOf("a")),
+      )
+
+    assertEquals("first", merged?.googleMapsWidgetContextToken)
+    assertEquals(listOf("places/1"), merged?.sourceFlaggingUris?.map { it.sourceId })
+  }
+
+  @Test
+  fun mergeGroundingMetadata_mapsFieldsFirstOnALaterFrame_areKept() {
+    val merged =
+      mergeGroundingMetadata(
+        GroundingMetadata(webSearchQueries = listOf("a")),
+        GroundingMetadata(
+          googleMapsWidgetContextToken = "second",
+          sourceFlaggingUris = listOf(GroundingMetadataSourceFlaggingUri(sourceId = "places/2")),
+        ),
+      )
+
+    assertEquals("second", merged?.googleMapsWidgetContextToken)
+    assertEquals(listOf("places/2"), merged?.sourceFlaggingUris?.map { it.sourceId })
   }
 }

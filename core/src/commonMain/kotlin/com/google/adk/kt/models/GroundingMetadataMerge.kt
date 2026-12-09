@@ -61,6 +61,9 @@ internal fun mergeGroundingMetadata(
       },
     searchEntryPoint = new.searchEntryPoint ?: existing.searchEntryPoint,
     retrievalMetadata = new.retrievalMetadata ?: existing.retrievalMetadata,
+    googleMapsWidgetContextToken =
+      new.googleMapsWidgetContextToken ?: existing.googleMapsWidgetContextToken,
+    sourceFlaggingUris = new.sourceFlaggingUris ?: existing.sourceFlaggingUris,
   )
 }
 
