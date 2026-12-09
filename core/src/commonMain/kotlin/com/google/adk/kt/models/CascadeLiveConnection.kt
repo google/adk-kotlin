@@ -56,14 +56,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** A [LiveConnection] that can record a tool answer for a handover without replying to it. */
+internal interface HandoverAnswerRecorder {
+  /**
+   * Records [answer] (the function responses preceding a transfer or `task_completed` handover) in
+   * the conversation without starting a model turn, because the handover closes this connection.
+   * Input waiting for [answer] or arriving after it is also recorded without starting one; the
+   * agent or step taking over reads typed input and tool answers from the session.
+   */
+  suspend fun recordHandoverAnswer(answer: Content)
+}
+
 /**
  * The [LiveConnection] of a [CascadeLive] model: [stt] recognizes the user's turns, [model] answers
  * each with a streamed request over the conversation so far, and [tts] speaks the answer.
  *
  * The conversation records the model's text only as [tts] reports it spoken, and on an interruption
  * only the part the user heard. Each turn's responses end with turn-complete, with two exceptions:
- * a turn that ends in function calls resumes once their responses arrive through [sendContent], and
- * a turn interrupted by the user ends with `interrupted`.
+ * a turn that ends in function calls resumes once their responses arrive through [sendContent] (or
+ * does not resume if a handover follows), and a turn interrupted by the user ends with
+ * `interrupted`.
  */
 internal class CascadeLiveConnection(
   private val request: LlmRequest,
@@ -74,7 +86,7 @@ internal class CascadeLiveConnection(
   // Time since an arbitrary start, for the playback estimate; tests substitute a settable clock.
   private val now: () -> Duration =
     TimeSource.Monotonic.markNow().let { start -> start::elapsedNow },
-) : SingleCollectorLiveConnection() {
+) : SingleCollectorLiveConnection(), HandoverAnswerRecorder {
 
   /**
    * Runs every coroutine that reads or writes the state below, one at a time, so the state needs no
@@ -148,6 +160,11 @@ internal class CascadeLiveConnection(
   private var turn: Job? = null
   private var closed = false
 
+  /**
+   * Whether [recordHandoverAnswer] has run; once set, the connection starts no more model turns.
+   */
+  private var handedOver = false
+
   init {
     start()
   }
@@ -167,23 +184,38 @@ internal class CascadeLiveConnection(
     }
 
   /**
-   * Appends function responses or a user turn and starts a turn; partial content is dropped. While
-   * a function response is due, other input waits for it, then follows it.
+   * Appends function responses or a user turn and, unless the connection has handed over, starts a
+   * model turn; partial content is dropped. While a function response is due, other input is held
+   * until that response arrives and is then appended after it. For handover answers, use
+   * [recordHandoverAnswer] instead; it does not start a model turn.
    */
   override suspend fun sendContent(content: Content, partial: Boolean) {
     val input = ContentInput(content, partial)
     // A partial is a prefix of a turn still being typed, which the session never records either.
     if (input.partial) return
+    withContext(serial) { addInput(input.content.withUserRole()) }
+  }
+
+  override suspend fun recordHandoverAnswer(answer: Content) {
     withContext(serial) {
-      // The live flow sends tool answers without a role; the reasoner reads them as the user's.
-      addInput(input.content.let { if (it.role == null) it.copy(role = Role.USER) else it })
+      handedOver = true
+      // Input received before the answer may have queued a turn; the next agent answers it.
+      val unused = inputReady.tryReceive()
+      // Cancel a turn that has not spoken yet: its output would be discarded,
+      // and a speech onset would report it as interrupted.
+      if (state == TurnState.THINKING) {
+        turn?.cancel()
+        state = TurnState.LISTENING
+      }
+      addInput(answer.withUserRole())
     }
   }
 
   /**
-   * Appends [input], a user turn or function responses, and starts a turn once no function response
-   * is due. Anything between a call and its responses breaks the reasoner's history, so other input
-   * waits until every due response has arrived, and the turn starts with all of them.
+   * Appends [input] (a user turn or function responses) and starts a model turn once no function
+   * response is due, unless the connection has handed over. Anything between a function call and
+   * its responses breaks the reasoner's history, so other input is held until all due responses
+   * arrive and is then appended after them.
    */
   private fun addInput(input: Content) {
     if (awaitedCalls.isEmpty()) {
@@ -209,6 +241,9 @@ internal class CascadeLiveConnection(
     heldInput.clear()
     startReasoning()
   }
+
+  // The live flow sends tool answers without a role; the reasoner reads them as the user's.
+  private fun Content.withUserRole(): Content = if (role == null) copy(role = Role.USER) else this
 
   /**
    * Removes the first call in [awaitedCalls] answered by [response] and returns whether a call
@@ -371,7 +406,8 @@ internal class CascadeLiveConnection(
   // ---------------------------------------------------------------------------------------------
 
   private fun startReasoning() {
-    if (closed) return
+    // After a handover, the next agent reads typed input and tool answers from the session.
+    if (closed || handedOver) return
     val unused = inputReady.trySend(Unit)
   }
 
@@ -397,6 +433,8 @@ internal class CascadeLiveConnection(
   @Suppress("UnsafeCoroutineCrossing") // The turn runs on `serial`, like this loop.
   private suspend fun runTurns() {
     for (unused in inputReady) {
+      // Do not leave the listening state for a turn signaled just before the handover answer.
+      if (handedOver) break
       state = TurnState.THINKING
       val job = scope.launch { runTurn() }
       turn = job

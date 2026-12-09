@@ -29,6 +29,7 @@ import com.google.adk.kt.events.getLongRunningFunctionIds
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.HandoverAnswerRecorder
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
@@ -2039,14 +2040,21 @@ internal class LlmAgentTurn(
           modelTurnEnded.store(true)
           nodePath()?.let(liveRun()::recordTurnBoundary)
         }
-        sendingToConnection { connection.sendContent(toSend, input.partial) }
+        // The connection closes on handover, so a reply to this answer would be discarded.
+        val handover = pendingHandover.load()?.takeIf { input.answersTools && it.answer == sent }
+        sendingToConnection {
+          if (handover != null && connection is HandoverAnswerRecorder) {
+            connection.recordHandoverAnswer(toSend)
+          } else {
+            connection.sendContent(toSend, input.partial)
+          }
+        }
         // Only once written, so a write replayed after a drop does not count as answered early. A
         // reply that overtakes this record can still reach the round first, as speech before it.
         if (input.answersTools) {
           recordSentAnswers(sent, byCaller = !pending.ownAnswer)
         }
-        val handover = pendingHandover.load()
-        if (handover?.answer == sent) {
+        if (handover != null) {
           val unused = handover.written.complete(Unit)
         }
       }

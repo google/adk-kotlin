@@ -22,8 +22,11 @@ import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
+import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
+import com.google.adk.kt.callbacks.BeforeToolCallback
+import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
@@ -45,13 +48,18 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Tool
 import com.google.common.truth.Truth.assertThat
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
@@ -62,6 +70,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -694,6 +703,182 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
+  fun handoverAnswer_isRecordedWithHeldInputWithoutStartingATurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("transfer_to_agent", emptyMap())), listOf(modelText(ANSWER)))
+        )
+      val transfer = DummyTool(name = "transfer_to_agent", declares = true)
+      val connection = connect(reasoner, request = LlmRequest(toolsDict = listOf(transfer)))
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+
+      connection.sendContent(user(FOLLOW_UP))
+      val response = FunctionResponse(name = "transfer_to_agent", response = emptyMap())
+      connection.recordHandoverAnswer(
+        Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+      )
+
+      assertThat(LlmRequest(contents = connection.conversation()).replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:transfer_to_agent",
+          "response:transfer_to_agent",
+          "user:$FOLLOW_UP",
+        )
+        .inOrder()
+      connection.settle()
+      val requests = reasoner.requests.size
+      connection.closeSession()
+      assertThat(requests).isEqualTo(1)
+    }
+
+  @Test
+  fun inputAfterTheHandoverAnswer_isRecordedWithoutStartingATurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("transfer_to_agent", emptyMap())), listOf(modelText(ANSWER)))
+        )
+      val transfer = DummyTool(name = "transfer_to_agent", declares = true)
+      val connection = connect(reasoner, request = LlmRequest(toolsDict = listOf(transfer)))
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      val response = FunctionResponse(name = "transfer_to_agent", response = emptyMap())
+      connection.recordHandoverAnswer(
+        Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+      )
+
+      // Sent during the handover pause while the connection is still open.
+      connection.sendContent(user(FOLLOW_UP))
+      connection.sendRealtime(audio(SPOKEN_FOLLOW_UP))
+      connection.settle()
+
+      val requests = reasoner.requests.size
+      val conversation = LlmRequest(contents = connection.conversation()).replayed()
+      connection.closeSession()
+      assertThat(requests).isEqualTo(1)
+      // Only in the connection's history; the session gets the typed follow-up, not the spoken one.
+      assertThat(conversation)
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:transfer_to_agent",
+          "response:transfer_to_agent",
+          "user:$FOLLOW_UP",
+          "user:$SPOKEN_FOLLOW_UP",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun inputQueuedRightBeforeTheHandoverAnswer_startsNoTurnAfterIt() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("route", emptyMap())), listOf(modelText(ANSWER))))
+      // Long-running so the follow-up is not held waiting for the call's response.
+      val route = DummyTool(name = "route", isLongRunning = true, declares = true)
+      val connection = connect(reasoner, request = LlmRequest(toolsDict = listOf(route)))
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      val response = FunctionResponse(name = "route", response = emptyMap())
+
+      // Both reach the connection before the turn signaled by the follow-up can start.
+      val followUp = launch { connection.sendContent(user(FOLLOW_UP)) }
+      val answer = launch {
+        connection.recordHandoverAnswer(
+          Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+        )
+      }
+      followUp.join()
+      answer.join()
+      connection.settle()
+
+      val requests = reasoner.requests.size
+      connection.closeSession()
+      assertThat(requests).isEqualTo(1)
+    }
+
+  @Test
+  fun speechOnsetAfterAHandoverWithAQueuedTurn_reportsNoInterruption() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("route", emptyMap())), listOf(modelText(ANSWER))))
+      // Long-running so the follow-up is not held waiting for the call's response.
+      val route = DummyTool(name = "route", isLongRunning = true, declares = true)
+      val connection = connect(reasoner, request = LlmRequest(toolsDict = listOf(route)))
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      val received = mutableListOf<LlmResponse>()
+      val collector = collectInto(connection, received)
+      val response = FunctionResponse(name = "route", response = emptyMap())
+
+      // The follow-up signals a turn that resumes only after the handover answer and speech onset.
+      val followUp = launch { connection.sendContent(user(FOLLOW_UP)) }
+      val answer = launch {
+        connection.recordHandoverAnswer(
+          Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+        )
+      }
+      followUp.join()
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      answer.join()
+      connection.settle()
+
+      val requests = reasoner.requests.size
+      connection.closeSession()
+      collector.join()
+      assertThat(requests).isEqualTo(1)
+      assertThat(received.none { it.interrupted == true }).isTrue()
+    }
+
+  @Test
+  fun speechOnsetAfterAHandoverBeforeTheLaunchedTurnStarts_reportsNoInterruption() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("route", emptyMap())), listOf(modelText(ANSWER))))
+      // Long-running so the follow-up is not held waiting for the call's response.
+      val route = DummyTool(name = "route", isLongRunning = true, declares = true)
+      val loop = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+      val connection =
+        CascadeLiveConnection(
+          LlmRequest(toolsDict = listOf(route)),
+          reasoner,
+          FakeStt(),
+          FakeTts(),
+          OneStepPerDispatch(loop),
+        )
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      val received = mutableListOf<LlmResponse>()
+      val collector = collectInto(connection, received)
+      connection.settle()
+      val response = FunctionResponse(name = "route", response = emptyMap())
+
+      // The loop runs these steps in order: (1) follow-up, (2) answer and onset sends,
+      // (3) turn loop launching the follow-up's turn, (4) answer, (5) onset, and (6) that turn.
+      val followUp =
+        launch(start = CoroutineStart.UNDISPATCHED) { connection.sendContent(user(FOLLOW_UP)) }
+      val answer = launch {
+        connection.recordHandoverAnswer(
+          Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))
+        )
+      }
+      val onset = launch { connection.sendRealtime(RealtimeInput.ActivityStart) }
+      joinAll(followUp, answer, onset)
+      connection.settle()
+
+      val requests = reasoner.requests.size
+      // The answer cancelled the launched follow-up turn, proving the steps hit the window above.
+      val launchedTurnCancelled = connection.currentTurn()!!.isCancelled
+      connection.closeSession()
+      collector.join()
+      assertThat(requests).isEqualTo(1)
+      assertThat(launchedTurnCancelled).isTrue()
+      assertThat(received.none { it.interrupted == true }).isTrue()
+    }
+
+  @Test
   fun userTurnWhileALongRunningCallIsPending_isAnsweredRightAway() =
     runBlocking<Unit> {
       val reasoner =
@@ -960,7 +1145,8 @@ class CascadeLiveConnectionTest {
 
         // Alongside a handover, the ordinary call is answered in the turn, in the same message.
         assertThat(answers.responseNames()).containsExactly("get_weather", "transfer_to_agent")
-        assertThat(rootReasoner.requests.flatMap { it.shortResponseTurns() }).isEmpty()
+        // The handover's answer is recorded, so the root starts no turn for it.
+        assertThat(rootReasoner.requests).hasSize(1)
         val replayed = helperReasoner.requests.single().replayed()
         assertThat(replayed.first()).isEqualTo("user:$UTTERANCE")
         assertThat(replayed.last()).contains("transfer_to_agent")
@@ -2020,6 +2206,165 @@ class CascadeLiveConnectionTest {
       assertThat(replayed.last()).contains("transfer_to_agent")
     }
 
+  @Test
+  fun agentTransfer_startsNoReasoningTurnForTheTransfersAnswer() =
+    runBlocking<Unit> {
+      val root = TransferRoot(call("transfer_to_agent", mapOf("agent_name" to "helper")))
+
+      val events = root.runUntil { it.author == "helper" && it.turnComplete }
+
+      root.assertHandedOverWithoutReplying(events)
+    }
+
+  @Test
+  fun followUpTypedDuringATransfer_isAnsweredByTheNextAgentOnly() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      // Queued while the transfer runs, so the root's connection receives it before the answer.
+      val typeFollowUp = BeforeToolCallback { _, tool, args ->
+        if (tool.name == "transfer_to_agent") queue.sendContent(user(FOLLOW_UP))
+        CallbackChoice.Continue(args)
+      }
+      val root =
+        TransferRoot(
+          call("transfer_to_agent", mapOf("agent_name" to "helper")),
+          beforeToolCallbacks = listOf(typeFollowUp),
+          queue = queue,
+        )
+
+      val events = root.runUntil { it.author == "helper" && it.turnComplete }
+
+      root.assertHandedOverWithoutReplying(events)
+      assertThat(root.helperReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun transferBesideAnotherCall_startsNoReasoningTurnForTheAnswers() =
+    runBlocking<Unit> {
+      val calls =
+        LlmResponse(
+          content =
+            Content(
+              role = Role.MODEL,
+              parts =
+                listOf(
+                  Part(functionCall = FunctionCall(id = "fc-1", name = "get_weather")),
+                  Part(
+                    functionCall =
+                      FunctionCall(
+                        id = "fc-2",
+                        name = "transfer_to_agent",
+                        args = mapOf("agent_name" to "helper"),
+                      )
+                  ),
+                ),
+            )
+        )
+      val root = TransferRoot(calls, tools = listOf(weatherTool()))
+
+      val events = root.runUntil { it.author == "helper" && it.turnComplete }
+
+      root.assertHandedOverWithoutReplying(events)
+    }
+
+  @Test
+  fun customToolTransfer_startsNoReasoningTurnForItsAnswer() =
+    runBlocking<Unit> {
+      val route =
+        DummyTool(name = "route", declares = true) { context, _ ->
+          context.actions.transferToAgent = "helper"
+          "routed"
+        }
+      val root = TransferRoot(call("route", emptyMap()), tools = listOf(route))
+
+      val events = root.runUntil { it.author == "helper" && it.turnComplete }
+
+      root.assertHandedOverWithoutReplying(events)
+    }
+
+  @Test
+  fun longRunningToolTransfer_startsNoReasoningTurnForItsAnswer() =
+    runBlocking<Unit> {
+      val route =
+        DummyTool(name = "route", isLongRunning = true, declares = true) { context, _ ->
+          context.actions.transferToAgent = "helper"
+          "routed"
+        }
+      val root = TransferRoot(call("route", emptyMap()), tools = listOf(route))
+
+      val events = root.runUntil { it.author == "helper" && it.turnComplete }
+
+      root.assertHandedOverWithoutReplying(events)
+    }
+
+  @Test
+  fun transferRefusedByCallback_isAnswered() =
+    runBlocking<Unit> {
+      val refuse = BeforeToolCallback { _, tool, args ->
+        if (tool.name == "transfer_to_agent") CallbackChoice.Break(mapOf("error" to "not allowed"))
+        else CallbackChoice.Continue(args)
+      }
+      val root =
+        TransferRoot(
+          call("transfer_to_agent", mapOf("agent_name" to "helper")),
+          beforeToolCallbacks = listOf(refuse),
+        )
+
+      val events = root.runUntil { it.author == "root_agent" && it.turnComplete }
+
+      assertThat(events.spoken()).isEqualTo(TransferRoot.REPLY)
+      assertThat(root.helperReasoner.requests).isEmpty()
+    }
+
+  @Test
+  fun transferWithoutAgentName_isAnswered() =
+    runBlocking<Unit> {
+      val root = TransferRoot(call("transfer_to_agent", emptyMap()))
+
+      val events = root.runUntil { it.author == "root_agent" && it.turnComplete }
+
+      assertThat(events.spoken()).isEqualTo(TransferRoot.REPLY)
+      assertThat(root.helperReasoner.requests).isEmpty()
+    }
+
+  @Test
+  fun taskCompleted_startsNoReasoningTurnForItsAnswer() =
+    runBlocking<Unit> {
+      val firstReasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("task_completed", emptyMap())), listOf(modelText("Wasted speech.")))
+        )
+      val firstTts = FakeTts()
+      val secondReasoner = ScriptedReasoner(listOf(listOf(modelText("Step two."))))
+      val steps =
+        SequentialAgent(
+          name = "steps",
+          subAgents =
+            listOf(
+              LlmAgent(name = "first", model = CascadeLive(firstReasoner, FakeStt(), firstTts)),
+              LlmAgent(name = "second", model = CascadeLive(secondReasoner, FakeStt(), FakeTts())),
+            ),
+        )
+      val runner = InMemoryRunner(agent = steps, appName = APP)
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio(UTTERANCE))
+
+      val events =
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, audioConfig())
+            .transformWhile { event ->
+              emit(event)
+              !(event.author == "second" && event.turnComplete)
+            }
+            .toList()
+        }
+
+      assertThat(firstReasoner.requests).hasSize(1)
+      assertThat(firstTts.synthesized).isEmpty()
+      assertThat(events.filter { it.author == "second" }.spoken()).isEqualTo("Step two.")
+    }
+
   /** A connection driven directly, its coroutines on the test's thread. */
   private suspend fun connect(
     reasoner: Model,
@@ -2059,7 +2404,9 @@ class CascadeLiveConnectionTest {
       functionResponse = FunctionResponse(name = "start_job", response = mapOf("status" to "done"))
     )
 
-  /** Wraps a [CascadeLive], keeping its last connection and forwarding what is sent to it. */
+  /**
+   * Wraps a [CascadeLive] to keep its last connection and forward anything sent or recorded to it.
+   */
   private class ConnectionCapturingModel(private val delegate: Model) : Model by delegate {
     lateinit var connection: CascadeLiveConnection
     val sent = Channel<Content>(Channel.UNLIMITED)
@@ -2067,10 +2414,15 @@ class CascadeLiveConnectionTest {
     override suspend fun connect(request: LlmRequest): LiveConnection {
       val opened = delegate.connect(request) as CascadeLiveConnection
       connection = opened
-      return object : LiveConnection by opened {
+      return object : LiveConnection by opened, HandoverAnswerRecorder {
         override suspend fun sendContent(content: Content, partial: Boolean) {
           opened.sendContent(content, partial)
           val unused = sent.trySend(content)
+        }
+
+        override suspend fun recordHandoverAnswer(answer: Content) {
+          opened.recordHandoverAnswer(answer)
+          val unused = sent.trySend(answer)
         }
       }
     }
@@ -2091,12 +2443,85 @@ class CascadeLiveConnectionTest {
     }
   }
 
+  /**
+   * Forwards each dispatch to [loop], a single-threaded event loop, and returns itself from
+   * [limitedParallelism] so the connection's serial dispatcher runs each step as a separate task.
+   * This lets tests queue other steps in between.
+   */
+  private class OneStepPerDispatch(private val loop: CoroutineDispatcher) : CoroutineDispatcher() {
+    override fun dispatch(context: CoroutineContext, block: Runnable) =
+      loop.dispatch(context, block)
+
+    override fun limitedParallelism(parallelism: Int, name: String?): CoroutineDispatcher = this
+  }
+
+  /**
+   * A `root_agent` on CascadeLive with a `helper` sub-agent. The root's model ends its first turn
+   * with [calls] and would return [REPLY] if called again.
+   */
+  private class TransferRoot(
+    calls: LlmResponse,
+    tools: List<BaseTool> = emptyList(),
+    beforeToolCallbacks: List<BeforeToolCallback> = emptyList(),
+    private val queue: LiveRequestQueue = LiveRequestQueue(),
+  ) {
+    val rootReasoner = ScriptedReasoner(listOf(listOf(calls), listOf(modelText(REPLY))))
+    val rootTts = FakeTts()
+    val helperReasoner = ScriptedReasoner(listOf(listOf(modelText(HELPER_REPLY))))
+    private val runner =
+      InMemoryRunner(
+        agent =
+          LlmAgent(
+            name = "root_agent",
+            model = CascadeLive(rootReasoner, FakeStt(), rootTts),
+            tools = tools,
+            beforeToolCallbacks = beforeToolCallbacks,
+            subAgents =
+              listOf(
+                LlmAgent(name = "helper", model = CascadeLive(helperReasoner, FakeStt(), FakeTts()))
+              ),
+          ),
+        appName = APP,
+      )
+
+    /** Runs the user's utterance through `Runner.runLive` up to the first event matching [end]. */
+    suspend fun runUntil(end: (Event) -> Boolean): List<Event> {
+      queue.sendRealtime(audio(UTTERANCE))
+      return withTimeout(TIMEOUT) {
+        runner
+          .runLive(USER, SESSION, queue, audioConfig())
+          .transformWhile { event ->
+            emit(event)
+            !end(event)
+          }
+          .toList()
+      }
+    }
+
+    /**
+     * Asserts that the helper replied, the root's model received one request, and its TTS
+     * synthesized nothing.
+     */
+    fun assertHandedOverWithoutReplying(events: List<Event>) {
+      // The handover pause has elapsed, so a turn for the handover's answer would have started.
+      assertThat(rootReasoner.requests).hasSize(1)
+      assertThat(rootTts.synthesized).isEmpty()
+      assertThat(events.filter { it.author == "helper" }.spoken()).isEqualTo(HELPER_REPLY)
+    }
+
+    companion object {
+      const val REPLY = "I cannot transfer you."
+      const val HELPER_REPLY = "Helper here."
+    }
+  }
+
   companion object {
     private const val APP = "app"
     private const val USER = "u"
     private const val SESSION = "s"
     private const val MAX_EVENTS = 20
     private const val FOLLOW_UP = "and tomorrow"
+    private const val SPOKEN_FOLLOW_UP = "and the day after"
 
     private fun audioConfig() =
       RunConfig(
