@@ -92,6 +92,14 @@ tasks.register<JavaExec>("runLiveAgentDemoJava") {
   standardInput = System.`in`
 }
 
+// e.g. GOOGLE_CLOUD_PROJECT=... ./gradlew :google-adk-kotlin-examples-java:runLiveMultiAgentJava
+tasks.register<JavaExec>("runLiveMultiAgentJava") {
+  group = "application"
+  description = "Serves live agents with their own voices and the bundled dev UI on localhost."
+  mainClass.set("com.google.adk.kt.examples.live.LiveMultiAgentJava")
+  classpath = sourceSets["main"].runtimeClasspath
+}
+
 // e.g.:
 //   GOOGLE_CLOUD_PROJECT=... ./gradlew \
 //       :google-adk-kotlin-examples-java:runLiveNonBlockingToolAgentJava

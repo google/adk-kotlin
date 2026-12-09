@@ -519,6 +519,20 @@ session state under `rolls`. To start it, or its Java port
 
 Then pick `single_agent` in the dev UI and click the microphone button.
 
+`LiveMultiAgent` serves `multi_agent`, whose root agent answers weather
+questions and hands the call to `roll_agent` for dice and `prime_agent` for
+primes. Each agent's `Gemini` sets its own voice through `speechConfig`, so a
+hand-over changes the voice you hear. To start it, or its Java port
+`LiveMultiAgentJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveMultiAgent
+./gradlew :google-adk-kotlin-examples-java:runLiveMultiAgentJava
+```
+
+Then pick `multi_agent` in the dev UI, click the microphone button, and ask for
+the weather, a dice roll, or whether a number is prime.
+
 ## 📂 Examples
 
 The agent snippet above is the short version. Every runnable example lives under
