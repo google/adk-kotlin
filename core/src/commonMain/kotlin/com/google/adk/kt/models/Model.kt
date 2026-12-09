@@ -23,13 +23,13 @@ interface Model {
   val name: String
 
   /**
-   * The optional features this model supports, which change how ADK builds its requests. By default
-   * only a model whose [name] is a `gemini-2.*` name lacks [LlmCapabilities.outputSchemaAndTools].
-   * Override this to choose, for example `LlmCapabilities(outputSchemaAndTools = false)` to get the
-   * final answer through `set_model_response` beside tools.
+   * The optional features this model supports, which change how ADK builds requests and drives live
+   * connections. By default ADK derives them from [name]. To change some, override this with a copy
+   * of the default, such as `delegate.capabilities.copy(liveFinalInputTranscription = true)`, so
+   * the rest keep their derived values.
    */
   val capabilities: LlmCapabilities
-    get() = LlmCapabilities(outputSchemaAndTools = canUseOutputSchemaWithTools)
+    get() = capabilitiesForName(name, outputSchemaAndTools = canUseOutputSchemaWithTools)
 
   /**
    * Generates content for the given [LlmRequest]. This returns a [Flow] of [LlmResponse]s.
@@ -53,7 +53,7 @@ interface Model {
   suspend fun connect(request: LlmRequest): LiveConnection = throw liveConnectionsUnsupported()
 }
 
-private val PATH_PATTERNS =
+internal val PATH_PATTERNS =
   listOf(
     Regex("^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$"),
     Regex("^apigee/(?:[^/]+/)?(?:[^/]+/)?(.+)$"),
@@ -86,12 +86,17 @@ internal val GEMINI_2_PATTERN = Regex("^gemini-2\\..*")
 internal val Model.canUseOutputSchemaWithTools: Boolean
   get() = !GEMINI_2_PATTERN.matches(shortName)
 
+/** [Model.capabilities], or the name-derived value when a mock returns null. */
+internal val Model.resolvedCapabilities: LlmCapabilities
+  // A Mockito mock of Model returns null here despite the non-null type.
+  get() =
+    (capabilities as LlmCapabilities?) ?: capabilitiesForName(name, canUseOutputSchemaWithTools)
+
 /**
  * Whether ADK applies a response schema beside tools for this model, as [Model.capabilities] says.
  */
 internal val Model.takesOutputSchemaWithTools: Boolean
-  // A Mockito mock of Model returns null here despite the non-null type.
-  get() = (capabilities as LlmCapabilities?)?.outputSchemaAndTools ?: canUseOutputSchemaWithTools
+  get() = resolvedCapabilities.outputSchemaAndTools
 
 /** What a model without live support throws from [Model.connect]. */
 internal fun Model.liveConnectionsUnsupported() =

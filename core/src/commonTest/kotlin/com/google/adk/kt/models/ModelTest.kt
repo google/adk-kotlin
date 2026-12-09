@@ -132,16 +132,120 @@ class ModelTest {
   }
 
   @Test
-  fun takesOutputSchemaWithTools_nullCapabilities_isDecidedByTheName() {
-    // Arrange: a getter that breaks its non-null type, as an unstubbed Mockito mock does.
+  fun resolvedCapabilities_nullCapabilities_areDecidedByTheName() {
+    // Arrange: getters that break their non-null type, as an unstubbed Mockito mock does.
     val model =
       object : Model by DummyModel("gemini-2.5-flash") {
+        override val capabilities: LlmCapabilities
+          get() = uncheckedNull()
+      }
+    val liveModel =
+      object : Model by DummyModel("gemini-3.8-live") {
         override val capabilities: LlmCapabilities
           get() = uncheckedNull()
       }
 
     // Act & Assert
     assertEquals(false, model.takesOutputSchemaWithTools)
+    assertEquals(true, liveModel.resolvedCapabilities.liveFinalInputTranscription)
+  }
+
+  @Test
+  fun isGemini3LiveOrAbove_modelNames_matchOnlyGemini3OrAboveLiveIds() {
+    // Arrange
+    val expected =
+      mapOf(
+        "gemini-3.8-live" to true,
+        "gemini-3.5-flash-lite-live-preview" to true,
+        "projects/p/locations/us-central1/publishers/google/models/gemini-3.8-live" to true,
+        "apigee/v1/gemini-3.8-live" to true,
+        "models/gemini-3.8-live" to true,
+        // Only the `models/` prefix is dropped, so a nested path names no Gemini id.
+        "models/nested/gemini-3.8-live" to false,
+        "gemini/gemini-3.8-live" to true,
+        "openrouter/google/gemini-3.8-live" to true,
+        // Malformed, so kept whole rather than read by its last segment.
+        "projects/x/models/gemini-3.8-live" to false,
+        "gemini-3.5-live-translate-preview" to false,
+        "gemini-3.8-flash" to false,
+        "gemini-live-2.5-flash" to false,
+        "gemini-2.5-flash-native-audio-preview" to false,
+        "models/gemini-2.5-flash-live" to false,
+        "" to false,
+        // Any Gemini 3.0 or later Live model, whatever its minor version, except Live Translate.
+        "gemini-3-flash-live" to true,
+        "gemini-4-live" to true,
+        "models/gemini-4-live" to true,
+        "gemini-4.0-live" to true,
+        "gemini-4.1-flash-live" to true,
+        "projects/123/locations/us-central1/publishers/google/models/gemini-4-live" to true,
+        "gemini-v4-live" to true,
+        "gemini-4-live-translate" to false,
+        "gemini-4.0-pro" to false,
+        "gemini-live-2.5-flash-native-audio" to false,
+        "gemini-exp-live" to false,
+        "palm-4-live" to false,
+        "4-live" to false,
+        "gemini-3.-live" to false,
+        "gemini--live" to false,
+      )
+
+    // Act
+    val decided = expected.keys.associateWith { isGemini3LiveOrAbove(it) }
+
+    // Assert
+    assertEquals(expected, decided)
+    assertEquals(false, isGemini3LiveOrAbove(null))
+  }
+
+  @Test
+  fun isGeminiLiveTranslate_modelNames_matchTranslateIdsOfAnyVersion() {
+    // Arrange
+    val expected =
+      mapOf(
+        "gemini-3.5-live-translate-preview" to true,
+        "projects/p/locations/global/publishers/google/models/gemini-3.5-live-translate" to true,
+        "models/gemini-3.5-live-translate-preview" to true,
+        "gemini/gemini-3.5-live-translate-preview" to true,
+        "gemini-4-live-translate" to true,
+        "projects/p/locations/us-central1/publishers/google/models/gemini-4-live-translate" to true,
+        "palm-4-live-translate" to false,
+        "gemini-4-live" to false,
+        "projects/x/models/gemini-3.5-live-translate-preview" to false,
+        "gemini-3.5-flash-live" to false,
+        "gemini-3.8-live" to false,
+        "gemini-live-2.5-flash" to false,
+        "" to false,
+      )
+
+    // Act
+    val decided = expected.keys.associateWith { isGeminiLiveTranslate(it) }
+
+    // Assert
+    assertEquals(expected, decided)
+    assertEquals(false, isGeminiLiveTranslate(null))
+  }
+
+  @Test
+  fun capabilitiesForName_liveNames_deriveFinalInputTranscription() {
+    // Arrange: a name ADK knows nothing special about derives the constructor default.
+    val expected =
+      mapOf(
+        "gemini-3.8-live" to true,
+        "gemini-live-2.5-flash" to false,
+        "gemini-3.5-live-translate-preview" to false,
+        "projects/p/locations/us-central1/endpoints/123" to false,
+        "my-live-alias" to false,
+      )
+
+    // Act
+    val decided =
+      expected.keys.associateWith {
+        capabilitiesForName(it, outputSchemaAndTools = false).liveFinalInputTranscription
+      }
+
+    // Assert
+    assertEquals(expected, decided)
   }
 
   @Suppress("UNCHECKED_CAST") private fun <T> uncheckedNull(): T = null as T

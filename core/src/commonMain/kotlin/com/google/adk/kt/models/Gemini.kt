@@ -96,11 +96,14 @@ internal constructor(
    * Reports [LlmCapabilities.outputSchemaAndTools] on Vertex AI for every model except `gemini-2.*`
    * and the Gemini models seen to skip tool calls when a request also sets a response schema, such
    * as `gemini-3.8-flash`. On the Gemini API it never does, as in Python ADK.
+   *
+   * Its live capabilities follow from [name].
    */
   override val capabilities: LlmCapabilities =
-    LlmCapabilities(
+    capabilitiesForName(
+      name,
       outputSchemaAndTools =
-        client.enterprise && !needsSetModelResponseOnVertexAi(name.substringAfterLast('/'))
+        client.enterprise && !needsSetModelResponseOnVertexAi(name.substringAfterLast('/')),
     )
 
   /**
@@ -332,6 +335,8 @@ internal constructor(
         modelVersion = modelName,
         pumpContext = callerContext,
         vertexAi = client.enterprise,
+        // The session connects to the request's model, so its capabilities decide the connection.
+        capabilities = request.model?.resolvedCapabilities ?: capabilities,
       )
     // Return only once the server confirms setup; a refused setup throws and closes the socket.
     connection.awaitSetup()

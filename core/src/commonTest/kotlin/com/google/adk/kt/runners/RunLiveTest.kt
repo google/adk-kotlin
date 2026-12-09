@@ -27,11 +27,14 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.apps.App
+import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.GeminiLiveConnection
 import com.google.adk.kt.models.LiveConnection
+import com.google.adk.kt.models.LiveSessionHandle
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
@@ -85,6 +88,15 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import com.google.errorprone.annotations.CanIgnoreReturnValue
 import com.google.genai.kotlin.GenAiApiException
+import com.google.genai.kotlin.types.ActivityEnd as SdkActivityEnd
+import com.google.genai.kotlin.types.ActivityStart as SdkActivityStart
+import com.google.genai.kotlin.types.Blob as SdkBlob
+import com.google.genai.kotlin.types.Content as SdkContent
+import com.google.genai.kotlin.types.FunctionResponse as SdkFunctionResponse
+import com.google.genai.kotlin.types.LiveServerContent as SdkLiveServerContent
+import com.google.genai.kotlin.types.LiveServerMessage as SdkLiveServerMessage
+import com.google.genai.kotlin.types.Transcription as SdkTranscription
+import com.google.genai.kotlin.types.UsageMetadata as SdkUsageMetadata
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
@@ -470,6 +482,162 @@ class RunLiveTest {
       )
       .that(model.connections[1].sent.filterIsInstance<List<*>>().singleOrNull())
       .isEqualTo(listOf(userMessage("My name is Ada."), modelMessage("Hi Ada!")))
+  }
+
+  /** A Gemini live session that sends [frames], then stays open until it is closed. */
+  private class ScriptedGeminiSession(private val frames: List<SdkLiveServerMessage>) :
+    LiveSessionHandle {
+    override fun receive(): Flow<SdkLiveServerMessage> = flow {
+      for (frame in frames) emit(frame)
+      awaitCancellation()
+    }
+
+    override suspend fun sendClientContent(turns: List<SdkContent>, turnComplete: Boolean) {}
+
+    override suspend fun sendRealtimeInput(
+      audio: SdkBlob?,
+      video: SdkBlob?,
+      audioStreamEnd: Boolean?,
+      text: String?,
+      activityStart: SdkActivityStart?,
+      activityEnd: SdkActivityEnd?,
+    ) {}
+
+    override suspend fun sendToolResponse(functionResponses: List<SdkFunctionResponse>) {}
+
+    override suspend fun closeSession() {}
+  }
+
+  /** A model named [name] whose live connection is a [GeminiLiveConnection] reading [frames]. */
+  private fun geminiLiveModel(name: String, vararg frames: SdkLiveServerMessage): Model =
+    object : Model {
+      override val name = name
+
+      override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+        flowOf()
+
+      override suspend fun connect(request: LlmRequest): LiveConnection =
+        GeminiLiveConnection(
+          ScriptedGeminiSession(frames.toList()),
+          modelVersion = name,
+          capabilities = capabilities,
+        )
+    }
+
+  /** The user's [text], as Gemini transcribes it, with no finished mark. */
+  private fun heardFrame(text: String) =
+    SdkLiveServerMessage(
+      serverContent = SdkLiveServerContent(inputTranscription = SdkTranscription(text = text))
+    )
+
+  /** A piece of the model's spoken [text], with no finished mark. */
+  private fun spokenFrame(text: String) =
+    SdkLiveServerMessage(
+      serverContent = SdkLiveServerContent(outputTranscription = SdkTranscription(text = text))
+    )
+
+  /** Ends each script, so the caller hangs up only after everything before it was handled. */
+  private val usageFrame =
+    SdkLiveServerMessage(usageMetadata = SdkUsageMetadata(totalTokenCount = 1))
+
+  /** Runs live until the script's [usageFrame] arrives, then hangs up. */
+  private suspend fun runLiveUntilUsage(runner: InMemoryRunner): List<Event> {
+    val queue = LiveRequestQueue()
+    return withTimeout(10.seconds) {
+      runner
+        .runLive("u", "s", queue)
+        .onEach { if (it.usageMetadata != null) queue.close() }
+        .toList()
+    }
+  }
+
+  /** A before-model callback that records the text of each input it screens into [screened]. */
+  private fun screeningInto(screened: MutableList<String?>) = BeforeModelCallback { _, request ->
+    screened += request.contents.lastOrNull()?.parts?.singleOrNull()?.text
+    CallbackChoice.Continue(request)
+  }
+
+  private suspend fun InMemoryRunner.storedSpeech(): List<String?> =
+    storedEvents()
+      .filter { it.inputTranscription?.finished == true }
+      .map { it.inputTranscription?.text }
+
+  @Test
+  fun runLive_gemini3LiveOrAboveListenerThatNeverAnswers_storesAndScreensWhatItHears(): Unit =
+    runBlocking {
+      val screened = mutableListOf<String?>()
+      val model =
+        geminiLiveModel(
+          "gemini-3.8-live",
+          heardFrame("Good morning."),
+          heardFrame("How are you?"),
+          usageFrame,
+        )
+      val agent =
+        LlmAgent(
+          name = "listener",
+          model = model,
+          beforeModelCallbacks = listOf(screeningInto(screened)),
+        )
+      val runner = InMemoryRunner(agent = agent)
+
+      val unused = runLiveUntilUsage(runner)
+
+      // The model takes no turn, so nothing but the transcription itself can finish the speech.
+      assertThat(runner.storedSpeech()).containsExactly("Good morning.", "How are you?").inOrder()
+      assertThat(screened).containsExactly("Good morning.", "How are you?").inOrder()
+    }
+
+  @Test
+  fun runLive_gemini3LiveOrAboveAgentThatAnswers_finishesTheSpeechBeforeItsReply(): Unit =
+    runBlocking {
+      val model =
+        geminiLiveModel(
+          "gemini-3.8-live",
+          heardFrame("What time is it?"),
+          spokenFrame("It is "),
+          spokenFrame("noon."),
+          SdkLiveServerMessage(serverContent = SdkLiveServerContent(turnComplete = true)),
+          usageFrame,
+        )
+      val runner = InMemoryRunner(agent = LlmAgent(name = "live_agent", model = model))
+
+      val events = runLiveUntilUsage(runner)
+
+      val heardAt = events.indexOfFirst { it.inputTranscription?.finished == true }
+      val replyAt = events.indexOfFirst { it.outputTranscription != null }
+      assertWithMessage("the finished speech should precede the reply")
+        .that(heardAt)
+        .isIn(0 until replyAt)
+      assertThat(runner.storedSpeech()).containsExactly("What time is it?")
+    }
+
+  @Test
+  fun runLive_otherLiveModelListenerThatNeverAnswers_neitherStoresNorScreensUnfinishedSpeech():
+    Unit = runBlocking {
+    val screened = mutableListOf<String?>()
+    val model =
+      geminiLiveModel(
+        "gemini-live-2.5-flash",
+        heardFrame("Good "),
+        heardFrame("morning."),
+        usageFrame,
+      )
+    val agent =
+      LlmAgent(
+        name = "listener",
+        model = model,
+        beforeModelCallbacks = listOf(screeningInto(screened)),
+      )
+    val runner = InMemoryRunner(agent = agent)
+
+    val events = runLiveUntilUsage(runner)
+
+    // The speech may still go on, so it is only streamed until the model marks it finished.
+    assertThat(events.mapNotNull { it.inputTranscription?.text })
+      .containsExactly("Good ", "morning.")
+    assertThat(runner.storedSpeech()).isEmpty()
+    assertThat(screened).isEmpty()
   }
 
   @Test

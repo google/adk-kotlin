@@ -26,14 +26,26 @@ import kotlin.jvm.JvmStatic
  *   also offers tools. When false, an agent with an output schema and tools (including
  *   `transfer_to_agent`) gets its final answer through a `set_model_response` tool call instead,
  *   unless the agent runs live.
+ * @property liveFinalInputTranscription Whether the model's live sessions send each input
+ *   transcription once, already complete. When true, ADK's Gemini live connections deliver each one
+ *   finished on arrival instead of joining pieces until the turn ends.
  */
-data class LlmCapabilities @JvmOverloads constructor(val outputSchemaAndTools: Boolean = false) {
+data class LlmCapabilities
+@JvmOverloads
+constructor(
+  val outputSchemaAndTools: Boolean = false,
+  val liveFinalInputTranscription: Boolean = false,
+) {
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
    * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
    * changes whenever a property is added.
    */
-  @AdkJavaInteropApi fun toBuilder(): Builder = Builder().outputSchemaAndTools(outputSchemaAndTools)
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder =
+    Builder()
+      .outputSchemaAndTools(outputSchemaAndTools)
+      .liveFinalInputTranscription(liveFinalInputTranscription)
 
   /**
    * Fluent builder for [LlmCapabilities], provided primarily for Java callers. Any property left
@@ -43,12 +55,21 @@ data class LlmCapabilities @JvmOverloads constructor(val outputSchemaAndTools: B
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
     private var outputSchemaAndTools: Boolean = false
+    private var liveFinalInputTranscription: Boolean = false
 
     fun outputSchemaAndTools(outputSchemaAndTools: Boolean): Builder = apply {
       this.outputSchemaAndTools = outputSchemaAndTools
     }
 
-    fun build(): LlmCapabilities = LlmCapabilities(outputSchemaAndTools = outputSchemaAndTools)
+    fun liveFinalInputTranscription(liveFinalInputTranscription: Boolean): Builder = apply {
+      this.liveFinalInputTranscription = liveFinalInputTranscription
+    }
+
+    fun build(): LlmCapabilities =
+      LlmCapabilities(
+        outputSchemaAndTools = outputSchemaAndTools,
+        liveFinalInputTranscription = liveFinalInputTranscription,
+      )
   }
 
   companion object {

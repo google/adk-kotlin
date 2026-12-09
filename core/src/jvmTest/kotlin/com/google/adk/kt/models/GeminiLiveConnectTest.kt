@@ -26,6 +26,7 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.SpeechConfig
 import com.google.adk.kt.types.Tool
+import com.google.adk.kt.types.Transcription
 import com.google.auth.oauth2.AccessToken
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.genai.kotlin.types.Content as SdkContent
@@ -33,9 +34,11 @@ import com.google.genai.kotlin.types.HttpOptions
 import com.google.genai.kotlin.types.LiveClientContextUpdate as GenAiLiveClientContextUpdate
 import com.google.genai.kotlin.types.LiveClientContextUpdateTools as GenAiLiveClientContextUpdateTools
 import com.google.genai.kotlin.types.LiveConnectConfig as GenAiLiveConnectConfig
+import com.google.genai.kotlin.types.LiveServerContent as SdkLiveServerContent
 import com.google.genai.kotlin.types.LiveServerMessage as SdkLiveServerMessage
 import com.google.genai.kotlin.types.LiveServerSetupComplete as SdkLiveServerSetupComplete
 import com.google.genai.kotlin.types.Part as SdkPart
+import com.google.genai.kotlin.types.Transcription as SdkTranscription
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Date
@@ -68,6 +71,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -474,6 +478,57 @@ class GeminiLiveConnectTest {
             ),
         )
     )
+
+  /**
+   * Connects [gemini] for [request] to a session that hears "Hello", and returns that first input.
+   */
+  private suspend fun firstHeard(gemini: Gemini, request: LlmRequest): Transcription? {
+    gemini.live =
+      object : Gemini.GeminiLive {
+        override suspend fun connect(
+          model: String,
+          config: GenAiLiveConnectConfig,
+        ): LiveSessionHandle =
+          object : LiveSessionHandle by ParkingHandle() {
+            override fun receive(): Flow<SdkLiveServerMessage> = flow {
+              emit(SETUP_COMPLETE)
+              emit(
+                SdkLiveServerMessage(
+                  serverContent =
+                    SdkLiveServerContent(inputTranscription = SdkTranscription(text = "Hello"))
+                )
+              )
+              emit(SdkLiveServerMessage(serverContent = SdkLiveServerContent(turnComplete = true)))
+              awaitCancellation()
+            }
+          }
+      }
+    val connection = gemini.connect(request)
+    val heard = connection.receive().first { it.inputTranscription != null }.inputTranscription
+    connection.closeSession()
+    return heard
+  }
+
+  @Test
+  fun connect_requestModelCapabilities_decideTheConnection() = runBlocking {
+    val gemini = gemini()
+    val finalInput =
+      object : Model by gemini {
+        override val capabilities = gemini.capabilities.copy(liveFinalInputTranscription = true)
+      }
+
+    // The session connects to the request's model, so a wrapper's capabilities win over Gemini's.
+    assertEquals(true, firstHeard(gemini, LlmRequest(model = finalInput))?.finished)
+    assertEquals(false, firstHeard(gemini, LlmRequest())?.finished)
+    // A bare Gemini takes them from its name, and a wrapper can opt out.
+    val live = Gemini(name = "gemini-3.8-live", apiKey = "fake-key-for-test")
+    val optOut =
+      object : Model by live {
+        override val capabilities = live.capabilities.copy(liveFinalInputTranscription = false)
+      }
+    assertEquals(true, firstHeard(live, LlmRequest())?.finished)
+    assertEquals(false, firstHeard(live, LlmRequest(model = optOut))?.finished)
+  }
 
   @Test
   fun connect_modelOnTheRequest_isTheOneConnectedTo() = runBlocking {

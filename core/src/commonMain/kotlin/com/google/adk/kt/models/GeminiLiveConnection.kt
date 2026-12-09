@@ -146,8 +146,9 @@ internal class SdkLiveSessionHandle(private val session: LiveSession) : LiveSess
  * A [LiveConnection] over an open Gemini live session.
  *
  * Frames are mapped one at a time by [toLlmResponses]; transcriptions and the model's text are
- * aggregated across frames into non-partial responses alongside the streamed pieces, while
- * grounding is carried forward and tool calls are delivered as they arrive.
+ * aggregated across frames into non-partial responses alongside the streamed pieces, except input
+ * transcription from a model whose [LlmCapabilities.liveFinalInputTranscription] says it arrives
+ * final, while grounding is carried forward and tool calls are delivered as they arrive.
  *
  * A normal close ends [receive] quietly; a socket failure throws out of it unwrapped, and a
  * cancellation not caused by [closeSession] throws [IllegalStateException].
@@ -161,6 +162,8 @@ internal class GeminiLiveConnection(
   pumpContext: CoroutineContext = EmptyCoroutineContext,
   // Whether the session runs on Vertex AI, where sent contents must not carry part metadata.
   private val vertexAi: Boolean = false,
+  // What the model supports, which decides how its input transcription is delivered.
+  private val capabilities: LlmCapabilities = LlmCapabilities(),
 ) : SingleCollectorLiveConnection(), ContextUpdateRefusalSignal {
 
   private val serverEnded = CompletableDeferred<Unit>()
@@ -341,6 +344,17 @@ internal class GeminiLiveConnection(
           flushed = true
         }
         when {
+          // The model sends each utterance's transcription once and final, so none is joined.
+          response.inputTranscription != null && capabilities.liveFinalInputTranscription -> {
+            if (!response.inputTranscription.text.isNullOrEmpty()) {
+              emit(
+                response.copy(
+                  inputTranscription = response.inputTranscription.copy(finished = true),
+                  partial = false,
+                )
+              )
+            }
+          }
           response.inputTranscription != null -> {
             inputTranscript.append(response.inputTranscription.text.orEmpty())
             // Python guards its chunk yield on text; an end marker alone is not a chunk.

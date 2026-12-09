@@ -24,6 +24,7 @@ import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Transcription
 import com.google.genai.kotlin.GenAiApiException
 import com.google.genai.kotlin.types.ActivityEnd as SdkActivityEnd
 import com.google.genai.kotlin.types.ActivityStart as SdkActivityStart
@@ -69,6 +70,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+
+private const val GEMINI_3_8_LIVE = "gemini-3.8-live"
+
+private val FINAL_INPUT_TRANSCRIPTION = LlmCapabilities(liveFinalInputTranscription = true)
 
 /** Covers the send translation, frame fan-out and close behavior of [GeminiLiveConnection]. */
 class GeminiLiveConnectionTest {
@@ -173,7 +178,8 @@ class GeminiLiveConnectionTest {
     handle: LiveSessionHandle,
     modelVersion: String? = "gemini-live",
     vertexAi: Boolean = false,
-  ) = GeminiLiveConnection(handle, modelVersion, vertexAi = vertexAi)
+    capabilities: LlmCapabilities = LlmCapabilities(),
+  ) = GeminiLiveConnection(handle, modelVersion, vertexAi = vertexAi, capabilities = capabilities)
 
   @Test
   fun sendContentAndHistory_vertexAi_dropsPartMetadata() = runBlocking {
@@ -621,6 +627,219 @@ class GeminiLiveConnectionTest {
     assertEquals(
       "what is up",
       responses.single { it.inputTranscription?.finished == true }.inputTranscription?.text,
+    )
+  }
+
+  /** The user's "hello", then the model's "Hi", then turn-complete, with no finished marks. */
+  private fun heardThenAnswered() =
+    RecordingSessionHandle(
+      listOf(
+        SdkLiveServerMessage(
+          serverContent =
+            SdkLiveServerContent(inputTranscription = SdkTranscription(text = "hello"))
+        ),
+        SdkLiveServerMessage(
+          serverContent =
+            SdkLiveServerContent(
+              modelTurn = SdkContent(role = "model", parts = listOf(SdkPart(text = "Hi")))
+            )
+        ),
+        SdkLiveServerMessage(serverContent = SdkLiveServerContent(turnComplete = true)),
+      )
+    )
+
+  private fun modelText(text: String, partial: Boolean, modelVersion: String) =
+    LlmResponse(
+      content = Content(role = "model", parts = listOf(Part(text = text))),
+      partial = partial,
+      modelVersion = modelVersion,
+    )
+
+  private fun heard(text: String, finished: Boolean, modelVersion: String) =
+    LlmResponse(
+      inputTranscription = Transcription(text = text, finished = finished),
+      partial = !finished,
+      modelVersion = modelVersion,
+    )
+
+  @Test
+  fun receive_finalInputTranscription_isDeliveredFinishedAtOnce() = runBlocking {
+    val responses =
+      connection(heardThenAnswered(), GEMINI_3_8_LIVE, capabilities = FINAL_INPUT_TRANSCRIPTION)
+        .receive()
+        .toList()
+
+    // Finished before the reply, and not repeated as an aggregate at turn end.
+    assertEquals(
+      listOf(
+        heard("hello", finished = true, GEMINI_3_8_LIVE),
+        modelText("Hi", partial = true, GEMINI_3_8_LIVE),
+        modelText("Hi", partial = false, GEMINI_3_8_LIVE),
+        LlmResponse(turnComplete = true, modelVersion = GEMINI_3_8_LIVE),
+      ),
+      responses,
+    )
+  }
+
+  @Test
+  fun receive_finalInputTranscriptionWithoutATurn_isDeliveredFinished() = runBlocking {
+    // A listener that never answers gets no turn boundary, so nothing would ever flush a join.
+    val handle =
+      RecordingSessionHandle(
+        listOf(
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(inputTranscription = SdkTranscription(text = "Good morning."))
+          ),
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(inputTranscription = SdkTranscription(text = "How are you?"))
+          ),
+        )
+      )
+
+    val responses =
+      connection(handle, GEMINI_3_8_LIVE, capabilities = FINAL_INPUT_TRANSCRIPTION)
+        .receive()
+        .toList()
+
+    assertEquals(
+      listOf(
+        heard("Good morning.", finished = true, GEMINI_3_8_LIVE),
+        heard("How are you?", finished = true, GEMINI_3_8_LIVE),
+      ),
+      responses,
+    )
+  }
+
+  @Test
+  fun receive_finalInputTranscription_keepsItsLanguageAndSpeaker() = runBlocking {
+    val handle =
+      RecordingSessionHandle(
+        listOf(
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(
+                inputTranscription =
+                  SdkTranscription(text = "Hola.", languageCode = "es-ES", speakerLabel = "spk_2")
+              )
+          )
+        )
+      )
+
+    val responses =
+      connection(handle, GEMINI_3_8_LIVE, capabilities = FINAL_INPUT_TRANSCRIPTION)
+        .receive()
+        .toList()
+
+    assertEquals(
+      listOf(
+        Transcription(
+          text = "Hola.",
+          finished = true,
+          languageCode = "es-ES",
+          speakerLabel = "spk_2",
+        )
+      ),
+      responses.map { it.inputTranscription },
+    )
+  }
+
+  @Test
+  fun receive_defaultCapabilitiesInputTranscription_isJoinedAtTurnEnd() = runBlocking {
+    val model = "gemini-live-2.5-flash"
+
+    val responses = connection(heardThenAnswered(), model).receive().toList()
+
+    assertEquals(
+      listOf(
+        heard("hello", finished = false, model),
+        modelText("Hi", partial = true, model),
+        heard("hello", finished = true, model),
+        modelText("Hi", partial = false, model),
+        LlmResponse(turnComplete = true, modelVersion = model),
+      ),
+      responses,
+    )
+  }
+
+  @Test
+  fun receive_finalInputTranscriptionOutput_isStillStreamedThenJoined() = runBlocking {
+    val handle =
+      RecordingSessionHandle(
+        listOf(
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(inputTranscription = SdkTranscription(text = "Hello"))
+          ),
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(outputTranscription = SdkTranscription(text = "Hi "))
+          ),
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(outputTranscription = SdkTranscription(text = "there!"))
+          ),
+          SdkLiveServerMessage(serverContent = SdkLiveServerContent(turnComplete = true)),
+        )
+      )
+
+    val responses =
+      connection(handle, GEMINI_3_8_LIVE, capabilities = FINAL_INPUT_TRANSCRIPTION)
+        .receive()
+        .toList()
+
+    // Only input is delivered finished at once; output keeps its chunks and its aggregate.
+    assertEquals(
+      listOf(
+        heard("Hello", finished = true, GEMINI_3_8_LIVE),
+        LlmResponse(
+          outputTranscription = Transcription(text = "Hi ", finished = false),
+          partial = true,
+          modelVersion = GEMINI_3_8_LIVE,
+        ),
+        LlmResponse(
+          outputTranscription = Transcription(text = "there!", finished = false),
+          partial = true,
+          modelVersion = GEMINI_3_8_LIVE,
+        ),
+        LlmResponse(
+          outputTranscription = Transcription(text = "Hi there!", finished = true),
+          partial = false,
+          modelVersion = GEMINI_3_8_LIVE,
+        ),
+        LlmResponse(turnComplete = true, modelVersion = GEMINI_3_8_LIVE),
+      ),
+      responses,
+    )
+  }
+
+  @Test
+  fun receive_finalInputTranscriptionWithoutText_emitsNothing() = runBlocking {
+    val handle =
+      RecordingSessionHandle(
+        listOf(
+          SdkLiveServerMessage(
+            serverContent =
+              SdkLiveServerContent(
+                inputTranscription = SdkTranscription(text = "", finished = true)
+              )
+          ),
+          SdkLiveServerMessage(
+            serverContent = SdkLiveServerContent(inputTranscription = SdkTranscription())
+          ),
+          SdkLiveServerMessage(serverContent = SdkLiveServerContent(turnComplete = true)),
+        )
+      )
+
+    val responses =
+      connection(handle, GEMINI_3_8_LIVE, capabilities = FINAL_INPUT_TRANSCRIPTION)
+        .receive()
+        .toList()
+
+    assertEquals(
+      listOf(LlmResponse(turnComplete = true, modelVersion = GEMINI_3_8_LIVE)),
+      responses,
     )
   }
 
