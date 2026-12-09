@@ -122,12 +122,17 @@ internal fun modelText(text: String, partial: Boolean = false) =
   )
 
 /** A response carrying one function call. */
-internal fun call(name: String, args: Map<String, Any?>, partial: Boolean = false) =
+internal fun call(
+  name: String,
+  args: Map<String, Any?>,
+  partial: Boolean = false,
+  id: String = "fc-1",
+) =
   LlmResponse(
     content =
       Content(
         role = Role.MODEL,
-        parts = listOf(Part(functionCall = FunctionCall(id = "fc-1", name = name, args = args))),
+        parts = listOf(Part(functionCall = FunctionCall(id = id, name = name, args = args))),
       ),
     partial = partial,
   )

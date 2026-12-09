@@ -24,22 +24,27 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 
 /**
- * A live model built from a text [model] wrapped in speech-to-text ([stt]) and text-to-speech
+ * A live model that wraps a text [model] with speech-to-text ([stt]) and optional text-to-speech
  * ([tts]) transforms, used as an agent's model.
  *
  * In a live run, the user's audio goes to [stt], each recognized user turn and tool response is
  * sent to [model] as an ordinary request over the conversation so far, and [model]'s text is spoken
- * by [tts]; tools and instructions apply unchanged. Outside live runs it delegates to [model].
+ * by [tts], if set; tools and instructions apply unchanged. Outside live runs it delegates to
+ * [model].
  *
  * @param model The text model that does the reasoning.
- * @param stt Turns the user's audio into text; the start of speech interrupts an in-progress reply.
- * @param tts Turns the model's text into audio.
+ * @param stt Turns the user's audio into text; when [tts] is set, the start of speech interrupts an
+ *   in-progress reply.
+ * @param tts Converts the model's text to audio. Without it, the agent listens without speaking:
+ *   replies reach the client and session only as output transcriptions, user speech never
+ *   interrupts a reply, and an utterance finished during a reply is stored after the reply, though
+ *   a turn typed in the meantime is stored before that utterance.
  */
 @ExperimentalCascadeLiveApi
 class CascadeLive(
   internal val model: Model,
   private val stt: SpeechToText,
-  private val tts: TextToSpeech,
+  private val tts: TextToSpeech? = null,
 ) : Model {
   /**
    * The name of `model`, so rules keyed on the model name, such as `gemini-2.*` ones, still apply.
@@ -60,9 +65,9 @@ class CascadeLive(
     CascadeLiveConnection(request, model, stt, tts, currentCoroutineContext())
 
   /**
-   * Fluent builder for [CascadeLive], provided primarily for Java callers. `model`, `stt` and `tts`
-   * are all required; if any is unset, `build()` throws [IllegalStateException] naming the first
-   * missing one.
+   * Fluent builder for [CascadeLive], provided primarily for Java callers. Any property left unset
+   * falls back to the same default as the constructor. `model` and `stt` have no default, so
+   * `build()` throws [IllegalStateException] naming the first one left unset.
    */
   @AdkJavaInteropApi
   @ExperimentalCascadeLiveApi
@@ -76,13 +81,13 @@ class CascadeLive(
 
     fun stt(stt: SpeechToText): Builder = apply { this.stt = stt }
 
-    fun tts(tts: TextToSpeech): Builder = apply { this.tts = tts }
+    fun tts(tts: TextToSpeech?): Builder = apply { this.tts = tts }
 
     fun build(): CascadeLive =
       CascadeLive(
         model = checkNotNull(model) { "model is required." },
         stt = checkNotNull(stt) { "stt is required." },
-        tts = checkNotNull(tts) { "tts is required." },
+        tts = tts,
       )
   }
 

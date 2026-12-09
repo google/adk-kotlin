@@ -17,19 +17,28 @@
 
 package com.google.adk.kt.models
 
+import com.google.adk.kt.agents.LiveRequestQueue
+import com.google.adk.kt.agents.LiveRunConfig
+import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.RunConfig
+import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
+import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.testing.capturingLogs
 import com.google.adk.kt.types.Blob
 import com.google.common.truth.Truth.assertThat
 import com.google.genai.kotlin.ClientException
 import java.util.logging.Level
 import kotlin.test.Test
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** Covers what [CascadeLiveConnection] logs. */
 class CascadeLiveConnectionLoggingTest {
@@ -125,5 +134,68 @@ class CascadeLiveConnectionLoggingTest {
     assertThat(messages)
       .contains("Cascade reasoning turn failed with IllegalStateException (404 NOT_FOUND).")
     assertThat(messages.joinToString()).doesNotContain("secret")
+  }
+
+  @Test
+  fun sttFailureWhileATransferSettles_logsNoExceptionMessage() {
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          val text = chunk.blob.data!!.decodeToString()
+          if (text == STT_FAILS) throw IllegalStateException(SECRET)
+          emit(SttEvent.Transcript(text, partial = false))
+        }
+      }
+    }
+    val transfer = listOf(call("transfer_to_agent", mapOf("agent_name" to "child")))
+    val child =
+      LlmAgent(
+        name = "child",
+        description = "Answers follow-ups.",
+        model =
+          CascadeLive(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), FakeStt(), FakeTts()),
+      )
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = CascadeLive(ScriptedReasoner(listOf(transfer)), stt, FakeTts()),
+        subAgents = listOf(child),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendRealtime(audio(UTTERANCE))
+    // The settle pause gives the failing speech-to-text time to close the connection.
+    val config =
+      RunConfig(streamingMode = StreamingMode.BIDI, live = LiveRunConfig(handoverDelay = 2.seconds))
+    var sentFailure = false
+
+    val (childTurn, warnings) =
+      capturingLogs("com.google.adk.kt", Level.WARNING) {
+        runBlocking {
+          withTimeout(TIMEOUT) {
+            InMemoryRunner(agent = root, appName = "app")
+              .runLive("u", "s", queue, config)
+              .firstOrNull { event ->
+                if (!sentFailure && event.actions.transferToAgent == "child") {
+                  sentFailure = true
+                  queue.sendRealtime(audio(STT_FAILS))
+                }
+                event.author == "child" && event.turnComplete
+              }
+          }
+        }
+      }
+
+    assertThat(childTurn).isNotNull()
+    assertThat(warnings.map { it.message })
+      .contains("Cascade speech-to-text failed with IllegalStateException; closing the connection.")
+    val logged = warnings.flatMap { record ->
+      listOf(record.message) + generateSequence(record.thrown) { it.cause }.map { it.message }
+    }
+    assertThat(logged.joinToString()).doesNotContain(SECRET)
+  }
+
+  private companion object {
+    const val STT_FAILS = "<stt fails>"
+    const val SECRET = "secret transcript"
   }
 }
