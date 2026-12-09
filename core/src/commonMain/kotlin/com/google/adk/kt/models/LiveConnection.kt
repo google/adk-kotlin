@@ -119,6 +119,35 @@ internal const val CONTEXT_UPDATES_UNSUPPORTED_MESSAGE =
   "This live connection does not support context updates."
 
 /**
+ * Marks a [LiveConnection] whose model reads only finished input transcriptions. Each unfinished
+ * transcription repeats the whole hypothesis so far and reaches only the client, so the live flow
+ * never stores it as the user's turn. A wrapper that delegates to such a connection does not carry
+ * the marker.
+ */
+internal interface FinishedInputOnlyConnection {
+  /**
+   * Closes this connection with [close] once the live flow stops reading, then returns any
+   * unhandled finished speech in order, including speech held for a reply.
+   */
+  suspend fun drainFinishedSpeech(close: suspend () -> Boolean): List<String> {
+    val unused = close()
+    return emptyList()
+  }
+
+  /** Called first when the live flow takes [response]; the flow then keeps the speech itself. */
+  fun acknowledge(response: LlmResponse) {}
+
+  /** Whether [response] ends the user's speech while this connection holds finished speech. */
+  fun endsHeldSpeech(response: LlmResponse): Boolean = false
+
+  /**
+   * Whether [response] releases held speech (which ended earlier via [endsHeldSpeech]). Each match
+   * is consumed, so call this at most once per response.
+   */
+  fun releasesHeldSpeech(response: LlmResponse): Boolean = false
+}
+
+/**
  * Base for [LiveConnection] implementations that enforces the single-collector contract of
  * [LiveConnection.receive].
  *

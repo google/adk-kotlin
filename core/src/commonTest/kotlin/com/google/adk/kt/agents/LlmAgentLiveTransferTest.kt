@@ -22,7 +22,12 @@ import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.FinishedInputOnlyConnection
+import com.google.adk.kt.models.LiveConnection
+import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.Model
+import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
@@ -51,16 +56,24 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Covers handing a live conversation from one agent to another.
@@ -666,6 +679,348 @@ class LlmAgentLiveTransferTest {
   }
 
   @Test
+  fun runLive_transferWhileTheSpeechNeverEnds_handsOverAtTheSpeechWaitBound() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        SpeechOnlyLiveModel(
+          listOf(
+            inputTranscription("what", finished = false),
+            modelTransferToAgentResponse("weather_agent"),
+          )
+        )
+      val parent = LlmAgent(name = "router", model = parentModel, subAgents = listOf(child))
+      val runner = InMemoryRunner(agent = parent)
+
+      val events = withTimeout(1.minutes) { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(events.filter { it.author == "weather_agent" }.map { it.contentText() })
+        .contains("sunny")
+      // No end of speech arrives, so only the bound stops the wait, and its answer is still sent.
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+      assertThat(parentModel.sent.flatMap { it.parts }.mapNotNull { it.functionResponse?.name })
+        .containsExactly(TRANSFER_TO_AGENT_TOOL_NAME)
+    }
+  }
+
+  @Test
+  fun runLive_transferWhileTheUserSpeaks_doesNotEndTheWaitAtTheAgentsTurnEnd() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        SpeechOnlyLiveModel(
+          listOf(
+            inputTranscription("what", finished = false),
+            modelTransferToAgentResponse("weather_agent"),
+            // The agent's own turn ends, but the user is still speaking.
+            LlmResponse(turnComplete = true),
+          )
+        )
+      val parent = LlmAgent(name = "router", model = parentModel, subAgents = listOf(child))
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+    }
+  }
+
+  @Test
+  fun runLive_transferWaitingForSpeech_dropsTheAgentsReplyReadAfterATypedTurnEndsTheWait() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val queue = LiveRequestQueue()
+      var sideEffectRuns = 0
+      val sideEffect =
+        DummyTool(name = "side_effect", declares = true) { _, _ ->
+          sideEffectRuns++
+          "ran"
+        }
+      val lateReply =
+        LlmResponse(
+          content =
+            Content(
+              Role.MODEL,
+              listOf(
+                Part(text = "late reply"),
+                Part(functionCall = FunctionCall(id = "c2", name = "side_effect")),
+              ),
+            ),
+          inputTranscription = Transcription("sorry", finished = true),
+        )
+      val parentModel =
+        SpeechOnlyLiveModel(replyToTypedTurn = lateReply) {
+          emit(inputTranscription("what", finished = false))
+          emit(modelTransferToAgentResponse("weather_agent"))
+          queue.sendContent(Content(Role.USER, listOf(Part(text = "never mind"))))
+        }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(sideEffect),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val events = withTimeout(1.minutes) { runner.runLive("u", "s", queue).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      // The typed turn ended the wait, and the reply read before reading stopped was dropped.
+      assertThat(testScheduler.currentTime).isLessThan(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(parentModel.repliesRead).isEqualTo(1)
+      assertThat(events.map { it.contentText() }).doesNotContain("late reply")
+      assertThat(runner.storedEvents().map { it.contentText() }).doesNotContain("late reply")
+      assertThat(sideEffectRuns).isEqualTo(0)
+      // The user transcription in the reply is stored only when the reply is handled.
+      assertThat(runner.storedEvents().mapNotNull { it.inputTranscription?.text }).contains("sorry")
+    }
+  }
+
+  @Test
+  fun runLive_speechWaitBoundWhileTheFinishedSpeechIsScreened_letsTheScreeningFinish() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel = SpeechOnlyLiveModel {
+        emit(inputTranscription("what", finished = false))
+        emit(modelTransferToAgentResponse("weather_agent"))
+        // The speech ends just before the wait limit, and its screening outlasts the limit.
+        delay(SPEECH_WAIT_TIMEOUT - 500.milliseconds)
+        emit(inputTranscription("what is it", finished = true))
+      }
+      val refusal = Content(Role.MODEL, listOf(Part(text = "not now")))
+      val slowBlock = BeforeModelCallback { _, request ->
+        if (request.contents.lastOrNull()?.parts?.any { it.text == "what is it" } == true) {
+          delay(1.seconds)
+          CallbackChoice.Break(LlmResponse(content = refusal))
+        } else {
+          CallbackChoice.Continue(request)
+        }
+      }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          beforeModelCallbacks = listOf(slowBlock),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      // The wait limit did not cut screening short, so its reply was stored before the handover.
+      val stored = runner.storedEvents()
+      val reply = stored.indexOfFirst {
+        it.content?.parts?.any { p -> p.text == "not now" } == true
+      }
+      assertThat(reply).isIn(0 until stored.indexOfFirst { it.author == "weather_agent" })
+    }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheSpeechNeverEnds_handsOverAtTheSpeechWaitBound() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        SpeechOnlyLiveModel(
+          listOf(
+            inputTranscription("what", finished = false),
+            LlmResponse(outputTranscription = Transcription("Transferring.", finished = false)),
+          )
+        )
+      val handOff = AfterModelCallback { context, response ->
+        if (response.outputTranscription?.text == "Transferring.") {
+          context.actions.transferToAgent = "weather_agent"
+        }
+        response
+      }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          afterModelCallbacks = listOf(handOff),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+      assertThat(runner.storedEvents().mapNotNull { it.actions.transferToAgent })
+        .containsExactly("weather_agent")
+    }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheUserSpeaks_isDroppedWhenTheFinishedSpeechIsBlocked() {
+    runTest { assertBlockedSpeechDropsTheCallbackTransfer(screensPastTheBound = false) }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheUserSpeaks_isDroppedWhenScreeningPastTheBoundBlocks() {
+    runTest { assertBlockedSpeechDropsTheCallbackTransfer(screensPastTheBound = true) }
+  }
+
+  /**
+   * Requests a transfer in an after-model callback while the user speaks, then blocks the finished
+   * speech, screening it past [SPEECH_WAIT_TIMEOUT] when [screensPastTheBound] is true. Verifies
+   * that the parent restarts without a transfer and that the child never connects.
+   */
+  private suspend fun assertBlockedSpeechDropsTheCallbackTransfer(screensPastTheBound: Boolean) {
+    val (child, childModel) = talkingChild("weather_agent")
+    val queue = LiveRequestQueue()
+    var sessions = 0
+    val parentModel = SpeechOnlyLiveModel {
+      sessions++
+      if (sessions > 1) {
+        // The restarted session only ends the run.
+        queue.close()
+      } else {
+        emit(inputTranscription("forbidden", finished = false))
+        emit(LlmResponse(outputTranscription = Transcription("Transferring.", finished = false)))
+        if (screensPastTheBound) delay(SPEECH_WAIT_TIMEOUT - 500.milliseconds)
+        emit(inputTranscription("forbidden", finished = true))
+      }
+    }
+    val handOff = AfterModelCallback { context, response ->
+      if (response.outputTranscription?.text == "Transferring.") {
+        context.actions.transferToAgent = "weather_agent"
+      }
+      response
+    }
+    val refusal = Content(Role.MODEL, listOf(Part(text = "blocked")))
+    val block = BeforeModelCallback { _, request ->
+      if (request.contents.lastOrNull()?.parts?.any { it.text == "forbidden" } == true) {
+        if (screensPastTheBound) delay(1.seconds)
+        CallbackChoice.Break(LlmResponse(content = refusal))
+      } else {
+        CallbackChoice.Continue(request)
+      }
+    }
+    val parent =
+      LlmAgent(
+        name = "router",
+        model = parentModel,
+        subAgents = listOf(child),
+        beforeModelCallbacks = listOf(block),
+        afterModelCallbacks = listOf(handOff),
+      )
+    val runner = InMemoryRunner(agent = parent)
+
+    val events = withTimeout(1.minutes) { runner.runLive("u", "s", queue).toList() }
+
+    assertThat(sessions).isEqualTo(2)
+    assertThat(childModel.connections).isEmpty()
+    assertThat(events.map { it.contentText() }).contains("blocked")
+    assertThat(events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+    assertThat(runner.storedEvents().mapNotNull { it.actions.transferToAgent }).isEmpty()
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhileTheSpeechNeverEnds_handsOverAtTheSpeechWaitBound() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel =
+        SpeechOnlyLiveModel(
+          listOf(
+            inputTranscription("what", finished = false),
+            modelFunctionCallResponse("route", id = "r1"),
+          )
+        )
+      val route = nonBlockingTool("route", transferTo = "weather_agent") { "routed" }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      // No end of speech arrives, so only the bound stops the wait, and the answer is still sent.
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+      assertThat(parentModel.sent.flatMap { it.parts }.mapNotNull { it.functionResponse?.name })
+        .containsExactly("route")
+    }
+  }
+
+  /**
+   * A live model whose single connection marks itself as [FinishedInputOnlyConnection], plays
+   * [script], and then stays open until closed. It answers each typed turn with [replyToTypedTurn]
+   * before that turn's write returns.
+   */
+  private class SpeechOnlyLiveModel(
+    private val replyToTypedTurn: LlmResponse? = null,
+    private val script: suspend FlowCollector<LlmResponse>.() -> Unit,
+  ) : Model {
+    constructor(
+      responses: List<LlmResponse>
+    ) : this(script = { for (response in responses) emit(response) })
+
+    override val name = "speech-only-live-model"
+    val sent = mutableListOf<Content>()
+
+    /** Replies to typed turns that were read, including a reply that ended reading. */
+    var repliesRead = 0
+
+    override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
+      throw AssertionError("SpeechOnlyLiveModel serves only connect()")
+    }
+
+    override suspend fun connect(request: LlmRequest): LiveConnection =
+      object : LiveConnection, FinishedInputOnlyConnection {
+        private val closed = CompletableDeferred<Unit>()
+        private val replies = Channel<LlmResponse>(Channel.UNLIMITED)
+
+        override suspend fun sendHistory(history: List<Content>) {}
+
+        override suspend fun sendContent(content: Content, partial: Boolean) {
+          sent += content
+          val reply = replyToTypedTurn
+          if (reply != null && content.parts.none { it.functionResponse != null }) {
+            val unused = replies.trySend(reply)
+          }
+        }
+
+        override suspend fun sendRealtime(input: RealtimeInput) {}
+
+        override fun receive(): Flow<LlmResponse> = flow {
+          if (closed.isCompleted) return@flow
+          script()
+          while (true) {
+            val reply =
+              select<LlmResponse?> {
+                closed.onAwait { null }
+                replies.onReceive { it }
+              } ?: break
+            try {
+              emit(reply)
+            } finally {
+              repliesRead++
+            }
+          }
+        }
+
+        override suspend fun closeSession() {
+          closed.complete(Unit)
+        }
+      }
+  }
+
+  @Test
   fun runLive_backgroundTransferWhoseAnswerWriteDrops_handsOverWithoutWaiting() {
     runTest {
       val (child, childModel) = talkingChild("weather_agent")
@@ -1186,6 +1541,129 @@ class LlmAgentLiveTransferTest {
         .inOrder()
       val state = runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))?.state
       assertThat(state?.get("order_saved")).isEqualTo(true.takeIf { save in ran })
+    }
+  }
+
+  @Test
+  fun runLive_finishedInputOnlyConnectionWhoseCloseFails_endsAfterTheClose() {
+    assertRunEndsWhenTheCloseNeverEndsTheReading { throw IllegalStateException("close failed") }
+  }
+
+  @Test
+  fun runLive_finishedInputOnlyConnectionWhoseCloseTimesOut_endsAfterTheBound() {
+    assertRunEndsWhenTheCloseNeverEndsTheReading { awaitCancellation() }
+  }
+
+  @Test
+  fun runLive_connectionWhoseCloseThrowsACancellation_ends() {
+    for (marked in listOf(false, true)) {
+      assertRunEndsWhenTheCloseThrows(marked) {
+        throw CancellationException("the connection's own close was cancelled")
+      }
+    }
+  }
+
+  @Test
+  fun runLive_connectionWhoseCloseThrowsAnError_ends() {
+    for (marked in listOf(false, true)) {
+      assertRunEndsWhenTheCloseThrows(marked) { throw AssertionError("close failed") }
+    }
+  }
+
+  /**
+   * Runs an agent on a connection that stops reading on close and whose [closeSession] then runs
+   * [closeSession], with the queue already closed. Verifies that the run ends whether or not the
+   * connection is [marked] as a [FinishedInputOnlyConnection].
+   */
+  private fun assertRunEndsWhenTheCloseThrows(marked: Boolean, closeSession: suspend () -> Unit) {
+    runTest {
+      val model =
+        object : Model {
+          override val name = "throwing-close"
+
+          override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+            flow {
+              throw AssertionError("connect only")
+            }
+
+          override suspend fun connect(request: LlmRequest): LiveConnection {
+            val closed = CompletableDeferred<Unit>()
+            val connection =
+              object : LiveConnection {
+                override suspend fun sendHistory(history: List<Content>) {}
+
+                override suspend fun sendContent(content: Content, partial: Boolean) {}
+
+                override suspend fun sendRealtime(input: RealtimeInput) {}
+
+                override fun receive(): Flow<LlmResponse> = flow { closed.await() }
+
+                override suspend fun closeSession() {
+                  closed.complete(Unit)
+                  closeSession()
+                }
+              }
+            return if (marked) {
+              object : LiveConnection by connection, FinishedInputOnlyConnection {}
+            } else {
+              connection
+            }
+          }
+        }
+      val queue = LiveRequestQueue().apply { close() }
+
+      val ended =
+        withTimeoutOrNull(1.minutes) {
+          runCatching {
+            InMemoryRunner(agent = LlmAgent(name = "router", model = model))
+              .runLive("u", "s", queue)
+              .toList()
+          }
+        }
+
+      assertWithMessage("marked=$marked").that(ended).isNotNull()
+    }
+  }
+
+  /**
+   * Runs an agent on a [FinishedInputOnlyConnection] whose [closeSession] runs [closeSession] and
+   * whose reading never ends, with the queue already closed. Verifies that the run ends once the
+   * teardown close fails or times out, instead of reading the connection again for unread speech.
+   */
+  private fun assertRunEndsWhenTheCloseNeverEndsTheReading(closeSession: suspend () -> Unit) {
+    runTest {
+      val model =
+        object : Model {
+          override val name = "never-closing-speech-only"
+
+          override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+            flow {
+              throw AssertionError("connect only")
+            }
+
+          override suspend fun connect(request: LlmRequest): LiveConnection =
+            object : LiveConnection, FinishedInputOnlyConnection {
+              override suspend fun sendHistory(history: List<Content>) {}
+
+              override suspend fun sendContent(content: Content, partial: Boolean) {}
+
+              override suspend fun sendRealtime(input: RealtimeInput) {}
+
+              override fun receive(): Flow<LlmResponse> = flow { awaitCancellation() }
+
+              override suspend fun closeSession() = closeSession()
+            }
+        }
+      val queue = LiveRequestQueue().apply { close() }
+
+      val events =
+        withTimeoutOrNull(1.minutes) {
+          InMemoryRunner(agent = LlmAgent(name = "router", model = model))
+            .runLive("u", "s", queue)
+            .toList()
+        }
+
+      assertThat(events).isNotNull()
     }
   }
 }
