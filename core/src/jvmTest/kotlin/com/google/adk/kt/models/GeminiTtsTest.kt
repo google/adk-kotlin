@@ -370,15 +370,12 @@ class GeminiTtsTest {
           speech = this@GeminiTtsTest.speech
         }
 
-      assertThat(tts().speak("One.")).isNotEmpty()
+      assertThat(GeminiTts(model).speak("One.")).isNotEmpty()
       assertThat(GeminiTts(model, speechConfig = puck).speak("Two.")).isNotEmpty()
+      assertThat(GeminiTts(model, speechConfig = null).speak("Three.")).isNotEmpty()
 
       assertThat(speech.models.toSet()).containsExactly("tts-test")
-      assertThat(speech.speechConfigs).hasSize(2)
-      val (default, configured) = speech.speechConfigs
-      // Without a speech config, the request sends no voice; the server picks one.
-      assertThat(default).isNull()
-      assertThat(configured).isEqualTo(puck)
+      assertThat(speech.speechConfigs).containsExactly(KORE, puck, null).inOrder()
     }
 
   @OptIn(AdkJavaInteropApi::class)
@@ -400,7 +397,7 @@ class GeminiTtsTest {
       assertThat(builder().speechConfig(puck).speechConfig(null).build().speak("Three."))
         .isNotEmpty()
 
-      assertThat(speech.speechConfigs).containsExactly(puck, null, null).inOrder()
+      assertThat(speech.speechConfigs).containsExactly(puck, KORE, null).inOrder()
       // The constructor's checks see each limit the builder was given.
       assertThat(
           assertFailsWith<IllegalArgumentException> { builder().minSegmentChars(-1).build() }
@@ -723,6 +720,12 @@ class GeminiTtsTest {
 
     /** The audio [ScriptedStt] reads as the user starting to speak. */
     private const val SPEECH_ONSET = "<speech onset>"
+
+    /** The voice ADK Python's GeminiTTS uses by default. */
+    private val KORE =
+      SpeechConfig(
+        voiceConfig = VoiceConfig(prebuiltVoiceConfig = PrebuiltVoiceConfig(voiceName = "Kore"))
+      )
 
     private fun l16(text: String) =
       Blob(mimeType = "audio/l16; rate=24000; channels=1", data = text.encodeToByteArray())

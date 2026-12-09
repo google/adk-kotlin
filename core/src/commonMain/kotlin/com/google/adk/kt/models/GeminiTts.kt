@@ -21,7 +21,9 @@ import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.PrebuiltVoiceConfig
 import com.google.adk.kt.types.SpeechConfig
+import com.google.adk.kt.types.VoiceConfig
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmOverloads
@@ -54,8 +56,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   and credentials for requests. Each request makes one attempt if [Gemini] built the client, or
  *   follows the retry options of a passed-in client. This class retries transient failures on top
  *   of either.
- * @param speechConfig The voice and language; when null, requests omit it and the server picks the
- *   voice.
+ * @param speechConfig Voice and language configuration; defaults to the prebuilt voice `Kore`. When
+ *   null, requests omit the config and the server chooses a voice per segment, which can cause a
+ *   reply to switch voices. A custom config without a voice (for example,
+ *   `SpeechConfig(languageCode = "es-ES")`) also sends no voice name, so set `voiceConfig` too.
  * @param minSegmentChars How long a segment after the first must be before it may end at a sentence
  *   boundary; a shorter sentence is synthesized with the text after it, for context.
  * @param maxSegmentChars How long a segment with no sentence boundary may grow before it is cut.
@@ -67,7 +71,7 @@ class GeminiTts
 @JvmOverloads
 constructor(
   private val model: Gemini,
-  private val speechConfig: SpeechConfig? = null,
+  private val speechConfig: SpeechConfig? = DEFAULT_SPEECH_CONFIG,
   private val minSegmentChars: Int = DEFAULT_MIN_SEGMENT_CHARS,
   private val maxSegmentChars: Int = DEFAULT_MAX_SEGMENT_CHARS,
   private val prefetchSegments: Int = DEFAULT_PREFETCH_SEGMENTS,
@@ -250,7 +254,7 @@ constructor(
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
     private var model: Gemini? = null
-    private var speechConfig: SpeechConfig? = null
+    private var speechConfig: SpeechConfig? = DEFAULT_SPEECH_CONFIG
     private var minSegmentChars: Int = DEFAULT_MIN_SEGMENT_CHARS
     private var maxSegmentChars: Int = DEFAULT_MAX_SEGMENT_CHARS
     private var prefetchSegments: Int = DEFAULT_PREFETCH_SEGMENTS
@@ -284,6 +288,15 @@ constructor(
   }
 
   companion object {
+    /**
+     * Default voice used for every request unless overridden, matching ADK Python so all segments
+     * share one voice.
+     */
+    private val DEFAULT_SPEECH_CONFIG =
+      SpeechConfig(
+        voiceConfig = VoiceConfig(prebuiltVoiceConfig = PrebuiltVoiceConfig(voiceName = "Kore"))
+      )
+
     /** How long a segment after the first must be before it may end at a sentence boundary. */
     private const val DEFAULT_MIN_SEGMENT_CHARS = 50
 
