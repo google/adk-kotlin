@@ -507,6 +507,18 @@ and ask it to monitor the price of a stock. Messages such as "Connected to the
 XYZ price feed." come from the tool itself, while the price alerts come in the
 model's words.
 
+`LiveSingleAgent` serves a dice agent the same way. Ask it to roll a die or to
+check which numbers are prime, and it calls a tool for each, storing rolls in
+session state under `rolls`. To start it, or its Java port
+`LiveSingleAgentJava`:
+
+```shell
+./gradlew :google-adk-kotlin-examples:runLiveSingleAgent
+./gradlew :google-adk-kotlin-examples-java:runLiveSingleAgentJava
+```
+
+Then pick `single_agent` in the dev UI and click the microphone button.
+
 ## 📂 Examples
 
 The agent snippet above is the short version. Every runnable example lives under
