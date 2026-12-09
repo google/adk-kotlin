@@ -86,8 +86,8 @@ internal class StrandedSave(
 
 /**
  * State shared across every context derived from a live run's root: the caller's [requestQueue] and
- * the audio recorded since the last flush. The runner opens one per live run with [openLiveRun]; a
- * turn-based invocation has none.
+ * the audio and frames recorded since the last flush. The runner opens one per live run with
+ * [openLiveRun]; a turn-based invocation has none.
  */
 internal class LiveRun(
   val requestQueue: LiveRequestQueue,
@@ -103,6 +103,9 @@ internal class LiveRun(
 
   /** The audio the model has spoken since the last flush. See [inputRealtimeCache]. */
   val outputRealtimeCache = RealtimeCache()
+
+  /** The image frames the caller has sent since the last flush. See [inputRealtimeCache]. */
+  val inputVisualCache = RealtimeCache(maxEntries = AudioCacheManager.MAX_VISUAL_FRAMES)
 
   /**
    * The kinds of blob [AudioCacheManager] warned it does not save, kept on the run like the caches,

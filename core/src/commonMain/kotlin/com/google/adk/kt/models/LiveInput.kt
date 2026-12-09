@@ -63,7 +63,11 @@ sealed interface RealtimeInput : LiveInput {
   /** A chunk of audio, conventionally 16-bit mono PCM at 16kHz (`audio/pcm;rate=16000`). */
   data class Audio(val blob: Blob) : RealtimeInput
 
-  /** A frame of video, conventionally a JPEG image. */
+  /**
+   * A frame of video, conventionally a JPEG image.
+   * [com.google.adk.kt.agents.LiveRunConfig.saveLiveBlob] saves it only when its mime type starts
+   * with `image/`, keeping the newest 600 frames of a turn.
+   */
   data class Video(val blob: Blob) : RealtimeInput
 
   /**

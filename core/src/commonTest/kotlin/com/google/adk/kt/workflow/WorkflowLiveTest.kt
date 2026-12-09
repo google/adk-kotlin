@@ -261,6 +261,8 @@ private class LiveNodeConnection(
   }
 
   override suspend fun sendRealtime(input: RealtimeInput) {
+    // Video frames carry no speech, so only audio or activity signals draw an answer.
+    if (input is RealtimeInput.Video) return
     if (input is RealtimeInput.Audio) receivedAudio += input.blob.data?.decodeToString().orEmpty()
     answer()
   }
@@ -1339,8 +1341,8 @@ class WorkflowLiveTest {
   }
 
   @Test
-  fun taskNodes_startedByRunNode_withSaveLiveBlob_eachRecordsOnlyItsOwnAudio() = runBlocking {
-    // Arrange: the first task finishes before its turn completes, leaving its audio unsaved.
+  fun taskNodes_startedByRunNode_withSaveLiveBlob_eachRecordsOnlyItsOwnRecordings() = runBlocking {
+    // Arrange: the first task ends before its turn completes, leaving the audio and frame unsaved.
     val firstModel =
       LiveNodeModel(
         "first",
@@ -1355,7 +1357,7 @@ class WorkflowLiveTest {
     val queue = LiveRequestQueue()
     queue.sendContent(userMessage("speak"))
 
-    // Act: the caller answers the first task's speech by voice and the second's by text.
+    // Act: the caller answers the first task's speech with a frame and voice, the second's by text.
     val events =
       runLiveWorkflow(
         Workflow("wf", listOf(Edge(Start, first), Edge(first, second))),
@@ -1364,15 +1366,19 @@ class WorkflowLiveTest {
       ) { event ->
         if (event.hasAudio()) {
           when (event.author) {
-            "first" ->
+            "first" -> {
+              queue.sendRealtime(RealtimeInput.Video(Blob("image/jpeg", data = ByteArray(4))))
               queue.sendRealtime(RealtimeInput.Audio(Blob("audio/pcm", data = ByteArray(8))))
+            }
             "second" -> queue.sendContent(userMessage("go on"))
           }
         }
       }
 
-    // Assert: the user's and the first task's audio are saved apart from the second task's.
-    assertEquals(listOf("user", "first", "second"), events.recordings().map { it.author })
+    // Assert: the user's recordings and the first task's audio are saved apart from the second's.
+    val recordings = events.recordings()
+    assertEquals(listOf("user", "first", "user", "second"), recordings.map { it.author })
+    assertEquals("application/zip", recordings[2].content?.parts?.single()?.fileData?.mimeType)
     // The first task's finish stays its last event, so the task still reads as finished, and it
     // carries the task's output write.
     val firstScope = events.first { it.author == "first" }.isolationScope

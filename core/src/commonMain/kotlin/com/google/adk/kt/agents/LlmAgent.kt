@@ -925,9 +925,10 @@ class LlmAgent(
   }
 
   /**
-   * Saves the audio a live round left unsaved when it ends, so the next live reader does not claim
-   * it as its own, and waits for the saves its turn started but the round's end cut off. Both share
-   * one time limit; a recording saved within it is kept, unless [round] already passed it on.
+   * Saves the recordings a live round left unsaved when it ends, so the next live reader does not
+   * claim them as its own, and waits for the saves its turn started but the round's end cut off.
+   * Both share one time limit; a recording saved within it is kept, unless [round] already passed
+   * it on.
    */
   private suspend fun saveUnsavedRecordings(
     context: Context,
@@ -935,7 +936,7 @@ class LlmAgent(
     liveRun: LiveRun,
     round: DelegationRound,
   ): List<Event> {
-    // Not cancellable, since the audio is taken first; a cancel then leaves it on the round.
+    // Not cancellable, since the recordings are taken first; a cancel leaves them on the round.
     val recordings =
       withContext(NonCancellable) {
         collectRecordings(context, agentContext, liveRun, round, "a live node's round")
@@ -946,9 +947,9 @@ class LlmAgent(
   }
 
   /**
-   * Saves the audio a live [round] left cached and waits for the saves its turns left stranded, all
-   * within one time limit, returning the recordings saved by then in the order they were spoken.
-   * [where] names the moment in the log.
+   * Saves the audio and frames a live [round] left cached and waits for the saves its turns left
+   * stranded, all within one time limit, returning the recordings saved by then in the order they
+   * were spoken. [where] names the moment in the log.
    */
   // Only the async save reads cache and taken after they are made; round stays on this coroutine.
   @OptIn(ExperimentalAtomicApi::class)
@@ -960,15 +961,15 @@ class LlmAgent(
     round: DelegationRound,
     where: String,
   ): List<Event> = coroutineScope {
-    // The caches hold audio only when saveLiveBlob is set and the run has an artifact service.
+    // The caches fill only when saveLiveBlob is set and the run has an artifact service.
     val cache = AudioCacheManager(agentContext.forAgent(this@LlmAgent))
-    val taken = cache.take(flushUserAudio = true, flushModelAudio = true)
+    val taken = cache.take()
     val unsaved = async { cache.writeWithin(taken, where = "the end of $where") }
     val stranded = liveRun.takeStrandedSaves(context.nodePath)
     try {
       val timeout = AudioCacheManager.SAVE_TIMEOUT
       if (withTimeoutOrNull(timeout) { for (save in stranded) save.write.join() } == null) {
-        logger.error { "Dropped live audio still saving at the end of $where after $timeout." }
+        logger.error { "Dropped live recordings still saving at the end of $where after $timeout." }
       }
     } finally {
       for (save in stranded) save.cancel()
@@ -978,10 +979,10 @@ class LlmAgent(
   }
 
   /**
-   * Stores the audio of a live [round] that failed or was cancelled, since it emits nothing more:
-   * the recordings it saved, or else its earlier turns' stranded saves and its unsaved audio, which
-   * the next live reader would otherwise claim. Events already stored or taken by the runner are
-   * skipped, a failure is logged, and the caller flushes.
+   * Stores the recordings of a live [round] that failed or was cancelled, since it emits nothing
+   * more: the recordings it saved, or else its earlier turns' stranded saves and its unsaved audio
+   * and frames, which the next live reader would otherwise claim. Events already stored or taken by
+   * the runner are skipped, a failure is logged, and the caller flushes.
    */
   private suspend fun storeAbandonedRecordings(
     context: Context,
@@ -1013,7 +1014,9 @@ class LlmAgent(
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        logger.warn { "Storing an abandoned live round's audio failed (${e::class.simpleName})." }
+        logger.warn {
+          "Storing an abandoned live round's recordings failed (${e::class.simpleName})."
+        }
       }
     }
   }

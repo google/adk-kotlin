@@ -17,6 +17,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.artifacts.InMemoryArtifactService
+import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.Level
 import com.google.adk.kt.logging.SafeLogger
 import com.google.adk.kt.testing.DummyAgent
@@ -65,6 +66,10 @@ class AudioCacheManagerTest {
     }
 
   private fun pcm(vararg bytes: Byte) = Blob(mimeType = "audio/pcm;rate=24000", data = bytes)
+
+  private fun jpeg(byte: Byte) = Blob(mimeType = "image/jpeg", data = byteArrayOf(byte))
+
+  private fun List<Event>.mimeTypes() = map { it.content?.parts?.single()?.fileData?.mimeType }
 
   @Test
   fun flush_writesTheModelAudioAsOneArtifactReference() = runBlocking {
@@ -264,20 +269,20 @@ class AudioCacheManagerTest {
     }
     manager.cacheInput(pcm(5))
 
-    assertEquals(
-      "Not saving model live blobs of media type video: saveLiveBlob saves only audio sent as " +
-        "RealtimeInput.Audio and the model's audio. Later blobs of this kind are skipped without " +
-        "a warning.",
-      logged.warnings.first(),
-    )
+    // The caller's image frame is saved, so it does not warn.
     assertEquals(
       listOf(
         "Not saving model live blobs of media type video",
         "Not saving RealtimeInput.Video live blobs of media type none",
         "Not saving model live blobs of media type image",
-        "Not saving RealtimeInput.Video live blobs of media type image",
       ),
       logged.warnings.map { it.substringBefore(':') },
+    )
+    assertEquals(
+      "Not saving model live blobs of media type video: saveLiveBlob saves only audio sent as " +
+        "RealtimeInput.Audio, image/* frames sent as RealtimeInput.Video and the model's audio. " +
+        "Later blobs of this kind are skipped without a warning.",
+      logged.warnings.first(),
     )
   }
 
@@ -319,17 +324,17 @@ class AudioCacheManagerTest {
     val context = context()
     val logged = RecordingLogger()
     val first = AudioCacheManager(context, logged)
-    first.cacheVideoInput(Blob(mimeType = "image/jpeg", data = byteArrayOf(1)))
+    first.cacheVideoInput(Blob(mimeType = "video/mp4", data = byteArrayOf(1)))
     val restartContext = context.copy(runConfig = context.runConfig?.forNewLiveSession())
     val restarted = AudioCacheManager(restartContext, logged)
 
-    restarted.cacheVideoInput(Blob(mimeType = "image/png", data = byteArrayOf(2)))
-    restarted.cacheVideoInput(Blob(mimeType = "video/mp4", data = byteArrayOf(3)))
+    restarted.cacheVideoInput(Blob(mimeType = "video/webm", data = byteArrayOf(2)))
+    restarted.cacheVideoInput(Blob(mimeType = "text/plain", data = byteArrayOf(3)))
 
     assertEquals(
       listOf(
-        "Not saving RealtimeInput.Video live blobs of media type image",
         "Not saving RealtimeInput.Video live blobs of media type video",
+        "Not saving RealtimeInput.Video live blobs of media type text",
       ),
       logged.warnings.map { it.substringBefore(':') },
     )
@@ -365,6 +370,103 @@ class AudioCacheManagerTest {
       "Not saving RealtimeInput.Video live blobs of media type other",
       warningFor("IMAGE/JPEG").substringBefore(':'),
     )
+  }
+
+  // The archives' contents are checked in VisualFramesTest, which has the JVM ZIP readers.
+  @Test
+  fun flush_imageFrames_savesOneZipArchiveReferencedFromAUserEvent() = runBlocking {
+    val context = context()
+    val manager = AudioCacheManager(context)
+    manager.cacheVideoInput(jpeg(1))
+    manager.cacheVideoInput(Blob(mimeType = "image/png", data = byteArrayOf(2)))
+
+    val event = manager.flush().single()
+
+    // Named, like the archive's manifest, for the first frame's time.
+    val key = context.session.key
+    val filename = "adk_live_visual_storage_input_visual_${event.timestamp}.zip"
+    assertEquals(listOf(filename), artifacts.listArtifactKeys(key))
+    assertEquals("application/zip", artifacts.loadArtifact(key, filename)?.inlineData?.mimeType)
+    assertEquals(Role.USER, event.author)
+    assertEquals(Role.USER, event.content?.role)
+    val fileData = event.content?.parts?.single()?.fileData
+    assertEquals(
+      "artifact://${key.appName}/${key.userId}/${key.id}/_adk_live/$filename#0",
+      fileData?.fileUri,
+    )
+    assertEquals("application/zip", fileData?.mimeType)
+  }
+
+  @Test
+  fun flush_withoutFlushUserVisual_keepsTheFramesForALaterFlush() = runBlocking {
+    // The caller's frames have a flush flag of their own, apart from the caller's audio.
+    val manager = AudioCacheManager(context())
+    manager.cacheInput(pcm(1))
+    manager.cacheVideoInput(jpeg(2))
+
+    val audioOnly = manager.flush(flushUserVisual = false)
+    val later = manager.flush(flushUserAudio = false, flushModelAudio = false)
+
+    assertEquals(listOf("audio/pcm;rate=24000"), audioOnly.mimeTypes())
+    assertEquals(listOf("application/zip"), later.mimeTypes())
+  }
+
+  @Test
+  fun write_frameCachedAfterTheTake_isKeptForTheNextFlush() = runBlocking {
+    val manager = AudioCacheManager(context())
+    manager.cacheVideoInput(jpeg(1))
+    val taken = manager.take()
+    manager.cacheVideoInput(jpeg(2))
+
+    val saved = buildList { manager.write(taken) { add(it) } }
+
+    assertEquals(listOf("application/zip"), saved.mimeTypes())
+    assertEquals(listOf("application/zip"), manager.flush().mimeTypes())
+  }
+
+  @Test
+  fun cacheVideoInput_pastTheFrameLimit_dropsTheOldestAndLogsOnlyTheCount() = runBlocking {
+    val context = context()
+    val logged = RecordingLogger()
+    val manager = AudioCacheManager(context, logged)
+
+    repeat(602) { manager.cacheVideoInput(jpeg(it.toByte())) }
+
+    val kept = checkNotNull(context.liveRun).inputVisualCache.take()
+    assertEquals(600, kept.size)
+    assertEquals(listOf<Byte>(2), kept.first().data.data?.toList(), "the oldest frames go first")
+    assertEquals(List(2) { "Dropped the 1 oldest image frames to stay in limits." }, logged.debugs)
+  }
+
+  @Test
+  fun cacheVideoInput_callerReusesItsBuffer_keepsWhatWasSent() = runBlocking {
+    val context = context()
+    val manager = AudioCacheManager(context)
+    val frame = jpeg(1)
+    manager.cacheVideoInput(frame)
+    checkNotNull(frame.data)[0] = 9
+
+    val cached = checkNotNull(context.liveRun).inputVisualCache.take().single()
+
+    assertEquals(listOf<Byte>(1), cached.data.data?.toList())
+  }
+
+  @Test
+  fun cacheVideoInput_frameWithNoBytes_isSkippedAndTheOthersKept() = runBlocking {
+    // The archive rejects an empty frame, which must not cost the turn's other frames.
+    val context = context()
+    val manager = AudioCacheManager(context)
+    manager.cacheVideoInput(jpeg(1))
+    manager.cacheVideoInput(Blob(mimeType = "image/jpeg", data = ByteArray(0)))
+    manager.cacheVideoInput(Blob(mimeType = "image/png"))
+
+    assertEquals(1, checkNotNull(context.liveRun).inputVisualCache.take().size)
+  }
+
+  @Test
+  fun realtimeCache_nonPositiveMaxEntries_throwsIllegalArgument() {
+    assertFailsWith<IllegalArgumentException> { RealtimeCache(maxEntries = 0) }
+    assertFailsWith<IllegalArgumentException> { RealtimeCache(maxEntries = -1) }
   }
 
   @Test
@@ -655,7 +757,7 @@ class AudioCacheManagerTest {
       )
 
     // Only the save that ran past the bound is reported as dropped; the second one saved.
-    assertEquals(listOf("Dropped live audio still saving at test after 200ms."), logged.errors)
+    assertEquals(listOf("Dropped live recordings still saving at test after 200ms."), logged.errors)
     assertEquals(1, inTime.size)
   }
 
@@ -675,13 +777,15 @@ class AudioCacheManagerTest {
   }
 }
 
-/** Keeps the warning and error messages logged, so a test can check what a class reports. */
+/** Keeps the debug, warning and error messages logged, so a test can check what a class reports. */
 private class RecordingLogger : SafeLogger() {
   override val name = "RecordingLogger"
+  val debugs = mutableListOf<String>()
   val warnings = mutableListOf<String>()
   val errors = mutableListOf<String>()
 
   override fun doLog(level: Level, cause: Throwable?, msg: () -> String) {
+    if (level == Level.DEBUG) debugs += msg()
     if (level == Level.WARN) warnings += msg()
     if (level == Level.ERROR) errors += msg()
   }

@@ -171,10 +171,9 @@ class LlmAgentLoggingTest {
 
   @Test
   fun runLive_saveLiveBlobWithUnsavedBlobs_warnsOncePerKindAcrossARestart(): Unit = runBlocking {
-    // Arrange: each connection gets a caller's frame and the model's video. A go-away with no
-    // handle restarts the turn, which makes a new recording manager.
+    // Arrange: both sides send video; a go-away with no handle restarts the turn and its manager.
     val queue = LiveRequestQueue()
-    val frame = RealtimeInput.Video(Blob(mimeType = "image/jpeg", data = byteArrayOf(1)))
+    val frame = RealtimeInput.Video(Blob(mimeType = "video/mp4", data = byteArrayOf(1)))
     val video = Blob(mimeType = "video/mp4", data = byteArrayOf(2))
     fun connection(end: LlmResponse) =
       listOf(
@@ -204,7 +203,7 @@ class LlmAgentLoggingTest {
     assertEquals(2, model.connections.size)
     assertEquals(
       listOf(
-        "Not saving RealtimeInput.Video live blobs of media type image",
+        "Not saving RealtimeInput.Video live blobs of media type video",
         "Not saving model live blobs of media type video",
       ),
       records.map { it.message.orEmpty().substringBefore(':') },

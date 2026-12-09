@@ -166,8 +166,8 @@ internal class LlmAgentTurn(
       context.runConfig?.live?.saveLiveBlob != true -> null
       context.artifactService == null -> {
         logger.warn {
-          "LiveRunConfig.saveLiveBlob is set but the run has no artifact service, so live audio is " +
-            "not recorded."
+          "LiveRunConfig.saveLiveBlob is set but the run has no artifact service, so live audio " +
+            "and image frames are not recorded."
         }
         null
       }
@@ -640,7 +640,7 @@ internal class LlmAgentTurn(
 
       // A blocked turn starts a fresh session; it is not a drop. A recorded handover wins.
       if (result.end == LiveTurnsEnd.BLOCKED && pendingHandover.load() == null) {
-        // Save both sides' audio heard before the block, so the blocked sentence is its own
+        // Save the recordings from before the block, so the blocked sentence is its own
         // recording rather than joined with the next turn's; the next turn then starts clean.
         emitRecordingsNow(collector, "a blocked turn")
         return true
@@ -658,7 +658,7 @@ internal class LlmAgentTurn(
       val goAway = result.end == LiveTurnsEnd.GO_AWAY
       // Stop once the caller hung up, unless a go-away still has queued input left to drain.
       if (result.closedByCaller || (!goAway && queue.isClosed)) {
-        // Best effort: save what both sides said since the last turn ended.
+        // Best effort: save the recordings made since the last turn ended.
         saveRecordingsAndRethrow(collector, "close", failure)
         return false
       }
@@ -674,7 +674,7 @@ internal class LlmAgentTurn(
 
       // Without a handle a drop fails the run; a go-away continues in a fresh session below.
       if (droppedBy != null && !goAway && resumptionHandle.load() == null) {
-        // Save the audio so far, so the failed run keeps it, as the close branch does.
+        // Save the recordings so far, so the failed run keeps them, as the close branch does.
         emitRecordingsNow(collector, "a drop")
         throw droppedBy
       }
@@ -682,7 +682,7 @@ internal class LlmAgentTurn(
       val freshRestart = goAway && resumptionHandle.load() == null
       // A clean close with a handle reconnects; with none the run ends.
       if (!freshRestart && resumptionHandle.load() == null) {
-        // Save the audio so far, so a later step does not save this agent's audio as its own.
+        // Save the recordings so far, so a later step does not save this agent's as its own.
         saveRecordingsAndRethrow(collector, "a server close", failure)
         return false
       }
@@ -888,11 +888,11 @@ internal class LlmAgentTurn(
     val agentName = handover.transferTo
     if (agentName == null) {
       // Any other handover is a task_completed, which ends its run (in a sequence, the step).
-      // Save the audio so far, so the next step does not save this step's audio as its own.
+      // Save the recordings so far, so the next step does not save this step's as its own.
       emitRecordingsNow(collector, "a completed step")
       return true
     }
-    // Save the audio so far, so the next agent does not save this agent's audio as its own.
+    // Save the recordings so far, so the next agent does not save this agent's as its own.
     emitRecordingsNow(collector, "a transfer")
     val target =
       if (agentName == agent.name) agent
@@ -968,7 +968,7 @@ internal class LlmAgentTurn(
     }
   }
 
-  /** Saves the audio so far, so an exhausted reconnect keeps it, then fails the run. */
+  /** Saves the recordings so far, so an exhausted reconnect keeps them, then fails the run. */
   private suspend fun failAfterExhaustedReconnects(
     collector: FlowCollector<Event>,
     failure: Throwable?,
@@ -1015,14 +1015,12 @@ internal class LlmAgentTurn(
     return withTimeoutOrNull(liveReconnectDelay(attempt)) { queue.closed.await() } == null
   }
 
-  /** Saves both sides' audio so far, for [reason], and emits the recordings into [collector]. */
+  /** Saves both sides' audio and the frames so far, for [reason], and emits the recordings. */
   private suspend fun emitRecordingsNow(collector: FlowCollector<Event>, reason: String) {
-    saveRecordingsNow(flushUserAudio = true, flushModelAudio = true, reason).forEach {
-      collector.emit(it)
-    }
+    saveRecordingsNow(reason).forEach { collector.emit(it) }
   }
 
-  /** Saves the audio so far, as [emitRecordingsNow] does, then fails with [failure] if any. */
+  /** Saves the recordings so far, as [emitRecordingsNow] does, then fails with [failure] if any. */
   private suspend fun saveRecordingsAndRethrow(
     collector: FlowCollector<Event>,
     reason: String,
@@ -1976,7 +1974,7 @@ internal class LlmAgentTurn(
 
   /**
    * Records [pending] in the session, as the user's turn or else as its state change alone, and
-   * caches its audio. Marks it persisted, so a replay after a drop redoes none of it.
+   * caches its audio or frame. Marks it persisted, so a replay after a drop redoes none of it.
    */
   private suspend fun storeRequest(pending: PendingSend) {
     val liveRequest = pending.request
@@ -2157,47 +2155,44 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Saves the requested caches now, outside any connection, for a blocked turn, a close by either
-   * side, a transfer, a completed step, a drop with no handle or an exhausted reconnect. It waits
-   * at most [AudioCacheManager.SAVE_TIMEOUT], and skips the save when the store already timed out
-   * at this connection's end, so a stuck store holds the run for one timeout, not two, and costs
-   * the recording rather than the run; [where] names the moment in the log.
+   * Saves every cache now, outside any connection, for a blocked turn, a close by either side, a
+   * transfer, a completed step, a drop with no handle or an exhausted reconnect. It waits at most
+   * [AudioCacheManager.SAVE_TIMEOUT], and skips the save when the store already timed out at this
+   * connection's end, so a stuck store holds the run for one timeout, not two, and costs the
+   * recording rather than the run; [where] names the moment in the log.
    */
-  private suspend fun saveRecordingsNow(
-    flushUserAudio: Boolean,
-    flushModelAudio: Boolean,
-    where: String,
-  ): List<Event> {
+  private suspend fun saveRecordingsNow(where: String): List<Event> {
     val cache = audioCache ?: return emptyList()
-    // Taken first, so the audio leaves the caches even when it is not saved.
-    val taken = cache.take(flushUserAudio, flushModelAudio)
-    if (taken.input.isEmpty() && taken.output.isEmpty()) return emptyList()
+    // Taken first, so the audio and frames leave the caches even when they are not saved.
+    val taken = cache.take()
+    if (taken.isEmpty) return emptyList()
     if (storeTimedOut) {
-      logger.error { "Dropped live audio at $where: the artifact store already timed out." }
+      logger.error { "Dropped live recordings at $where: the artifact store already timed out." }
       return emptyList()
     }
     return cache.writeWithin(taken, where)
   }
 
   /**
-   * Writes the recorded audio out when a turn ends, emitting one event per recording after the
-   * control event, whose own audio is already recorded. An interruption flushes only the model's
-   * side, since the caller is mid-sentence, and emits the `interrupted` event first so a slow
-   * artifact save cannot delay a barge-in.
+   * Writes the recorded audio and frames out when a turn ends, emitting one event per recording
+   * after the control event, whose own audio is already recorded. An interruption flushes only the
+   * model's audio, since the caller is mid-sentence, and emits the `interrupted` event first so a
+   * slow artifact save cannot delay a barge-in.
    */
-  private suspend fun flushAudioOnControlEvent(
+  private suspend fun flushRecordingsOnControlEvent(
     response: LlmResponse,
     emitEvent: suspend (Event) -> Unit,
   ) {
     val cache = audioCache ?: return
-    val flushUserAudio =
+    val turnEnded =
       when {
         response.interrupted -> false
         response.turnComplete == true -> true
         else -> return
       }
     // Taken now, so the turn ends here; the save runs in the background when a connection is read.
-    val taken = cache.take(flushUserAudio = flushUserAudio, flushModelAudio = true)
+    val taken =
+      cache.take(flushUserAudio = turnEnded, flushModelAudio = true, flushUserVisual = turnEnded)
     val saves = recordingSaves.load()
     if (saves != null && saves.isActive) saves.start(cache, taken)
     else cache.write(taken, emitEvent)
@@ -2233,16 +2228,16 @@ internal class LlmAgentTurn(
     init {
       // Cancel the detached saves whenever this connection's scope ends, including the abnormal
       // exits that skip [finish] (a caller cancel, a collector or sender failure), so no save
-      // outlives the run; a cancellable store then stops and frees its taken audio.
+      // outlives the run; a cancellable store then stops and frees its taken recordings.
       // Saves left to a workflow node's round instead stay running; that round cancels them.
       scope.coroutineContext.job.invokeOnCompletion { if (!stranded.load()) saveScope.cancel() }
     }
 
-    // The caches lock, writes go to the artifact service, and taken audio never changes. Each save
-    // publishes an immutable snapshot as it stores each recording, so a delivery cut short still
-    // sees what was saved before the cut-off without racing the save.
+    // The caches lock, writes go to the artifact service, and taken recordings never change. Each
+    // save publishes an immutable snapshot as it stores each recording, so a delivery cut short
+    // still sees what was saved before the cut-off without racing the save.
     @Suppress("UnsafeCoroutineCrossing")
-    fun start(cache: AudioCacheManager, taken: AudioCacheManager.TakenAudio) {
+    fun start(cache: AudioCacheManager, taken: AudioCacheManager.TakenBlobs) {
       val previous = jobs.lastOrNull()
       val saved = AtomicReference(emptyList<Event>())
       // Detached, so a stuck save never blocks the run.
@@ -2297,7 +2292,7 @@ internal class LlmAgentTurn(
         return true
       }
       logger.error {
-        "Cut off live audio save(s) still running after ${AudioCacheManager.SAVE_TIMEOUT}."
+        "Cut off live recording save(s) still running after ${AudioCacheManager.SAVE_TIMEOUT}."
       }
       // Release the delivery jobs to emit what was stored so far; they are bounded now, so join
       // them, then stop any lingering save (best effort; a non-cancellable one finishes detached).
@@ -2324,7 +2319,7 @@ internal class LlmAgentTurn(
         .withActionsFrom(callbackContext)
     // Live runs record no call_llm span, as in ADK Python.
     processModelResponse(request, response, baseEvent, span = NoOpSpan, emitEvent = emitEvent)
-    flushAudioOnControlEvent(response, emitEvent)
+    flushRecordingsOnControlEvent(response, emitEvent)
   }
 
   /**

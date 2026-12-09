@@ -321,24 +321,20 @@ class HistoryRewriterProcessorTest {
   // A saveLiveBlob recording is an internal artifact:// reference that no model can resolve.
   @Test
   fun rewrite_liveRecordingReferences_areLeftOut() {
-    fun recording(kind: String) =
+    fun recording(file: String, mimeType: String = "audio/pcm") =
       Part(
         fileData =
-          FileData(
-            fileUri =
-              "artifact://app/user/session/_adk_live/adk_live_audio_storage_${kind}_1.pcm#0",
-            mimeType = "audio/pcm",
-          )
+          FileData(fileUri = "artifact://app/user/session/_adk_live/$file#0", mimeType = mimeType)
       )
+    fun user(part: Part) =
+      Event(author = "user", content = Content(role = Role.USER, parts = listOf(part)))
     val events =
       listOf(
         userEvent("Book a table."),
-        Event(
-          author = "user",
-          content = Content(role = Role.USER, parts = listOf(recording("input"))),
-        ),
-        modelPartEvent(recording("output"), "other_agent"),
-        modelPartEvent(recording("output"), "agent"),
+        user(recording("adk_live_audio_storage_input_1.pcm")),
+        user(recording("adk_live_visual_storage_input_visual_1.zip", "application/zip")),
+        modelPartEvent(recording("adk_live_audio_storage_output_1.pcm"), "other_agent"),
+        modelPartEvent(recording("adk_live_audio_storage_output_1.pcm"), "agent"),
       )
 
     val contents =

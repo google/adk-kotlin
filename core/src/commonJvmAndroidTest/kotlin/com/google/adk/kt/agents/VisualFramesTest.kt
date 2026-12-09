@@ -16,7 +16,15 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.InMemoryArtifactService
+import com.google.adk.kt.events.Event
+import com.google.adk.kt.testing.DummyAgent
+import com.google.adk.kt.testing.SaveHookArtifactService
+import com.google.adk.kt.testing.storedBytes
+import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.Role
 import java.io.File
 import java.util.Base64
 import java.util.zip.CRC32
@@ -26,6 +34,8 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.double
@@ -295,6 +305,73 @@ class VisualFramesTest {
     }
   }
 
+  @Test
+  fun flush_imageFrames_archiveUnpacksToTheFramesSentInOrder(): Unit = runBlocking {
+    val artifacts = InMemoryArtifactService()
+    val context = liveContext(artifacts)
+    val manager = AudioCacheManager(context)
+    val sent =
+      listOf(
+        Blob(mimeType = "image/jpeg", data = "jpeg-frame".encodeToByteArray()),
+        Blob(mimeType = "image/png", data = "png-frame".encodeToByteArray()),
+      )
+    for (frame in sent) manager.cacheVideoInput(frame)
+
+    val event = manager.flush().single()
+
+    val archive = assertNotNull(artifacts.storedBytes(event, context.session.key))
+    assertEquals(sent, unpack(archive).map { it.blob })
+    // The event, the artifact's name and the manifest all carry the first frame's time.
+    val start = manifestOf(archive).getValue("startTimestampMs").jsonPrimitive.long
+    assertEquals(event.timestamp, start)
+    assertEquals(
+      "adk_live_visual_storage_input_visual_$start.zip#0",
+      event.content?.parts?.single()?.fileData?.fileUri?.substringAfterLast('/'),
+    )
+  }
+
+  @Test
+  fun flush_afterAFailedSave_dropsThatSavesFrames(): Unit = runBlocking {
+    val artifacts = InMemoryArtifactService()
+    val context = liveContext(SaveHookArtifactService(artifacts) { if (it == 0) error("failed") })
+    val manager = AudioCacheManager(context)
+    manager.cacheVideoInput(Blob(mimeType = "image/jpeg", data = "first".encodeToByteArray()))
+    val failed = manager.flush()
+    manager.cacheVideoInput(Blob(mimeType = "image/jpeg", data = "second".encodeToByteArray()))
+
+    val event = manager.flush().single()
+
+    assertEquals(emptyList(), failed)
+    val archive = assertNotNull(artifacts.storedBytes(event, context.session.key))
+    assertEquals(listOf("second"), unpack(archive).map { it.blob.data?.decodeToString() })
+  }
+
+  @Test
+  fun write_framesStampedBackwards_savesNonDecreasingOffsets(): Unit = runBlocking {
+    // The wall clock can step back, and the archive rejects a decreasing time.
+    val artifacts = InMemoryArtifactService()
+    val context = liveContext(artifacts)
+    val frames =
+      listOf(100_000L, 99_000L, 101_000L).map { time ->
+        RealtimeCacheEntry(Role.USER, Blob(mimeType = "image/jpeg", data = byteArrayOf(1)), time)
+      }
+    val saved = mutableListOf<Event>()
+
+    AudioCacheManager(context).write(
+      AudioCacheManager.TakenBlobs(input = emptyList(), output = emptyList(), frames = frames)
+    ) {
+      saved += it
+    }
+
+    val archive = assertNotNull(artifacts.storedBytes(saved.single(), context.session.key))
+    assertEquals(
+      listOf(0L, 0L, 1_000L),
+      manifestOf(archive).getValue("frames").jsonArray.map {
+        it.jsonObject.getValue("offsetMs").jsonPrimitive.long
+      },
+    )
+  }
+
   private companion object {
     // Written by ADK Python 2.15.0's pack_visual_frames (google.adk.live._visual_frames) from these
     // frames, whose times it stores as whole milliseconds:
@@ -344,6 +421,12 @@ class VisualFramesTest {
       )
 
     fun referenceArchive(): ByteArray = Base64.getDecoder().decode(REFERENCE_ARCHIVE)
+
+    /** A live run's context that saves to [artifacts]. */
+    fun liveContext(artifacts: ArtifactService) =
+      testInvocationContext(agent = DummyAgent(name = "agent"), artifactService = artifacts).apply {
+        openLiveRun(LiveRequestQueue())
+      }
 
     fun frame(mimeType: String?, data: String = "x", timestampMillis: Long = 0): VisualFrame =
       VisualFrame(Blob(mimeType = mimeType, data = data.encodeToByteArray()), timestampMillis)

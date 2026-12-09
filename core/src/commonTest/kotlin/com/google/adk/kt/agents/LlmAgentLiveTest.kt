@@ -57,6 +57,7 @@ import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
@@ -445,6 +446,97 @@ class LlmAgentLiveTest {
         .that(audio < control && control < recording)
         .isTrue()
     }
+
+  /** The caller's audio chunk and image frame, sent before the model answers. */
+  private fun queueWithAudioAndAFrame() =
+    LiveRequestQueue().apply {
+      sendRealtime(
+        RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000", data = byteArrayOf(1)))
+      )
+      sendRealtime(RealtimeInput.Video(Blob(mimeType = "image/jpeg", data = byteArrayOf(2))))
+    }
+
+  /** Waits until the connection has the frame [queueWithAudioAndAFrame] sent, and so its audio. */
+  private val frameSent = AwaitSent("the caller's frame") { it is RealtimeInput.Video }
+
+  /** Each recording's author and mime type, in the order they were emitted. */
+  private fun List<Event>.recordings() = mapNotNull { event ->
+    event.content?.parts?.singleOrNull()?.fileData?.let { event.author to it.mimeType }
+  }
+
+  @Test
+  fun runLive_withSaveLiveBlob_savesTheFramesAfterTheTurnCompleteAndTheAudio(): Unit = runBlocking {
+    // The second turn waits on a reply to the frames, so only the first turn's end can save them.
+    val script =
+      listOf(
+        frameSent,
+        audioFrame(),
+        turnCompleteStep(),
+        AwaitSent("the caller's reply") { it is ContentInput },
+        turnCompleteStep(),
+      )
+    val queue = queueWithAudioAndAFrame()
+    var turnEnds = 0
+
+    val events =
+      runnerFor(DummyLiveModel(script))
+        .runLive("u", "s", queue, RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
+        .onEach {
+          if (it.content?.parts?.singleOrNull()?.fileData?.mimeType == "application/zip") {
+            queue.sendContent(userMessage("next"))
+          }
+          if (it.turnComplete && ++turnEnds == 2) queue.close()
+        }
+        .toList()
+
+    assertThat(events.recordings())
+      .containsExactly(
+        Role.USER to "audio/pcm;rate=16000",
+        "replier" to "audio/pcm;rate=24000",
+        Role.USER to "application/zip",
+      )
+      .inOrder()
+    // The turn's end goes out before its recordings, frames included.
+    val firstRecording = events.indexOfFirst { it.content?.parts?.singleOrNull()?.fileData != null }
+    assertThat(events.indexOfFirst { it.turnComplete }).isIn(0 until firstRecording)
+  }
+
+  @Test
+  fun runLive_withSaveLiveBlob_callerHangsUpBeforeTheTurnEnds_stillSavesTheFrames(): Unit =
+    runBlocking {
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(RealtimeInput.Video(Blob(mimeType = "image/jpeg", data = byteArrayOf(2))))
+      queue.close()
+
+      val events =
+        runnerFor(DummyLiveModel(listOf(frameSent)))
+          .runLive("u", "s", queue, RunConfig(live = LiveRunConfig(saveLiveBlob = true)))
+          .toList()
+
+      // No turn ended, so only the save at the hang-up keeps the frame.
+      assertThat(events.recordings()).containsExactly(Role.USER to "application/zip")
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_interruption_keepsTheFramesForTheTurnsEnd(): Unit = runBlocking {
+    val script = listOf(frameSent, Respond(LlmResponse(interrupted = true)), turnCompleteStep())
+
+    val events =
+      runUntilTurnsComplete(
+        runnerFor(DummyLiveModel(script)),
+        queueWithAudioAndAFrame(),
+        RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+      )
+
+    // The caller is mid-sentence at a barge-in, so its audio and frames wait for the turn's end.
+    val frames = events.indexOfFirst {
+      it.content?.parts?.singleOrNull()?.fileData?.mimeType == "application/zip"
+    }
+    assertThat(frames).isGreaterThan(events.indexOfFirst { it.turnComplete })
+    assertThat(events.recordings())
+      .containsExactly(Role.USER to "audio/pcm;rate=16000", Role.USER to "application/zip")
+      .inOrder()
+  }
 
   @Test
   fun runLive_withSaveLiveBlob_audioSentWithAnInterruption_isSavedWithTheAudioBeforeIt(): Unit =
