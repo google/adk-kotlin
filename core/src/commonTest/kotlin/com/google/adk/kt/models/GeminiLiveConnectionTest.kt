@@ -35,6 +35,7 @@ import com.google.genai.kotlin.types.GroundingChunk as SdkGroundingChunk
 import com.google.genai.kotlin.types.GroundingChunkWeb as SdkGroundingChunkWeb
 import com.google.genai.kotlin.types.GroundingMetadata as SdkGroundingMetadata
 import com.google.genai.kotlin.types.GroundingSupport as SdkGroundingSupport
+import com.google.genai.kotlin.types.LiveClientContextUpdate as SdkLiveClientContextUpdate
 import com.google.genai.kotlin.types.LiveServerContent as SdkLiveServerContent
 import com.google.genai.kotlin.types.LiveServerGoAway as SdkLiveServerGoAway
 import com.google.genai.kotlin.types.LiveServerMessage as SdkLiveServerMessage
@@ -379,6 +380,47 @@ class GeminiLiveConnectionTest {
     val parts = handle.clientContents.single().first.single().parts
     assertEquals(1, parts?.size)
     assertEquals("keep me", parts?.single()?.text)
+  }
+
+  @Test
+  fun sentMessages_countsEachMessageSent() = runBlocking {
+    // A resumption handle's consumed index numbers these messages, so the count must match it.
+    val audio = Blob(mimeType = "audio/pcm;rate=16000", data = byteArrayOf(1))
+    val answer = FunctionResponse(name = "f", response = mapOf("x" to 1), id = "1")
+    val withHistory = connection(RecordingSessionHandle())
+    val audioHistoryOnly = connection(RecordingSessionHandle())
+    val updated =
+      connection(
+        object : LiveSessionHandle by RecordingSessionHandle() {
+          override suspend fun sendContextUpdate(contextUpdate: SdkLiveClientContextUpdate) {}
+        }
+      )
+
+    withHistory.sendHistory(listOf(userMessage("earlier")))
+    updated.sendContextUpdate(tools = emptyList())
+    audioHistoryOnly.sendHistory(
+      listOf(Content(role = "user", parts = listOf(Part(inlineData = audio))))
+    )
+    audioHistoryOnly.sendContent(userMessage("hi"))
+    audioHistoryOnly.sendContent(
+      Content(role = "user", parts = listOf(Part(functionResponse = answer)))
+    )
+    audioHistoryOnly.sendRealtime(RealtimeInput.Audio(audio))
+    // Typed text goes out as realtime input; media of an unsupported type goes out not at all.
+    val byMimeType =
+      connection(
+        RecordingSessionHandle(),
+        capabilities = LlmCapabilities(liveRealtimeText = true, liveMediaByMimeType = true),
+      )
+    byMimeType.sendContent(userMessage("typed"))
+    byMimeType.sendRealtime(
+      RealtimeInput.Video(Blob(mimeType = "video/mp4", data = byteArrayOf(1)))
+    )
+
+    assertEquals(1L, byMimeType.sentMessages)
+    assertEquals(1L, withHistory.sentMessages)
+    assertEquals(3L, audioHistoryOnly.sentMessages)
+    assertEquals(1L, updated.sentMessages)
   }
 
   @Test

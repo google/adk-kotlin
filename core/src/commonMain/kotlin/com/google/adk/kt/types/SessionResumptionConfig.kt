@@ -25,9 +25,9 @@ import kotlinx.serialization.Serializable
  *
  * @property handle Resumption handle of a previous session to restore. If absent, a new session is
  *   started.
- * @property transparent Whether the server should report the last consumed client message index, so
- *   a reconnect can resume without replaying. Only honored on the Vertex backend; Gemini API
- *   clients reject it.
+ * @property transparent Whether the server should report which client messages each handle covers,
+ *   so a reconnect re-sends only the ones it does not. Only honored on the Vertex backend; Gemini
+ *   API clients reject it.
  */
 @Serializable
 data class SessionResumptionConfig(val handle: String? = null, val transparent: Boolean? = null)
