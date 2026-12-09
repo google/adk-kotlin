@@ -43,10 +43,11 @@ sealed interface TtsEvent {
   @ExperimentalCascadeLiveApi data class Audio(val chunk: AudioChunk) : TtsEvent
 
   /**
-   * Text whose audio was just emitted, which `CascadeLive` records as what the agent said.
+   * Text whose audio was just emitted, recorded by `CascadeLive` as what the agent said. Unlike a
+   * partial [SttEvent.Transcript], it never replaces earlier text.
    *
-   * @property text The text just synthesized, e.g. one sentence, with its surrounding whitespace:
-   *   the turn's record concatenates these as they are.
+   * @property text The text just synthesized (for example, one sentence), including its surrounding
+   *   whitespace; the turn's record concatenates these values as-is.
    */
   @ExperimentalCascadeLiveApi data class SpokenOutput(val text: String) : TtsEvent
 }
