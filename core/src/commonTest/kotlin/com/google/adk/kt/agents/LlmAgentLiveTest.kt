@@ -42,6 +42,7 @@ import com.google.adk.kt.testing.inputTranscription
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.modelParallelFunctionCallsResponse
+import com.google.adk.kt.testing.storedBytes
 import com.google.adk.kt.testing.storedEvents
 import com.google.adk.kt.testing.turnCompleteStep
 import com.google.adk.kt.testing.userMessage
@@ -443,6 +444,44 @@ class LlmAgentLiveTest {
       assertWithMessage("expected audio < control < recording, got $audio, $control, $recording")
         .that(audio < control && control < recording)
         .isTrue()
+    }
+
+  @Test
+  fun runLive_withSaveLiveBlob_audioSentWithAnInterruption_isSavedWithTheAudioBeforeIt(): Unit =
+    runBlocking {
+      fun audio(byte: Byte, interrupted: Boolean = false) =
+        Respond(
+          LlmResponse(
+            content =
+              modelMessage(
+                Part(inlineData = Blob(mimeType = "audio/pcm", data = byteArrayOf(byte)))
+              ),
+            interrupted = interrupted,
+          )
+        )
+      // The barge-in carries the model's last chunk; a bare interruption may follow it.
+      val script =
+        listOf(
+          audio(1),
+          audio(2, interrupted = true),
+          Respond(LlmResponse(interrupted = true)),
+          turnCompleteStep(),
+        )
+      val runner = runnerFor(DummyLiveModel(script))
+
+      val events =
+        runUntilTurnsComplete(
+          runner,
+          LiveRequestQueue(),
+          RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        )
+
+      val recording = events.single { it.content?.parts?.singleOrNull()?.fileData != null }
+      val saved =
+        runner.artifactService?.storedBytes(recording, SessionKey(runner.appName, "u", "s"))
+      assertThat(saved?.toList()).containsExactly(1.toByte(), 2.toByte()).inOrder()
+      // The interruption still goes out before the save, so the caller can stop playback at once.
+      assertThat(events.indexOfFirst { it.interrupted }).isIn(0 until events.indexOf(recording))
     }
 
   @Test

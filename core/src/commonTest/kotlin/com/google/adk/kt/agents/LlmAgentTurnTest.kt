@@ -4083,13 +4083,14 @@ class LlmAgentTurnTest {
   }
 
   @Test
-  fun runLive_withSaveLiveBlob_doesNotRecordTheInterruptedChunk() = runBlocking {
+  fun runLive_withSaveLiveBlob_recordsTheInterruptedChunkInTheBargeInsRecording() = runBlocking {
     val artifacts = InMemoryArtifactService()
     val connection =
       RecordingLiveConnection(
         listOf(
           LlmResponse(content = modelAudio(1, 2)),
           LlmResponse(content = modelAudio(3), interrupted = true),
+          LlmResponse(content = modelAudio(4)),
           turnComplete(),
         )
       )
@@ -4103,10 +4104,11 @@ class LlmAgentTurnTest {
 
     val events = agent.runLive(context).toList()
 
-    val recording = events.single { it.content?.parts?.firstOrNull()?.fileData != null }
+    // The barge-in saves the chunk it carried; audio after it goes to the turn end's recording.
+    val recordings = events.filter { it.content?.parts?.firstOrNull()?.fileData != null }
     assertEquals(
-      listOf<Byte>(1, 2),
-      artifacts.storedBytes(recording, context.session.key)?.toList(),
+      listOf(listOf<Byte>(1, 2, 3), listOf<Byte>(4)),
+      recordings.map { artifacts.storedBytes(it, context.session.key)?.toList() },
     )
   }
 

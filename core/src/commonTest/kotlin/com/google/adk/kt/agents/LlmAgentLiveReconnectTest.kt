@@ -1079,6 +1079,31 @@ class LlmAgentLiveReconnectTest {
   }
 
   @Test
+  fun runLive_withSaveLiveBlob_audioWithAnInterruptionDuringTheDrain_isRecordedOnce(): Unit =
+    runTest {
+      // The chunk that ends the drain joins the barge-in's recording, not the next connection's.
+      val run =
+        runThenResume(
+          listOf(
+            listOf(
+              handleUpdate("h-1"),
+              audio(1),
+              goAway(timeLeft = 30.seconds),
+              audio(2).copy(interrupted = true),
+              STALL_MARKER,
+            )
+          ),
+          config = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        )
+
+      val key = SessionKey(run.runner.appName, "u", "s")
+      val recordings = run.events.filter { it.content?.parts?.singleOrNull()?.fileData != null }
+      assertThat(recordings.map { run.runner.artifactService?.storedBytes(it, key)?.toList() })
+        .containsExactly(listOf<Byte>(1, 2))
+      assertThat(run.resumedAt).isNotNull()
+    }
+
+  @Test
   fun runLive_goAwayDuringASlowSend_cutsItAndKeepsReading(): Unit = runTest {
     // A send that hangs must not stop the reading; the cut chunk goes to the next connection.
     var slowed = false
@@ -2008,12 +2033,12 @@ class LlmAgentLiveReconnectTest {
     assertThat(run.resumedAt).isAtMost(250L)
   }
 
-  /** The model's speech as one audio chunk. */
-  private fun audio() =
+  /** The model's speech as one audio chunk holding [byte]. */
+  private fun audio(byte: Byte = 1) =
     LlmResponse(
       content =
         modelMessage(
-          Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = byteArrayOf(1)))
+          Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = byteArrayOf(byte)))
         )
     )
 

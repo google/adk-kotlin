@@ -1645,8 +1645,8 @@ internal class LlmAgentTurn(
       val lost = asksForHandover && !recordModelHandover(event, transferTo)
       // A handover that lost is stored without its transfer, and its answer reaches no model.
       val kept = if (lost) event.withoutTransfer() else event
-      // Before the emit, which a handoff can end the turn at; cut-off audio is left out.
-      if (!response.interrupted) cacheModelAudio(kept)
+      // Before the emit, which a handoff can end the turn at.
+      cacheModelAudio(kept)
       liveRun().markLiveModelMedia(nodePath(), kept)
       emitEvent(kept)
       // Once a background answer's handover won, nothing else reaches the model.
@@ -2149,11 +2149,9 @@ internal class LlmAgentTurn(
 
   /**
    * Writes the recorded audio out when a turn ends, emitting one event per recording after the
-   * control event. An interruption flushes only the model's side, since the caller is mid-sentence.
-   *
-   * The control event goes out first, as in ADK Go, so a slow artifact save cannot delay a
-   * barge-in; ADK Python waits for the save and, when it saved a recording, drops the control
-   * event.
+   * control event, whose own audio is already recorded. An interruption flushes only the model's
+   * side, since the caller is mid-sentence, and emits the `interrupted` event first so a slow
+   * artifact save cannot delay a barge-in.
    */
   private suspend fun flushAudioOnControlEvent(
     response: LlmResponse,

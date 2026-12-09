@@ -58,6 +58,7 @@ import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.nonBlockingTool
+import com.google.adk.kt.testing.storedBytes
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
@@ -235,6 +236,8 @@ private class LiveNodeConnection(
             interactionStatus = InteractionStatus.IN_PROGRESS,
           )
         )
+      turn.role == INTERRUPTED_TURN ->
+        emit(LlmResponse(content = turn.copy(role = Role.MODEL), interrupted = true))
       else -> emit(LlmResponse(content = turn, turnComplete = completesTurns))
     }
   }
@@ -308,6 +311,12 @@ private const val SPOKEN = "spoken"
 /** A script entry for a partial transcription of the model saying [text]. */
 private fun spoke(text: String) = Content(role = SPOKEN, parts = listOf(Part(text = text)))
 
+/** The role of a script entry the model sends with an interruption; see [interrupted]. */
+private const val INTERRUPTED_TURN = "interrupted"
+
+/** A script entry for [turn] arriving with an interruption, as when the user barges in. */
+private fun interrupted(turn: Content) = turn.copy(role = INTERRUPTED_TURN)
+
 /** A script entry for the model hearing the user say [text]. */
 private fun heard(text: String) = userMessage(text)
 
@@ -370,11 +379,14 @@ private fun List<Event>.recordings(): List<Event> = filter { event ->
 /** Whether this event carries inline audio. */
 private fun Event.hasAudio(): Boolean = content?.parts?.any { it.inlineData != null } == true
 
-/** A model turn that speaks a short audio chunk. */
-private fun audio() =
+/** A model turn that speaks a short audio chunk filled with [byte]. */
+private fun audio(byte: Byte = 0) =
   Content(
     role = Role.MODEL,
-    parts = listOf(Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(8)))),
+    parts =
+      listOf(
+        Part(inlineData = Blob(mimeType = "audio/pcm;rate=24000", data = ByteArray(8) { byte }))
+      ),
   )
 
 /** A short audio chunk without a role, as Gemini Live sends the model's speech. */
@@ -1433,6 +1445,37 @@ class WorkflowLiveTest {
         events.last { it.isolationScope == scope }.functionResponses().map { it.name },
       )
     }
+
+  @Test
+  fun taskNode_finishesWhileItsBargeInRecordingSaves_keepsTheInterruptedAudioOnce() = runBlocking {
+    // Arrange: the task's speech is cut off, and the barge-in saves both chunks slowly; the
+    // caller's reply draws finish_task, which ends the round while that save still runs.
+    val script = listOf(audio(1), interrupted(audio(2)), finishTask("result" to "memo"))
+    val model = LiveNodeModel("writer", listOf(script), completesTurns = false)
+    val writer = LlmAgent(name = "writer", model = model, mode = AgentMode.TASK)
+    val slowStore = SaveHookArtifactService { delay(200) }
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, started(writer)))),
+        queue,
+        runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+        artifactService = slowStore,
+      ) { event ->
+        if (event.hasAudio()) queue.sendContent(userMessage("go on"))
+      }
+
+    // Assert: finish_task ended the task, and one recording, by the task, holds both chunks.
+    assertEquals(mapOf("result" to "memo"), events.mapNotNull { it.output }.single())
+    val recording = events.recordings().single()
+    assertEquals("writer", recording.author)
+    assertEquals(
+      List<Byte>(8) { 1 } + List<Byte>(8) { 2 },
+      slowStore.storedBytes(recording, SessionKey("app", "user", "live"))?.toList(),
+    )
+  }
 
   @Test
   fun taskNode_cancelledWithAStreamAndAudio_storesThemInItsScopeWithTheRunsMetadata() =
