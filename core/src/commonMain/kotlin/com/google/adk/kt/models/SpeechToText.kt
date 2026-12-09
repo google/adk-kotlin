@@ -32,7 +32,8 @@ import kotlinx.coroutines.flow.Flow
 fun interface SpeechToText {
   /**
    * Returns the events recognized in [audio], emitting a final [SttEvent.Transcript] each time a
-   * complete user utterance has been recognized.
+   * complete user utterance has been recognized, or an empty one when interim transcripts get no
+   * final.
    */
   fun transcribe(audio: Flow<AudioChunk>): Flow<SttEvent>
 }
@@ -42,10 +43,11 @@ fun interface SpeechToText {
 sealed interface SttEvent {
   /**
    * A transcript of the current utterance, which `CascadeLive` forwards to the client as an input
-   * transcription; a final one is also sent to the model as the user's turn.
+   * transcription; a non-empty final one is also sent to the model as the user's turn.
    *
    * @property text While [partial], the whole hypothesis so far (not a delta), replacing the
-   *   previous one; otherwise the utterance's final transcript.
+   *   previous one; otherwise the utterance's final transcript, or empty if the utterance was
+   *   dropped without one.
    * @property partial Whether this is an interim result that a later transcript replaces.
    */
   @ExperimentalCascadeLiveApi
