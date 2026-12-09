@@ -41,7 +41,8 @@ import kotlinx.serialization.json.encodeToJsonElement
  * @property model The model to use for the request.
  * @property contents The contents of the request.
  * @property config The configuration for generating content.
- * @property toolsDict Internal mapping of tools added during request processing.
+ * @property toolsDict Internal list of tools added during request processing; read them by name
+ *   through [tools].
  * @property cacheConfig Context cache configuration for this request. When `null`, context caching
  *   is disabled for the request.
  * @property cacheMetadata Cache metadata carried over from previous requests, used to validate and
@@ -63,6 +64,13 @@ data class LlmRequest(
   val cacheableContentsTokenCount: Int? = null,
   val liveConnectConfig: LiveConnectConfig = LiveConnectConfig(),
 ) {
+  /**
+   * A read-only map of the tools added through [appendTools], keyed by name. A later tool with the
+   * same name replaces the earlier one. It also holds tools without a function declaration.
+   */
+  val tools: Map<String, BaseTool> by
+    lazy(LazyThreadSafetyMode.PUBLICATION) { toolsDict.associateBy { it.name } }
+
   /**
    * Appends tools to the request and merges any new function declarations.
    *

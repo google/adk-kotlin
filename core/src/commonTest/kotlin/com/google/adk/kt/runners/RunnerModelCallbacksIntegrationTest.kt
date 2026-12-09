@@ -126,6 +126,34 @@ class RunnerModelCallbacksIntegrationTest {
     assertTrue(request.contents.any { it.parts.any { p -> p.text == "INJECTED" } })
   }
 
+  /** A before-model callback can read the agent's tools by name from [LlmRequest.tools]. */
+  @Test
+  fun runAsync_beforeModelCallbackReadsRequestTools_seesAgentToolsByName(): Unit = runBlocking {
+    val weather = DummyTool(name = "weather")
+    val calculator = DummyTool(name = "calculator")
+    var seenTools: Map<String, BaseTool>? = null
+    val agent =
+      LlmAgent(
+        name = "test-agent",
+        model = DummyModel("mock-model") { flowOf(LlmResponse(content = modelMessage("ok"))) },
+        tools = listOf(weather, calculator),
+        beforeModelCallbacks =
+          listOf(
+            BeforeModelCallback { _, request ->
+              seenTools = request.tools
+              CallbackChoice.Continue(request)
+            }
+          ),
+      )
+    val runner = InMemoryRunner(agent = agent)
+
+    runner
+      .runAsync(userId = "user1", sessionId = "session1", newMessage = userMessage("hi"))
+      .toList()
+
+    assertEquals(mapOf("weather" to weather, "calculator" to calculator), seenTools)
+  }
+
   /** `afterModelCallback` must replace the model's response before it is published as an event. */
   @Test
   fun runAsync_afterModelCallback_replacesModelResponse() = runTest {

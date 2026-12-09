@@ -36,6 +36,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class LlmRequestTest {
@@ -157,6 +158,45 @@ class LlmRequestTest {
       }
     request = request.appendTools(listOf(tool))
     assertEquals(null, request.config.tools)
+  }
+
+  @Test
+  fun tools_emptyRequest_isEmpty() {
+    assertEquals(emptyMap<String, BaseTool>(), LlmRequest().tools)
+  }
+
+  @Test
+  fun tools_appendedTools_keyedByName() {
+    val tool1 = TestTool("tool1")
+    val tool2 = TestTool("tool2")
+
+    val request = LlmRequest().appendTools(listOf(tool1, tool2))
+
+    assertEquals(mapOf("tool1" to tool1, "tool2" to tool2), request.tools)
+  }
+
+  @Test
+  fun tools_laterSameNameTool_replacesEarlier() {
+    val first = TestTool("dup")
+    val second = TestTool("dup")
+
+    val request = LlmRequest().appendTools(listOf(first)).appendTools(listOf(second))
+
+    assertEquals(mapOf("dup" to second), request.tools)
+  }
+
+  @Test
+  fun tools_toolWithNoDeclaration_isIncluded() {
+    val noDecl =
+      object : BaseTool("noDecl", "desc") {
+        override fun declaration(): FunctionDeclaration? = null
+
+        override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = "noOp"
+      }
+
+    val request = LlmRequest().appendTools(listOf(noDecl))
+
+    assertSame(noDecl, request.tools["noDecl"])
   }
 
   @Test
