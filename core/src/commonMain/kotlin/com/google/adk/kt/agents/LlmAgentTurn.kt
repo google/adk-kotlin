@@ -34,6 +34,7 @@ import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.RealtimeInput
+import com.google.adk.kt.models.liveSocketLossCause
 import com.google.adk.kt.models.toTracePayload
 import com.google.adk.kt.models.withInlineDataSummarized
 import com.google.adk.kt.processors.LlmRequestProcessor
@@ -775,23 +776,34 @@ internal class LlmAgentTurn(
         }
       }
     } catch (e: Throwable) {
+      // The failure the connection raised, kept as it was so a run that cannot resume rethrows it.
+      val failure =
+        if (e is LiveSocketLost) {
+          e.cause.also { lost -> e.suppressedExceptions.forEach { lost.addSuppressed(it) } }
+        } else {
+          e
+        }
       // A failed open wraps its cause, so only then is the cause checked for a drop.
       val dropped =
-        e.isLiveTransportDrop() ||
+        e is LiveSocketLost ||
+          e.isLiveTransportDrop() ||
           (connection == null &&
             e !is CancellationException &&
-            e.cause?.isLiveTransportDrop() == true)
-      if (collectorFailed || !dropped) throw e
-      result.droppedBy = e
+            (e.cause?.isLiveTransportDrop() == true || e.liveSocketLossCause() != null))
+      if (collectorFailed || !dropped) throw failure
+      result.droppedBy = failure
     } finally {
       // The one teardown per connection, and it precedes any restart, transfer or reconnect.
       val unused = close()
     }
     // The teardown is uninterruptible, so re-check before opening any further connection.
     currentCoroutineContext().ensureActive()
-    // A write the connection outlived failed on its own, so only a later drop can still resume.
+    // A write the connection outlived failed on its own; only a lost socket can still resume.
     if (result.droppedBy == null && result.outlivedWriteFailure) {
-      result.writeFailure?.let { throw it }
+      result.writeFailure?.let { writeFailure ->
+        if (writeFailure.liveSocketLossCause() == null) throw writeFailure
+        result.droppedBy = writeFailure
+      }
     }
     return result
   }
@@ -968,8 +980,8 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Logs reconnect [attempt], or a [freshRestart] after a go-away, with [droppedBy]'s close code,
-   * and waits before it.
+   * Logs reconnect [attempt], or a [freshRestart] after a go-away, with [droppedBy]'s close code or
+   * lost socket's error type, and waits before it.
    *
    * @return false when the caller hung up while waiting, so the run ends instead.
    */
@@ -983,12 +995,15 @@ internal class LlmAgentTurn(
     if (freshRestart) {
       logger.info { "Restarting the live session fresh after a go-away with no handle to resume." }
     } else {
-      // A drop names its close code, even when a failed open wrapped it.
+      // A drop names its close code, even when a failed open wrapped it, or its socket error.
       val closeCode =
         (droppedBy as? GenAiApiException ?: droppedBy?.cause as? GenAiApiException)?.code
+      val socketLoss = droppedBy?.liveSocketLossCause()
       logger.info {
         "Reconnecting the live session (attempt $attempt of $MAX_RECONNECT_ATTEMPTS)." +
-          (closeCode?.let { " Close code $it." } ?: "")
+          (closeCode?.let { " Close code $it." }
+            ?: socketLoss?.let { " Socket lost (${it::class.simpleName})." }
+            ?: "")
       }
     }
     // Waiting before every reconnect and restart keeps a go-away-only server from spinning.
@@ -1305,6 +1320,14 @@ internal class LlmAgentTurn(
       var end: LiveTurnsEnd? = null
       connection
         .receive()
+        // Upstream only, so an IO error from a callback is never taken for a lost socket.
+        .catch { e ->
+          throw if (e !is CancellationException && e.liveSocketLossCause() != null) {
+            LiveSocketLost(e)
+          } else {
+            e
+          }
+        }
         .takeWhile { response ->
           if (liveTools?.isPaused == true) return@takeWhile false
           // Store any handle update as-is, so a withdrawn handle clears it, as ADK Python does.
@@ -2856,7 +2879,8 @@ private enum class LiveTurnsEnd {
  *   it resumes, restarts or continues after a go-away.
  * @property outlivedWriteFailure whether the receive loop was still running
  *   [CONNECTION_TEARDOWN_TIMEOUT] after the failed write, so the write failed on its own.
- * @property droppedBy the transport drop that ended the connection, which the run may resume.
+ * @property droppedBy the transport drop or lost socket that ended the connection, as the
+ *   connection raised it, which the run may resume.
  * @property writeFailed completed once a write fails, after which the sender writes nothing more to
  *   the connection.
  */
@@ -2876,6 +2900,11 @@ private class LiveAttemptResult {
 
 /** A connection write failure other than cancellation or a recoverable transport drop. */
 private class LiveWriteFailure(override val cause: Throwable) : Exception(cause)
+
+/**
+ * Marks a lost live socket that [LiveConnection.receive] raised, unwrapped before it is rethrown.
+ */
+private class LiveSocketLost(override val cause: Throwable) : Exception(cause)
 
 /**
  * One event on its way to the caller, with the signals that the emitter has taken it and that the
