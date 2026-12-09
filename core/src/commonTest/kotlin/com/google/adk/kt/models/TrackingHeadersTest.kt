@@ -15,6 +15,7 @@
  */
 package com.google.adk.kt.models
 
+import com.google.adk.kt.VERSION
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -174,6 +175,24 @@ class TrackingHeadersTest {
     assertEquals(
       mapOf("x-goog-api-client" to tag, "user-agent" to tag),
       TrackingHeaders.genAiSdkHeaders(env::get),
+    )
+  }
+
+  @Test
+  fun mergeInto_givenTags_addsOnlyTheGivenTagsEachHeaderLacks() {
+    val merged =
+      TrackingHeaders.mergeInto(
+        mapOf("User-Agent" to "my-app/1.0 google-adk/$VERSION", "X-Custom" to "v"),
+        tags = "${TrackingHeaders.ADK_TAG} extra/2",
+      )
+
+    assertEquals(
+      mapOf(
+        "X-Custom" to "v",
+        "x-goog-api-client" to "${TrackingHeaders.ADK_TAG} extra/2",
+        "user-agent" to "my-app/1.0 google-adk/$VERSION extra/2",
+      ),
+      merged,
     )
   }
 

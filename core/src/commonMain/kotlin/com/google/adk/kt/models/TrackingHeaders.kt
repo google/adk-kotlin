@@ -29,6 +29,9 @@ object TrackingHeaders {
   /** ADK's own tag without a runtime suffix: `google-adk/<ADK version>`. */
   const val ADK_TAG: String = "google-adk/$VERSION"
 
+  /** The tag on a cascaded live connection's reasoning requests. */
+  internal const val CASCADE_LIVE_TAG: String = "google-adk-cascade-live/$VERSION"
+
   /** [ADK_TAG] followed by `gl-kotlin/<Kotlin version>`. */
   @Deprecated("Omits the runtime suffix; build the value from adkTag() instead.")
   val VALUE: String = "$ADK_TAG gl-kotlin/${KotlinVersion.CURRENT}"
@@ -86,8 +89,14 @@ object TrackingHeaders {
     headers: Map<String, String>,
     env: (String) -> String? = ::getEnv,
     includeRuntimeTag: Boolean = true,
-  ): Map<String, String> {
-    val adkTags = "${adkTag(env, includeRuntimeTag)} gl-kotlin/${KotlinVersion.CURRENT}"
+  ): Map<String, String> =
+    mergeInto(headers, "${adkTag(env, includeRuntimeTag)} gl-kotlin/${KotlinVersion.CURRENT}")
+
+  /**
+   * Returns [headers] with each tracking header, matched case-insensitively, followed by every tag
+   * of [tags] whose name it lacks.
+   */
+  internal fun mergeInto(headers: Map<String, String>, tags: String): Map<String, String> {
     val callerValues = mutableMapOf<String, String>()
     return buildMap {
       for ((name, value) in headers) {
@@ -98,15 +107,15 @@ object TrackingHeaders {
           put(name, value)
         }
       }
-      for (name in HEADER_NAMES) put(name, extend(callerValues[name].orEmpty(), adkTags))
+      for (name in HEADER_NAMES) put(name, extend(callerValues[name].orEmpty(), tags))
     }
   }
 
-  /** Returns [callerValue] followed by each tag of [adkTags] whose name it lacks. */
-  private fun extend(callerValue: String, adkTags: String): String {
-    val tags = callerValue.split(' ').filter { it.isNotEmpty() }
-    val names = tags.mapTo(mutableSetOf()) { it.substringBefore('/') }
-    val missing = adkTags.split(' ').filter { it.substringBefore('/') !in names }
-    return (tags + missing).joinToString(" ")
+  /** Returns [callerValue] followed by each tag of [tags] whose name it lacks. */
+  private fun extend(callerValue: String, tags: String): String {
+    val callerTags = callerValue.split(' ').filter { it.isNotEmpty() }
+    val names = callerTags.mapTo(mutableSetOf()) { it.substringBefore('/') }
+    val missing = tags.split(' ').filter { it.isNotEmpty() && it.substringBefore('/') !in names }
+    return (callerTags + missing).joinToString(" ")
   }
 }

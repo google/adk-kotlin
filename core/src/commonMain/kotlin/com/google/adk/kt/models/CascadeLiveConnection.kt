@@ -19,6 +19,7 @@ package com.google.adk.kt.models
 
 import com.google.adk.kt.agents.TaskAgentTool
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
@@ -623,7 +624,7 @@ internal class CascadeLiveConnection(
   private fun streamText(turnRequest: LlmRequest, pendingCall: PendingCall): Flow<String> = flow {
     var streamed = false
     val texts =
-      model.generateContent(turnRequest, stream = true).transformWhile { response ->
+      generateReply(turnRequest).transformWhile { response ->
         if (!response.errorCode.isNullOrEmpty()) {
           // On `serial`, since the TTS may read the text on a dispatcher of its own.
           withContext(serial) { respond(response) }
@@ -657,6 +658,18 @@ internal class CascadeLiveConnection(
       }
     emitAll(texts)
   }
+
+  /**
+   * [model]'s streamed reply to [turnRequest]. A [Gemini] gets [TrackingHeaders.CASCADE_LIVE_TAG]
+   * on this call only, so the calls [stt] and [tts] make through it stay untagged.
+   */
+  @OptIn(FrameworkInternalApi::class)
+  private fun generateReply(turnRequest: LlmRequest): Flow<LlmResponse> =
+    if (model is Gemini) {
+      model.generateContent(turnRequest, stream = true, TrackingHeaders.CASCADE_LIVE_TAG)
+    } else {
+      model.generateContent(turnRequest, stream = true)
+    }
 
   /** Queues [response] for [receive], unless the connection has closed. */
   private fun respond(response: LlmResponse) {

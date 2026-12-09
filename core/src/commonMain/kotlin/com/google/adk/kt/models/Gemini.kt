@@ -228,6 +228,9 @@ internal constructor(
       contents: List<Content>,
       config: GenerateContentConfig,
     ): GenerateContentResponse
+
+    /** These models with [tag] added to the tracking headers of every request they send. */
+    fun withClientTag(tag: String): GeminiModels = this
   }
 
   internal class RealGeminiModels(
@@ -256,6 +259,16 @@ internal constructor(
       delegate
         .generateContent(model, contents.map { it.toGenaiSdk() }, config.toSdkRequest())
         .fromGenaiSdk()
+
+    @OptIn(FrameworkInternalApi::class)
+    override fun withClientTag(tag: String): GeminiModels {
+      // ADK's tag is in these options for a caller's client, else in the client's own headers.
+      val options = requestHttpOptions ?: HttpOptions()
+      return RealGeminiModels(
+        delegate,
+        options.copy(headers = TrackingHeaders.mergeInto(options.headers.orEmpty(), tag)),
+      )
+    }
 
     private fun GenerateContentConfig.toSdkRequest() =
       toGenaiSdk().copy(httpOptions = requestHttpOptions)
@@ -378,8 +391,25 @@ internal constructor(
     }
   }
 
+  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+    generate(request, stream, models)
+
+  /**
+   * As [generateContent], with [clientTag] added to the `x-goog-api-client` and `user-agent`
+   * headers of this call's requests alone.
+   */
+  internal fun generateContent(
+    request: LlmRequest,
+    stream: Boolean,
+    clientTag: String,
+  ): Flow<LlmResponse> = generate(request, stream, models.withClientTag(clientTag))
+
   @OptIn(FrameworkInternalApi::class)
-  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
+  private fun generate(
+    request: LlmRequest,
+    stream: Boolean,
+    sdkModels: GeminiModels,
+  ): Flow<LlmResponse> = flow {
     val preparedRequest = request.prepareGenerateContentRequest(vertexAi = client.enterprise)
 
     // The manager may rewrite the request to use a cache and returns metadata for the responses.
@@ -401,7 +431,7 @@ internal constructor(
       if (stream) {
         val aggregator = StreamingResponseAggregator()
 
-        models.generateContentStream(name, finalRequest.contents, finalRequest.config).collect {
+        sdkModels.generateContentStream(name, finalRequest.contents, finalRequest.config).collect {
           response ->
           logger.debug {
             "LLM Streaming Response chunk: ${response.candidates.size} candidates, " +
@@ -413,7 +443,7 @@ internal constructor(
         // After stream loop ends, emit final aggregated response with any cache metadata attached
         aggregator.aggregate()?.let { emit(it.copy(cacheMetadata = cacheMetadata)) }
       } else {
-        val response = models.generateContent(name, finalRequest.contents, finalRequest.config)
+        val response = sdkModels.generateContent(name, finalRequest.contents, finalRequest.config)
         logger.debug {
           "LLM Response: ${response.candidates.size} candidates, " +
             "finishReason=${response.candidates.firstOrNull()?.finishReason}"
