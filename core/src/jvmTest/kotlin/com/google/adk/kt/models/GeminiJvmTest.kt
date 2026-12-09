@@ -45,6 +45,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.genai.kotlin.Client
 import com.google.genai.kotlin.ClientException
 import com.google.genai.kotlin.GenAiApiException
+import com.google.genai.kotlin.ServerException
 import com.google.genai.kotlin.types.HttpOptions
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -675,6 +676,23 @@ class GeminiJvmTest {
       runBlocking { generateContentFlow(stream = true).collect { throw CollectorException() } }
     }
 
+    assertThat(mockServer.requestCount).isEqualTo(1)
+  }
+
+  @Test
+  fun generateContent_streamErrorEventAfterText_deliversTheTextFirst(): Unit = runBlocking {
+    mockServer.enqueue(
+      sse(responseJson("Hi"), """{"error":{"code":503,"message":"fake","status":"UNAVAILABLE"}}""")
+    )
+    val texts = mutableListOf<String?>()
+
+    assertFailsWith<ServerException> {
+      generateContentFlow(stream = true).collect { response ->
+        texts += response.content?.parts?.joinToString("") { it.text.orEmpty() }
+      }
+    }
+
+    assertThat(texts).containsExactly("Hi")
     assertThat(mockServer.requestCount).isEqualTo(1)
   }
 

@@ -241,9 +241,12 @@ internal constructor(
     ): Flow<GenerateContentResponse> =
       delegate
         .generateContentStream(model, contents.map { it.toGenaiSdk() }, config.toSdkRequest())
+        // A failure travels as an item behind the chunks before it, so none of them is dropped.
+        .map { Result.success(it) }
+        .catch { emit(Result.failure(it)) }
         // Keeps collector exceptions out of the SDK's resume-after-error catch, which would resend.
         .buffer(Channel.RENDEZVOUS)
-        .map { it.fromGenaiSdk() }
+        .map { it.getOrThrow().fromGenaiSdk() }
 
     override suspend fun generateContent(
       model: String,
