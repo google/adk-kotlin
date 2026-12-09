@@ -1016,6 +1016,21 @@ class HistoryRewriterProcessorTest {
   }
 
   @Test
+  fun rewrite_includeContentsNone_speechAfterItsTransferAndAStateWrite_doesNotStartTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", actions = EventActions(transferToAgent = "booking")),
+        Event(author = "router", actions = EventActions(stateDelta = mutableMapOf("k" to "v"))),
+        spoken("One moment.", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf("Book a table."), texts(contents).first())
+  }
+
+  @Test
   fun rewrite_includeContentsNone_speechAfterATransferAndAnotherBranchsEvent_doesNotStartTheTurn() {
     val events =
       listOf(

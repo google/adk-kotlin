@@ -17,7 +17,9 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.agents.LiveRequestQueue
+import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.runners.InMemoryRunner
@@ -32,12 +34,14 @@ import com.google.genai.kotlin.types.ActivityEnd as SdkActivityEnd
 import com.google.genai.kotlin.types.ActivityStart as SdkActivityStart
 import com.google.genai.kotlin.types.Blob as SdkBlob
 import com.google.genai.kotlin.types.Content as SdkContent
+import com.google.genai.kotlin.types.FunctionCall as SdkFunctionCall
 import com.google.genai.kotlin.types.FunctionResponse as SdkFunctionResponse
 import com.google.genai.kotlin.types.LiveConnectConfig as GenAiLiveConnectConfig
 import com.google.genai.kotlin.types.LiveServerContent as SdkLiveServerContent
 import com.google.genai.kotlin.types.LiveServerMessage as SdkLiveServerMessage
 import com.google.genai.kotlin.types.LiveServerSessionResumptionUpdate as SdkSessionResumptionUpdate
 import com.google.genai.kotlin.types.LiveServerSetupComplete as SdkLiveServerSetupComplete
+import com.google.genai.kotlin.types.LiveServerToolCall as SdkLiveServerToolCall
 import com.google.genai.kotlin.types.Part as SdkPart
 import com.google.genai.kotlin.types.Transcription as SdkTranscription
 import java.io.EOFException
@@ -50,6 +54,7 @@ import java.net.UnknownHostException
 import javax.net.ssl.SSLHandshakeException
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -60,6 +65,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Covers a live socket lost without a close frame, which the SDK raises as a raw IO error rather
@@ -369,6 +375,38 @@ class GeminiLiveSocketLossTest {
     assertThat(live.configs).hasSize(1)
   }
 
+  // Uses runTest so virtual time shows whether the loss cut the handover pause short.
+  @Test
+  fun runLive_socketLostDuringTheHandoverPause_keepsTheSpeechAndTransfersAtOnce() = runTest {
+    val router =
+      ScriptedLive({
+        ScriptedHandle(
+          listOf(
+            SETUP_COMPLETE,
+            handleUpdate("h-1"),
+            transferCall("helper"),
+            outputTranscription("One moment."),
+          ),
+          EOFException("peer closed"),
+        )
+      })
+    val helper =
+      LlmAgent(name = "helper", description = "h", model = gemini(ScriptedLive(answering())))
+    val agent = LlmAgent(name = "router", model = gemini(router), subAgents = listOf(helper))
+    val runConfig = RunConfig(live = LiveRunConfig(handoverDelay = 1.minutes))
+    val events = mutableListOf<Event>()
+
+    InMemoryRunner(agent = agent).runLive("u", "s", LiveRequestQueue(), runConfig).first { event ->
+      events += event
+      event.content?.parts?.any { it.text == ANSWER } == true
+    }
+
+    assertThat(router.configs).hasSize(1)
+    val spoken = events.mapNotNull { it.outputTranscription?.takeIf { t -> t.finished == true } }
+    assertThat(spoken.map { it.text }).containsExactly("One moment.")
+    assertThat(testScheduler.currentTime).isLessThan(1.minutes.inWholeMilliseconds)
+  }
+
   companion object {
     private const val ANSWER = "after the loss"
     private val SETUP_COMPLETE = SdkLiveServerMessage(setupComplete = SdkLiveServerSetupComplete())
@@ -376,6 +414,21 @@ class GeminiLiveSocketLossTest {
     private fun outputTranscription(text: String) =
       SdkLiveServerMessage(
         serverContent = SdkLiveServerContent(outputTranscription = SdkTranscription(text = text))
+      )
+
+    private fun transferCall(agentName: String) =
+      SdkLiveServerMessage(
+        toolCall =
+          SdkLiveServerToolCall(
+            functionCalls =
+              listOf(
+                SdkFunctionCall(
+                  id = "t1",
+                  name = "transfer_to_agent",
+                  args = mapOf("agent_name" to JsonPrimitive(agentName)),
+                )
+              )
+          )
       )
 
     private fun handleUpdate(handle: String) =
