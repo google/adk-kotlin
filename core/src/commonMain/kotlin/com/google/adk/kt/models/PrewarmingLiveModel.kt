@@ -62,11 +62,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * already-open connection (a spare) instead of waiting for a new session. Spares open without a
  * system instruction or tools and receive them during [connect] via
  * [LiveConnection.sendContextUpdate], so prewarming works only with models whose live connections
- * accept context updates, such as Gemini 3.x Live models. On other models, such as Gemini 2.5 Live
- * models, a [connect] call that takes a spare fails when the server ends the session with an error
- * (1007) after the update, unless `updateCheckWindow` is set, in which case the pool detects the
- * refusal on [Gemini] spares, keeps no spares, and falls back to opening a new connection for every
- * [connect] call.
+ * accept context updates, such as Gemini 3.0+ Live models. A connection that refuses the update
+ * itself, as [Gemini] does for a model whose [LlmCapabilities.liveContextUpdates] is false (such as
+ * a Gemini 2.5 Live model), makes the pool keep no spares and open a new connection for that
+ * [connect] call and every later one.
  *
  * @param model The model whose live connections this pool keeps open.
  * @param spares Number of open connections to keep per setup (default 1); must be positive. Each
@@ -75,9 +74,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   a third waits for a new connection to open.
  * @param maxSetups Maximum number of setups that keep spares (default 8); must be positive. A setup
  *   covers everything a request uses to connect except its history, system instruction, and tools
- *   (such as the model, voice, and response modalities), so agents that differ only in instruction
- *   and tools share a setup. With `maxSetups = 2`, connecting with setups A, B, and then C closes
- *   the spares for A, the least recently requested setup.
+ *   (such as the model and its capabilities, voice, and response modalities), so agents that differ
+ *   only in instruction and tools share a setup. With `maxSetups = 2`, connecting with setups A, B,
+ *   and then C closes the spares for A, the least recently requested setup.
  * @param keepWarmFor How long after a setup's last [connect] or [prewarm] the pool keeps replacing
  *   spares that reach `maxSpareAge` or are ended by the server (default 30 minutes); must be
  *   positive, or null to never replace them. After that window, those spares are closed without
@@ -100,7 +99,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * @param updateCheckWindow How long the pool waits for the server to end a [Gemini] spare's session
  *   after sending a test context update (a check the pool runs until one spare passes), or null
  *   (the default) to skip the check for models known to accept context updates. Set it, for example
- *   to 1 second, when the model may not accept context updates, such as a Gemini 2.5 Live model,
+ *   to 1 second, when the server may still end a session over an update that the connection sent,
  *   where null makes calls that take a spare fail; once the server ends a checked spare's session
  *   with an error (1007), the pool keeps no spares, while a spare that ends otherwise is dropped
  *   and the next one is checked. When set, it must be finite, positive, and longer than the server
@@ -164,34 +163,40 @@ class PrewarmingLiveModel(
   // Setups and requests are immutable, and the mutex guards the pool, so crossing threads is safe.
   @Suppress("UnsafeCoroutineCrossing")
   override suspend fun connect(request: LlmRequest): LiveConnection {
+    // Name the pool's model if the request has none, so its capabilities reach the connection.
+    val forModel = if (request.model == null) request.copy(model = model) else request
     // A resuming connect continues one particular session, so no spare can stand in for it.
-    if (!request.liveConnectConfig.sessionResumption?.handle.isNullOrEmpty()) {
-      return model.connect(request)
+    if (!forModel.liveConnectConfig.sessionResumption?.handle.isNullOrEmpty()) {
+      return model.connect(forModel)
     }
-    val setup = setupOf(request)
+    val setup = setupOf(forModel)
     val connection =
       try {
-        takeLive(setup, request) ?: model.connect(request)
+        takeLive(setup, forModel) ?: model.connect(forModel)
       } catch (e: Throwable) {
         // A setup that got no connection must not hold a place with no spares.
         withContext(NonCancellable) { forgetIfEmpty(setup) }
         throw e
       }
-    scope.launch { topUp(setup, request.forSpare(), onlyIfPooled = false) }
+    scope.launch { topUp(setup, forModel.forSpare(), onlyIfPooled = false) }
     return connection
   }
 
   /**
    * Starts opening spares for live agents using [liveRunConfig] and [generateContentConfig], so
    * even their first [connect] can take one. An agent whose request config differs (for example,
-   * when its output schema is applied) still opens its first connection directly.
+   * when its output schema is applied), or whose model reports other capabilities, still opens its
+   * first connection directly.
    */
   // The request is immutable, and the mutex guards the pool, so crossing threads is safe.
   @Suppress("UnsafeCoroutineCrossing")
   @JvmOverloads
   fun prewarm(liveRunConfig: LiveRunConfig, generateContentConfig: GenerateContentConfig? = null) {
     val config = generateContentConfig ?: GenerateContentConfig()
-    val live = LiveConnectConfig().forAgent(RunConfig(live = liveRunConfig), config)
+    // The same capabilities the spare's setup records, so a matching agent builds this config.
+    val live =
+      LiveConnectConfig()
+        .forAgent(RunConfig(live = liveRunConfig), config, model.resolvedCapabilities)
     val request =
       LlmRequest(
         model = model,
@@ -283,7 +288,12 @@ class PrewarmingLiveModel(
   }
 
   private fun setupOf(request: LlmRequest) =
-    Setup(request.model?.name ?: model.name, request.forSpare().config, request.liveConnectConfig)
+    Setup(
+      request.model?.name ?: model.name,
+      request.forSpare().config,
+      request.liveConnectConfig,
+      request.model?.resolvedCapabilities ?: model.resolvedCapabilities,
+    )
 
   /**
    * Takes spares of [setup], at most as many as it keeps, until one is still open and accepts
@@ -421,9 +431,9 @@ class PrewarmingLiveModel(
       }
 
     /**
-     * Sends [spare] a no-op context update and throws [UnsupportedOperationException] if the server
-     * ends the session within [updateCheckWindow] for refusing it, as happens on models that do not
-     * accept context updates.
+     * Sends [spare] a no-op context update and throws [UnsupportedOperationException] if the
+     * connection refuses it or the server ends the session within [updateCheckWindow] for refusing
+     * it, as happens on models that do not accept context updates.
      */
     private suspend fun checkUpdatesAccepted(spare: LiveConnection) {
       val window = updateCheckWindow ?: return
@@ -650,6 +660,8 @@ private data class Setup(
   val model: String,
   val config: GenerateContentConfig,
   val liveConnectConfig: LiveConnectConfig,
+  // A connection follows its request model's capabilities, so a spare serves only the same ones.
+  val capabilities: LlmCapabilities,
 )
 
 /** Returns a spare request with no history, instruction, or tools; the taker sends the history. */

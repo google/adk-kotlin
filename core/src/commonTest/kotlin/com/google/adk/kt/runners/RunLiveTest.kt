@@ -75,6 +75,7 @@ import com.google.adk.kt.types.LiveConnectConfig
 import com.google.adk.kt.types.LiveServerSessionResumptionUpdate
 import com.google.adk.kt.types.Modality
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.ProactivityConfig
 import com.google.adk.kt.types.UsageMetadata
 import com.google.adk.kt.workflow.Edge
 import com.google.adk.kt.workflow.Node
@@ -275,17 +276,26 @@ class RunLiveTest {
   private fun RunConfig.off() =
     copy(live = live.copy(inputAudioTranscription = null, outputAudioTranscription = null))
 
-  /** Runs a live turn under [runConfig] on a root with [subAgents], returning its live config. */
+  /** Runs a live turn under [runConfig] on [model] with [subAgents], returning its config. */
   private suspend fun liveConnectConfigFor(
     runConfig: RunConfig,
     subAgents: List<BaseAgent> =
       listOf(LlmAgent(name = "child", model = turnOnlyModel("child-model"))),
+    model: DummyLiveModel = DummyLiveModel(simpleAudioTurn()),
   ): LiveConnectConfig {
-    val model = DummyLiveModel(simpleAudioTurn())
     val root = LlmAgent(name = "root", model = model, subAgents = subAgents)
     val unused = runLiveWith(InMemoryRunner(agent = root), runConfig)
     return model.connectRequests.single().liveConnectConfig
   }
+
+  private val dialogSettings =
+    RunConfig(
+      live =
+        LiveRunConfig(
+          enableAffectiveDialog = true,
+          proactivity = ProactivityConfig(proactiveAudio = true),
+        )
+    )
 
   /**
    * Records each event the runner asks to append once [beforeAppend] returns, before the delegate
@@ -455,6 +465,31 @@ class RunLiveTest {
       )
     assertThat(config.inputAudioTranscription).isNull()
     assertThat(config.outputAudioTranscription).isNull()
+  }
+
+  @Test
+  fun runLive_gemini3LiveOrAboveModel_leavesAffectiveDialogAndProactivityUnset(): Unit =
+    runBlocking {
+      // Gemini 3.0+ Live refuses a setup that asks for affective dialog; proactivity goes with it.
+      val model = DummyLiveModel(simpleAudioTurn(), "gemini-3.8-live")
+
+      val config = liveConnectConfigFor(dialogSettings, model = model)
+
+      assertThat(config.enableAffectiveDialog).isNull()
+      assertThat(config.proactivity).isNull()
+    }
+
+  @Test
+  fun runLive_otherLiveModels_passAffectiveDialogAndProactivityThrough(): Unit = runBlocking {
+    for (name in listOf("gemini-3.5-live-translate-preview", "gemini-live-2.5-flash")) {
+      val config =
+        liveConnectConfigFor(dialogSettings, model = DummyLiveModel(simpleAudioTurn(), name))
+
+      assertWithMessage(name).that(config.enableAffectiveDialog).isTrue()
+      assertWithMessage(name)
+        .that(config.proactivity)
+        .isEqualTo(ProactivityConfig(proactiveAudio = true))
+    }
   }
 
   @Test

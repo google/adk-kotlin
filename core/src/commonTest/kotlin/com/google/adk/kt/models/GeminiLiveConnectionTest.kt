@@ -75,6 +75,10 @@ private const val GEMINI_3_8_LIVE = "gemini-3.8-live"
 
 private val FINAL_INPUT_TRANSCRIPTION = LlmCapabilities(liveFinalInputTranscription = true)
 
+private val MEDIA_BY_MIME_TYPE = LlmCapabilities(liveMediaByMimeType = true)
+
+private val REALTIME_TEXT = LlmCapabilities(liveRealtimeText = true)
+
 /** Covers the send translation, frame fan-out and close behavior of [GeminiLiveConnection]. */
 class GeminiLiveConnectionTest {
 
@@ -435,6 +439,93 @@ class GeminiLiveConnectionTest {
       ),
       handle.realtimeInputs,
     )
+  }
+
+  @Test
+  fun sendRealtime_mediaByMimeType_sendsAudioAsAudioAndImagesAsVideo() = runBlocking {
+    val handle = RecordingSessionHandle()
+    val live = connection(handle, capabilities = MEDIA_BY_MIME_TYPE)
+
+    live.sendRealtime(RealtimeInput.Audio(Blob(mimeType = "audio/pcm;rate=16000")))
+    live.sendRealtime(RealtimeInput.Video(Blob(mimeType = "image/jpeg")))
+    live.sendRealtime(RealtimeInput.Audio(Blob(data = "pcm".encodeToByteArray())))
+
+    // Audio with no mime type gets the default input format before it is routed.
+    assertEquals(
+      listOf("audio:audio/pcm;rate=16000", "video:image/jpeg", "audio:audio/pcm;rate=16000"),
+      handle.realtimeInputs,
+    )
+  }
+
+  @Test
+  fun sendRealtime_mediaByMimeTypeAudioCarryingAnImage_sendsItAsVideo() = runBlocking {
+    val handle = RecordingSessionHandle()
+
+    connection(handle, capabilities = MEDIA_BY_MIME_TYPE)
+      .sendRealtime(RealtimeInput.Audio(Blob(mimeType = "image/jpeg")))
+
+    assertEquals(listOf("video:image/jpeg"), handle.realtimeInputs)
+  }
+
+  @Test
+  fun sendRealtime_mediaByMimeTypeVideoThatIsNotAnImage_sendsNothing() = runBlocking {
+    val handle = RecordingSessionHandle()
+
+    connection(handle, capabilities = MEDIA_BY_MIME_TYPE)
+      .sendRealtime(RealtimeInput.Video(Blob(mimeType = "video/mp4")))
+
+    assertEquals(emptyList(), handle.realtimeInputs)
+  }
+
+  @Test
+  fun sendRealtime_defaultCapabilitiesVideoThatIsNotAnImage_stillSendsItAsVideo() = runBlocking {
+    val handle = RecordingSessionHandle()
+
+    connection(handle).sendRealtime(RealtimeInput.Video(Blob(mimeType = "video/mp4")))
+
+    assertEquals(listOf("video:video/mp4"), handle.realtimeInputs)
+  }
+
+  @Test
+  fun sendContent_realtimeTextSingleText_goesAsRealtimeText() = runBlocking {
+    val handle = RecordingSessionHandle()
+
+    connection(handle, capabilities = REALTIME_TEXT).sendContent(userMessage("hello"))
+
+    assertEquals(listOf("text:hello"), handle.realtimeInputs)
+    assertTrue(handle.clientContents.isEmpty())
+  }
+
+  @Test
+  fun sendContent_realtimeTextOtherContent_keepsItsUsualFrames() = runBlocking {
+    val handle = RecordingSessionHandle()
+    val live = connection(handle, capabilities = REALTIME_TEXT)
+
+    live.sendContent(userMessage("half a thought"), partial = true)
+    live.sendContent(userMessage(Part(text = "one"), Part(text = "two")))
+    live.sendContent(userMessage(""))
+    live.sendContent(
+      userMessage(Part(inlineData = Blob(mimeType = "image/jpeg", data = ByteArray(4))))
+    )
+    live.sendContent(
+      userMessage(
+        Part(functionResponse = FunctionResponse(name = "f", response = mapOf("x" to 1), id = "1"))
+      )
+    )
+
+    assertEquals(listOf(false, true, true, true), handle.clientContents.map { it.second })
+    assertEquals(listOf("1"), handle.toolResponses.single().map { it.id })
+    assertTrue(handle.realtimeInputs.isEmpty())
+  }
+
+  @Test
+  fun sendContent_defaultCapabilitiesSingleText_goesAsClientContent() = runBlocking {
+    val handle = RecordingSessionHandle()
+
+    connection(handle).sendContent(userMessage("hello"))
+
+    assertEquals(listOf(true), handle.clientContents.map { it.second })
+    assertTrue(handle.realtimeInputs.isEmpty())
   }
 
   @Test

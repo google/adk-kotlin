@@ -26,7 +26,14 @@ class LlmCapabilitiesTest {
   fun toBuilder_build_equalsCopy() {
     // Arrange: every property set to a non-default value.
     val capabilities =
-      LlmCapabilities(outputSchemaAndTools = true, liveFinalInputTranscription = true)
+      LlmCapabilities(
+        outputSchemaAndTools = true,
+        liveFinalInputTranscription = true,
+        liveAffectiveDialogAndProactivity = false,
+        liveRealtimeText = true,
+        liveMediaByMimeType = true,
+        liveContextUpdates = false,
+      )
 
     // Act & Assert
     assertEquals(capabilities.copy(), capabilities.toBuilder().build())

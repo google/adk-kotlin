@@ -24,7 +24,9 @@ import com.google.adk.kt.agents.LoopAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.openLiveRun
+import com.google.adk.kt.models.LlmCapabilities
 import com.google.adk.kt.models.LlmRequest
+import com.google.adk.kt.models.Model
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.testSession
@@ -276,6 +278,52 @@ class BasicRequestProcessorTest {
     assertEquals(settings.sessionResumption, live.sessionResumption)
     assertEquals(settings.contextWindowCompression, live.contextWindowCompression)
     assertEquals(settings.avatarConfig, live.avatarConfig)
+  }
+
+  @Test
+  fun run_customModelWithoutAffectiveDialogAndProactivity_leavesThemUnset() = runBlocking {
+    // The model's capabilities decide, so an alias can opt out of what its setup would refuse.
+    val model =
+      object : Model by DummyModel("my-live-alias") {
+        override val capabilities = LlmCapabilities(liveAffectiveDialogAndProactivity = false)
+      }
+
+    val live = liveConnectConfigWithDialogSettings(model)
+
+    assertNull(live.enableAffectiveDialog)
+    assertNull(live.proactivity)
+  }
+
+  @Test
+  fun run_gemini3LiveNameWithDefaultCapabilities_passesAffectiveDialogAndProactivityThrough() =
+    runBlocking {
+      // Only the capabilities are read, so a name that would derive false changes nothing here.
+      val model =
+        object : Model by DummyModel("gemini-3.8-live") {
+          override val capabilities = LlmCapabilities()
+        }
+
+      val live = liveConnectConfigWithDialogSettings(model)
+
+      assertEquals(true, live.enableAffectiveDialog)
+      assertEquals(ProactivityConfig(proactiveAudio = true), live.proactivity)
+    }
+
+  /**
+   * Builds the live config of an agent on [model] that asks for affective dialog and proactivity.
+   */
+  private suspend fun liveConnectConfigWithDialogSettings(model: Model): LiveConnectConfig {
+    val runConfig =
+      RunConfig(
+        live =
+          LiveRunConfig(
+            enableAffectiveDialog = true,
+            proactivity = ProactivityConfig(proactiveAudio = true),
+          )
+      )
+    val agent = LlmAgent(name = "test", model = model)
+    val context = InvocationContext(session = testSession(), runConfig = runConfig, agent = agent)
+    return BasicRequestProcessor().process(context, LlmRequest()).liveConnectConfig
   }
 
   @Test

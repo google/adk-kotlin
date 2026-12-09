@@ -47,6 +47,17 @@ internal fun isGeminiLiveTranslate(modelName: String?): Boolean {
   return id.startsWith("gemini-") && "-live-translate" in id
 }
 
+/** Whether [modelName] names a Gemini model before 3.0, such as `gemini-live-2.5-flash`. */
+internal fun isGeminiBefore3(modelName: String?): Boolean {
+  if (modelName.isNullOrEmpty()) return false
+  val id = extractModelName(modelName)
+  // Some Live ids put the version after `live`, as in `gemini-live-2.5-flash-native-audio`.
+  val major = geminiMajorVersion(id.replaceFirst(LIVE_PREFIX, "gemini-")) ?: return false
+  return major < 3
+}
+
+private val LIVE_PREFIX = Regex("^gemini-live-")
+
 /**
  * The major version in the Gemini model id [id], such as 3 for `gemini-3.8-live`, or null when [id]
  * is not a Gemini id or no release version such as `3`, `3.8` or `v4` follows `gemini-`.
@@ -63,8 +74,16 @@ private val RELEASE_VERSION = Regex("[vV]?(\\d+)(\\.\\d+)*")
  * The capabilities ADK assumes for a model named [name], with [outputSchemaAndTools] decided by the
  * caller.
  */
-internal fun capabilitiesForName(name: String, outputSchemaAndTools: Boolean): LlmCapabilities =
-  LlmCapabilities(
+internal fun capabilitiesForName(name: String, outputSchemaAndTools: Boolean): LlmCapabilities {
+  val gemini3Live = isGemini3LiveOrAbove(name)
+  val liveTranslate = isGeminiLiveTranslate(name)
+  return LlmCapabilities(
     outputSchemaAndTools = outputSchemaAndTools,
-    liveFinalInputTranscription = isGemini3LiveOrAbove(name),
+    liveFinalInputTranscription = gemini3Live,
+    liveAffectiveDialogAndProactivity = !gemini3Live,
+    liveRealtimeText = gemini3Live,
+    liveMediaByMimeType = gemini3Live || liveTranslate,
+    // False only for names known to refuse; endpoints, aliases and unknown names go to the server.
+    liveContextUpdates = !isGeminiBefore3(name) && !liveTranslate,
   )
+}

@@ -18,6 +18,7 @@ package com.google.adk.kt.models
 
 import com.google.adk.kt.artifacts.isAdkLiveArtifact
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.Part
@@ -162,7 +163,7 @@ internal class GeminiLiveConnection(
   pumpContext: CoroutineContext = EmptyCoroutineContext,
   // Whether the session runs on Vertex AI, where sent contents must not carry part metadata.
   private val vertexAi: Boolean = false,
-  // What the model supports, which decides how its input transcription is delivered.
+  // What the model supports, which decides how input is sent and its transcription delivered.
   private val capabilities: LlmCapabilities = LlmCapabilities(),
 ) : SingleCollectorLiveConnection(), ContextUpdateRefusalSignal {
 
@@ -564,6 +565,12 @@ internal class GeminiLiveConnection(
       session.sendToolResponse(functionResponses.map { it.toGenaiSdk() })
       return
     }
+    val text = input.content.parts.singleOrNull()?.text
+    if (capabilities.liveRealtimeText && !input.partial && !text.isNullOrEmpty()) {
+      // The model takes typed text as realtime input; client content there only seeds context.
+      session.sendRealtimeInput(text = text)
+      return
+    }
     session.sendClientContent(
       listOf(input.content.forBackend().toGenaiSdk()),
       turnComplete = !input.partial,
@@ -579,17 +586,40 @@ internal class GeminiLiveConnection(
         val blob =
           input.blob.takeUnless { it.mimeType.isNullOrBlank() }
             ?: input.blob.copy(mimeType = DEFAULT_AUDIO_INPUT_MIME_TYPE)
-        session.sendRealtimeInput(audio = blob.toGenaiSdk())
+        if (capabilities.liveMediaByMimeType) {
+          sendByMimeType(blob)
+        } else {
+          session.sendRealtimeInput(audio = blob.toGenaiSdk())
+        }
       }
-      is RealtimeInput.Video -> session.sendRealtimeInput(video = input.blob.toGenaiSdk())
+      is RealtimeInput.Video -> {
+        if (capabilities.liveMediaByMimeType) {
+          sendByMimeType(input.blob)
+        } else {
+          session.sendRealtimeInput(video = input.blob.toGenaiSdk())
+        }
+      }
       RealtimeInput.AudioStreamEnd -> session.sendRealtimeInput(audioStreamEnd = true)
       RealtimeInput.ActivityStart -> session.sendRealtimeInput(activityStart = GenAiActivityStart())
       RealtimeInput.ActivityEnd -> session.sendRealtimeInput(activityEnd = GenAiActivityEnd())
     }
   }
 
-  // No model-name check: a model that rejects updates closes the session, and receive() throws.
+  /** Sends audio as audio and images as video; any other media is dropped with a warning. */
+  private suspend fun sendByMimeType(blob: Blob) {
+    val mimeType = blob.mimeType.orEmpty()
+    when {
+      mimeType.startsWith("audio/") -> session.sendRealtimeInput(audio = blob.toGenaiSdk())
+      mimeType.startsWith("image/") -> session.sendRealtimeInput(video = blob.toGenaiSdk())
+      else -> logger.warn { "Dropped realtime media of unsupported mime type '$mimeType'." }
+    }
+  }
+
   override suspend fun sendContextUpdate(systemInstruction: Content?, tools: List<Tool>?) {
+    // A model without context updates closes the session on one, so refuse it here.
+    if (!capabilities.liveContextUpdates) {
+      throw UnsupportedOperationException("$modelVersion takes no context updates.")
+    }
     require(systemInstruction != null || tools != null) {
       "A context update needs a system instruction or tools."
     }

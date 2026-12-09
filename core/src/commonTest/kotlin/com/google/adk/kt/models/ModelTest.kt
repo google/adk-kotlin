@@ -227,22 +227,68 @@ class ModelTest {
   }
 
   @Test
-  fun capabilitiesForName_liveNames_deriveFinalInputTranscription() {
-    // Arrange: a name ADK knows nothing special about derives the constructor default.
+  fun isGeminiBefore3_modelNames_matchOnlyGeminiIdsBefore3() {
+    // Arrange
     val expected =
       mapOf(
-        "gemini-3.8-live" to true,
-        "gemini-live-2.5-flash" to false,
+        "gemini-1.5-pro" to true,
+        "gemini-2.0-flash-live-001" to true,
+        "gemini-2.5-flash-live" to true,
+        // The Live form with the version after `live`.
+        "gemini-live-2.5-flash-native-audio" to true,
+        "gemini-live-2.5-flash" to true,
+        "models/gemini-2.5-flash-live" to true,
+        "models/gemini-live-2.5-flash-native-audio" to true,
+        "projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash-live" to true,
+        "projects/p/locations/global/publishers/google/models/gemini-live-2.5-flash" to true,
+        "gemini-3.8-live" to false,
+        "gemini-4-live" to false,
         "gemini-3.5-live-translate-preview" to false,
-        "projects/p/locations/us-central1/endpoints/123" to false,
         "my-live-alias" to false,
+        "gemini-live-test" to false,
+        "gemini-exp-1206" to false,
+        "projects/p/locations/us-central1/endpoints/1234567890" to false,
+        "" to false,
       )
 
     // Act
+    val decided = expected.keys.associateWith { isGeminiBefore3(it) }
+
+    // Assert
+    assertEquals(expected, decided)
+    assertEquals(false, isGeminiBefore3(null))
+  }
+
+  @Test
+  fun capabilitiesForName_liveNames_deriveLiveCapabilities() {
+    // Arrange: a name ADK knows nothing special about derives the constructor defaults.
+    val gemini3Live =
+      LlmCapabilities(
+        liveFinalInputTranscription = true,
+        liveAffectiveDialogAndProactivity = false,
+        liveRealtimeText = true,
+        liveMediaByMimeType = true,
+      )
+    val before3 = LlmCapabilities(liveContextUpdates = false)
+    val translate = LlmCapabilities(liveMediaByMimeType = true, liveContextUpdates = false)
+    val expected =
+      mapOf(
+        "gemini-3.8-live" to gemini3Live,
+        "projects/p/locations/us-central1/publishers/google/models/gemini-3.8-live" to gemini3Live,
+        "gemini-4-live" to gemini3Live,
+        "gemini-live-2.5-flash" to before3,
+        "gemini-live-2.5-flash-native-audio" to before3,
+        "gemini-3.5-live-translate-preview" to translate,
+        "gemini-4-live-translate" to translate,
+        "projects/p/locations/us-central1/endpoints/123" to LlmCapabilities(),
+        "my-live-alias" to LlmCapabilities(),
+        "gemini-live-test" to LlmCapabilities(),
+        "" to LlmCapabilities(),
+      )
+
+    // Act: outputSchemaAndTools is the caller's, so it is set to the constructor default.
     val decided =
-      expected.keys.associateWith {
-        capabilitiesForName(it, outputSchemaAndTools = false).liveFinalInputTranscription
-      }
+      expected.keys.associateWith { capabilitiesForName(it, outputSchemaAndTools = false) }
 
     // Assert
     assertEquals(expected, decided)

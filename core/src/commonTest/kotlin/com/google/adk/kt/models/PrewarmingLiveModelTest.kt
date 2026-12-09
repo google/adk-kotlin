@@ -33,6 +33,7 @@ import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.LiveConnectConfig
 import com.google.adk.kt.types.LiveServerGoAway
 import com.google.adk.kt.types.Modality
+import com.google.adk.kt.types.ProactivityConfig
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Tool
 import kotlin.concurrent.atomics.AtomicBoolean
@@ -64,6 +65,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -215,11 +217,10 @@ class PrewarmingLiveModelTest {
     private val updateGate: suspend (Int) -> Unit = {},
     private val endOnUpdate: Set<Int> = emptySet(),
     private val endWithoutRefusalOnUpdate: Set<Int> = emptySet(),
+    override val name: String = "fake-live-model",
   ) : Model {
     private val requested = AtomicReference<List<LlmRequest>>(emptyList())
     private val opened = AtomicReference<List<FakeConnection>>(emptyList())
-
-    override val name = "fake-live-model"
 
     /** Every connect request, oldest first, including the failed ones. */
     val requests: List<LlmRequest>
@@ -1379,6 +1380,27 @@ class PrewarmingLiveModelTest {
   }
 
   @Test
+  fun connect_requestWithoutModel_connectsWithTheWrappedModelsCapabilities() = runBlocking {
+    val inner = FakeLiveModel()
+    val reported = inner.capabilities.copy(liveRealtimeText = !inner.capabilities.liveRealtimeText)
+    val wrapper =
+      object : Model by inner {
+        override val capabilities = reported
+      }
+    newPool(wrapper).use { prewarming ->
+      val connection = prewarming.connect(LlmRequest())
+      // The direct open, then the spare topped up for its setup.
+      eventually { inner.requests.size >= 2 }
+
+      assertSame(inner.connections[0], connection)
+      assertEquals(
+        listOf(reported, reported),
+        inner.requests.take(2).map { it.model?.resolvedCapabilities },
+      )
+    }
+  }
+
+  @Test
   fun prewarm_liveAgentsFirstConnect_takesTheSpareAndSwitchesIt() = runBlocking {
     val model = FakeLiveModel()
     val liveRunConfig = LiveRunConfig(responseModalities = listOf(Modality.AUDIO))
@@ -1410,6 +1432,91 @@ class PrewarmingLiveModelTest {
       assertTrue(model.requests.all { it.config.systemInstruction == null })
     }
   }
+
+  @Test
+  fun prewarm_gemini3LiveOrAboveAgentWithAffectiveDialogAndProactivity_takesTheSpare() =
+    runBlocking {
+      // Both are left unset on Gemini 3.0+ Live, so the spare's setup must leave them unset too.
+      val model = FakeLiveModel(name = "gemini-3.8-live")
+      val liveRunConfig =
+        LiveRunConfig(
+          enableAffectiveDialog = true,
+          proactivity = ProactivityConfig(proactiveAudio = true),
+        )
+      newPool(model).use { prewarming ->
+        prewarming.prewarm(liveRunConfig)
+        eventually { model.connections.size == 1 }
+        val agent =
+          LlmAgent(
+            name = "greeter",
+            model = prewarming,
+            instruction = Instruction("Greet the caller."),
+          )
+
+        val run = launch {
+          val unused =
+            InMemoryRunner(agent = agent)
+              .runLive("u", "s", LiveRequestQueue(), RunConfig(live = liveRunConfig))
+              .toList()
+        }
+        eventually { model.connections[0].contextUpdates.isNotEmpty() && model.requests.size == 2 }
+        run.cancelAndJoin()
+
+        assertTrue(model.requests.all { it.config.systemInstruction == null })
+        assertTrue(
+          model.requests.all {
+            it.liveConnectConfig.enableAffectiveDialog == null &&
+              it.liveConnectConfig.proactivity == null
+          }
+        )
+      }
+    }
+
+  @Test
+  fun prewarm_agentModelReportingOtherCapabilities_opensItsOwnConnection() = runBlocking {
+    // A connection follows its request model's capabilities, so a spare opened for others cannot
+    // serve it.
+    assertTrue(firstConnectTakesTheSpare { pool -> pool })
+    assertFalse(
+      firstConnectTakesTheSpare { pool ->
+        object : Model by pool {
+          override val capabilities =
+            pool.capabilities.copy(liveRealtimeText = !pool.capabilities.liveRealtimeText)
+        }
+      }
+    )
+  }
+
+  /**
+   * Prewarms a pool, runs a live agent on the model [agentModel] makes of it, and returns whether
+   * its first connect took the prewarmed spare.
+   */
+  private suspend fun firstConnectTakesTheSpare(agentModel: (PrewarmingLiveModel) -> Model) =
+    coroutineScope {
+      val model = FakeLiveModel()
+      newPool(model).use { prewarming ->
+        prewarming.prewarm(LiveRunConfig())
+        eventually { model.connections.size == 1 }
+        val agent =
+          LlmAgent(
+            name = "greeter",
+            model = agentModel(prewarming),
+            instruction = Instruction("Greet the caller."),
+          )
+
+        val run = launch {
+          val unused =
+            InMemoryRunner(agent = agent)
+              .runLive("u", "s", LiveRequestQueue(), RunConfig(live = LiveRunConfig()))
+              .toList()
+        }
+        // At least two: a direct open is followed at once by a spare for the agent's setup.
+        eventually { model.requests.size >= 2 }
+        run.cancelAndJoin()
+        // A taken spare receives the agent's instruction as a context update.
+        model.connections[0].contextUpdates.isNotEmpty()
+      }
+    }
 
   @Test
   fun generateContent_delegatesToTheWrappedModel() = runBlocking {

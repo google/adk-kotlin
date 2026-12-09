@@ -29,12 +29,31 @@ import kotlin.jvm.JvmStatic
  * @property liveFinalInputTranscription Whether the model's live sessions send each input
  *   transcription once, already complete. When true, ADK's Gemini live connections deliver each one
  *   finished on arrival instead of joining pieces until the turn ends.
+ * @property liveAffectiveDialogAndProactivity Whether the model's live setup accepts affective
+ *   dialog and proactivity. When false, ADK leaves `enableAffectiveDialog` and `proactivity` unset
+ *   in an agent's live config, since such a model refuses a setup that asks for them; when true, it
+ *   passes them through.
+ * @property liveRealtimeText Whether the model takes typed user text as realtime input. When true,
+ *   ADK's Gemini live connections send a complete single-text message that way instead of as client
+ *   content, since such a model takes client content only as context.
+ * @property liveMediaByMimeType Whether the model takes audio only as audio and images only as
+ *   video. When true, ADK's Gemini live connections route realtime media by MIME type and drop
+ *   other media with a warning; when false, each input goes on the audio or video field it was sent
+ *   as.
+ * @property liveContextUpdates Whether the model's live sessions may take
+ *   [LiveConnection.sendContextUpdate]. When false, ADK's Gemini live connections throw
+ *   [UnsupportedOperationException] instead of sending an update the server would end the session
+ *   over.
  */
 data class LlmCapabilities
 @JvmOverloads
 constructor(
   val outputSchemaAndTools: Boolean = false,
   val liveFinalInputTranscription: Boolean = false,
+  val liveAffectiveDialogAndProactivity: Boolean = true,
+  val liveRealtimeText: Boolean = false,
+  val liveMediaByMimeType: Boolean = false,
+  val liveContextUpdates: Boolean = true,
 ) {
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -46,6 +65,10 @@ constructor(
     Builder()
       .outputSchemaAndTools(outputSchemaAndTools)
       .liveFinalInputTranscription(liveFinalInputTranscription)
+      .liveAffectiveDialogAndProactivity(liveAffectiveDialogAndProactivity)
+      .liveRealtimeText(liveRealtimeText)
+      .liveMediaByMimeType(liveMediaByMimeType)
+      .liveContextUpdates(liveContextUpdates)
 
   /**
    * Fluent builder for [LlmCapabilities], provided primarily for Java callers. Any property left
@@ -56,6 +79,10 @@ constructor(
   class Builder {
     private var outputSchemaAndTools: Boolean = false
     private var liveFinalInputTranscription: Boolean = false
+    private var liveAffectiveDialogAndProactivity: Boolean = true
+    private var liveRealtimeText: Boolean = false
+    private var liveMediaByMimeType: Boolean = false
+    private var liveContextUpdates: Boolean = true
 
     fun outputSchemaAndTools(outputSchemaAndTools: Boolean): Builder = apply {
       this.outputSchemaAndTools = outputSchemaAndTools
@@ -65,10 +92,31 @@ constructor(
       this.liveFinalInputTranscription = liveFinalInputTranscription
     }
 
+    fun liveAffectiveDialogAndProactivity(liveAffectiveDialogAndProactivity: Boolean): Builder =
+      apply {
+        this.liveAffectiveDialogAndProactivity = liveAffectiveDialogAndProactivity
+      }
+
+    fun liveRealtimeText(liveRealtimeText: Boolean): Builder = apply {
+      this.liveRealtimeText = liveRealtimeText
+    }
+
+    fun liveMediaByMimeType(liveMediaByMimeType: Boolean): Builder = apply {
+      this.liveMediaByMimeType = liveMediaByMimeType
+    }
+
+    fun liveContextUpdates(liveContextUpdates: Boolean): Builder = apply {
+      this.liveContextUpdates = liveContextUpdates
+    }
+
     fun build(): LlmCapabilities =
       LlmCapabilities(
         outputSchemaAndTools = outputSchemaAndTools,
         liveFinalInputTranscription = liveFinalInputTranscription,
+        liveAffectiveDialogAndProactivity = liveAffectiveDialogAndProactivity,
+        liveRealtimeText = liveRealtimeText,
+        liveMediaByMimeType = liveMediaByMimeType,
+        liveContextUpdates = liveContextUpdates,
       )
   }
 

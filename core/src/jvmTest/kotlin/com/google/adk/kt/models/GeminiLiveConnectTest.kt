@@ -130,6 +130,15 @@ class GeminiLiveConnectTest {
     override suspend fun closeSession() {}
   }
 
+  /** A [ParkingHandle] that records each context update sent on it. */
+  private class UpdateRecordingHandle : LiveSessionHandle by ParkingHandle() {
+    val updates = mutableListOf<GenAiLiveClientContextUpdate>()
+
+    override suspend fun sendContextUpdate(contextUpdate: GenAiLiveClientContextUpdate) {
+      updates += contextUpdate
+    }
+  }
+
   /**
    * Records the order of shutdown, and models the SDK turning a cancelled read into an API error.
    *
@@ -260,8 +269,11 @@ class GeminiLiveConnectTest {
   /**
    * A [Gemini] whose live opener returns [handle], so [Gemini.connect] can be exercised offline.
    */
-  private fun geminiReturning(handle: LiveSessionHandle): Gemini =
-    gemini().apply {
+  private fun geminiReturning(
+    handle: LiveSessionHandle,
+    name: String = "gemini-live-test",
+  ): Gemini =
+    gemini(name).apply {
       live =
         object : Gemini.GeminiLive {
           override suspend fun connect(
@@ -462,7 +474,8 @@ class GeminiLiveConnectTest {
     )
 
   // An explicit key, never null: null makes the SDK fall back to environment variables.
-  private fun gemini() = Gemini(name = "gemini-live-test", apiKey = "fake-key-for-test")
+  private fun gemini(name: String = "gemini-live-test") =
+    Gemini(name = name, apiKey = "fake-key-for-test")
 
   private fun requestWithAgentConfig() =
     LlmRequest(
@@ -528,6 +541,36 @@ class GeminiLiveConnectTest {
       }
     assertEquals(true, firstHeard(live, LlmRequest())?.finished)
     assertEquals(false, firstHeard(live, LlmRequest(model = optOut))?.finished)
+  }
+
+  @Test
+  fun connect_wrapperAllowingContextUpdates_sendsThem() = runBlocking {
+    // The request model's capabilities decide, so a wrapper can allow them on a refusing model.
+    val handle = UpdateRecordingHandle()
+    val older = geminiReturning(handle, name = "gemini-live-2.5-flash")
+    val takesUpdates =
+      object : Model by older {
+        override val capabilities = older.capabilities.copy(liveContextUpdates = true)
+      }
+    val connection = older.connect(LlmRequest(model = takesUpdates))
+
+    connection.sendContextUpdate(tools = emptyList())
+    connection.closeSession()
+
+    assertEquals(1, handle.updates.size)
+  }
+
+  @Test
+  fun connect_modelKnownToTakeNoUpdates_refusesContextUpdates() = runBlocking {
+    val handle = UpdateRecordingHandle()
+    val connection = geminiReturning(handle, name = "gemini-live-2.5-flash").connect(LlmRequest())
+
+    assertFailsWith<UnsupportedOperationException> {
+      connection.sendContextUpdate(tools = emptyList())
+    }
+    connection.closeSession()
+
+    assertTrue(handle.updates.isEmpty())
   }
 
   @Test

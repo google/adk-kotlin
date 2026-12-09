@@ -95,9 +95,12 @@ class GeminiLiveSendTest {
     }
   }
 
-  private fun connectionOn(model: String): Pair<GeminiLiveConnection, RecordingSession> {
+  private fun connectionOn(
+    model: String,
+    capabilities: LlmCapabilities = LlmCapabilities(),
+  ): Pair<GeminiLiveConnection, RecordingSession> {
     val session = RecordingSession()
-    return GeminiLiveConnection(session, modelVersion = model) to session
+    return GeminiLiveConnection(session, model, capabilities = capabilities) to session
   }
 
   @Test
@@ -322,8 +325,23 @@ class GeminiLiveSendTest {
   }
 
   @Test
+  fun sendContextUpdate_modelThatTakesNoUpdates_throwsWithoutSending(): Unit = runBlocking {
+    val (connection, session) = connectionOn(MODEL, LlmCapabilities(liveContextUpdates = false))
+
+    val error =
+      assertFailsWith<UnsupportedOperationException> {
+        connection.sendContextUpdate(tools = emptyList())
+      }
+
+    // Checked before the arguments, so an empty update is refused the same way.
+    assertFailsWith<UnsupportedOperationException> { connection.sendContextUpdate() }
+    assertThat(error).hasMessageThat().contains(MODEL)
+    assertThat(session.calls).isEmpty()
+  }
+
+  @Test
   fun sendContextUpdate_anyModelName_isLeftToTheServer(): Unit = runBlocking {
-    // No model-name check: a model that takes no updates rejects one on the session.
+    // Only capabilities are read, so any name with default capabilities sends the update.
     val (connection, session) = connectionOn("gemini-2.5-flash-native-audio")
 
     connection.sendContextUpdate(tools = emptyList())
