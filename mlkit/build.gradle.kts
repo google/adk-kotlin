@@ -43,7 +43,9 @@ version =
 
 dependencies {
   implementation(project(":google-adk-kotlin-core"))
+  implementation(libs.google.mlkit.genai.common)
   implementation(libs.google.mlkit.genai.prompt)
+  implementation(libs.google.mlkit.genai.schema)
   // GenaiPromptConversions uses androidx.core.net.toUri to turn file URIs into ImageParts.
   implementation(libs.androidx.core)
 

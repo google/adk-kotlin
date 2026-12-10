@@ -24,7 +24,7 @@ google-cloud-storage = "2.61.0"
 google-firebase-platform = "35.0.2"
 google-genai-kotlin = "2.5.0"
 google-gson = "2.14.0"
-google-mlkit-genai = "1.0.0-beta3"
+google-mlkit-genai = "1.0.0"
 google-services = "4.4.4"
 google-truth = "1.4.5"
 gradle-test-retry = "1.6.5"
@@ -98,7 +98,9 @@ google-firebase-platform = { module = "com.google.firebase:firebase-bom", versio
 google-flogger-extensions = { module = "com.google.flogger:google-extensions", version.ref = "flogger" }
 google-genai-kotlin = { module = "com.google.genai:google-genai-kotlin", version.ref = "google-genai-kotlin" }
 google-gson = { module = "com.google.code.gson:gson", version.ref = "google-gson" }
+google-mlkit-genai-common = { module = "com.google.mlkit:genai-common", version.ref = "google-mlkit-genai" }
 google-mlkit-genai-prompt = { module = "com.google.mlkit:genai-prompt", version.ref = "google-mlkit-genai" }
+google-mlkit-genai-schema = { module = "com.google.mlkit:genai-schema", version.ref = "google-mlkit-genai" }
 google-truth = { module = "com.google.truth:truth", version.ref = "google-truth" }
 jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
 jackson-datatype-jsr310 = { module = "com.fasterxml.jackson.datatype:jackson-datatype-jsr310", version.ref = "jackson" }

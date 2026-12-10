@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+@file:OptIn(ExperimentalGenAiApi::class)
+
 package com.google.adk.kt.mlkit
 
 import androidx.core.net.toUri
@@ -21,17 +23,30 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
+import com.google.adk.kt.types.FunctionCall as AdkFunctionCall
+import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.ThinkingConfig
 import com.google.adk.kt.types.ThinkingLevel
+import com.google.adk.kt.types.Tool
+import com.google.adk.kt.types.Type
+import com.google.mlkit.genai.common.ExperimentalGenAiApi
+import com.google.mlkit.genai.common.FunctionArgValue
+import com.google.mlkit.genai.common.FunctionCall as MlKitFunctionCall
 import com.google.mlkit.genai.prompt.Candidate
 import com.google.mlkit.genai.prompt.Content as MlKitContent
+import com.google.mlkit.genai.prompt.FunctionCallPart
+import com.google.mlkit.genai.prompt.FunctionResponsePart
 import com.google.mlkit.genai.prompt.GenerateContentRequest
 import com.google.mlkit.genai.prompt.GenerateContentResponse
 import com.google.mlkit.genai.prompt.ImagePart
 import com.google.mlkit.genai.prompt.SystemInstruction
 import com.google.mlkit.genai.prompt.TextPart
+import com.google.mlkit.genai.schema.tools.FunctionDeclaration as MlKitFunctionDeclaration
+import com.google.mlkit.genai.schema.tools.FunctionSchema as MlKitFunctionSchema
+import com.google.mlkit.genai.schema.tools.FunctionType
 
 /** Separator between grouped text segments and system-instruction parts. */
 internal const val instructionSeparator = "\n\n"
@@ -63,7 +78,9 @@ internal fun LlmRequest.systemInstructionText(): String? =
 internal object GenaiPromptConversions {
   private val logger = LoggerFactory.getLogger(GenaiPromptConversions::class)
 
-  /** Guidance prepended to the system instruction for multi-turn requests. */
+  /**
+   * Guidance prepended to the system instruction for multi-turn requests that carry role markers.
+   */
   private val multiTurnSystemInstruction =
     "The conversation history below prefixes each turn with a role marker, \"[user]:\" or " +
       "\"[model]:\". The markers only label who spoke. Two rules about them are absolute:\n" +
@@ -72,27 +89,48 @@ internal object GenaiPromptConversions {
       "2. Write only your own reply: never continue the transcript with another turn, and never " +
       "reproduce an earlier turn unless the user asks you to quote or summarize it."
 
+  /** Whether this request declares functions or carries function calls or responses. */
+  private fun LlmRequest.usesFunctionCalling(): Boolean =
+    config.tools.orEmpty().any { !it.functionDeclarations.isNullOrEmpty() } ||
+      contents.any { content ->
+        content.parts.any { it.functionCall != null || it.functionResponse != null }
+      }
+
+  /** Whether each turn keeps its native role instead of using a `[role]:` marker. */
+  private fun LlmRequest.usesNativeRoles(): Boolean {
+    return usesFunctionCalling()
+  }
+
   /**
    * Converts an [LlmRequest] to a [GenerateContentRequest].
    *
-   * The public ML Kit Prompt API has no per-turn role, so multi-turn requests prefix each turn's
-   * text with a `[role]:` marker and prepend [multiTurnSystemInstruction] explaining the markers.
-   * Thinking is enabled unless the request has no [ThinkingConfig] or sets `thinkingBudget = 0`.
+   * When the request uses function calling, each turn keeps its native role, function declarations
+   * become tools, and function calls and responses in history become native parts. AICore applies
+   * per-turn roles only to these requests and to requests that use its session cache, so any other
+   * multi-turn request prefixes each turn's text with a `[role]:` marker and prepends
+   * [multiTurnSystemInstruction].
    */
   internal fun LlmRequest.toGenerateContentRequest(): GenerateContentRequest {
-    val isMultiTurn = contents.size > 1
-    val mlKitContents = contents.mapNotNull { it.toMlKitContent(includeRoleMarkers = isMultiTurn) }
+    val nativeRoles = usesNativeRoles()
+    val roleMarkers = !nativeRoles && contents.size > 1
+    val mlKitContents = contents.mapNotNull {
+      it.toMlKitContent(nativeRole = nativeRoles, roleMarker = roleMarkers)
+    }
 
     // ML Kit requires at least one content; fall back to an empty text prompt.
     val requestContents = mlKitContents.ifEmpty {
       listOf(MlKitContent.builder().addPart(TextPart("")).build())
     }
 
-    // For multi-turn requests, prepend the guidance that explains the `[role]:` markers.
+    // Multi-turn requests with role markers get the guidance that explains the markers.
     val systemText =
-      listOfNotNull(multiTurnSystemInstruction.takeIf { isMultiTurn }, systemInstructionText())
+      listOfNotNull(multiTurnSystemInstruction.takeIf { roleMarkers }, systemInstructionText())
         .joinToString(instructionSeparator)
         .takeIf { it.isNotEmpty() }
+
+    val tools = config.tools.orEmpty()
+    tools.forEach { it.logUnsupportedToolKinds() }
+    val declarations = tools.flatMap { it.functionDeclarations.orEmpty() }.map { it.toMlKit() }
 
     val builder = GenerateContentRequest.Builder(requestContents)
 
@@ -103,69 +141,177 @@ internal object GenaiPromptConversions {
       config.maxOutputTokens?.let { maxOutputTokens = it }
       systemText?.let { systemInstruction = SystemInstruction(it) }
       enableThinking = config.thinkingConfig.enablesThinking()
+      if (declarations.isNotEmpty()) dynamicTools = declarations
+    }
+
+    if (config.toolConfig?.functionCallingConfig != null) {
+      // Debug, not warn: a config-level fact that would otherwise be logged on every request.
+      logger.debug {
+        "Ignoring config.toolConfig.functionCallingConfig: the ML Kit Prompt API has no tool " +
+          "configuration, so allowedFunctionNames and streamFunctionCallArguments have no effect."
+      }
     }
 
     return builder.build()
   }
 
+  /** Logs the built-in tools the on-device model cannot run. */
+  private fun Tool.logUnsupportedToolKinds() {
+    val unsupported = buildList {
+      if (googleSearch != null) add("googleSearch")
+      if (googleMaps != null) add("googleMaps")
+      if (retrieval != null) add("retrieval")
+      if (urlContext != null) add("urlContext")
+      if (codeExecution != null) add("codeExecution")
+    }
+    if (unsupported.isNotEmpty()) {
+      // Debug, not warn: a config-level fact that would otherwise be logged on every request.
+      logger.debug {
+        "Ignoring built-in tools $unsupported: the ML Kit Prompt API only accepts function " +
+          "declarations."
+      }
+    }
+  }
+
   /**
-   * Maps an ADK [Content] (turn) to an ML Kit [MlKitContent], preserving the original order of
-   * parts: consecutive text parts are joined with "\n\n", and image parts keep their position
-   * relative to the text. Thought parts are dropped. Returns `null` if the turn has no text or
-   * image left.
+   * Maps an ADK [Content] turn to an ML Kit [MlKitContent], or returns `null` if nothing is left to
+   * send.
    *
-   * When [includeRoleMarkers] is true, a `[role]:` marker is attached to the start of the turn (as
-   * a prefix on the first text, or as a leading text part if the turn starts with an image).
-   * Function-call and function-response parts are dropped: the public ML Kit API cannot carry them.
+   * Parts preserve their order: consecutive text parts are joined with "\n\n", and image,
+   * function-call, and function-response parts keep their position relative to the text. With
+   * [nativeRole], the turn's role is set natively; with [roleMarker], the turn starts with a
+   * `[role]:` marker instead.
    */
-  private fun Content.toMlKitContent(includeRoleMarkers: Boolean): MlKitContent? {
+  private fun Content.toMlKitContent(nativeRole: Boolean, roleMarker: Boolean): MlKitContent? {
     val builder = MlKitContent.builder()
+    if (nativeRole) builder.setRole(mlKitRole())
+
     val textGroup = StringBuilder()
     var addedPart = false
     // The `[role]:` marker to attach to the start of the turn; consumed once emitted.
-    var pendingMarker = if (includeRoleMarkers) "[${role ?: Role.USER}]:" else null
+    var pendingMarker = if (roleMarker) "[${role ?: Role.USER}]:" else null
 
     fun flushText() {
       if (textGroup.isEmpty()) return
       val marker = pendingMarker
-      val text =
-        if (marker != null) {
-          pendingMarker = null
-          "$marker $textGroup"
-        } else {
-          textGroup.toString()
-        }
-      builder.addPart(TextPart(text))
+      pendingMarker = null
+      builder.addPart(TextPart(if (marker != null) "$marker $textGroup" else textGroup.toString()))
       textGroup.setLength(0)
       addedPart = true
     }
 
     for (part in parts) {
-      // Dropped rather than replayed because ML Kit cannot take one back: its request `Part` is a
-      // sealed class with no thought flag, so a thought sent again would read to the model as
-      // something it had said out loud, and would spend the device's small context saying it.
-      if (part.thought == true) continue
       val text = part.text
-      if (!text.isNullOrEmpty()) {
+      val functionCall = part.functionCall
+      val functionResponse = part.functionResponse
+
+      // ML Kit Part has no thought flag: skip thoughts; keep calls/responses the model expects.
+      val isThought = part.thought == true
+      if (isThought && functionCall == null && functionResponse == null) continue
+
+      if (!text.isNullOrEmpty() && !isThought) {
         if (textGroup.isNotEmpty()) textGroup.append(instructionSeparator)
         textGroup.append(text)
         continue
       }
-      val imagePart = part.toImagePartOrNull() ?: continue
+
+      // Decoded only here, so a dropped thought image or a text part never builds a bitmap.
+      val mlKitPart =
+        part.toImagePartOrNull()
+          ?: functionCall?.let { FunctionCallPart(it.toMlKit()) }
+          ?: functionResponse?.let {
+            FunctionResponsePart(id = it.id, name = it.name, response = it.response)
+          }
+          ?: continue
       flushText()
-      val marker = pendingMarker
-      if (marker != null) {
+      pendingMarker?.let {
         pendingMarker = null
-        builder.addPart(TextPart(marker))
-        addedPart = true
+        builder.addPart(TextPart(it))
       }
-      builder.addPart(imagePart)
+      builder.addPart(mlKitPart)
       addedPart = true
     }
     flushText()
 
     return if (addedPart) builder.build() else null
   }
+
+  /** This turn's native ML Kit role; ML Kit has no system role for history, so it gets `user`. */
+  private fun Content.mlKitRole(): Int =
+    when (role) {
+      Role.MODEL -> MlKitContent.Role.MODEL
+      Role.SYSTEM -> {
+        logger.warn {
+          "ML Kit has no system role for conversation history, so a system turn is sent as a " +
+            "user turn; use LlmRequest.config.systemInstruction instead."
+        }
+        MlKitContent.Role.USER
+      }
+      else -> MlKitContent.Role.USER
+    }
+
+  private fun FunctionDeclaration.toMlKit(): MlKitFunctionDeclaration {
+    return MlKitFunctionDeclaration(
+      name = name,
+      description = description,
+      parameters = parameters?.toMlKit(),
+      responseSchema = response?.toMlKit(),
+    )
+  }
+
+  /**
+   * Converts an ADK [Schema] to an ML Kit [MlKitFunctionSchema], forwarding every field ML Kit
+   * supports. [Schema.default] is appended to the description and [Schema.additionalProperties] is
+   * dropped, as neither has an ML Kit counterpart.
+   */
+  private fun Schema.toMlKit(): MlKitFunctionSchema {
+    return MlKitFunctionSchema(
+      type = toMlKitType(),
+      description = descriptionWithDefault(),
+      properties = properties?.mapValues { (_, schema) -> schema.toMlKit() },
+      required = required,
+      enum = enum,
+      format = format,
+      nullable = nullable,
+      items = items?.toMlKit(),
+      minItems = minItems,
+      maxItems = maxItems,
+      minimum = minimum,
+      maximum = maximum,
+      minLength = minLength,
+      maxLength = maxLength,
+      pattern = pattern,
+      anyOf = anyOf?.map { it.toMlKit() },
+      title = title,
+      minProperties = minProperties,
+      maxProperties = maxProperties,
+    )
+  }
+
+  /**
+   * Returns [Schema.description] with a note for [Schema.default], which ML Kit's schema cannot
+   * represent.
+   */
+  private fun Schema.descriptionWithDefault(): String? {
+    val base = description?.takeIf { it.isNotEmpty() }
+    val defaultNote = default?.let { "Default: $it." }
+    return listOfNotNull(base, defaultNote).joinToString(" ").ifEmpty { null }
+  }
+
+  /** Maps this schema's ADK [Type] to the matching ML Kit [FunctionType] constant. */
+  private fun Schema.toMlKitType(): Int =
+    when (type) {
+      Type.STRING -> FunctionType.STRING
+      Type.NUMBER -> FunctionType.NUMBER
+      Type.INTEGER -> FunctionType.INTEGER
+      Type.BOOLEAN -> FunctionType.BOOLEAN
+      Type.ARRAY -> FunctionType.ARRAY
+      Type.OBJECT -> FunctionType.OBJECT
+      Type.NULL -> FunctionType.NULL
+      // ML Kit requires a type; with none, infer OBJECT from properties, else UNSPECIFIED.
+      Type.TYPE_UNSPECIFIED,
+      null -> if (properties != null) FunctionType.OBJECT else FunctionType.UNSPECIFIED
+    }
 
   /**
    * Whether ML Kit's thinking mode should be enabled for this [ThinkingConfig].
@@ -204,7 +350,7 @@ internal object GenaiPromptConversions {
     config.thinkingConfig?.includeThoughts == true
 
   /**
-   * Converts a [GenerateContentResponse] to an [LlmResponse].
+   * Converts a [GenerateContentResponse] to an [LlmResponse], including any function calls.
    *
    * Only the first candidate and the first thought are used, and the two are not necessarily
    * related: ML Kit sorts and dedupes candidates by score but leaves thoughts in their original
@@ -219,16 +365,18 @@ internal object GenaiPromptConversions {
         "Multiple candidates present in GenerateContentResponse. Only the first one will be used in the LlmResponse."
       }
     }
-    val thoughtText =
-      selectThoughtText(thoughtProcess.map { it.text }, candidates.size, includeThoughts)
 
     val candidate = candidates.firstOrNull()
-    return buildLlmResponse(
-      text = candidate?.text,
-      thoughtText = thoughtText,
-      mlKitFinishReason = candidate?.finishReason,
-      hasThoughtProcess = thoughtProcess.isNotEmpty(),
-    )
+    val response =
+      buildLlmResponse(
+        text = candidate?.text,
+        mlKitFinishReason = candidate?.finishReason,
+        hasThoughtProcess = thoughtProcess.isNotEmpty(),
+        thoughtText =
+          selectThoughtText(thoughtProcess.map { it.text }, candidates.size, includeThoughts),
+        functionCalls = candidate?.functionCalls.orEmpty(),
+      )
+    return response
   }
 
   /**
@@ -271,19 +419,20 @@ internal object GenaiPromptConversions {
   private fun withoutChannelHeader(thought: String): String = thought.removePrefix("thought\n")
 
   /**
-   * Builds an [LlmResponse] from an ML Kit candidate's fields.
+   * Builds an [LlmResponse] from an ML Kit candidate's fields, including any [functionCalls].
    *
-   * Having neither [text] nor [thoughtText] is an error, unless [hasThoughtProcess] is true: ML Kit
-   * streams thoughts as candidate-less chunks, and reporting those as errors would propagate into
-   * the aggregated final response.
+   * A missing candidate (null [text] and no [functionCalls]) is treated as an error unless
+   * [hasThoughtProcess] is true, because ML Kit streams thoughts as candidate-less chunks and an
+   * error on those chunks would propagate into the aggregated final response.
    *
-   * Takes plain values rather than a [GenerateContentResponse] so these rules stay unit-testable.
+   * Takes plain values rather than a [GenerateContentResponse] so these rules remain unit-testable.
    */
   internal fun buildLlmResponse(
     text: String?,
     mlKitFinishReason: Int?,
     hasThoughtProcess: Boolean,
     thoughtText: String? = null,
+    functionCalls: List<MlKitFunctionCall> = emptyList(),
   ): LlmResponse {
     val finishReason = mlKitFinishReason?.let {
       when (it) {
@@ -293,15 +442,20 @@ internal object GenaiPromptConversions {
       }
     }
 
-    // Within one response the thought leads, so a reader meets the reasoning before its answer.
     val parts = buildList {
-      thoughtText?.let { add(Part(text = it, thought = true)) }
-      text?.let { add(Part(text = it)) }
+      // Within one response the thought leads, so a reader meets the reasoning before its answer.
+      if (thoughtText != null) add(Part(text = thoughtText, thought = true))
+      // Candidate.text is "" (not null) for call-only responses, so omit empty text parts.
+      if (!text.isNullOrEmpty()) add(Part(text = text))
+      for (functionCall in functionCalls) {
+        add(Part(functionCall = functionCall.toAdkFunctionCall()))
+      }
     }
 
     val errorMessage =
       when {
-        parts.isEmpty() && !hasThoughtProcess -> "No candidates returned."
+        // Fail only on null text and no calls; empty text must report its finish reason.
+        text == null && functionCalls.isEmpty() && !hasThoughtProcess -> "No candidates returned."
         finishReason != null && finishReason != FinishReason.STOP ->
           "Generation finished with reason: $finishReason"
         else -> null
@@ -312,5 +466,58 @@ internal object GenaiPromptConversions {
       finishReason = finishReason,
       errorMessage = errorMessage,
     )
+  }
+
+  private fun MlKitFunctionCall.toAdkFunctionCall(): AdkFunctionCall {
+    return AdkFunctionCall(
+      name = name,
+      args = arguments.mapValues { it.value.toAdkValue() },
+      id = id,
+    )
+  }
+
+  private fun FunctionArgValue.toAdkValue(): Any? {
+    return when (this) {
+      is FunctionArgValue.StringValue -> this.value
+      is FunctionArgValue.BoolValue -> this.value
+      is FunctionArgValue.IntValue -> this.value
+      is FunctionArgValue.DoubleValue -> this.value
+      is FunctionArgValue.LongValue -> this.value
+      is FunctionArgValue.ListValue -> this.values.map { it.toAdkValue() }
+      is FunctionArgValue.MapValue -> this.map.mapValues { it.value.toAdkValue() }
+    }
+  }
+
+  private fun AdkFunctionCall.toMlKit(): MlKitFunctionCall {
+    return MlKitFunctionCall(
+      name = name,
+      arguments = args.mapValues { it.value.toMlKitFunctionArgValue() },
+      id = id,
+    )
+  }
+
+  /** Maps one ADK function-call argument to its ML Kit [FunctionArgValue] equivalent. */
+  private fun Any?.toMlKitFunctionArgValue(): FunctionArgValue {
+    return when (this) {
+      is String -> FunctionArgValue.StringValue(this)
+      is Boolean -> FunctionArgValue.BoolValue(this)
+      is Int -> FunctionArgValue.IntValue(this)
+      is Double -> FunctionArgValue.DoubleValue(this)
+      is Long -> FunctionArgValue.LongValue(this)
+      is Float -> FunctionArgValue.DoubleValue(this.toDouble())
+      is Short -> FunctionArgValue.IntValue(this.toInt())
+      is Byte -> FunctionArgValue.IntValue(this.toInt())
+      is List<*> -> FunctionArgValue.ListValue(this.map { it.toMlKitFunctionArgValue() })
+      is Map<*, *> ->
+        FunctionArgValue.MapValue(
+          this.entries.associate { (k, v) -> k.toString() to v.toMlKitFunctionArgValue() }
+        )
+      null -> FunctionArgValue.StringValue("")
+      else ->
+        throw IllegalArgumentException(
+          "Cannot map function argument of type ${this::class.simpleName} to the ML Kit Prompt " +
+            "API: FunctionArgValue has no matching variant."
+        )
+    }
   }
 }

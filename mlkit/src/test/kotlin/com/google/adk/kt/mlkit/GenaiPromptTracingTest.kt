@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+@file:OptIn(ExperimentalGenAiApi::class)
+
 package com.google.adk.kt.mlkit
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -27,8 +29,15 @@ import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.common.truth.Truth.assertThat
+import com.google.mlkit.genai.common.ExperimentalGenAiApi
+import com.google.mlkit.genai.common.FunctionArgValue
+import com.google.mlkit.genai.common.FunctionCall as MlKitFunctionCall
+import com.google.mlkit.genai.prompt.Content as MlKitContent
+import com.google.mlkit.genai.prompt.FunctionCallPart
+import com.google.mlkit.genai.prompt.FunctionResponsePart
 import com.google.mlkit.genai.prompt.GenerateContentRequest
 import com.google.mlkit.genai.prompt.TextPart
+import com.google.mlkit.genai.schema.tools.FunctionDeclaration as MlKitFunctionDeclaration
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Test
@@ -175,8 +184,67 @@ class GenaiPromptTracingTest {
 
     val trace = GenaiPromptTracing.format(request)
 
-    assertThat(trace).doesNotContain("secret hello")
-    assertThat(trace).contains("[REDACTED - length 12 chars]")
-    assertThat(trace).contains("enableThinking: true")
+    assertThat(trace)
+      .isEqualTo(
+        "generateContentRequest: text: [REDACTED - length 12 chars], " +
+          "systemInstruction: [REDACTED - length 0 chars], images: 0, " +
+          "functionCalls: 0, functionResponses: 0, tools: [], enableThinking: true"
+      )
+  }
+
+  /** Part counts and tool names are traced; call arguments and response values are not. */
+  @Test
+  fun formatGenerateContentRequest_reportsFunctionPartCountsAndToolNames() {
+    val request =
+      GenerateContentRequest.Builder(
+          listOf(
+            MlKitContent.builder()
+              .setRole(MlKitContent.Role.USER)
+              .addPart(TextPart("weather?"))
+              .build(),
+            MlKitContent.builder()
+              .setRole(MlKitContent.Role.MODEL)
+              .addPart(
+                FunctionCallPart(
+                  MlKitFunctionCall(
+                    name = "get_weather",
+                    arguments = mapOf("city" to FunctionArgValue.StringValue("Zurich")),
+                    id = "call-1",
+                  )
+                )
+              )
+              .build(),
+            MlKitContent.builder()
+              .setRole(MlKitContent.Role.USER)
+              .addPart(
+                FunctionResponsePart(
+                  id = "call-1",
+                  name = "get_weather",
+                  response = mapOf("temperature" to "20C"),
+                )
+              )
+              .build(),
+          )
+        )
+        .setTools(
+          listOf(
+            MlKitFunctionDeclaration(name = "get_weather", description = "Looks up the weather."),
+            MlKitFunctionDeclaration(name = "get_time", description = "Tells the time."),
+          )
+        )
+        .build()
+
+    val trace = GenaiPromptTracing.format(request)
+
+    assertThat(trace)
+      .isEqualTo(
+        "generateContentRequest: text: [REDACTED - length 8 chars], " +
+          "systemInstruction: [REDACTED - length 0 chars], images: 0, " +
+          "functionCalls: 1, functionResponses: 1, tools: [get_weather, get_time], " +
+          "enableThinking: false"
+      )
+    assertThat(trace).doesNotContain("Zurich")
+    assertThat(trace).doesNotContain("20C")
+    assertThat(trace).doesNotContain("weather?")
   }
 }

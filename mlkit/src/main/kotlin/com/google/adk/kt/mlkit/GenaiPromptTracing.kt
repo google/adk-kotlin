@@ -22,6 +22,9 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
+import com.google.mlkit.genai.common.ExperimentalGenAiApi
+import com.google.mlkit.genai.prompt.FunctionCallPart
+import com.google.mlkit.genai.prompt.FunctionResponsePart
 import com.google.mlkit.genai.prompt.GenerateContentRequest
 import com.google.mlkit.genai.prompt.GenerateContentResponse
 import com.google.mlkit.genai.prompt.ImagePart
@@ -41,21 +44,29 @@ import com.google.mlkit.genai.prompt.TextPart
  */
 internal object GenaiPromptTracing {
 
+  @OptIn(ExperimentalGenAiApi::class)
   internal fun format(generateContentRequest: GenerateContentRequest): String {
     val parts = generateContentRequest.contents.flatMap { it.parts }
     val textLength = parts.filterIsInstance<TextPart>().sumOf { it.textString.length }
     val imageCount = parts.filterIsInstance<ImagePart>().size
     val systemInstructionLength = generateContentRequest.systemInstruction?.textString?.length ?: 0
+    val functionCallCount = parts.filterIsInstance<FunctionCallPart>().size
+    val functionResponseCount = parts.filterIsInstance<FunctionResponsePart>().size
+    // Tool names are developer-authored, not user content.
+    val toolNames = generateContentRequest.dynamicTools.orEmpty().map { it.name }
     return "generateContentRequest: text: ${redactedText(textLength)}, " +
       "systemInstruction: ${redactedText(systemInstructionLength)}, images: $imageCount, " +
-      "enableThinking: ${generateContentRequest.enableThinking}"
+      "functionCalls: $functionCallCount, functionResponses: $functionResponseCount, " +
+      "tools: $toolNames, enableThinking: ${generateContentRequest.enableThinking}"
   }
 
   internal fun format(generateContentResponse: GenerateContentResponse): String {
     val candidate = generateContentResponse.candidates.firstOrNull()
     val thoughtLength = generateContentResponse.thoughtProcess.firstOrNull()?.text?.length ?: 0
     return "generateContentResponse text: ${redactedText(candidate?.text?.length ?: 0)}, " +
-      "thought: ${redactedText(thoughtLength)}, finishReason: ${candidate?.finishReason}"
+      "thought: ${redactedText(thoughtLength)}, " +
+      "functionCalls: ${candidate?.functionCalls.orEmpty().map { it.name }}, " +
+      "finishReason: ${candidate?.finishReason}"
   }
 
   internal fun format(llmResponse: LlmResponse): String = llmResponse.redacted().toString()
