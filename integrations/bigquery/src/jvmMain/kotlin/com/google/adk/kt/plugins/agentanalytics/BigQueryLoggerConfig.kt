@@ -68,6 +68,10 @@ import kotlin.jvm.JvmStatic
  *   logged as a placeholder and long text is truncated.
  * @property connectionId BigQuery connection, such as `us.my-connection`, recorded as the
  *   `authorizer` of each uploaded part's `object_ref`.
+ * @property gcsPathPrefix Folder path in [gcsBucketName] that uploaded objects are named under;
+ *   `null` or empty names them at the bucket root. Empty segments are dropped and a path over 467
+ *   UTF-8 bytes is cut to end in its hash, while control characters, backslashes and `.` or `..`
+ *   segments are rejected.
  */
 data class BigQueryLoggerConfig
 @JvmOverloads
@@ -97,6 +101,7 @@ constructor(
   val flushOnRunEnd: Boolean = true,
   val gcsBucketName: String? = null,
   val connectionId: String? = null,
+  val gcsPathPrefix: String? = null,
 ) {
 
   init {
@@ -113,6 +118,9 @@ constructor(
     require(queueMaxSize >= 1) { "queueMaxSize must be >= 1, got $queueMaxSize." }
     require(gcsBucketName == null || gcsBucketName.isNotBlank()) {
       "gcsBucketName must not be blank."
+    }
+    require(gcsPathPrefix == null || isSafePathPrefix(gcsPathPrefix)) {
+      "gcsPathPrefix must not have control characters, backslashes, or '.' or '..' segments."
     }
   }
 
@@ -149,6 +157,7 @@ constructor(
       .flushOnRunEnd(flushOnRunEnd)
       .gcsBucketName(gcsBucketName)
       .connectionId(connectionId)
+      .gcsPathPrefix(gcsPathPrefix)
 
   /**
    * Fluent builder for [BigQueryLoggerConfig], provided primarily for Java callers. Any property
@@ -182,6 +191,7 @@ constructor(
     private var flushOnRunEnd: Boolean = true
     private var gcsBucketName: String? = null
     private var connectionId: String? = null
+    private var gcsPathPrefix: String? = null
 
     fun projectId(projectId: String): Builder = apply { this.projectId = projectId }
 
@@ -257,6 +267,10 @@ constructor(
 
     fun connectionId(connectionId: String?): Builder = apply { this.connectionId = connectionId }
 
+    fun gcsPathPrefix(gcsPathPrefix: String?): Builder = apply {
+      this.gcsPathPrefix = gcsPathPrefix
+    }
+
     fun build(): BigQueryLoggerConfig =
       BigQueryLoggerConfig(
         projectId = checkNotNull(projectId) { "BigQueryLoggerConfig.Builder requires projectId." },
@@ -284,6 +298,7 @@ constructor(
         flushOnRunEnd = flushOnRunEnd,
         gcsBucketName = gcsBucketName,
         connectionId = connectionId,
+        gcsPathPrefix = gcsPathPrefix,
       )
   }
 

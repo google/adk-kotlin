@@ -20,15 +20,19 @@ import com.google.api.core.ApiFuture
 import com.google.api.core.ApiFutures
 import com.google.api.core.SettableApiFuture
 import com.google.api.gax.core.GoogleCredentialsProvider
+import com.google.api.gax.rpc.InvalidArgumentException
 import com.google.api.gax.rpc.NotFoundException
 import com.google.api.gax.rpc.StatusCode
 import com.google.auth.Credentials
 import com.google.cloud.bigquery.storage.v1.AppendRowsResponse
 import com.google.cloud.bigquery.storage.v1.Exceptions
+import com.google.cloud.bigquery.storage.v1.StorageError
 import com.google.cloud.bigquery.storage.v1.StreamWriter
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
+import io.grpc.Metadata
 import io.grpc.Status
+import io.grpc.StatusRuntimeException
 import java.io.IOException
 import java.time.Instant
 import java.util.logging.Handler
@@ -319,6 +323,452 @@ class StorageWriteApiWriterTest {
   }
 
   @Test
+  fun write_rowOverTheRowLimit_isDroppedAsTooLargeAndTheOthersAreAppended(): Unit = runBlocking {
+    val stream = FakeStream()
+    val writer = StorageWriteApiWriter(openStream = { stream }, maxRowBytes = 64)
+    // 30 two-byte characters make the row's JSON 69 bytes, although it has 39 characters.
+    val oversized = mapOf<String, Any?>("id" to "é".repeat(30))
+
+    val result = writer.write(listOf(row(0), oversized, row(1)))
+
+    assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.ROW_TOO_LARGE to 1)), result)
+    assertEquals(listOf(listOf("row-000000", "row-000001")), requestIds(stream))
+  }
+
+  @Test
+  fun write_rowThatFillsTheRowLimitWithItsBrackets_isAppended(): Unit = runBlocking {
+    // The row's JSON takes 19 bytes, and 21 inside the brackets of a request.
+    val fitting = StorageWriteApiWriter(openStream = { FakeStream() }, maxRowBytes = 21)
+    val oneByteShort = StorageWriteApiWriter(openStream = { FakeStream() }, maxRowBytes = 20)
+
+    assertEquals(WriteResult.Written, fitting.write(listOf(row(0))))
+    assertEquals(
+      WriteResult.Dropped(BatchProcessor.ROW_TOO_LARGE),
+      oneByteShort.write(listOf(row(0))),
+    )
+  }
+
+  @Test
+  fun write_rowOverTheRowLimit_logsItsSizeWithTheBracketsThatTheLimitCounts(): Unit = runBlocking {
+    // The row's JSON takes 19 bytes, and 21 inside the brackets of a request.
+    val writer = StorageWriteApiWriter(openStream = { FakeStream() }, maxRowBytes = 20)
+
+    val records = logRecordsDuring {
+      assertEquals(WriteResult.Dropped(BatchProcessor.ROW_TOO_LARGE), writer.write(listOf(row(0))))
+    }
+
+    assertTrue(records.any { it.message?.contains("21 bytes") == true })
+  }
+
+  @Test
+  fun write_rowOverNineMebibytes_isDroppedAsTooLargeWithoutOpeningAStream(): Unit = runBlocking {
+    var opened = 0
+    val writer =
+      StorageWriteApiWriter(
+        openStream = {
+          opened++
+          FakeStream()
+        }
+      )
+    val huge = mapOf<String, Any?>("content" to "SECRET-PAYLOAD".repeat(9 * 1024 * 1024 / 14 + 1))
+
+    val records = logRecordsDuring {
+      assertEquals(WriteResult.Dropped(BatchProcessor.ROW_TOO_LARGE), writer.write(listOf(huge)))
+    }
+
+    assertEquals(0, opened)
+    assertTrue(records.isNotEmpty())
+    assertFalse(records.any { it.message?.contains("SECRET-PAYLOAD") == true })
+  }
+
+  @Test
+  fun write_rowOfNineMebibytesWithItsBrackets_isAppendedInARequestOfItsOwn(): Unit = runBlocking {
+    val stream = FakeStream()
+    val writer = StorageWriteApiWriter(openStream = { stream })
+    // `{"content":"…"}` adds 14 bytes to the text, and the brackets of the request 2 more.
+    val largest = mapOf<String, Any?>("content" to "x".repeat(9 * 1024 * 1024 - 16))
+
+    val result = writer.write(listOf(row(0), largest))
+
+    assertEquals(WriteResult.Written, result)
+    assertEquals(listOf(1, 1), stream.appended.map { it.size() })
+  }
+
+  @Test
+  fun write_rowsOverTheSoftLimitTogether_areAppendedInOrderInSeparateRequests(): Unit =
+    runBlocking {
+      val stream = FakeStream()
+      // Each row's JSON takes 19 bytes, so three rows with their commas and brackets take 61.
+      val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 61)
+
+      val result = writer.write(List(7) { row(it) })
+
+      assertEquals(WriteResult.Written, result)
+      assertEquals(
+        listOf(
+          listOf("row-000000", "row-000001", "row-000002"),
+          listOf("row-000003", "row-000004", "row-000005"),
+          listOf("row-000006"),
+        ),
+        requestIds(stream),
+      )
+    }
+
+  @Test
+  fun write_rowThatWouldPutARequestOneByteOverTheSoftLimit_startsTheNextRequest(): Unit =
+    runBlocking {
+      val stream = FakeStream()
+      val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 60)
+
+      val result = writer.write(List(3) { row(it) })
+
+      assertEquals(WriteResult.Written, result)
+      assertEquals(listOf(2, 1), stream.appended.map { it.size() })
+    }
+
+  @Test
+  fun write_rowsOverEightMebibytesTogether_areAppendedInSeparateRequests(): Unit = runBlocking {
+    val stream = FakeStream()
+    val writer = StorageWriteApiWriter(openStream = { stream })
+    val threeMebibytes = "x".repeat(3 * 1024 * 1024)
+
+    val result = writer.write(List(3) { mapOf("id" to "row-$it", "content" to threeMebibytes) })
+
+    assertEquals(WriteResult.Written, result)
+    assertEquals(listOf(2, 1), stream.appended.map { it.size() })
+  }
+
+  @Test
+  fun write_requestRejectedForItsSize_isAppendedInHalvesUntilItFits(): Unit = runBlocking {
+    val stream = FakeStream { request ->
+      if (request.size() > 1) failed(tooLarge()) else accepted()
+    }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val records = logRecordsDuring {
+      assertEquals(WriteResult.Written, writer.write(List(4) { row(it) }))
+    }
+
+    assertEquals(listOf(4, 2, 1, 1, 2, 1, 1), stream.appended.map { it.size() })
+    assertEquals(
+      listOf("row-000000", "row-000001", "row-000002", "row-000003"),
+      requestIds(stream).filter { it.size == 1 }.flatten(),
+    )
+    assertFalse(records.any { it.message?.contains("Max allow") == true })
+  }
+
+  @Test
+  fun write_requestTheServiceRejectsForItsSize_isAppendedInHalves(): Unit = runBlocking {
+    val invalidArgument =
+      object : StatusCode {
+        override fun getCode() = StatusCode.Code.INVALID_ARGUMENT
+
+        override fun getTransportCode(): Any? = null
+      }
+    val serviceError =
+      InvalidArgumentException(
+        RuntimeException("AppendRows request too large: 11000000 limit 10485760"),
+        invalidArgument,
+        /* retryable= */ false,
+      )
+    val stream = FakeStream { request ->
+      if (request.size() > 1) failed(serviceError) else accepted()
+    }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val result = writer.write(List(2) { row(it) })
+
+    assertEquals(WriteResult.Written, result)
+    assertEquals(listOf(2, 1, 1), stream.appended.map { it.size() })
+  }
+
+  @Test
+  fun write_requestThatGrpcRejectsForItsSize_isAppendedInHalves(): Unit = runBlocking {
+    val descriptions =
+      listOf(
+        "SERVER: Received message larger than max (11000000 vs. 10485760)",
+        "message too large 11000000 > 10485760",
+        "gRPC message exceeds maximum size 10485760: 11000000",
+      )
+    for (description in descriptions) {
+      val overTheChannelLimit =
+        Status.RESOURCE_EXHAUSTED.withDescription(description).asRuntimeException()
+      val stream = FakeStream { request ->
+        if (request.size() > 1) failed(overTheChannelLimit) else accepted()
+      }
+      val writer = StorageWriteApiWriter(openStream = { stream })
+
+      val result = writer.write(List(2) { row(it) })
+
+      assertEquals(WriteResult.Written, result)
+      assertEquals(listOf(2, 1, 1), stream.appended.map { it.size() })
+    }
+  }
+
+  @Test
+  fun write_resourceExhaustedForAnotherReason_isLeftForAnotherAttemptWithoutBeingSplit(): Unit =
+    runBlocking {
+      val overQuota =
+        Status.RESOURCE_EXHAUSTED.withDescription("The request rate is too large")
+          .asRuntimeException()
+      val stream = FakeStream { failed(overQuota) }
+      val writer = StorageWriteApiWriter(openStream = { stream })
+
+      val result = writer.write(List(2) { row(it) })
+
+      assertEquals(WriteResult.Retryable, result)
+      assertEquals(1, stream.appended.size)
+    }
+
+  @Test
+  fun write_requestRejectedForAnotherReason_isDroppedWithoutBeingSplit(): Unit = runBlocking {
+    val stream = FakeStream { failed(Status.INVALID_ARGUMENT.asRuntimeException()) }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val result = writer.write(List(2) { row(it) })
+
+    assertEquals(WriteResult.Dropped(BatchProcessor.NON_RETRYABLE), result)
+    assertEquals(1, stream.appended.size)
+  }
+
+  @Test
+  fun write_rowsRejectedForTheirSizeEvenAlone_areDroppedAsTooLarge(): Unit = runBlocking {
+    val stream = FakeStream { failed(tooLarge()) }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val result = writer.write(List(2) { row(it) })
+
+    assertEquals(WriteResult.Dropped(BatchProcessor.ROW_TOO_LARGE), result)
+    assertEquals(listOf(2, 1, 1), stream.appended.map { it.size() })
+  }
+
+  @Test
+  fun write_transientFailureOfTheFirstHalf_leavesBothHalvesForTheNextAttempt(): Unit = runBlocking {
+    val unavailable = Status.UNAVAILABLE.asRuntimeException()
+    val stream = FakeStream { request ->
+      if (request.size() == 4) failed(tooLarge()) else failed(unavailable)
+    }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val result = writer.write(List(4) { row(it) })
+
+    assertEquals(WriteResult.Retryable, result)
+    // The second half is not appended once the first has failed.
+    assertEquals(listOf(4, 2), stream.appended.map { it.size() })
+  }
+
+  @Test
+  fun write_transientFailureOfTheSecondHalf_leavesOnlyItsRowsForTheNextAttempt(): Unit =
+    runBlocking {
+      val unavailable = Status.UNAVAILABLE.asRuntimeException()
+      val answers = ArrayDeque(listOf(failed(tooLarge()), accepted(), failed(unavailable)))
+      val stream = FakeStream { answers.removeFirst() }
+      val writer = StorageWriteApiWriter(openStream = { stream })
+      val rows = List(4) { row(it) }
+
+      val result = writer.write(rows)
+
+      val partial = assertIs<WriteResult.Partial>(result)
+      assertEquals(emptyMap(), partial.dropped)
+      assertEquals(2, partial.retryRows.size)
+      assertSame(rows[2], partial.retryRows[0])
+      assertSame(rows[3], partial.retryRows[1])
+    }
+
+  @Test
+  fun write_someRowsTheTableRejects_dropsThemAndAppendsTheOthersOnceMore(): Unit = runBlocking {
+    val answers = ArrayDeque(listOf(failed(invalidRows(1)), accepted()))
+    val stream = FakeStream { answers.removeFirst() }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val result = writer.write(List(3) { row(it) })
+
+    assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.NON_RETRYABLE to 1)), result)
+    assertEquals(
+      listOf(listOf("row-000000", "row-000001", "row-000002"), listOf("row-000000", "row-000002")),
+      requestIds(stream),
+    )
+  }
+
+  @Test
+  fun write_rowsTheTableRejectsAgainWithoutTheInvalidOnes_areAllDropped(): Unit = runBlocking {
+    val stream = FakeStream { failed(invalidRows(0)) }
+    val writer = StorageWriteApiWriter(openStream = { stream })
+
+    val result = writer.write(List(3) { row(it) })
+
+    assertEquals(WriteResult.Dropped(BatchProcessor.NON_RETRYABLE), result)
+    // The rows left are appended once, not once per row that is then rejected.
+    assertEquals(listOf(3, 2), stream.appended.map { it.size() })
+  }
+
+  @Test
+  fun write_rejectedRowsThatCannotBeToldFromTheOthers_dropTheWholeRequest(): Unit = runBlocking {
+    // Every row, a row that the request does not have, and no row at all.
+    for (invalid in listOf(intArrayOf(0, 1), intArrayOf(5), intArrayOf())) {
+      val stream = FakeStream { failed(invalidRows(*invalid)) }
+      val writer = StorageWriteApiWriter(openStream = { stream })
+
+      val result = writer.write(List(2) { row(it) })
+
+      assertEquals(WriteResult.Dropped(BatchProcessor.NON_RETRYABLE), result)
+      assertEquals(1, stream.appended.size)
+    }
+  }
+
+  @Test
+  fun write_transientFailureWithoutTheInvalidRows_leavesTheOthersForTheNextAttempt(): Unit =
+    runBlocking {
+      val answers =
+        ArrayDeque(listOf(failed(invalidRows(1)), failed(Status.UNAVAILABLE.asRuntimeException())))
+      val stream = FakeStream { answers.removeFirst() }
+      val writer = StorageWriteApiWriter(openStream = { stream })
+      val rows = List(3) { row(it) }
+
+      val result = writer.write(rows)
+
+      val partial = assertIs<WriteResult.Partial>(result)
+      assertEquals(mapOf(BatchProcessor.NON_RETRYABLE to 1), partial.dropped)
+      assertEquals(2, partial.retryRows.size)
+      assertSame(rows[0], partial.retryRows[0])
+      assertSame(rows[2], partial.retryRows[1])
+    }
+
+  @Test
+  fun write_transientFailureAfterAWrittenRequest_leavesOnlyTheRowsNotAppended(): Unit =
+    runBlocking {
+      val answers = ArrayDeque(listOf(accepted(), failed(Status.UNAVAILABLE.asRuntimeException())))
+      val stream = FakeStream { answers.removeFirst() }
+      // Two rows of 19 bytes fill a request with their comma and brackets.
+      val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 41)
+      val rows = List(5) { row(it) }
+
+      val result = writer.write(rows)
+
+      val partial = assertIs<WriteResult.Partial>(result)
+      assertEquals(emptyMap(), partial.dropped)
+      assertEquals(3, partial.retryRows.size)
+      for (index in 0..2) assertSame(rows[index + 2], partial.retryRows[index])
+      // The request after the failed one is left for the next attempt too.
+      assertEquals(
+        listOf(listOf("row-000000", "row-000001"), listOf("row-000002", "row-000003")),
+        requestIds(stream),
+      )
+    }
+
+  @Test
+  fun write_requestThatIsDropped_doesNotStopTheRequestsAfterIt(): Unit = runBlocking {
+    val invalidArgument = Status.INVALID_ARGUMENT.asRuntimeException()
+    val answers = ArrayDeque(listOf(accepted(), failed(invalidArgument), accepted()))
+    val stream = FakeStream { answers.removeFirst() }
+    // One row per request.
+    val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 21)
+
+    val result = writer.write(List(3) { row(it) })
+
+    assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.NON_RETRYABLE to 1)), result)
+    assertEquals(3, stream.appended.size)
+  }
+
+  @Test
+  fun write_requestThatTimesOut_isDroppedAndTheNextRequestOpensANewStream(): Unit = runBlocking {
+    val stalled = SettableApiFuture.create<AppendRowsResponse>()
+    val answers = ArrayDeque(listOf(accepted(), stalled))
+    val streams = listOf(FakeStream { answers.removeFirst() }, FakeStream())
+    var opened = 0
+    // One row per request.
+    val writer =
+      StorageWriteApiWriter(
+        openStream = { streams[opened++] },
+        appendTimeout = 50.milliseconds,
+        softMaxBatchBytes = 21,
+      )
+
+    val result = writer.write(List(3) { row(it) })
+
+    assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.RETRY_EXHAUSTED to 1)), result)
+    assertEquals(listOf(2, 1), streams.map { it.appended.size })
+  }
+
+  @Test
+  fun write_requestTheTableFails_dropsTheRequestsAfterItWithoutAppendingThem(): Unit = runBlocking {
+    val tableFailures =
+      listOf(
+        Status.PERMISSION_DENIED.asRuntimeException() to BatchProcessor.PERMISSION_DENIED,
+        Status.NOT_FOUND.asRuntimeException() to BatchProcessor.NOT_FOUND,
+        schemaMismatch() to BatchProcessor.NON_RETRYABLE,
+      )
+
+    for ((error, reason) in tableFailures) {
+      val answers = ArrayDeque(listOf(accepted(), failed(error)))
+      val stream = FakeStream { answers.removeFirst() }
+      // One row per request.
+      val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 21)
+
+      val result = writer.write(List(4) { row(it) })
+
+      val failure = error::class.simpleName + " " + error.status.code
+      assertEquals(WriteResult.Partial(dropped = mapOf(reason to 3)), result, failure)
+      assertEquals(2, stream.appended.size, failure)
+    }
+  }
+
+  @Test
+  fun write_unexpectedExceptionAfterAWrittenRequest_dropsOnlyTheRowsNotWritten(): Unit =
+    runBlocking {
+      val answers = ArrayDeque(listOf(accepted()))
+      val stream = FakeStream {
+        answers.removeFirstOrNull() ?: throw IllegalStateException("bug in SECRET-PAYLOAD")
+      }
+      // One row per request.
+      val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 21)
+
+      val records = logRecordsDuring {
+        assertEquals(
+          WriteResult.Partial(dropped = mapOf(BatchProcessor.UNEXPECTED_ERROR to 2)),
+          writer.write(List(3) { row(it) }),
+        )
+      }
+
+      // The request after the failed one is not appended.
+      assertEquals(2, stream.appended.size)
+      assertTrue(records.isNotEmpty())
+      assertFalse(records.any { it.message?.contains("SECRET-PAYLOAD") == true })
+    }
+
+  @Test
+  fun write_unexpectedExceptionAfterARowDroppedAsTooLarge_countsEachRowOnce(): Unit = runBlocking {
+    val stream = FakeStream { throw IllegalStateException("bug") }
+    val writer = StorageWriteApiWriter(openStream = { stream }, maxRowBytes = 64)
+    // Its JSON takes 69 bytes, and that of each other row 19.
+    val oversized = mapOf<String, Any?>("id" to "é".repeat(30))
+
+    val result = writer.write(listOf(oversized, row(0), row(1)))
+
+    assertEquals(
+      WriteResult.Partial(
+        dropped = mapOf(BatchProcessor.ROW_TOO_LARGE to 1, BatchProcessor.UNEXPECTED_ERROR to 2)
+      ),
+      result,
+    )
+  }
+
+  @Test
+  fun write_cancelledFutureAfterAWrittenRequest_dropsOnlyTheRowsNotWritten(): Unit = runBlocking {
+    val cancelled = SettableApiFuture.create<AppendRowsResponse>()
+    val unused = cancelled.cancel(false)
+    val answers = ArrayDeque(listOf(accepted(), cancelled))
+    val stream = FakeStream { answers.removeFirst() }
+    // One row per request.
+    val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 21)
+
+    val result = writer.write(List(3) { row(it) })
+
+    assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.UNEXPECTED_ERROR to 2)), result)
+    assertEquals(2, stream.appended.size)
+  }
+
+  @Test
   fun traceId_hasTheFormTheWriteClientRequires() {
     val traceId = StorageWriteApiWriter.traceId()
 
@@ -342,6 +792,58 @@ class StorageWriteApiWriterTest {
     val settings = StorageWriteApiWriter.clientSettings(credentials = null)
 
     assertIs<GoogleCredentialsProvider>(settings.credentialsProvider)
+  }
+
+  private fun row(index: Int): Map<String, Any?> = mapOf("id" to "row-00000$index")
+
+  /** Returns the ids of the rows in each request that [stream] was given. */
+  private fun requestIds(stream: FakeStream): List<List<String>> =
+    stream.appended.map { request -> request.map { it.asJsonObject.get("id").asString } }
+
+  private fun accepted(): ApiFuture<AppendRowsResponse> =
+    ApiFutures.immediateFuture(AppendRowsResponse.getDefaultInstance())
+
+  private fun failed(error: Throwable): ApiFuture<AppendRowsResponse> =
+    ApiFutures.immediateFailedFuture(error)
+
+  /** Returns the error with which the write client rejects a request over its size limit. */
+  private fun tooLarge(): StatusRuntimeException =
+    Status.INVALID_ARGUMENT.withDescription("MessageSize is too large. Max allow: 100 Actual: 200")
+      .asRuntimeException()
+
+  /** Returns the error with which BigQuery rejects the rows at [indices] of a request. */
+  private fun invalidRows(vararg indices: Int): Exceptions.AppendSerializationError =
+    Exceptions.AppendSerializationError(
+      Status.Code.INVALID_ARGUMENT.value(),
+      "invalid rows",
+      "stream",
+      indices.associateWith { "bad value" },
+    )
+
+  /**
+   * Returns the error with which BigQuery rejects rows with fields that the table lacks, as the
+   * write client builds it from the storage error in the trailers of a response.
+   */
+  private fun schemaMismatch(): Exceptions.SchemaMismatchedException {
+    val storageError =
+      StorageError.newBuilder()
+        .setCode(StorageError.StorageErrorCode.SCHEMA_MISMATCH_EXTRA_FIELDS)
+        .build()
+        .toByteArray()
+    val typeUrl = "type.googleapis.com/google.cloud.bigquery.storage.v1.StorageError".toByteArray()
+    // The wire format of a google.rpc.Status whose only detail is an Any of the storage error.
+    val detail =
+      byteArrayOf(0x0A, typeUrl.size.toByte()) +
+        typeUrl +
+        byteArrayOf(0x12, storageError.size.toByte()) +
+        storageError
+    val code = Status.Code.INVALID_ARGUMENT.value().toByte()
+    val status = byteArrayOf(0x08, code, 0x1A, detail.size.toByte()) + detail
+    val detailsKey = Metadata.Key.of("grpc-status-details-bin", Metadata.BINARY_BYTE_MARSHALLER)
+    val trailers = Metadata()
+    trailers.put(detailsKey, status)
+    val response = StatusRuntimeException(Status.INVALID_ARGUMENT, trailers)
+    return Exceptions.toStorageException(response) as Exceptions.SchemaMismatchedException
   }
 
   /** Returns the records the writer logs while [block] runs. */
