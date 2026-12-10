@@ -19,12 +19,14 @@ import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FileData
+import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Tool
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import com.google.genai.kotlin.types.ActivityEnd as SdkActivityEnd
 import com.google.genai.kotlin.types.ActivityStart as SdkActivityStart
 import com.google.genai.kotlin.types.Blob as SdkBlob
@@ -98,9 +100,15 @@ class GeminiLiveSendTest {
   private fun connectionOn(
     model: String,
     capabilities: LlmCapabilities = LlmCapabilities(),
+    vertexAi: Boolean = false,
   ): Pair<GeminiLiveConnection, RecordingSession> {
     val session = RecordingSession()
-    return GeminiLiveConnection(session, model, capabilities = capabilities) to session
+    return GeminiLiveConnection(
+      session,
+      modelVersion = model,
+      capabilities = capabilities,
+      vertexAi = vertexAi,
+    ) to session
   }
 
   @Test
@@ -160,6 +168,95 @@ class GeminiLiveSendTest {
     val parts = turns.single().parts.orEmpty()
     assertThat(parts.mapNotNull { it.text }).containsExactly("look at these")
     assertThat(parts.mapNotNull { it.fileData?.fileUri }).containsExactly(gcsUri)
+  }
+
+  @Test
+  fun sendHistory_signedCallAndText_goWithoutSignaturesOnBothBackends(): Unit = runBlocking {
+    for (vertexAi in listOf(false, true)) {
+      val (connection, session) = connectionOn(MODEL, vertexAi = vertexAi)
+      val signature = "minted-by-another-model".encodeToByteArray()
+
+      connection.sendHistory(
+        listOf(
+          userMessage("Where is my order?"),
+          Content(
+            role = "model",
+            parts =
+              listOf(
+                Part(
+                  functionCall = FunctionCall(name = "lookup_order", id = "call-1"),
+                  thoughtSignature = signature,
+                )
+              ),
+          ),
+          Content(
+            role = "user",
+            parts =
+              listOf(
+                Part(functionResponse = FunctionResponse(name = "lookup_order", id = "call-1"))
+              ),
+          ),
+          Content(
+            role = "model",
+            parts = listOf(Part(text = "It shipped.", thoughtSignature = signature)),
+          ),
+        )
+      )
+
+      // A live model closes the session on a signature it didn't mint, so none is sent.
+      val parts = session.sentTurns.single().flatMap { it.parts.orEmpty() }
+      val backend = "vertexAi=$vertexAi"
+      assertWithMessage(backend)
+        .that(parts.map { it.thoughtSignature })
+        .containsExactly(null, null, null, null)
+      assertWithMessage(backend)
+        .that(parts.mapNotNull { it.functionCall?.id })
+        .containsExactly("call-1")
+      assertWithMessage(backend)
+        .that(parts.mapNotNull { it.text })
+        .containsExactly("Where is my order?", "It shipped.")
+        .inOrder()
+    }
+  }
+
+  @Test
+  fun sendHistory_signedPartLeftEmptyOrAThought_isDropped(): Unit = runBlocking {
+    val (connection, session) = connectionOn(MODEL)
+    val signature = "minted-by-another-model".encodeToByteArray()
+
+    connection.sendHistory(
+      listOf(
+        Content(
+          role = "model",
+          parts =
+            listOf(
+              Part(text = "", thoughtSignature = signature),
+              Part(thoughtSignature = signature),
+            ),
+        ),
+        Content(
+          role = "model",
+          parts =
+            listOf(
+              Part(text = "Planning the lookup.", thought = true, thoughtSignature = signature),
+              Part(
+                functionCall = FunctionCall(name = "lookup_order", id = "call-2"),
+                thought = true,
+                thoughtSignature = signature,
+              ),
+              Part(text = "Unsigned thought.", thought = true),
+              Part(text = "Hi."),
+            ),
+        ),
+        userMessage("hello"),
+      )
+    )
+
+    // Only signed parts change: a call stays, while an emptied part or a thought goes.
+    val turns = session.sentTurns.single()
+    assertThat(turns.map { turn -> turn.parts.orEmpty().map { it.text ?: it.functionCall?.id } })
+      .containsExactly(listOf("call-2", "Unsigned thought.", "Hi."), listOf("hello"))
+      .inOrder()
   }
 
   @Test

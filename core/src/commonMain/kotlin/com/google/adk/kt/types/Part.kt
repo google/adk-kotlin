@@ -265,3 +265,19 @@ class Part(
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
   }
 }
+
+/**
+ * Whether this part holds only a thought or no content, ignoring its thought signature. Function
+ * calls and responses, server-side tool calls and responses, and whitespace-only text are content.
+ */
+internal fun Part.isThoughtOrEmpty(): Boolean =
+  functionCall == null &&
+    functionResponse == null &&
+    toolCall == null &&
+    toolResponse == null &&
+    (thought == true ||
+      (text.isNullOrEmpty() &&
+        inlineData == null &&
+        fileData == null &&
+        executableCode == null &&
+        codeExecutionResult == null))

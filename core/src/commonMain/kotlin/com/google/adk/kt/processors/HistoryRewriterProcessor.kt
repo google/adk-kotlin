@@ -30,6 +30,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.isThoughtOrEmpty
 import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.NodeInfo
 
@@ -940,21 +941,7 @@ internal class HistoryRewriterProcessor {
       return false
     }
 
-    // Server-side tool calls/responses must be echoed back to the model.
-    if (part.toolCall != null || part.toolResponse != null) {
-      return false
-    }
-
-    val isThought = part.thought == true
-    // Whitespace-only text is still content: the turn happened, so the history keeps it.
-    val hasContent =
-      !part.text.isNullOrEmpty() ||
-        part.inlineData != null ||
-        part.fileData != null ||
-        part.executableCode != null ||
-        part.codeExecutionResult != null
-
-    return isThought || !hasContent
+    return part.isThoughtOrEmpty()
   }
 
   /** Checks if the event is an ADK framework event. */

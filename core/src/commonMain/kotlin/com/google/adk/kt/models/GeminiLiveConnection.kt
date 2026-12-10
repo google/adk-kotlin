@@ -26,6 +26,7 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.Transcription
 import com.google.adk.kt.types.fromGenaiSdk
+import com.google.adk.kt.types.isThoughtOrEmpty
 import com.google.adk.kt.types.toGenaiSdk
 import com.google.genai.kotlin.GenAiApiException
 import com.google.genai.kotlin.LiveSession
@@ -543,11 +544,9 @@ internal class GeminiLiveConnection(
   }
 
   override suspend fun sendHistory(history: List<Content>) {
-    // Drops audio, which corrupts a replay, and `_adk_live` references the model can't resolve.
-    val contents =
-      history.map { it.withoutReplayOnlyParts().forBackend() }.filter { it.parts.isNotEmpty() }
+    val contents = history.map { it.forLiveReplay().forBackend() }.filter { it.parts.isNotEmpty() }
     if (contents.isEmpty()) {
-      logger.debug { "No history to send after dropping replay-only parts." }
+      logger.debug { "No history left to send after filtering it for live replay." }
       return
     }
     // Answered only if history ends with a user-role turn (function responses are user-role too).
@@ -695,6 +694,25 @@ internal class GeminiLiveConnection(
 /** Drops audio and internal `_adk_live` artifact references, which the model can't resolve. */
 internal fun Content.withoutReplayOnlyParts(): Content =
   copy(parts = parts.filterNot { it.isAudio() || it.isAdkLiveArtifact() })
+
+/**
+ * Drops replay-only parts (see [withoutReplayOnlyParts]) and strips all thought signatures, which
+ * live models reject when replayed from another model. A signed part left with only a thought, or
+ * nothing, is dropped too.
+ */
+private fun Content.forLiveReplay(): Content =
+  withoutReplayOnlyParts().let { content ->
+    content.copy(
+      parts =
+        content.parts.mapNotNull { part ->
+          if (part.thoughtSignature == null) {
+            part
+          } else {
+            part.copy(thoughtSignature = null).takeUnless { it.isThoughtOrEmpty() }
+          }
+        }
+    )
+  }
 
 /** Matches Python's `is_audio_part`: an `audio/` mime type on either binary field. */
 private fun Part.isAudio(): Boolean =
