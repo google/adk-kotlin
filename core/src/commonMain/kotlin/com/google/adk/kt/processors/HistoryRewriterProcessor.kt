@@ -16,6 +16,7 @@
 package com.google.adk.kt.processors
 
 import com.google.adk.kt.agents.LlmAgent.IncludeContents
+import com.google.adk.kt.agents.ToolCallRun
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.isAdkLiveArtifact
 import com.google.adk.kt.events.Event
@@ -56,6 +57,8 @@ internal class HistoryRewriterProcessor {
     isolationScope: String? = null,
     userContent: Content? = null,
     handoffInputId: String? = null,
+    // The node run a tool call started, which does not read what its caller recorded after it.
+    toolCallRun: ToolCallRun? = null,
     // Collects the ids of the events whose function responses are kept, narrated or not.
     answerIds: MutableSet<String> = mutableSetOf(),
     // Calls kept without a response, because their answers may still arrive.
@@ -70,16 +73,20 @@ internal class HistoryRewriterProcessor {
         events.map {
           if (it.id == handoffInputId) it.copy(nodeInfo = NodeInfo(nodePath.orEmpty())) else it
         }
+    // A tool's own messages sit on a `<tool>@<call id>` branch named by a recorded call id.
+    val toolCallIds = events.functionCallIds()
+    val visibleEvents = withoutCallerEventsAfterCall(events, toolCallRun)
     val workingEvents =
       when (includeContents) {
-        IncludeContents.DEFAULT -> events
+        IncludeContents.DEFAULT -> visibleEvents
         IncludeContents.NONE ->
           getCurrentTurnEvents(
-            filterSingleTurnNodeEvents(events, currentBranch, nodePath, singleTurnNode),
+            filterSingleTurnNodeEvents(visibleEvents, currentBranch, nodePath, singleTurnNode),
             agentName,
             currentBranch,
             nodePath,
             isolationScope,
+            toolCallIds,
           )
       }
     // No current turn means no contents at all, not even a scoped agent's task input.
@@ -94,8 +101,6 @@ internal class HistoryRewriterProcessor {
         keepAncestors = true,
       )
 
-    // A tool's own messages sit on a `<tool>@<call id>` branch named by a recorded call id.
-    val toolCallIds = events.functionCallIds()
     // Filter raw events
     val rawFilteredEvents = rewindFilteredEvents.filter {
       shouldIncludeEventInContext(
@@ -470,8 +475,11 @@ internal class HistoryRewriterProcessor {
     currentBranch: String?,
     nodePath: String?,
     isolationScope: String?,
+    // All calls in the history, so tool messages stay hidden even if their call was filtered.
+    toolCallIds: Set<String>,
   ): List<Event> {
-    val toolCallIds = events.functionCallIds()
+    // Only a call left in [events] can take a posted-back result's turn back to it.
+    val visibleCallIds = events.functionCallIds()
     // A posted-back result continues its call's turn, so the turn reaches back to that call.
     val unmatchedResultIds = mutableSetOf<String>()
     for (i in events.indices.reversed()) {
@@ -479,7 +487,7 @@ internal class HistoryRewriterProcessor {
       val isSubmittedResult = isSubmittedToolResult(events[i])
       if (isSubmittedResult) {
         events[i].functionResponses().mapNotNullTo(unmatchedResultIds) {
-          it.id?.takeIf { id -> id in toolCallIds }
+          it.id?.takeIf { id -> id in visibleCallIds }
         }
       }
       if (
@@ -779,6 +787,30 @@ internal class HistoryRewriterProcessor {
       event.functionResponses().isEmpty() &&
       !path.isNullOrEmpty() &&
       path != nodePath
+  }
+
+  /**
+   * Drops what the caller of [run], and of each run it is nested in, recorded after that run's
+   * call. A live agent keeps talking while its tool runs a node, and neither the user's words nor
+   * the agent's speech are that node's turn. A compaction summary stays, as it replaces history.
+   */
+  private fun withoutCallerEventsAfterCall(events: List<Event>, run: ToolCallRun?): List<Event> {
+    // Each run's cutoff index in [events] and its caller's path; -1 when it started on no events.
+    val cutoffs =
+      generateSequence(run) { it.outer }
+        .mapNotNull { toolRun ->
+          val id = toolRun.cutoffEventId ?: return@mapNotNull -1 to toolRun.callerPath
+          events.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { it to toolRun.callerPath }
+        }
+        .toList()
+    if (cutoffs.isEmpty()) return events
+    return events.filterIndexed { i, event ->
+      val path = event.nodeInfo?.path
+      event.actions.compaction != null ||
+        cutoffs.none { (cutoff, callerPath) ->
+          i > cutoff && (path.isNullOrEmpty() || path == callerPath)
+        }
+    }
   }
 
   /**

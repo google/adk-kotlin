@@ -2763,7 +2763,7 @@ class DynamicDispatchTest {
     assertEquals(1, childModelCalls)
     assertFalse(helperRan)
     assertIs<IllegalStateException>(run.failure)
-    assertContains(run.failure?.message.orEmpty(), "cannot follow handoffs yet")
+    assertContains(run.failure.message.orEmpty(), "cannot follow handoffs yet")
   }
 
   @Test

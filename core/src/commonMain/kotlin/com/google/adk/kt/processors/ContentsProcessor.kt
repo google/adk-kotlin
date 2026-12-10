@@ -88,6 +88,7 @@ internal class ContentsProcessor : LlmRequestProcessor {
           isolationScope = frameworkData.isolationScope,
           userContent = frameworkData.isolationScope?.let { taskOpeningMessage(context) },
           handoffInputId = currentCoroutineContext()[HandoffInput]?.eventId,
+          toolCallRun = frameworkData.toolCallRun,
           answerIds = answerIds,
           keptCallIds = liveRun?.historyKeptCallIds.orEmpty(),
           keepLaterSplitTurnCalls = liveRun != null,

@@ -1287,6 +1287,7 @@ open class Context(
         useSubBranch,
         overrideBranch,
         overrideIsolationScope,
+        callId = functionCallId,
       )
     val childState = childContext.requireNodeState()
     childState.failure?.let { throw DynamicNodeFailedException(it.cause, it.nodePath) }

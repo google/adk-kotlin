@@ -16,6 +16,7 @@
 package com.google.adk.kt.processors
 
 import com.google.adk.kt.agents.LlmAgent.IncludeContents
+import com.google.adk.kt.agents.ToolCallRun
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.testing.compactionEvent
@@ -1961,6 +1962,169 @@ class HistoryRewriterProcessorTest {
     it.role to it.parts.single().text
   }
 
+  @Test
+  fun rewrite_toolCallRun_dropsWhatTheCallerRecordedAfterTheCall() {
+    // Arrange: the caller speaks before and after the call that started the run.
+    val events = listOf(heard("before"), callEvent(), heard("during"), runInput("input"))
+
+    // Act
+    val names =
+      partNames(rewriteInRun(events, ToolCallRun("call", callerPath = null, outer = null)))
+
+    // Assert
+    assertTrue("before" in names && "input" in names)
+    assertTrue("during" !in names)
+  }
+
+  @Test
+  fun rewrite_toolCallRun_dropsOnlyTheCallersPathAfterTheCall() {
+    // Arrange: after the call, the caller step, its workflow and the root each record something.
+    val events =
+      listOf(
+        callEvent(),
+        Event(author = "user", content = userMessage("step"), nodeInfo = NodeInfo("wf@1/voice@1")),
+        Event(author = "wf", content = modelMessage("workflow"), nodeInfo = NodeInfo("wf@1")),
+        heard("root"),
+        runInput("input"),
+      )
+
+    // Act
+    val run = ToolCallRun("call", callerPath = "wf@1/voice@1", outer = null)
+    val names = partNames(rewriteInRun(events, run))
+
+    // Assert
+    assertTrue("input" in names && names.any { it?.contains("workflow") == true })
+    assertTrue("step" !in names && "root" !in names)
+  }
+
+  @Test
+  fun rewrite_toolCallRunStartedOnAnEmptySession_dropsEveryCallerEvent() {
+    // Arrange
+    val events = listOf(heard("speech"), runInput("input"))
+
+    // Act
+    val names = partNames(rewriteInRun(events, ToolCallRun(null, callerPath = null, outer = null)))
+
+    // Assert
+    assertEquals(listOf<String?>("input"), names)
+  }
+
+  @Test
+  fun rewrite_toolCallRunWhoseCutoffIsGone_dropsNothing() {
+    // Arrange
+    val events = listOf(callEvent(), heard("speech"), runInput("input"))
+
+    // Act
+    val names =
+      partNames(rewriteInRun(events, ToolCallRun("gone", callerPath = null, outer = null)))
+
+    // Assert
+    assertTrue("speech" in names)
+  }
+
+  @Test
+  fun rewrite_toolCallRun_keepsACompactionSummaryRecordedAfterTheCall() {
+    // Arrange: the run's own request compacted the history before the call.
+    val events =
+      listOf(
+        heard("old", timestamp = 100L),
+        callEvent(),
+        runInput("input"),
+        compactionEvent(startTs = 100L, endTs = 100L, summary = "SUM"),
+      )
+
+    // Act
+    val names =
+      partNames(rewriteInRun(events, ToolCallRun("call", callerPath = null, outer = null)))
+
+    // Assert
+    assertTrue("SUM" in names && "input" in names)
+    assertTrue("old" !in names)
+  }
+
+  @Test
+  fun rewrite_nestedToolCallRun_alsoAppliesTheOuterRunsCutoff() {
+    // Arrange: the root's caller speaks between the outer call and the inner call.
+    val events =
+      listOf(
+        callEvent(),
+        heard("between"),
+        Event(
+          id = "inner",
+          author = "outer",
+          content = modelFunctionCall("inner_tool", id = "o1"),
+          nodeInfo = NodeInfo("order_status@fc_1/outer@1"),
+        ),
+        runInput("input"),
+      )
+
+    // Act
+    val outer = ToolCallRun("call", callerPath = null, outer = null)
+    val run = ToolCallRun("inner", callerPath = "order_status@fc_1/outer@1", outer = outer)
+    val names = partNames(rewriteInRun(events, run))
+
+    // Assert
+    assertTrue("between" !in names)
+  }
+
+  @Test
+  fun rewrite_toolCallRunChatWithoutHistory_siblingToolsMessagesAfterItsAnswer_keepsItsTurn() {
+    // Arrange: after the child's answer, the root calls `notes`, which posts on its own branch.
+    val events =
+      listOf(
+        callEvent(),
+        Event(
+          author = "step",
+          content = modelFunctionCall("slow_lookup", id = "x1"),
+          nodeInfo = NodeInfo(RUN_PATH),
+        ),
+        Event(
+          author = "step",
+          content = userFunctionResponse("slow_lookup", id = "x1"),
+          nodeInfo = NodeInfo(RUN_PATH),
+        ),
+        Event(author = "agent", content = modelFunctionCall("notes", id = "fc_2")),
+        Event(
+          author = "note",
+          content = modelMessage("sibling"),
+          branch = "notes@fc_2",
+          nodeInfo = NodeInfo("notes@fc_2/note@1"),
+        ),
+      )
+
+    // Act
+    val run = ToolCallRun("call", callerPath = null, outer = null)
+    val names = partNames(rewriteInRun(events, run, IncludeContents.NONE))
+
+    // Assert: the sibling's message starts no turn, so the child keeps its call and answer.
+    assertEquals(2, names.count { it == "slow_lookup" })
+    assertTrue(names.none { it?.contains("sibling") == true })
+  }
+
+  /** The root agent's call `fc_1`, stored as event `call`, that starts a run at [RUN_PATH]. */
+  private fun callEvent(): Event =
+    Event(id = "call", author = "agent", content = modelFunctionCall("order_status", id = "fc_1"))
+
+  /** The input of the step at [RUN_PATH]. */
+  private fun runInput(text: String): Event =
+    Event(author = "user", content = userMessage(text), nodeInfo = NodeInfo(RUN_PATH))
+
+  /** Rewrites [events] for the chat step `step` at [RUN_PATH] that [run] started. */
+  private fun rewriteInRun(
+    events: List<Event>,
+    run: ToolCallRun,
+    includeContents: IncludeContents = IncludeContents.DEFAULT,
+  ): List<Content> =
+    HistoryRewriterProcessor()
+      .rewrite(
+        events,
+        agentName = "step",
+        currentBranch = null,
+        includeContents = includeContents,
+        nodePath = RUN_PATH,
+        toolCallRun = run,
+      )
+
   private fun modelPartEvent(part: Part, author: String = "agent"): Event =
     Event(author = author, content = modelMessage(part))
 
@@ -1995,5 +2159,9 @@ class HistoryRewriterProcessorTest {
 
   private fun partNames(contents: List<Content>): List<String?> = contents.flatMap { content ->
     content.parts.map { it.text ?: it.functionCall?.name ?: it.functionResponse?.name }
+  }
+
+  private companion object {
+    const val RUN_PATH = "order_status@fc_1/step@1"
   }
 }

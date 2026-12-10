@@ -26,6 +26,7 @@ import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.InvocationEventSink
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.ToolCallRun
 import com.google.adk.kt.agents.failedLiveCallIds
 import com.google.adk.kt.agents.withoutLiveRun
 import com.google.adk.kt.annotations.FrameworkInternalApi
@@ -522,7 +523,9 @@ private constructor(
     /**
      * Runs [node] standalone, outside any node activation, as for a tool call: under the caller's
      * node path if any, sending its events to [sink]; [node] itself is never replayed. A pause
-     * fails [node] before its request is stored, since a standalone run cannot pause yet.
+     * fails [node] before its request is stored, since a standalone run cannot pause yet. A run
+     * that the tool call [callId] starts does not read what its caller, such as a live agent that
+     * keeps talking, records after that call.
      */
     suspend fun runStandalone(
       node: Node,
@@ -533,8 +536,12 @@ private constructor(
       useSubBranch: Boolean,
       overrideBranch: String?,
       overrideIsolationScope: String?,
+      callId: String? = null,
     ): Context {
-      val parentPath = invocationContext.frameworkData.nodePath ?: ancestorAgentPath(node)
+      val frameworkData = invocationContext.frameworkData
+      val parentPath = frameworkData.nodePath ?: ancestorAgentPath(node)
+      val toolCallRun =
+        callId?.let { startToolCallRun(invocationContext, it) } ?: frameworkData.toolCallRun
       return NodeRunner(
           node = node,
           // The caller's node context and mode are its own, not the child's. As in ADK Python, the
@@ -543,8 +550,8 @@ private constructor(
           invocationContext =
             invocationContext.copy(
               frameworkData =
-                invocationContext.frameworkData
-                  .copy(nodeContext = null, agentModeOverride = null)
+                frameworkData
+                  .copy(nodeContext = null, agentModeOverride = null, toolCallRun = toolCallRun)
                   .also { it.liveRun = null }
             ),
           eventSink = PauseRejectingSink(sink),
@@ -556,6 +563,24 @@ private constructor(
         )
         // Context.runNode already validated [input] against [node]'s input schema.
         .run(nodeInput = input, validateInput = false)
+    }
+
+    /**
+     * The run that the tool call [callId] starts, cut off at that call's event, or at the caller's
+     * latest event if the call is not stored yet, and nested in the run its caller is in, if any.
+     */
+    private fun startToolCallRun(context: InvocationContext, callId: String): ToolCallRun {
+      val frameworkData = context.frameworkData
+      // One snapshot, as nodes may add and remove their input events meanwhile.
+      val events = context.session.events.toList()
+      // The fallback is the latest event the filter counts as the caller's, so earlier ones stay.
+      val cutoff =
+        events.lastOrNull { event -> event.functionCalls().any { it.id == callId } }
+          ?: events.lastOrNull { event ->
+            val path = event.nodeInfo?.path
+            path.isNullOrEmpty() || path == frameworkData.nodePath
+          }
+      return ToolCallRun(cutoff?.id, frameworkData.nodePath, frameworkData.toolCallRun)
     }
 
     /**

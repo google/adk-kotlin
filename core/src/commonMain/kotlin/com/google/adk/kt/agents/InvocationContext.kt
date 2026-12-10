@@ -1164,6 +1164,11 @@ data class ContextFrameworkData(
    * tool; set by the node runner, or `null` when the invocation does not run on the node path.
    */
   @FrameworkInternalApi val eventSink: InvocationEventSink? = null,
+  /**
+   * The node run that a tool call started outside a node activation, so the contents processor
+   * hides from it what its caller recorded after that call; `null` otherwise.
+   */
+  @FrameworkInternalApi val toolCallRun: ToolCallRun? = null,
 ) {
   /**
    * The live run this invocation belongs to, set by [openLiveRun], or `null` on a turn-based
@@ -1281,6 +1286,19 @@ class InvocationEventSink internal constructor(internal val sink: EventSink) {
   /** The invocation's [ContextFrameworkData.cancelledNodePaths], shared by every holder copy. */
   internal val cancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
 }
+
+/**
+ * A node run that a tool call started outside a node activation. Its history leaves out the
+ * non-compaction events with no node path or at [callerPath] recorded after [cutoffEventId], or all
+ * of them if it is `null`, and likewise for each [outer] run. The type is public only because it is
+ * a [ContextFrameworkData] property type; its constructor and members are non-public.
+ */
+class ToolCallRun
+internal constructor(
+  internal val cutoffEventId: String?,
+  internal val callerPath: String?,
+  internal val outer: ToolCallRun?,
+)
 
 /** The mode override set for [agent], or null when none is. */
 @OptIn(FrameworkInternalApi::class)
