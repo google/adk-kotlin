@@ -37,6 +37,7 @@ import com.google.adk.kt.types.ToolConfig
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
 import com.google.genai.kotlin.Client
+import java.util.Collections
 import kotlin.test.Test
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -44,10 +45,10 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
 /**
- * Runner-level regression for streamed function-call arguments driven through the real [Gemini]
- * aggregator: the model streams two calls whose arguments arrive as `partialArgs` with
- * `willContinue`, each terminated by a separate empty marker chunk. The aggregator must reassemble
- * both calls (no drop, no arg bleed) and the runner must execute both tools.
+ * Runner-level regressions for streamed function-call arguments driven through the real [Gemini]
+ * aggregator: calls whose arguments arrive as `partialArgs` with `willContinue` must be reassembled
+ * with their own args (no drop, no arg bleed), keep one id across partials, the final event and the
+ * function response, and run each tool exactly once.
  *
  * Complements [StreamingPartialFunctionCallsIntegrationTest], which covers the post-aggregator
  * parallel-partial-event contract; this one exercises the aggregator itself end-to-end.
@@ -58,83 +59,29 @@ class StreamedFunctionCallArgsReassemblyIntegrationTest {
 
   @Test
   fun runAsync_streamedFunctionCallArgs_reassembledAndToolsExecuted(): Unit = runBlocking {
-    // A fake backend that streams raw chunks the aggregator must reassemble. Turn 1 has two calls,
-    // each ended by a standalone empty marker chunk (willContinue unset). Turn 2 is the final text.
-    val fakeModels =
-      object : Gemini.GeminiModels {
-        var turn = 0
-
-        override fun generateContentStream(
-          model: String,
-          contents: List<Content>,
-          config: GenerateContentConfig,
-        ): Flow<GenerateContentResponse> =
-          if (turn++ == 0) {
-            // Two multi-arg calls: getTemperature streams city across two chunks plus a unit arg;
-            // getCondition uses distinct values. Each call ends with an empty willContinue=false
-            // marker.
-            flowOf(
-              fcChunk(FunctionCall(name = "getTemperature", willContinue = true)),
-              fcChunk(partialArg("\$.city", "Krak")),
-              fcChunk(partialArg("\$.city", "ow")),
-              fcChunk(partialArg("\$.unit", "C")),
-              fcChunk(FunctionCall(willContinue = false)),
-              fcChunk(FunctionCall(name = "getCondition", willContinue = true)),
-              fcChunk(partialArg("\$.city", "Warsaw")),
-              fcChunk(partialArg("\$.unit", "F")),
-              fcChunk(FunctionCall(willContinue = false), finishReason = FinishReason.STOP),
-            )
-          } else {
-            flowOf(textChunk("Done."))
-          }
-
-        override suspend fun generateContent(
-          model: String,
-          contents: List<Content>,
-          config: GenerateContentConfig,
-        ): GenerateContentResponse = throw UnsupportedOperationException("stream only")
-      }
-    val model = Gemini(Client(apiKey = "fake"), "gemini-3.1-flash-preview", models = fakeModels)
-
-    val agent =
-      LlmAgent(
-        name = "test-agent",
-        model = model,
-        tools =
-          listOf(
-            DummyTool(name = "getTemperature", onRun = { _, _ -> mapOf("temperature" to "21C") }),
-            DummyTool(name = "getCondition", onRun = { _, _ -> mapOf("condition" to "Sunny") }),
-          ),
-        generateContentConfig =
-          GenerateContentConfig(
-            toolConfig =
-              ToolConfig(
-                functionCallingConfig = FunctionCallingConfig(streamFunctionCallArguments = true)
-              )
-          ),
+    // Arrange: two multi-arg calls, each ended by a standalone empty willContinue=false marker.
+    val models =
+      RecordingGeminiModels(
+        fcChunk(FunctionCall(name = "getTemperature", willContinue = true)),
+        fcChunk(partialArg("\$.city", "Krak")),
+        fcChunk(partialArg("\$.city", "ow")),
+        fcChunk(partialArg("\$.unit", "C")),
+        fcChunk(FunctionCall(willContinue = false)),
+        fcChunk(FunctionCall(name = "getCondition", willContinue = true)),
+        fcChunk(partialArg("\$.city", "Warsaw")),
+        fcChunk(partialArg("\$.unit", "F")),
+        fcChunk(FunctionCall(willContinue = false), finishReason = FinishReason.STOP),
       )
-    val runner = InMemoryRunner(agent = agent)
 
-    val events =
-      runner
-        .runAsync(
-          userId = "user1",
-          sessionId = "session1",
-          newMessage = userMessage("Weather and time in Krakow?"),
-          runConfig = RunConfig(streamingMode = StreamingMode.SSE),
-        )
-        .toList()
+    // Act
+    val turn = runToolTurn(models)
 
-    // Both streamed calls are reassembled with their own args (no drop, no arg bleed) ...
-    val reassembledCalls =
-      events.flatMap { it.functionCalls() }.filter { it.args.isNotEmpty() }.associateBy { it.name }
-    assertThat(reassembledCalls["getTemperature"]?.args)
-      .containsExactly("city", "Krakow", "unit", "C")
-    assertThat(reassembledCalls["getCondition"]?.args)
-      .containsExactly("city", "Warsaw", "unit", "F")
-    // ... and both tools are executed.
-    val executedTools = events.flatMap { it.functionResponses() }.map { it.name }
-    assertThat(executedTools).containsExactly("getTemperature", "getCondition")
+    // Assert: both calls are reassembled with their own args (no drop, no arg bleed) and run.
+    assertThat(turn.toolRuns)
+      .containsExactly(
+        ToolRun("getTemperature", mapOf("city" to "Krakow", "unit" to "C")),
+        ToolRun("getCondition", mapOf("city" to "Warsaw", "unit" to "F")),
+      )
   }
 
   @Test
@@ -212,11 +159,197 @@ class StreamedFunctionCallArgsReassemblyIntegrationTest {
         .isEqualTo("""{"tags":["red","blue"],"count":2}""")
     }
 
-  private fun partialArg(jsonPath: String, value: String): FunctionCall =
+  @Test
+  fun runAsync_streamedCallWithModelId_partialsFinalAndNextRequestCarryTheModelId(): Unit =
+    runBlocking {
+      // Arrange: Gemini 3 sends its id only on the opening chunk and ends the call with an empty
+      // one.
+      val models =
+        RecordingGeminiModels(
+          fcChunk(FunctionCall(name = "getTemperature", id = "model-id", willContinue = true)),
+          fcChunk(partialArg("\$.city", "Krak")),
+          fcChunk(partialArg("\$.city", "ow")),
+          fcChunk(FunctionCall(), finishReason = FinishReason.STOP),
+        )
+
+      // Act
+      val turn = runToolTurn(models)
+
+      // Assert: every chunk, including the empty end marker, emits a partial with the model's id.
+      assertThat(turn.partialCallIds)
+        .containsExactly("model-id", "model-id", "model-id", "model-id")
+      assertThat(turn.finalCallIds).containsExactly("model-id")
+      assertThat(turn.responseIds).containsExactly("model-id")
+      val nextRequestParts = models.requests[1].flatMap { it.parts }
+      assertThat(nextRequestParts.mapNotNull { it.functionCall?.id }).containsExactly("model-id")
+      assertThat(nextRequestParts.mapNotNull { it.functionResponse?.id })
+        .containsExactly("model-id")
+    }
+
+  @Test
+  fun runAsync_streamedCallWithoutModelId_partialsAndFinalShareOneId(): Unit = runBlocking {
+    // Arrange
+    val models =
+      RecordingGeminiModels(
+        fcChunk(FunctionCall(name = "getTemperature", willContinue = true)),
+        fcChunk(partialArg("\$.city", "Krak")),
+        fcChunk(partialArg("\$.city", "ow")),
+        fcChunk(FunctionCall(), finishReason = FinishReason.STOP),
+      )
+
+    // Act
+    val turn = runToolTurn(models)
+
+    // Assert
+    val callId = turn.finalCallIds.single()
+    assertThat(callId).startsWith(FunctionCall.ADK_FUNCTION_CALL_ID_PREFIX)
+    assertThat(turn.partialCallIds).containsExactly(callId, callId, callId, callId)
+    assertThat(turn.responseIds).containsExactly(callId)
+  }
+
+  @Test
+  fun runAsync_twoNamedStreamedCallsWithoutEndMarker_runEachToolWithItsOwnArgs(): Unit =
+    runBlocking {
+      // Arrange: the second call starts while the first is still open.
+      val models =
+        RecordingGeminiModels(
+          fcChunk(partialArg("\$.city", "Krakow", name = "getTemperature")),
+          fcChunk(partialArg("\$.city", "Warsaw", name = "getCondition")),
+          fcChunk(FunctionCall(), finishReason = FinishReason.STOP),
+        )
+
+      // Act
+      val turn = runToolTurn(models)
+
+      // Assert
+      assertThat(turn.toolRuns)
+        .containsExactly(
+          ToolRun("getTemperature", mapOf("city" to "Krakow")),
+          ToolRun("getCondition", mapOf("city" to "Warsaw")),
+        )
+    }
+
+  @Test
+  fun runAsync_sameNameAndAnotherIdWithoutArgs_runsTheToolOnceWithItsArgs(): Unit = runBlocking {
+    // Arrange: the closing chunk repeats the name with its own id and no args.
+    val models =
+      RecordingGeminiModels(
+        fcChunk(partialArg("\$.city", "Paris", name = "getTemperature", id = "call-1")),
+        fcChunk(FunctionCall(name = "getTemperature", id = "call-2"), FinishReason.STOP),
+      )
+
+    // Act
+    val turn = runToolTurn(models)
+
+    // Assert
+    assertThat(turn.toolRuns).containsExactly(ToolRun("getTemperature", mapOf("city" to "Paris")))
+    assertThat(turn.finalCallIds).containsExactly("call-1")
+  }
+
+  @Test
+  fun runAsync_namelessChunkBeforeStreamedCall_runsTheToolWithOnlyItsArgs(): Unit = runBlocking {
+    // Arrange: a nameless chunk that closes at once comes before the real call.
+    val models =
+      RecordingGeminiModels(
+        fcChunk(partialArg("\$.unit", "C", willContinue = false)),
+        fcChunk(partialArg("\$.city", "Paris", name = "getTemperature")),
+        fcChunk(FunctionCall(), finishReason = FinishReason.STOP),
+      )
+
+    // Act
+    val turn = runToolTurn(models)
+
+    // Assert
+    assertThat(turn.toolRuns).containsExactly(ToolRun("getTemperature", mapOf("city" to "Paris")))
+  }
+
+  /** What a tool turn left in the event stream, plus each tool run with its args. */
+  private class ToolTurn(
+    val partialCallIds: List<String?>,
+    val finalCallIds: List<String?>,
+    val responseIds: List<String?>,
+    val toolRuns: List<ToolRun>,
+  )
+
+  private data class ToolRun(val name: String, val args: Map<String, Any?>)
+
+  /** Streams [firstTurn] on the first model call and a final text after it, recording requests. */
+  private inner class RecordingGeminiModels(private vararg val firstTurn: GenerateContentResponse) :
+    Gemini.GeminiModels {
+    val requests = mutableListOf<List<Content>>()
+
+    override fun generateContentStream(
+      model: String,
+      contents: List<Content>,
+      config: GenerateContentConfig,
+    ): Flow<GenerateContentResponse> {
+      requests += contents
+      return if (requests.size == 1) flowOf(*firstTurn) else flowOf(textChunk("Done."))
+    }
+
+    override suspend fun generateContent(
+      model: String,
+      contents: List<Content>,
+      config: GenerateContentConfig,
+    ): GenerateContentResponse = throw UnsupportedOperationException("stream only")
+  }
+
+  /** Runs one SSE turn of an agent with `getTemperature` and `getCondition` tools over [models]. */
+  private suspend fun runToolTurn(models: Gemini.GeminiModels): ToolTurn {
+    val toolRuns = Collections.synchronizedList(mutableListOf<ToolRun>())
+    val tools =
+      listOf("getTemperature", "getCondition").map { name ->
+        DummyTool(
+          name = name,
+          onRun = { _, args ->
+            toolRuns += ToolRun(name, args)
+            mapOf("result" to "ok")
+          },
+        )
+      }
+    val agent =
+      LlmAgent(
+        name = "test-agent",
+        model = Gemini(Client(apiKey = "fake"), "gemini-3.1-flash-preview", models = models),
+        tools = tools,
+        generateContentConfig =
+          GenerateContentConfig(
+            toolConfig =
+              ToolConfig(
+                functionCallingConfig = FunctionCallingConfig(streamFunctionCallArguments = true)
+              )
+          ),
+      )
+    val events =
+      InMemoryRunner(agent = agent)
+        .runAsync(
+          userId = "user1",
+          sessionId = "session1",
+          newMessage = userMessage("Weather in Krakow?"),
+          runConfig = RunConfig(streamingMode = StreamingMode.SSE),
+        )
+        .toList()
+    return ToolTurn(
+      partialCallIds = events.filter { it.partial }.flatMap { it.functionCalls() }.map { it.id },
+      finalCallIds = events.filterNot { it.partial }.flatMap { it.functionCalls() }.map { it.id },
+      responseIds = events.flatMap { it.functionResponses() }.map { it.id },
+      toolRuns = toolRuns,
+    )
+  }
+
+  private fun partialArg(
+    jsonPath: String,
+    value: String,
+    name: String = "",
+    id: String? = null,
+    willContinue: Boolean = true,
+  ): FunctionCall =
     FunctionCall(
+      name = name,
+      id = id,
       partialArgs =
         listOf(PartialArg(value = PartialArgValue.StringValue(value), jsonPath = jsonPath)),
-      willContinue = true,
+      willContinue = willContinue,
     )
 
   private fun fcChunk(

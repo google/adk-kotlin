@@ -83,20 +83,23 @@ class StreamingResponseAggregator {
     response.finishReason?.let { finishReason = it }
     response.errorMessage?.let { errorMessage = it }
 
-    // Assign a client id to any function call missing one up front, so the partial chunk and the
-    // final response share it.
-    val parts = (response.content?.parts ?: emptyList()).map { it.ensureFunctionCallId() }
-    for (part in parts) {
+    val parts = mutableListOf<Part>()
+    for (part in response.content?.parts.orEmpty()) {
       when {
-        !part.text.isNullOrEmpty() -> processTextPart(part)
-        part.functionCall != null -> processFunctionCallPart(part)
-        // An empty text part that carries something else falls through to survive on its own; one
-        // carrying nothing at all just ends a Gemini 3 stream and is dropped.
-        part.isStreamTerminator() -> {}
+        !part.text.isNullOrEmpty() -> {
+          processTextPart(part)
+          parts.add(part)
+        }
+        part.functionCall != null -> parts.add(processFunctionCallPart(part))
+        // An empty text part that carries something else falls through to survive on its own;
+        // one carrying nothing at all just ends a Gemini 3 stream: the partial keeps it, the final
+        // drops it.
+        part.isStreamTerminator() -> parts.add(part)
         else -> {
           // Other non-text parts (blobs, etc.)
           flushTextBufferToSequence()
           partsSequence.add(part)
+          parts.add(part)
         }
       }
     }
@@ -174,51 +177,59 @@ class StreamingResponseAggregator {
     currentTextBuffer.append(part.text)
   }
 
-  /** Returns a copy with a generated client id if this is a function call missing one. */
-  private fun Part.ensureFunctionCallId(): Part {
-    val fc = functionCall ?: return this
-    if (!fc.id.isNullOrEmpty()) return this
-    return copy(functionCall = fc.copy(id = FunctionCall.generateId()))
-  }
-
-  private fun processFunctionCallPart(part: Part) {
+  /**
+   * Aggregates a function call part and returns it for the partial response with an id: the
+   * model's, else the open call's for a streamed chunk, else a generated one.
+   */
+  private fun processFunctionCallPart(part: Part): Part {
     val fc =
       part.functionCall
         ?: throw IllegalStateException(
           "Expected functionCall to be non-null when processing a function call part."
         )
 
-    val hasName = fc.name.isNotEmpty()
-    // A streamed call: it has partialArgs or willContinue, or is the nameless terminal
-    // marker of an in-progress call. Gemini may end a call with a separate empty
-    // willContinue=false part, so that marker completes it.
+    val name = fc.name.takeIf { it.isNotEmpty() }
+    val modelId = fc.id?.takeIf { it.isNotEmpty() }
+    // A part without args belongs to the open call; Gemini ends a call with an empty one.
     val streamedPart =
       fc.partialArgs?.isNotEmpty() == true ||
         fc.willContinue == true ||
-        (currentFcName != null && !hasName)
-    if (streamedPart) {
-      if (part.thoughtSignature?.isNotEmpty() == true && currentThoughtSignature == null) {
-        currentThoughtSignature = part.thoughtSignature
+        (currentFcId != null && fc.args.isEmpty())
+    if (!streamedPart) {
+      val withId =
+        if (modelId != null) part
+        else part.copy(functionCall = fc.copy(id = FunctionCall.generateId()))
+      // A complete call ends the open one; a nameless one with no open call is dropped and does
+      // not split the text.
+      if (name != null || currentFcId != null) {
+        flushTextBufferToSequence()
+        flushFunctionCallToSequence()
       }
-      processStreamingFunctionCall(fc)
-    } else if (hasName) {
-      // Non-streaming call. Safety guard: the model should terminate a streamed call with
-      // willContinue=false before starting a new one; flush any still-in-progress call so it is
-      // neither dropped nor merged.
+      if (name != null) {
+        partsSequence.add(withId)
+      }
+      return withId
+    }
+
+    // A new name means a different tool, so the open call ends here.
+    if (name != null && currentFcName != null && name != currentFcName) {
       flushTextBufferToSequence()
       flushFunctionCallToSequence()
-      partsSequence.add(part)
     }
+    val callId = currentFcId ?: modelId ?: FunctionCall.generateId()
+    currentFcId = callId
+    if (name != null) {
+      currentFcName = name
+    }
+    if (part.thoughtSignature?.isNotEmpty() == true && currentThoughtSignature == null) {
+      currentThoughtSignature = part.thoughtSignature
+    }
+    processStreamingFunctionCall(fc)
+    // A continuation without its own id carries the call's, so partials and the final match.
+    return if (modelId != null) part else part.copy(functionCall = fc.copy(id = callId))
   }
 
   private fun processStreamingFunctionCall(fc: FunctionCall) {
-    if (fc.name.isNotEmpty()) {
-      currentFcName = fc.name
-    }
-    if (fc.id != null) {
-      currentFcId = fc.id
-    }
-
     for (partialArg in fc.partialArgs.orEmpty()) {
       val jsonPath = partialArg.jsonPath ?: continue
       val pathKeys = jsonPath.toJsonPathKeys()
@@ -235,15 +246,17 @@ class StreamingResponseAggregator {
   }
 
   private fun flushFunctionCallToSequence() {
-    val name = currentFcName ?: return
-    val fcPart =
-      Part(
-        functionCall = FunctionCall(name = name, args = currentFcArgs.toMap(), id = currentFcId),
-        thoughtSignature = currentThoughtSignature,
+    val name = currentFcName
+    if (name != null) {
+      partsSequence.add(
+        Part(
+          functionCall = FunctionCall(name = name, args = currentFcArgs.toMap(), id = currentFcId),
+          thoughtSignature = currentThoughtSignature,
+        )
       )
-    partsSequence.add(fcPart)
+    }
 
-    // Reset FC state
+    // A call that never got a name is dropped, but its args must not leak into the next one.
     currentFcName = null
     currentFcArgs.clear()
     currentFcId = null
