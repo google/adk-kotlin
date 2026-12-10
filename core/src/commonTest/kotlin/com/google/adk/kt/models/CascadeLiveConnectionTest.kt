@@ -659,6 +659,35 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
+  fun emptyFinalTranscript_isNeitherForwardedNorAnswered() =
+    runBlocking<Unit> {
+      // The STT drops an utterance after an interim transcript, then transcribes the next.
+      val droppingStt = SpeechToText { audio ->
+        flow {
+          audio.collect {
+            emit(SttEvent.Transcript("uh", partial = true))
+            emit(SttEvent.Transcript("", partial = false))
+            emit(SttEvent.Transcript(UTTERANCE, partial = false))
+          }
+        }
+      }
+      val reasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+
+      val run = runCascade(reasoner, droppingStt, FakeTts())
+
+      assertThat(
+          run.events.mapNotNull { event ->
+            event.inputTranscription?.let { Triple(it.text, it.finished, event.partial) }
+          }
+        )
+        .containsExactly(Triple("uh", false, true), Triple(UTTERANCE, true, false))
+        .inOrder()
+      assertThat(run.session.events.mapNotNull { it.inputTranscription?.text }).doesNotContain("")
+      // The empty final did not start a turn; the only request is for the next utterance.
+      assertThat(reasoner.requests.single().replayed()).containsExactly("user:$UTTERANCE")
+    }
+
+  @Test
   fun roleLessFunctionResponse_reachesTheReasonerAsTheUsers() =
     runBlocking<Unit> {
       val reasoner =

@@ -375,6 +375,8 @@ internal class CascadeLiveConnection(
   private fun onSttEvent(event: SttEvent) {
     when (event) {
       is SttEvent.Transcript -> {
+        // An empty final marks a dropped utterance with nothing to show or answer.
+        if (!event.partial && event.text.isEmpty()) return
         // A partial one is the whole hypothesis so far, unlike GeminiLiveConnection's deltas.
         respond(
           LlmResponse(

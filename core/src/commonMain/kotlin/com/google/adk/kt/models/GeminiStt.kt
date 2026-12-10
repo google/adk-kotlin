@@ -42,6 +42,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -53,6 +54,7 @@ import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,6 +65,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -131,11 +134,18 @@ constructor(
   // Timings, settable so tests need not wait for them.
   internal var flushTimeout: Duration = 5.seconds
   internal var flushQuiet: Duration = 500.milliseconds
+  // In live tests, every final arrived with the activity end, so a short wait is enough.
+  internal var emptyFinalDelay: Duration = 100.milliseconds
   internal var sessionRotation: Duration = 480.seconds
   internal var stableSession: Duration = 30.seconds
   internal var timeSource: TimeSource = TimeSource.Monotonic
 
-  /** Transcribes [audio], emitting speech starts, interim transcripts and finished user turns. */
+  /**
+   * Transcribes [audio], emitting speech starts, interim transcripts, and finished user turns. If
+   * interim transcripts receive no final, this stage emits an empty final transcript when the
+   * server completes the utterance, 100 ms after the server ends the activity, or when the segment
+   * ends. After the 100 ms wait, the utterance's final transcript can still follow the empty one.
+   */
   override fun transcribe(audio: Flow<AudioChunk>): Flow<SttEvent> =
     channelFlow {
         val events = this
@@ -157,6 +167,8 @@ constructor(
                 val unused = events.trySend(it)
               },
               onFinalized = stream::markFinalized,
+              scope = this,
+              endWait = emptyFinalDelay,
             )
           runSessions(stream, state)
         }
@@ -166,7 +178,9 @@ constructor(
 
   /**
    * Runs sessions until the audio segment is transcribed, replacing one before its time limit and
-   * reopening one after a transient failure; any other failure is thrown unchanged.
+   * reopening one after a transient failure; any other failure is thrown unchanged. A GoAway before
+   * a session runs stably counts as a failure, so repeated early GoAways throw
+   * [SessionClosedException].
    */
   private suspend fun runSessions(stream: AudioStream, state: TranscriptionState) {
     var failures = 0
@@ -176,8 +190,6 @@ constructor(
       val ranStably = { setUp?.let { it.elapsedNow() >= stableSession } == true }
       try {
         if (runSession(stream, state) { setUp = timeSource.markNow() }) return
-        logger.debug { "Replacing the Gemini transcription session." }
-        if (ranStably()) failures = 0
       } catch (caught: Exception) {
         // This coroutine's own cancellation propagates, even when it races a session failure.
         currentCoroutineContext().ensureActive()
@@ -190,7 +202,17 @@ constructor(
         logger.warn {
           "The Gemini transcription session failed with ${e::class.simpleName}; reopening it."
         }
+        continue
       }
+      // Let cancellation during session close propagate instead of throwing below.
+      currentCoroutineContext().ensureActive()
+      if (ranStably()) {
+        failures = 0
+      } else if (state.goAway.isCompleted) {
+        // Count a GoAway before the session runs stably so a draining server cannot loop forever.
+        if (++failures > MAX_RECONNECTS) throw SessionClosedException()
+      }
+      logger.debug { "Replacing the Gemini transcription session." }
     }
   }
 
@@ -220,6 +242,7 @@ constructor(
             if (ended) flush(session, stream, state, receiver)
             ended
           } catch (e: Exception) {
+            state.endSession()
             // A send fails once the server closes the session; the close code decides the outcome.
             val closed = e is ClosedSendChannelException || e is CancellationException
             if (closed && currentCoroutineContext().isActive) {
@@ -227,10 +250,13 @@ constructor(
             }
             throw e
           }
+        state.endSession()
         receiver.cancel()
         ended
       }
     } finally {
+      // Before closing and opening the next session, which can take longer than the wait.
+      state.endSession()
       withContext(NonCancellable) {
         try {
           GeminiLiveConnection.closeOrDrop(session)
@@ -258,11 +284,12 @@ constructor(
     for (replayed in stream.replay()) session.sendRealtimeInput(audio = replayed.toGenaiSdk())
     val started = timeSource.markNow()
     while (true) {
-      val blob = stream.next() ?: return true
+      // GoAway ends the wait for a frame, so a silent client still gets a new session.
+      val blob = stream.next(stop = state.goAway) ?: return stream.ended
       session.sendRealtimeInput(audio = blob.toGenaiSdk())
       // An utterance the client detects lasts the whole segment, so only GoAway splits it.
       val rotate = !clientVad && !state.pending && started.elapsedNow() >= sessionRotation
-      if (state.goAway || rotate) return false
+      if (state.goAway.isCompleted || rotate) return false
     }
   }
 
@@ -278,13 +305,14 @@ constructor(
     throw SessionClosedException()
   }
 
-  /** Finalizes the speech left when the audio segment ends. */
+  /** Finalizes speech left at audio segment end, closing an open hypothesis with an empty final. */
   private suspend fun flush(
     session: LiveSessionHandle,
     stream: AudioStream,
     state: TranscriptionState,
     receiver: Job,
   ) {
+    state.endSegment()
     if (clientVad) {
       session.sendRealtimeInput(activityEnd = GenAiActivityEnd())
       if (withTimeoutOrNull(flushTimeout) { state.activityEnded.first { it } } == null) {
@@ -293,6 +321,7 @@ constructor(
             " utterance may be lost."
         }
       }
+      state.endOpenHypothesis()
       return
     }
     // Ends speech in progress at once; the trailing silence ends speech the server has not reached.
@@ -320,6 +349,7 @@ constructor(
           " $flushTimeout; the last utterance was dropped."
       }
     }
+    state.endOpenHypothesis()
   }
 
   /**
@@ -394,7 +424,10 @@ private const val FLUSH_SILENCE_MARGIN_MS = 200
  */
 private const val REPLAY_MS = 500
 
-/** Failed sessions reopened in a row, unless one ran stably for a while. */
+/**
+ * Maximum consecutive sessions reopened after a failure or an early GoAway, unless a session runs
+ * stably for a while.
+ */
 private const val MAX_RECONNECTS = 2
 
 /**
@@ -436,7 +469,8 @@ private class AudioStream(
   private val tailMs: Int,
   private val maxMs: Int,
 ) {
-  private var ended = false
+  var ended = false
+    private set
 
   /** The read of the next frame, kept when the session waiting for it stops. */
   private var read: Deferred<ChannelResult<Blob>>? = null
@@ -448,13 +482,19 @@ private class AudioStream(
   private val unfinalized = ArrayDeque<Blob>()
   private var unfinalizedBytes = 0L
 
-  /** The next frame with audio, or null once the segment has ended. */
+  /** The next frame with audio, or null once the segment has ended or [stop] completes. */
   @Suppress("UnsafeCoroutineCrossing") // The read runs on [scope]'s serial dispatcher, like this.
-  suspend fun next(): Blob? {
+  suspend fun next(stop: Deferred<Unit>): Blob? {
     while (!ended) {
+      // If GoAway arrived first, leave even an already-read frame for the next session.
+      if (stop.isCompleted) return null
       // In [scope], not the session's, so a session that stops waiting leaves the read running.
       val pending = read ?: scope.async { frames.receiveCatching() }.also { read = it }
-      val result = pending.await()
+      val result =
+        select<ChannelResult<Blob>?> {
+          pending.onAwait { it }
+          stop.onAwait { null }
+        } ?: return null
       read = null
       val blob = result.getOrNull()
       if (blob == null) {
@@ -518,6 +558,10 @@ private class TranscriptionState(
   private val emit: (SttEvent) -> Unit,
   /** Called once the server is done with an utterance. */
   private val onFinalized: () -> Unit,
+  /** Used to wait after an activity end leaves interim transcripts without a final. */
+  private val scope: CoroutineScope,
+  /** How long to wait for a final after an activity end. */
+  private val endWait: Duration,
 ) {
   /** Between the server detecting speech and it ending. */
   private var speaking = false
@@ -528,9 +572,23 @@ private class TranscriptionState(
   /** Set when this session replaced one mid-utterance whose start was already reported. */
   private var resumed = false
 
-  /** Set when the server asks the client to reconnect. */
-  var goAway = false
+  /**
+   * Set while an interim transcript has no final transcript yet; kept when a session is replaced.
+   */
+  private var hypothesisOpen = false
+
+  /** Completes when the server asks the client to reconnect; each session gets a new one. */
+  var goAway = CompletableDeferred<Unit>()
     private set
+
+  /** Set once the client ends the segment; activity end can precede the final transcript. */
+  private var segmentEnding = false
+
+  /** Ends the open hypothesis [endWait] after activity end if nothing else does; see [deferEnd]. */
+  private var deferredEnd: Job? = null
+
+  /** Set when this session is ending so an activity end does not schedule an empty final. */
+  private var sessionEnding = false
 
   /** Whether the server accepted this session's setup. */
   val setupComplete = MutableStateFlow(false)
@@ -547,11 +605,13 @@ private class TranscriptionState(
 
   /** Starts over for a new session, which first hears the audio sent again. */
   fun startSession() {
-    // Kept when the last session also dropped before the server heard the utterance again.
-    resumed = resumed || pending
+    deferredEnd?.cancel()
+    sessionEnding = false
+    // Kept across repeated drops; an empty final does not set it, but the utterance stays pending.
+    resumed = resumed || speaking || hypothesisOpen
     speaking = false
     partial = ""
-    goAway = false
+    goAway = CompletableDeferred()
     activityEnded.value = false
     setupComplete.value = false
   }
@@ -560,12 +620,18 @@ private class TranscriptionState(
   fun onMessage(message: GenAiLiveServerMessage) {
     messages.value++
     if (message.setupComplete != null) setupComplete.value = true
-    if (message.goAway != null) goAway = true
+    if (message.goAway != null) {
+      goAway.complete(Unit)
+      // The replacement session hears the utterance again, so this session stops trying to end it.
+      endSession()
+    }
     when (message.voiceActivity?.voiceActivityType) {
       GenAiVoiceActivityType.ACTIVITY_START -> startSpeech()
       GenAiVoiceActivityType.ACTIVITY_END -> {
         speaking = false
         activityEnded.value = true
+        // The server can end an activity without a final for its interim transcripts.
+        if (hypothesisOpen && !segmentEnding && !sessionEnding) deferEnd()
       }
       else -> {}
     }
@@ -576,8 +642,10 @@ private class TranscriptionState(
       ?.takeIf { it.isNotEmpty() }
       ?.let { text ->
         startSpeech()
-        if (text != partial) {
+        // After an empty final, even the same text opens a new hypothesis.
+        if (text != partial || !hypothesisOpen) {
           partial = text
+          hypothesisOpen = true
           // The full hypothesis so far, which replaces the previous one.
           emit(SttEvent.Transcript(text, partial = true))
         }
@@ -588,13 +656,53 @@ private class TranscriptionState(
       ?.takeIf { it.isNotEmpty() }
       ?.let { text ->
         finalize()
+        hypothesisOpen = false
         emit(SttEvent.Transcript(text, partial = false))
       }
     // The server is done with the utterance, whether or not it had words.
-    if (content.generationComplete == true) finalize()
+    if (content.generationComplete == true) {
+      finalize()
+      endOpenHypothesis()
+    }
+  }
+
+  /** Emits an empty final for interim transcripts with no final, so nothing keeps waiting. */
+  fun endOpenHypothesis() {
+    if (!hypothesisOpen) return
+    hypothesisOpen = false
+    emit(SttEvent.Transcript("", partial = false))
+  }
+
+  /**
+   * Ends the open hypothesis after [endWait] unless a speech start, interim or final transcript,
+   * segment end, or session end occurs first. Unlike `generationComplete`, this keeps the utterance
+   * pending, so the stage still replays its audio and its final can still follow.
+   */
+  // The lint cannot see that `scope` runs on the transcription's serial dispatcher too.
+  @Suppress("UnsafeCoroutineCrossing")
+  private fun deferEnd() {
+    deferredEnd?.cancel()
+    deferredEnd = scope.launch {
+      delay(endWait)
+      deferredEnd = null
+      endOpenHypothesis()
+    }
+  }
+
+  /** Stops waiting to end the open hypothesis, which the next session may still finalize. */
+  fun endSession() {
+    sessionEnding = true
+    deferredEnd?.cancel()
+  }
+
+  /** Marks the end of the segment, after which an activity end can precede the final. */
+  fun endSegment() {
+    segmentEnding = true
+    deferredEnd?.cancel()
   }
 
   private fun startSpeech() {
+    deferredEnd?.cancel()
     if (speaking) return
     speaking = true
     activityEnded.value = false
@@ -603,6 +711,7 @@ private class TranscriptionState(
 
   /** Forgets the utterance the server is done with. */
   private fun finalize() {
+    deferredEnd?.cancel()
     speaking = false
     partial = ""
     resumed = false

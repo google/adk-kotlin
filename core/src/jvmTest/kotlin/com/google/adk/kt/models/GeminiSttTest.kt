@@ -59,18 +59,20 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 
@@ -415,6 +417,706 @@ class GeminiSttTest {
         if (session.audio.size == 1 && sent.kind == "audio") session.reply(interim("what is"))
         if (sent.kind == "audio_stream_end") {
           session.reply(final("What is it?"), GENERATION_COMPLETE)
+        }
+      }
+
+      val events = stt().transcribeAll(frames(2))
+
+      assertThat(events)
+        .containsExactly(
+          SttEvent.SpeechStarted,
+          SttEvent.Transcript("what is", partial = true),
+          userTurn("What is it?"),
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun interimThatTheServerFinishesWithoutAFinal_endsWithAnEmptyFinal() =
+    runBlocking<Unit> {
+      // With server turn detection, the server drops the utterance without a final transcript.
+      live.script = { session, sent ->
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("uh"), GENERATION_COMPLETE)
+        }
+      }
+
+      // The audio stream stays open, so only generationComplete can end the hypothesis.
+      val events =
+        withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+      assertThat(events)
+        .containsExactly(
+          SttEvent.SpeechStarted,
+          SttEvent.Transcript("uh", partial = true),
+          SttEvent.Transcript("", partial = false),
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun interimThatAReopenedSessionFinishesWithoutAFinal_endsWithAnEmptyFinal() =
+    runBlocking<Unit> {
+      live.script = { session, sent ->
+        if (session === live.sessions[0]) {
+          if (session.audio.size == 1 && sent.kind == "audio") {
+            session.reply(activity(START), interim("uh"))
+          }
+          if (session.audio.size == 2 && sent.kind == "audio") session.reply(DROP)
+        } else if (session.audio.size == 1 && sent.kind == "audio") {
+          // The reopened session drops the replayed utterance with no interim or final transcript.
+          session.reply(GENERATION_COMPLETE)
+        }
+      }
+
+      val events =
+        withTimeout(10.seconds) { stt().transcribe(frames(2, endless = true)).take(3).toList() }
+
+      assertThat(live.sessions).hasSize(2)
+      assertThat(events)
+        .containsExactly(
+          SttEvent.SpeechStarted,
+          SttEvent.Transcript("uh", partial = true),
+          SttEvent.Transcript("", partial = false),
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun interimThatTheServerEndsWithAnActivityEnd_endsWithAnEmptyFinalAfterAQuietPeriod() = runTest {
+    // The server drops the utterance: it ends the activity with no final or generationComplete.
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("sag"), activity(END))
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("sag", partial = true),
+        SttEvent.Transcript("", partial = false),
+      )
+      .inOrder()
+    // The stage waits exactly emptyFinalDelay (100 ms) in case a final still arrives.
+    assertThat(testScheduler.currentTime).isEqualTo(100)
+  }
+
+  @Test
+  fun finalAfterTheEmptyFinalDelay_stillFollowsTheEmptyFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("hi"), activity(END))
+        // Slower than any final seen live; live finals arrived with the activity end.
+        launch {
+          delay(3.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(4).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        SttEvent.Transcript("", partial = false),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun finalWithinTheEmptyFinalDelay_endsWithoutAnEmptyFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("hi"), activity(END))
+        launch {
+          delay(50.milliseconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      // Keeps the segment open past the delay, so only the final can stop the empty final.
+      delay(5.seconds)
+    }
+
+    val events = stt().transcribeAll(audio)
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun generationCompleteAfterTheEmptyFinal_sendsNoSecondEmptyFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("uh"), activity(END))
+        launch {
+          delay(3.seconds)
+          session.reply(GENERATION_COMPLETE)
+          session.reply(activity(START), interim("hi"), final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(6).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("uh", partial = true),
+        SttEvent.Transcript("", partial = false),
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndInAReplacementSession_endsWithAnEmptyFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        if (session === live.sessions[0]) {
+          session.reply(DROP)
+        } else {
+          session.reply(activity(START), interim("hi"), activity(END))
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+    assertThat(live.sessions).hasSize(2)
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        SttEvent.Transcript("", partial = false),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndFollowedByMoreSpeech_endsWithoutAnEmptyFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        // Speech continues right after the activity end, and its final arrives later.
+        session.reply(activity(START), interim("sag"), activity(END), interim("sag ich"))
+        launch {
+          delay(3.seconds)
+          session.reply(final("Sag ich."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(5).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("sag", partial = true),
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("sag ich", partial = true),
+        userTurn("Sag ich."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndThenADroppedSession_waitsForTheReopenedSessionsFinal() = runTest {
+    // Reopening takes longer than the stage's emptyFinalDelay, as a real handshake can.
+    live.openDelay = { index -> if (index == 1) 3.seconds else Duration.ZERO }
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"), activity(END), DROP)
+        }
+      } else if (session.audio.size == 1 && sent.kind == "audio") {
+        launch {
+          delay(1.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndThenGoAway_waitsForTheReopenedSessionsFinal() = runTest {
+    live.openDelay = { index -> if (index == 1) 3.seconds else Duration.ZERO }
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"), activity(END), GO_AWAY)
+        }
+      } else if (session.audio.size == 1 && sent.kind == "audio") {
+        launch {
+          delay(1.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun goAwayWhileNoAudioArrives_opensTheReplacementSessionAtOnce() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        if (session === live.sessions[0]) {
+          session.reply(activity(START), interim("hi"), activity(END), GO_AWAY)
+        } else {
+          // The replacement session hears the utterance again and drops it too.
+          session.reply(activity(START), activity(END))
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+    assertThat(live.sessions).hasSize(2)
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        SttEvent.Transcript("", partial = false),
+      )
+      .inOrder()
+    // The replacement opens at once, so its empty final arrives after only emptyFinalDelay.
+    assertThat(testScheduler.currentTime).isEqualTo(100)
+  }
+
+  @Test
+  fun activityEndThenGoAwayAndAPauseInTheAudio_waitsForTheReopenedSessionsFinal() = runTest {
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"), activity(END), GO_AWAY)
+        }
+      } else if (sent.audio?.data?.let(::frameIndex) == 2) {
+        session.reply(final("Hi."), GENERATION_COMPLETE)
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      // Exceeds the stage's emptyFinalDelay; GoAway, not this frame, replaces the session.
+      delay(3.seconds)
+      emit(chunk(2))
+      awaitCancellation()
+    }
+
+    val events = withTimeout(10.seconds) { stt().transcribe(audio).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+    // The read that GoAway interrupted delivers the next frame to the replacement session.
+    assertThat(live.sessions[1].audio.take(2)).containsExactly(1, 2).inOrder()
+  }
+
+  @Test
+  fun goAwayBeforeTheNextRead_sendsNoMoreFramesToThatSession() = runTest {
+    live.openDelay = { index -> if (index == 1) 1.seconds else Duration.ZERO }
+    // Send GoAway to the second session at setup, after frame 2 is already read.
+    live.onOpen = { session -> if (live.sessions.size == 2) session.reply(GO_AWAY) }
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"), activity(END), GO_AWAY)
+        }
+      } else if (
+        session === live.sessions.getOrNull(2) && sent.audio?.data?.let(::frameIndex) == 2
+      ) {
+        session.reply(final("Hi."), GENERATION_COMPLETE)
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      delay(500.milliseconds)
+      emit(chunk(2))
+      awaitCancellation()
+    }
+
+    val events = withTimeout(10.seconds) { stt().transcribe(audio).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+    assertThat(live.sessions[1].audio).containsExactly(1)
+    assertThat(live.sessions[2].audio.take(2)).containsExactly(1, 2).inOrder()
+  }
+
+  @Test
+  fun activityEndThenGoAwayDuringASlowSend_waitsForTheReopenedSessionsFinal() = runTest {
+    live.onOpen = { session ->
+      // Sending the second frame outlasts the stage's emptyFinalDelay, so no read is waiting.
+      if (live.sessions.size == 1) {
+        session.sendHold = { if (session.audio.size == 2) 3.seconds else Duration.ZERO }
+      }
+    }
+    live.script = { session, sent ->
+      if (session === live.sessions[0] && sent.kind == "audio") {
+        if (session.audio.size == 1) session.reply(activity(START), interim("hi"))
+        if (session.audio.size == 2) session.reply(activity(END), GO_AWAY)
+      } else if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(final("Hi."), GENERATION_COMPLETE)
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(2, endless = true)).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndThenAGoAwayWhileReceivingStopsSlowly_waitsForTheReopenedSessionsFinal() = runTest {
+    // Receiving does not stop until after the stage's emptyFinalDelay.
+    live.onOpen = { session -> if (live.sessions.size == 1) session.stopDelay = 3.seconds }
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"), activity(END), GO_AWAY)
+        }
+      } else if (session.audio.size == 1 && sent.kind == "audio") {
+        launch {
+          delay(1.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(1, endless = true)).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndThenASendOnAClosedSession_waitsForTheReopenedSessionsFinal() = runTest {
+    // Receiving does not stop until after the stage's emptyFinalDelay would have elapsed.
+    live.onOpen = { session -> if (live.sessions.size == 1) session.stopDelay = 3.seconds }
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"), activity(END))
+        }
+        // The send fails immediately, and the receiver drains before the session is replaced.
+        if (session.audio.size == 2) throw ClosedSendChannelException("closed")
+      } else if (session.audio.size == 1 && sent.kind == "audio") {
+        launch {
+          delay(1.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val audio = flow {
+      emit(chunk(1))
+      // The send fails after the wait for a final starts and before it ends.
+      delay(5.milliseconds)
+      emit(chunk(2))
+      awaitCancellation()
+    }
+
+    val events = withTimeout(10.seconds) { stt().transcribe(audio).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndReadWhileAFailedSessionDrains_waitsForTheReopenedSessionsFinal() = runTest {
+    live.onOpen = { session -> if (live.sessions.size == 1) session.stopDelay = 3.seconds }
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("hi"))
+        }
+        if (session.audio.size == 2) {
+          // The receiver reads this activity end only while the failed session drains.
+          session.reply(activity(END))
+          throw ClosedSendChannelException("closed")
+        }
+      } else if (session.audio.size == 1 && sent.kind == "audio") {
+        launch {
+          delay(1.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events =
+      withTimeout(10.seconds) { stt().transcribe(frames(2, endless = true)).take(3).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun interimAfterAnActivityEndDroppedIt_isEmittedAgainWhenRepeated() = runTest {
+    live.script = { session, sent ->
+      if (sent.kind == "audio") {
+        when (session.audio.size) {
+          1 -> session.reply(activity(START), interim("uh"), activity(END))
+          2 -> session.reply(activity(START), interim("uh"), final("Uh."), GENERATION_COMPLETE)
+        }
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      // Exceeds the stage's emptyFinalDelay so the first utterance ends with an empty final.
+      delay(3.seconds)
+      emit(chunk(2))
+      awaitCancellation()
+    }
+
+    val events = withTimeout(10.seconds) { stt().transcribe(audio).take(6).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("uh", partial = true),
+        SttEvent.Transcript("", partial = false),
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("uh", partial = true),
+        userTurn("Uh."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun segmentEndAfterAnActivityEndDroppedTheUtterance_endsWithAnEmptyFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("uh"), activity(END))
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      delay(50.milliseconds)
+    }
+
+    val events = stt().transcribeAll(audio)
+
+    // The segment ends before the empty-final delay; flush closes the hypothesis instead.
+    assertThat(events.userTurns()).containsExactly(userTurn(""))
+    // The interim keeps the utterance pending, so flush waits out `flushTimeout`.
+    assertThat(testScheduler.currentTime).isAtLeast(5_000)
+  }
+
+  @Test
+  fun clientDetectedSegmentEndingWithoutAFinal_endsWithAnEmptyFinal() =
+    runBlocking<Unit> {
+      live.script = { session, sent ->
+        if (sent.kind == "audio" && session.audio.size == 1) session.reply(interim("hi"))
+        // The server ends the activity but drops the utterance.
+        if (sent.kind == "activity_end") session.reply(activity(END))
+      }
+
+      val events = stt(activityDetection = CLIENT_VAD).transcribeAll(frames(2))
+
+      assertThat(events)
+        .containsExactly(
+          SttEvent.SpeechStarted,
+          SttEvent.Transcript("hi", partial = true),
+          SttEvent.Transcript("", partial = false),
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun replacementAfterTheEmptyFinal_replaysTheDroppedUtterance() = runTest {
+    live.script = { session, sent ->
+      if (session === live.sessions[0] && sent.kind == "audio") {
+        if (session.audio.size == 1) session.reply(activity(START), interim("uh"))
+        // 800 ms of speech exceeds the audio kept before a final.
+        if (session.audio.size == 80) session.reply(activity(END))
+        if (session.audio.size == 81) session.reply(DROP)
+      }
+    }
+    val audio = flow {
+      for (index in 1..80) {
+        yield()
+        emit(chunk(index))
+      }
+      // Exceeds the stage's emptyFinalDelay so the utterance ends with an empty final first.
+      delay(3.seconds)
+      emit(chunk(81))
+      waitUntil { live.sessions.size == 2 }
+    }
+
+    val events = stt().transcribeAll(audio)
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("uh", partial = true),
+        SttEvent.Transcript("", partial = false),
+      )
+      .inOrder()
+    // The empty final keeps the utterance pending, so the new session hears all of it.
+    assertThat(live.sessions[1].audio.take(81)).isEqualTo((1..81).toList())
+  }
+
+  @Test
+  fun replacementAfterTheEmptyFinal_reportsTheNextSpeechStart() = runTest {
+    live.script = { session, sent ->
+      if (session === live.sessions[0]) {
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("uh"), activity(END))
+        }
+        if (session.audio.size == 2 && sent.kind == "audio") session.reply(DROP)
+      } else if (sent.audio?.data?.let(::frameIndex) == 3) {
+        session.reply(activity(START), interim("hi"), final("Hi."), GENERATION_COMPLETE)
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      // Exceeds the stage's emptyFinalDelay so the first utterance ends with an empty final.
+      delay(3.seconds)
+      emit(chunk(2))
+      waitUntil { live.sessions.size == 2 }
+      emit(chunk(3))
+      awaitCancellation()
+    }
+
+    val events = withTimeout(10.seconds) { stt().transcribe(audio).take(6).toList() }
+
+    assertThat(events)
+      .containsExactly(
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("uh", partial = true),
+        SttEvent.Transcript("", partial = false),
+        SttEvent.SpeechStarted,
+        SttEvent.Transcript("hi", partial = true),
+        userTurn("Hi."),
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun activityEndWhileTheSegmentEnds_waitsForTheLateFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("hi"))
+      }
+      if (sent.kind == "audio_stream_end") {
+        // The client ended the segment, so this activity end leaves the utterance open.
+        session.reply(activity(END))
+        launch {
+          delay(3.seconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+
+    val events = stt().transcribeAll(frames(2))
+
+    assertThat(events.userTurns()).containsExactly(userTurn("Hi."))
+  }
+
+  @Test
+  fun activityEndJustBeforeTheSegmentEnds_waitsForTheLateFinal() = runTest {
+    live.script = { session, sent ->
+      if (session.audio.size == 1 && sent.kind == "audio") {
+        session.reply(activity(START), interim("hi"), activity(END))
+      }
+      if (sent.kind == "audio_stream_end") {
+        // The final arrives more than the stage's emptyFinalDelay after the activity end.
+        launch {
+          delay(150.milliseconds)
+          session.reply(final("Hi."), GENERATION_COMPLETE)
+        }
+      }
+    }
+    val audio = flow {
+      emit(chunk(1))
+      // The segment ends before the stage's emptyFinalDelay elapses.
+      delay(50.milliseconds)
+    }
+
+    val events = stt().transcribeAll(audio)
+
+    assertThat(events.userTurns()).containsExactly(userTurn("Hi."))
+  }
+
+  @Test
+  fun finishedUtterance_endsWithoutAnEmptyFinal() =
+    runBlocking<Unit> {
+      live.script = { session, sent ->
+        if (session.audio.size == 1 && sent.kind == "audio") {
+          session.reply(activity(START), interim("what is"))
+        }
+        if (session.audio.size == 2 && sent.kind == "audio") {
+          session.reply(final("What is it?"), GENERATION_COMPLETE, activity(END))
         }
       }
 
@@ -929,6 +1631,110 @@ class GeminiSttTest {
   }
 
   @Test
+  fun goAwaysRightAfterSetup_stopAfterTheReconnectLimit() =
+    runBlocking<Unit> {
+      // A draining server; the permanent error ends the test if the loop does not stop.
+      live.onOpen = { session ->
+        if (live.connectAttempts < 20) {
+          session.reply(GO_AWAY)
+        } else {
+          session.reply(GenAiApiException(1008, "ConnectionClosed", "policy violation"))
+        }
+      }
+
+      assertFailsWith<SessionClosedException> { stt().runOver(frames(1, endless = true)) }
+
+      // The first session and two reopened ones.
+      assertThat(live.connectAttempts).isEqualTo(3)
+    }
+
+  @Test
+  fun cancellationWhileTheLastEarlyGoAwaySessionCloses_propagates() =
+    runBlocking<Unit> {
+      val closing = CompletableDeferred<Unit>()
+      val closed = CompletableDeferred<Unit>()
+      live.onOpen = { session ->
+        session.reply(GO_AWAY)
+        if (live.connectAttempts == 3) {
+          session.onClose = {
+            closing.complete(Unit)
+            closed.await()
+          }
+        }
+      }
+      var outcome: Throwable? = null
+      val transcription = launch {
+        try {
+          stt().runOver(frames(1, endless = true))
+        } catch (e: Throwable) {
+          outcome = e
+          if (e is CancellationException) throw e
+        }
+      }
+
+      closing.await()
+      transcription.cancel()
+      closed.complete(Unit)
+      transcription.join()
+
+      assertThat(outcome).isInstanceOf(CancellationException::class.java)
+      assertThat(live.connectAttempts).isEqualTo(3)
+    }
+
+  @Test
+  fun earlyGoAwaysAndDrops_shareTheReconnectLimit() =
+    runBlocking<Unit> {
+      // GoAway, drop, GoAway; the permanent error ends the test if the loop continues.
+      live.onOpen = { session ->
+        when (live.connectAttempts) {
+          1,
+          3 -> session.reply(GO_AWAY)
+          2 -> session.reply(DROP)
+          else -> session.reply(GenAiApiException(1008, "ConnectionClosed", "policy violation"))
+        }
+      }
+
+      assertFailsWith<SessionClosedException> { stt().runOver(frames(1, endless = true)) }
+
+      assertThat(live.connectAttempts).isEqualTo(3)
+    }
+
+  @Test
+  fun goAwayAfterAStableSession_resetsTheReconnectLimit() = runTest {
+    val sixthOpened = CompletableDeferred<Unit>()
+    // Sessions 1, 2, 4 and 5 get GoAway at setup; session 3 gets it after running stably.
+    live.onOpen = { session ->
+      when (live.sessions.size) {
+        3 ->
+          launch {
+            delay(2.seconds)
+            session.reply(GO_AWAY)
+          }
+        6 -> sixthOpened.complete(Unit)
+        else -> session.reply(GO_AWAY)
+      }
+    }
+    live.script = { session, sent ->
+      if (sent.kind == "audio_stream_end") session.reply(final("Hi."), GENERATION_COMPLETE)
+    }
+    val audio = flow {
+      emit(chunk(1))
+      sixthOpened.await()
+      emit(chunk(2))
+    }
+    val stt =
+      stt().apply {
+        stableSession = 1.seconds
+        timeSource = testScheduler.timeSource
+      }
+
+    val events = stt.transcribeAll(audio)
+
+    assertThat(live.sessions).hasSize(6)
+    assertThat(events).contains(userTurn("Hi."))
+  }
+
+  @Test
   fun speechNeverFinalized_endsTheSegmentAfterAWait() =
     runBlocking<Unit> {
       live.script = { session, _ -> if (session.audio.size == 1) session.reply(activity(START)) }
@@ -1338,10 +2144,17 @@ class GeminiSttTest {
       messages.close()
     }
 
+    /** How long receiving takes to stop once canceled, like a transport closing its stream. */
+    var stopDelay = Duration.ZERO
+
     override fun receive(): Flow<GenAiLiveServerMessage> = flow {
-      for (message in messages) {
-        if (message is Exception) throw message
-        emit(message as GenAiLiveServerMessage)
+      try {
+        for (message in messages) {
+          if (message is Exception) throw message
+          emit(message as GenAiLiveServerMessage)
+        }
+      } finally {
+        if (stopDelay > Duration.ZERO) withContext(NonCancellable) { delay(stopDelay) }
       }
     }
 
@@ -1356,7 +2169,11 @@ class GeminiSttTest {
       val input = Sent(audio, audioStreamEnd, activityStart, activityEnd)
       sent += input
       script(this, input)
+      delay(sendHold(input))
     }
+
+    /** Duration to hold each send after the script answers it, modeling transport back-pressure. */
+    var sendHold: (Sent) -> Duration = { Duration.ZERO }
 
     override suspend fun sendClientContent(turns: List<GenAiContent>, turnComplete: Boolean) {}
 
@@ -1365,7 +2182,11 @@ class GeminiSttTest {
     /** Makes closing this session fail, as on a dropped connection. */
     var closeFails = false
 
+    /** Runs when this session closes so tests can pause closing. */
+    var onClose: suspend () -> Unit = {}
+
     override suspend fun closeSession() {
+      onClose()
       if (closeFails) throw IOException("socket closed")
     }
   }
@@ -1383,10 +2204,13 @@ class GeminiSttTest {
     /** Thrown, in order, by the next attempts to open a session; null lets that one succeed. */
     val connectErrors = mutableListOf<Exception?>()
     var connectAttempts = 0
+    /** How long it takes to open the session at the given index, as in a real handshake. */
+    var openDelay: (Int) -> Duration = { Duration.ZERO }
 
     override suspend fun connect(model: String, config: GenAiLiveConnectConfig): LiveSessionHandle {
       connectAttempts++
       connectErrors.removeFirstOrNull()?.let { throw it }
+      delay(openDelay(sessions.size))
       val session = FakeSession { session, sent -> script(session, sent) }
       sessions += session
       if (confirmSetup) session.reply(SETUP_COMPLETE)
