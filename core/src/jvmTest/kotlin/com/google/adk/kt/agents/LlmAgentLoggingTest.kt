@@ -17,18 +17,23 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.apps.App
+import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
 import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
+import com.google.adk.kt.testing.DummyLiveStep.Fail
 import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.capturingLogs
+import com.google.adk.kt.testing.connectionDrop
 import com.google.adk.kt.testing.goAway
+import com.google.adk.kt.testing.handleUpdate
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.turnComplete
@@ -44,18 +49,78 @@ import com.google.adk.kt.workflow.Edge
 import com.google.adk.kt.workflow.Start
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.node
+import com.google.genai.kotlin.GenAiApiException
 import java.util.logging.Level
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 
 class LlmAgentLoggingTest {
+
+  @Test
+  fun runLive_idleReconnectsBetweenRefusals_logTheActiveCount() = runTest {
+    // Arrange: connects 1, 2, 4, 7, 8 and 10 open and drop with no turn; the rest are refused.
+    val opens = setOf(1, 2, 4, 7, 8, 10)
+    val opener =
+      DummyLiveModel.perConnection(
+        listOf(listOf(Respond(handleUpdate("h-1")), Fail(connectionDrop()))),
+        afterScripts = listOf(Fail(connectionDrop())),
+      )
+    var connects = 0
+    val model =
+      object : Model {
+        override val name = "refuses-some-connects"
+
+        override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+          flow {}
+
+        override suspend fun connect(request: LlmRequest): LiveConnection {
+          connects++
+          if (connects !in opens) {
+            throw IllegalStateException("The live session failed to open.", connectionDrop())
+          }
+          return opener.connect(request)
+        }
+      }
+    val runner = InMemoryRunner(LlmAgent(name = "live_agent", model = model))
+
+    // Act
+    val (failure, records) =
+      capturingLogs(LlmAgentTurn::class.java.name, Level.INFO) {
+        assertFailsWith<GenAiApiException> { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+      }
+
+    // Assert: connect 10 is the fifth idle reconnect, so its drop ends the run.
+    assertEquals(1006, failure.code)
+    assertEquals(10, connects)
+    // A refusal after an idle reconnect counts attempts again rather than repeat an idle number.
+    val counts =
+      listOf(
+        "attempt 1",
+        "idle reconnect 2",
+        "attempt 2",
+        "idle reconnect 3",
+        "attempt 2",
+        "attempt 3",
+        "idle reconnect 4",
+        "idle reconnect 5",
+        "attempt 2",
+      )
+    assertEquals(
+      counts.map { "Reconnecting the live session ($it of 5). Close code 1006." },
+      records.map { it.message.orEmpty() }.filter { it.startsWith("Reconnecting") },
+    )
+  }
 
   @Test
   fun runAsync_outputSchemaMismatch_logsWithoutModelOutput() = runBlocking {

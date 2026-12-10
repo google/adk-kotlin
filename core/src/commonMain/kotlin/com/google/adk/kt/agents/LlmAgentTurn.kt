@@ -150,6 +150,7 @@ internal class LlmAgentTurn(
   private val requestProcessors: List<LlmRequestProcessor>,
   private val responseProcessors: List<LlmResponseProcessor>,
   private val liveTools: LiveStreamingTools? = null,
+  private val reconnectRandom: Random = Random.Default,
 ) {
 
   /**
@@ -510,7 +511,8 @@ internal class LlmAgentTurn(
           throw e
         }
       }
-    var turn = LlmAgentTurn(agent, context, requestProcessors, responseProcessors, tools)
+    var turn =
+      LlmAgentTurn(agent, context, requestProcessors, responseProcessors, tools, reconnectRandom)
     var firstSession = true
     var failure: Throwable? = null
     try {
@@ -659,7 +661,11 @@ internal class LlmAgentTurn(
       val pending = pendingRequest.load()
       if (pending != null && dropped.any { it === pending.request }) pendingRequest.store(null)
     }
-    var attempt = 0
+    // A connect with the caller's handle is already a resume, so it spends an attempt.
+    var attempt = if (resumptionHandle.load() == null) 0 else 1
+    // Reconnects that opened but completed no turn, which bound a server that keeps dropping them.
+    var idleReconnects = 0
+    var reconnected = false
     while (true) {
       // A tool that paused between connections pauses the run before another one opens.
       liveTools?.throwIfPaused()
@@ -732,11 +738,29 @@ internal class LlmAgentTurn(
       }
       // A background call that paused its node pauses the run instead of reconnecting.
       if (liveTools?.isPaused == true) return false
-      // A go-away never counts against the budget; a completed turn resets it too.
-      if (result.completedATurn || goAway) attempt = 0
-      if (attempt >= MAX_RECONNECT_ATTEMPTS) failAfterExhaustedReconnects(collector, failure)
+      // Only a connect that fails to open spends an attempt; one that opens may count as idle.
+      if (result.opened) attempt = 0
+      // A go-away never counts as idle; a completed turn resets the idle count too.
+      when {
+        result.completedATurn || goAway -> idleReconnects = 0
+        reconnected && result.opened -> idleReconnects++
+      }
+      if (attempt >= MAX_RECONNECT_ATTEMPTS || idleReconnects >= MAX_RECONNECT_ATTEMPTS) {
+        failAfterExhaustedReconnects(collector, failure)
+      }
       attempt++
-      if (!waitToReconnect(attempt, freshRestart, goAway, droppedBy, queue)) {
+      reconnected = true
+      if (
+        !waitToReconnect(
+          attempt,
+          idleReconnects + 1,
+          result.opened,
+          freshRestart,
+          goAway,
+          droppedBy,
+          queue,
+        )
+      ) {
         // A hang-up while waiting saves what both sides said, as the close above does.
         saveRecordingsAndRethrow(collector, "close", failure)
         return false
@@ -804,6 +828,7 @@ internal class LlmAgentTurn(
       // Inside the try so a drop while opening is retried; a model without live support throws.
       val opened = agent.model.connect(request)
       connection = opened
+      result.opened = true
       // The model replies only if history ends with the user; a resumed session already has it.
       if (fresh && request.contents.isNotEmpty()) sendTracedHistory(opened, request)
       collectLiveTurns(request, opened, queue, close, result).collect { event ->
@@ -1019,19 +1044,23 @@ internal class LlmAgentTurn(
     failure: Throwable?,
   ): Nothing {
     emitRecordingsNow(collector, "exhausted reconnects")
-    // The exhausting failure surfaces as itself; a go-away resets the count and never gets here.
+    // The exhausting failure surfaces as itself; only a clean close at the idle limit gets here.
     failure?.let { throw it }
     error("live session reconnected $MAX_RECONNECT_ATTEMPTS times without completing a turn")
   }
 
   /**
-   * Logs reconnect [attempt], or a [freshRestart] after a go-away, with [droppedBy]'s close code or
-   * lost socket's error type, and waits before it.
+   * Logs the next reconnect's [attempt], or its [idleReconnect] number when the last connection
+   * [opened] and that number is larger, or a [freshRestart] after a go-away, with [droppedBy]'s
+   * close code or lost socket's error type, and waits before it. The larger count sets the wait, so
+   * a refusal between idle reconnects does not shorten it.
    *
    * @return false when the caller hung up while waiting, so the run ends instead.
    */
   private suspend fun waitToReconnect(
     attempt: Int,
+    idleReconnect: Int,
+    opened: Boolean,
     freshRestart: Boolean,
     goAway: Boolean,
     droppedBy: Throwable?,
@@ -1045,19 +1074,24 @@ internal class LlmAgentTurn(
         (droppedBy as? GenAiApiException ?: droppedBy?.cause as? GenAiApiException)?.code
       val socketLoss = droppedBy?.liveSocketLossCause()
       logger.info {
-        "Reconnecting the live session (attempt $attempt of $MAX_RECONNECT_ATTEMPTS)." +
+        // A refusal spent an attempt, so it reports that rather than repeat an idle number.
+        val count =
+          if (opened && idleReconnect > attempt) "idle reconnect $idleReconnect"
+          else "attempt $attempt"
+        "Reconnecting the live session ($count of $MAX_RECONNECT_ATTEMPTS)." +
           (closeCode?.let { " Close code $it." }
             ?: socketLoss?.let { " Socket lost (${it::class.simpleName})." }
             ?: "")
       }
     }
     // Waiting before every reconnect and restart keeps a go-away-only server from spinning.
+    val wait = liveReconnectDelay(maxOf(attempt, idleReconnect), reconnectRandom)
     if (goAway) {
       // A go-away still drains queued input, so a closed queue does not cut the wait short.
-      delay(liveReconnectDelay(attempt))
+      delay(wait)
       return true
     }
-    return withTimeoutOrNull(liveReconnectDelay(attempt)) { queue.closed.await() } == null
+    return withTimeoutOrNull(wait) { queue.closed.await() } == null
   }
 
   /** Saves both sides' audio and the frames so far, for [reason], and emits the recordings. */
@@ -1863,7 +1897,15 @@ internal class LlmAgentTurn(
    */
   private fun restartedTurn(): LlmAgentTurn {
     val restartContext = context.copy(runConfig = context.runConfig?.forNewLiveSession())
-    val next = LlmAgentTurn(agent, restartContext, requestProcessors, responseProcessors, liveTools)
+    val next =
+      LlmAgentTurn(
+        agent,
+        restartContext,
+        requestProcessors,
+        responseProcessors,
+        liveTools,
+        reconnectRandom,
+      )
     val pending = pendingRequest.load()
     if (
       pending != null && (!pending.persisted || liveTools?.isQueuedAnswer(pending.request) == true)
@@ -3111,8 +3153,9 @@ private enum class LiveTurnsEnd {
  * @property end why the receive loop stopped; a transport drop is signalled out of band, by a
  *   thrown failure, and leaves this at [LiveTurnsEnd.CLOSED], or [LiveTurnsEnd.GO_AWAY] once a
  *   go-away's drain has started.
+ * @property opened whether the connection opened, which restarts the reconnect attempt count.
  * @property completedATurn whether the connection delivered at least one turn-complete, which marks
- *   a healthy session and resets the reconnect budget.
+ *   a healthy session and resets the idle reconnect count.
  * @property closedByCaller whether the sender drained the caller's closed queue, or the caller hung
  *   up during a background handover's settle, after which nothing is resumed.
  * @property writeFailure the error of a failed write of a turn already stored in the session, or of
@@ -3130,6 +3173,7 @@ private enum class LiveTurnsEnd {
 private class LiveAttemptResult {
   @Volatile var end: LiveTurnsEnd = LiveTurnsEnd.CLOSED
   @Volatile var droppedBy: Throwable? = null
+  @Volatile var opened: Boolean = false
   @Volatile var completedATurn: Boolean = false
   @Volatile var closedByCaller: Boolean = false
   @Volatile var writeFailure: Throwable? = null
@@ -3429,11 +3473,11 @@ private const val CONNECTION_CLOSED_STATUS = "ConnectionClosed"
 private val RECOVERABLE_CLOSE_CODES = setOf(1006, 1011)
 
 /**
- * How many reconnects in a row a live run makes before giving up.
+ * The limit on each of the two counts that end a live run's reconnects.
  *
- * Drops and clean closes count toward the limit; a go-away resets it, since ADK Python never bounds
- * one, and so does any connection that completes a turn. This bounds reconnects when a server
- * accepts connections but drops or closes them before completing a turn.
+ * A connect that fails to open spends an attempt, and any connection that opens restarts that
+ * count. A reconnect that opens but completes no turn is idle, and only a completed turn or a
+ * go-away resets that count, so a server that keeps accepting and dropping connections stops.
  */
 private const val MAX_RECONNECT_ATTEMPTS = 5
 
