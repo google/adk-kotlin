@@ -742,16 +742,20 @@ open class Context(
    * [node] is an agent that hands off with `transfer_to_agent`, the handoffs are followed and the
    * last agent's output is returned.
    *
-   * Child events are recorded under `<callerNodePath>/<node.name>@<runId>`. If [node] fails, this
-   * call throws [DynamicNodeFailedException], which fails a calling node unless caught. If [node]
-   * pauses for input in a node activation, this call throws an internal [Throwable] that is not an
+   * Child events are recorded under `<callerNodePath>/<node.name>@<runId>`. A tool of an agent run
+   * live as `App(rootNode = agent)` has no node path, so its child is recorded at the top level, or
+   * under its ancestor agents if [node] is a sub-agent. If [node] fails, this call throws
+   * [DynamicNodeFailedException], which fails a calling node unless caught. If [node] pauses for
+   * input in a node activation, this call throws an internal [Throwable] that is not an
    * [Exception], so the runtime can mark this node as waiting; do not catch it with `runCatching`
    * or `catch (t: Throwable)`. Outside a node activation, as from a tool a model calls, a pause
    * fails the call instead: a request for input, such as a long-running tool call, throws
    * [DynamicNodeFailedException] whose `error` is an [IllegalStateException], and a child left
    * waiting, such as a task agent that asks the user something, throws [IllegalStateException]. A
    * [Workflow] child whose task step waits on the user still returns, without an output, until
-   * tools can pause. A tool that a tool node runs is in that node's activation.
+   * tools can pause. A tool that a tool node runs is in that node's activation. Outside a node
+   * activation, [node] runs turn-based even in a live run, since the run's live input has one
+   * reader.
    *
    * Java callers use `InteropContextView.of(context).runNode`, which returns a `CompletableFuture`,
    * or `runNodeBlocking` in a Java `FunctionNode` body.
@@ -787,8 +791,8 @@ open class Context(
    * @throws IllegalStateException if this node does not set `rerunOnResume = true`, if this node
    *   already produced or delegated its output and [useAsOutput] is `true`, or, outside a node
    *   activation, if the invocation is not on the node path, which needs an [LlmAgent] run as
-   *   `App(rootNode = agent)` or inside a [Workflow], if it runs live, if [node] requests a
-   *   handoff, if [node] is left waiting, or if [raiseOnWait] aborts.
+   *   `App(rootNode = agent)` or inside a [Workflow], if [node] requests a handoff, if [node] is
+   *   left waiting, or if [raiseOnWait] aborts.
    * @throws IllegalArgumentException if [node]'s name or [runId] is invalid, if [nodeInput] fails
    *   [node]'s input schema, or if a handoff can't be followed: a node that is not an agent
    *   requests one, or an agent requests one to itself, to an agent its transfer flags forbid, to a
@@ -1245,8 +1249,8 @@ open class Context(
 
   /**
    * Runs [node] outside a node activation, as from a tool or a callback, under the caller's node
-   * path, on the invocation's event sink, and returns its output. Such a run can't pause or follow
-   * a handoff yet, so either fails the call.
+   * path if any, on the invocation's event sink, and returns its output. Such a run can't pause or
+   * follow a handoff yet, so either fails the call.
    */
   @OptIn(FrameworkInternalApi::class)
   private suspend fun runStandaloneNode(
@@ -1260,7 +1264,6 @@ open class Context(
   ): Any? {
     // A dispatched child is not in the static graph that Workflow validates, so check it here.
     validateNodeName(node.name)
-    check(invocationContext.liveRun == null) { "runNode can't run a child from a live run yet." }
     val sink =
       checkNotNull(invocationContext.frameworkData.eventSink) {
         "runNode outside a node activation needs the node path: run an LlmAgent with" +

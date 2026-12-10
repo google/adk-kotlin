@@ -28,6 +28,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.EventSinkClosedException
 import com.google.adk.kt.workflow.InNodeRun
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.adk.kt.workflow.RequestInput
@@ -196,8 +197,8 @@ internal class LiveStreamingTools(
 
   /**
    * Whether the run's current turn has a handover pending, in which case [onAnswersQueued] starts
-   * no stream, since it would only reach the next agent. Each live turn points it at its own
-   * handover when its session starts.
+   * no stream, since it would only reach the next agent, unless a background call returned it
+   * first. Each live turn points it at its own handover when its session starts.
    */
   @Volatile var handingOver: () -> Boolean = { false }
 
@@ -215,6 +216,8 @@ internal class LiveStreamingTools(
     val answered: CompletableDeferred<Unit> = CompletableDeferred(),
     // Completed once the caller has taken a background call's answer, or once its job ends.
     val ready: CompletableDeferred<Unit> = CompletableDeferred(),
+    // Whether the stream was returned before the turn's handover was recorded.
+    val beforeHandover: Boolean = false,
   ) {
     val toolName: String
       get() = tool.name
@@ -356,7 +359,9 @@ internal class LiveStreamingTools(
         prior.exchange(null)?.let { prev ->
           prev.ready.await()
           currentCoroutineContext().ensureActive()
-          if (prev.job.isCancelled || isPaused) return@launch
+          if (isPaused) return@launch
+          // Only the run's closed sink stops an earlier call without stopping this one too.
+          if (prev.job.isCancelled) throw EventSinkClosedException()
         }
         val answer =
           try {
@@ -386,7 +391,9 @@ internal class LiveStreamingTools(
     active.mutate { calls -> calls + call }
     kept.mutate { ids -> ids - callId }
     backgroundIds.mutate { ids -> ids + callId }
-    job.invokeOnCompletion {
+    job.invokeOnCompletion { cause ->
+      // Stopped by the run's closed sink before the run stopped it, so owed a stopped answer.
+      if (cause is EventSinkClosedException) owed.mutate { calls -> calls + call }
       if (sequential) lastSequential.compareAndSet(call, null)
       finished.mutate { ids -> ids + callId }
       backgroundIds.mutate { ids -> ids - callId }
@@ -401,14 +408,17 @@ internal class LiveStreamingTools(
   /**
    * Starts the streams whose pending answers [content] carries, now that those answers are queued
    * ahead of anything the streams send. Cancels them instead when the queue is closed, since nobody
-   * would hear them, or while the run is [handingOver] or paused.
+   * would hear them, or while the run is [handingOver] or paused. With [fromBackground], a stream
+   * returned before the handover still starts, as ADK Python starts a stream at its call, and the
+   * handover then stops it; how long the caller takes with the answer does not decide.
    */
-  fun onAnswersQueued(content: Content) {
+  fun onAnswersQueued(content: Content, fromBackground: Boolean = false) {
     val ids = content.parts.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }
     for (call in active.load()) {
       // A background call delivering its own answer is not a stream to start or stop.
       if (call.inBackground || call.callId !in ids) continue
-      if (!handingOver() && !isPaused && !queue.isClosed) {
+      val handingOver = handingOver() && !(fromBackground && call.beforeHandover)
+      if (!handingOver && !isPaused && !queue.isClosed) {
         call.job.start()
       } else {
         call.job.cancel()
@@ -697,7 +707,7 @@ internal class LiveStreamingTools(
     // Waits for its pending answer to be queued, so the model hears that first.
     val job = scope.launch(start = CoroutineStart.LAZY) { relay(tool, callId, context, stream) }
     // A copy, so a caller changing its map cannot change what later calls are compared with.
-    val call = StreamingCall(tool, callId, args.toMap(), job)
+    val call = StreamingCall(tool, callId, args.toMap(), job, beforeHandover = !handingOver())
     val stale: List<StreamingCall>
     while (true) {
       val calls = active.load()
@@ -722,9 +732,9 @@ internal class LiveStreamingTools(
     // A new call under a failed call's id has not failed, and the stop discards its answers.
     failed.mutate { ids -> ids - callId }
     kept.mutate { ids -> ids - callId }
-    // A stream that ends on its own is owed a final answer too.
+    // A stream that ends on its own is owed a final answer too, as is one its run's caller stopped.
     call.job.invokeOnCompletion { cause ->
-      if (cause == null) owed.mutate { calls -> calls + call }
+      if (cause == null || cause is EventSinkClosedException) owed.mutate { calls -> calls + call }
     }
     // Repeats told the replaced call was running still wait on this stream's final answer.
     call.repeatIds.mutate { ids -> ids + stale.flatMap { it.repeatIds.load() } }
@@ -771,10 +781,10 @@ internal class LiveStreamingTools(
 
   /**
    * Logs [e]'s class and returns the error answer to call [callId] to [tool]. Rethrows [e] instead
-   * when the call was cancelled.
+   * when the call was cancelled, or when its run's caller stopped collecting, which stops the call.
    */
   private suspend fun failureAnswer(tool: BaseTool, callId: String, e: Throwable): Content {
-    if (!currentCoroutineContext().isActive) throw e
+    if (!currentCoroutineContext().isActive || e is EventSinkClosedException) throw e
     logger.warn { "Live tool ${tool.name} failed (${e::class.simpleName})." }
     return internalErrorContent(tool, callId)
   }
@@ -837,7 +847,7 @@ internal class LiveStreamingTools(
       if (enqueuing.load()) withContext(NonCancellable) { queued.await() }
       throw e
     }
-    onAnswersQueued(content)
+    onAnswersQueued(content, fromBackground = true)
   }
 
   /**

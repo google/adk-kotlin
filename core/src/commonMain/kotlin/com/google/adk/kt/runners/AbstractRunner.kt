@@ -847,7 +847,7 @@ abstract class AbstractRunner : Runner {
               ),
             )
           // An early answer is the runner's own, never a node's.
-          store(context, earlyExitEvent, liveRun, fromNodeRoot = false)
+          store(context, earlyExitEvent, liveRun, fromNode = false)
           emit(earlyExitEvent)
         }
         is CallbackChoice.Continue -> {
@@ -857,7 +857,9 @@ abstract class AbstractRunner : Runner {
           runRoot(context, isLiveCall = liveRun != null).collect { event ->
             // Persist the post-callback event so the session matches what the caller received.
             val finalEvent = processEventWithPluginCallbacks(context, event)
-            store(context, finalEvent, liveRun, fromNodeRoot = context.node != null)
+            // A node that a live root agent's tool runs stores its events as a node root does.
+            val fromNode = context.node != null || !event.nodeInfo?.path.isNullOrEmpty()
+            store(context, finalEvent, liveRun, fromNode)
             emit(finalEvent)
           }
         }
@@ -885,16 +887,16 @@ abstract class AbstractRunner : Runner {
   /**
    * Appends a non-partial [event] to the session: [runAsync] flushes after each final response, and
    * [runLive] only after an event that ends a turn ([endsLiveTurn]). A live run drops an event with
-   * inline audio, video or image from an agent root or a live model connection, while a node-rooted
-   * run ([fromNodeRoot]) stores its other events whole, as [runAsync] does, and, from a live model,
-   * an event with any actions, function calls, function responses or deferred handoff, minus its
+   * inline audio, video or image from an agent root or a live model connection, but stores a node's
+   * event ([fromNode]: the root's, or one a tool runs) whole, as [runAsync] does, and, from a live
+   * model, one with any actions, function calls, function responses or deferred handoff minus its
    * inline media; its append and flush time out if the session service hangs.
    */
   private suspend fun store(
     context: InvocationContext,
     event: Event,
     liveRun: LiveRun?,
-    fromNodeRoot: Boolean,
+    fromNode: Boolean,
   ) {
     // Before the media mark: a live node's round that claimed this event stores it itself.
     val claim = if (liveRun != null && !event.partial) liveRun.claim(event) ?: return else null
@@ -907,7 +909,7 @@ abstract class AbstractRunner : Runner {
       try {
         val stored =
           when {
-            !fromNodeRoot -> event.takeUnless { it.hasInlineMedia() }
+            !fromNode -> event.takeUnless { it.hasInlineMedia() }
             fromLiveModel -> event.storedFromLiveModel()
             else -> event
           }
@@ -1214,9 +1216,32 @@ abstract class AbstractRunner : Runner {
    */
   private fun runRoot(context: InvocationContext, isLiveCall: Boolean): Flow<Event> =
     when (val root = context.node ?: context.agent) {
-      is BaseAgent -> if (isLiveCall) root.runLive(context) else runAgentRoot(root, context)
+      is BaseAgent ->
+        if (isLiveCall) runLiveAgentRoot(root, context) else runAgentRoot(root, context)
       else -> NodeRunner.runRoot(root, context)
     }
+
+  /**
+   * Runs an agent root live. Under an [LlmAgent] passed as the runner's [node], a tool can run a
+   * node, as it can when the root runs turn-based, and the node's events reach the caller beside
+   * the agent's.
+   */
+  private fun runLiveAgentRoot(agent: BaseAgent, context: InvocationContext): Flow<Event> {
+    if (node !is LlmAgent) return agent.runLive(context)
+    return NodeRunner.withEventSink(context, ownEventsInStep = true) { liveContext, sink ->
+      try {
+        agent.runLive(liveContext).collect { sink.send(it) }
+        null
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Throwable) {
+        // Once cancelled, nothing awaits a returned failure, so only a throw reaches the caller.
+        if (!currentCoroutineContext().isActive) throw e
+        // Returned, so the events sent before it still reach the caller first.
+        e
+      }
+    }
+  }
 
   /**
    * Rejects, when the runner is built, a root that can't run. An agent root not passed as a node

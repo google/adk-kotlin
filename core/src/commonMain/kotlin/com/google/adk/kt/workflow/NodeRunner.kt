@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@file:OptIn(FrameworkInternalApi::class)
+@file:OptIn(FrameworkInternalApi::class, ExperimentalAtomicApi::class)
 
 package com.google.adk.kt.workflow
 
@@ -29,9 +29,13 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.failedLiveCallIds
 import com.google.adk.kt.agents.withoutLiveRun
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.collections.concurrentMutableMapOf
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.types.Content
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
@@ -42,7 +46,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.consumeEach
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -120,12 +124,13 @@ private constructor(
       null
     }
 
-  // A standalone node runs under its caller; a follow-up turn's sub-agent, under its ancestor
-  // agents.
+  // A standalone node runs under its caller, if it has a path; a follow-up turn's sub-agent, or a
+  // sub-agent a live root agent's tool runs, under its ancestor agents, as in ADK Python.
   private val nodePath: String =
     Context.buildNodePath(
       parent?.nodePath
-        ?: if (standalone) invocationContext.frameworkData.nodePath else ancestorAgentPath(node),
+        ?: (if (standalone) invocationContext.frameworkData.nodePath else null)
+        ?: ancestorAgentPath(node),
       node.name,
       runId,
     )
@@ -516,8 +521,8 @@ private constructor(
   companion object {
     /**
      * Runs [node] standalone, outside any node activation, as for a tool call: under the caller's
-     * node path, sending its events to [sink]; [node] itself is never replayed. A pause fails
-     * [node] before its request is stored, since a standalone run cannot pause yet.
+     * node path if any, sending its events to [sink]; [node] itself is never replayed. A pause
+     * fails [node] before its request is stored, since a standalone run cannot pause yet.
      */
     suspend fun runStandalone(
       node: Node,
@@ -529,15 +534,18 @@ private constructor(
       overrideBranch: String?,
       overrideIsolationScope: String?,
     ): Context {
-      val parentPath = invocationContext.frameworkData.nodePath
+      val parentPath = invocationContext.frameworkData.nodePath ?: ancestorAgentPath(node)
       return NodeRunner(
           node = node,
           // The caller's node context and mode are its own, not the child's. As in ADK Python, the
           // child keeps the end flag, so a child agent started after endInvocation() does not run.
+          // The child runs turn-based even in a live run, since the live input has one reader.
           invocationContext =
             invocationContext.copy(
               frameworkData =
-                invocationContext.frameworkData.copy(nodeContext = null, agentModeOverride = null)
+                invocationContext.frameworkData
+                  .copy(nodeContext = null, agentModeOverride = null)
+                  .also { it.liveRun = null }
             ),
           eventSink = PauseRejectingSink(sink),
           runId = runId,
@@ -600,51 +608,132 @@ private constructor(
      * exception surfaces; partial events do not wait. If the collector throws a non-cancellation
      * Exception, this attaches each queued node failure to it as suppressed.
      */
+    fun runRoot(node: Node, context: InvocationContext): Flow<Event> =
+      withEventSink(context) { rootContext, sink -> runRootLoop(node, rootContext, sink) }
+
+    /**
+     * Runs [body] on a copy of [context] whose event sink, on which tools run nodes, feeds this
+     * flow as [runRoot] describes; once the collector stops, the sink throws
+     * [EventSinkClosedException]. [body]'s returned failure is thrown after every event sent before
+     * it. With [ownEventsInStep], [body]'s own events wait even when partial, as a direct emit
+     * does, and a collector that stops while [body] waits on one throws into that send instead of
+     * cancelling [body].
+     */
     // Confined to the flow's coroutineScope: async sends to channel, and emit runs on the collector
     // coroutine.
     @Suppress("UnsafeCoroutineCrossing")
-    fun runRoot(node: Node, context: InvocationContext): Flow<Event> = flow {
+    fun withEventSink(
+      context: InvocationContext,
+      ownEventsInStep: Boolean = false,
+      body: suspend (InvocationContext, EventSink) -> Throwable?,
+    ): Flow<Event> = flow {
+      // The senders still waiting for their events to be handled, each mapped to whether it is own.
+      val waiting = concurrentMutableMapOf<CompletableDeferred<Unit>, Boolean>()
+      // What the collector threw when it stopped.
+      val stop = AtomicReference<Throwable?>(null)
+      val bodyEnded = AtomicBoolean(false)
       val failure = coroutineScope {
         val channel = Channel<QueuedEvent>(Channel.BUFFERED)
+
+        suspend fun send(event: Event, nodeFailure: Exception?, own: Boolean) {
+          try {
+            // A late sender, after the collector stopped or [body] ended, finds the sink closed
+            // too.
+            if (stop.load() != null || bodyEnded.load()) throw EventSinkClosedException()
+            if (event.partial && !own) {
+              channel.sendOrClosed(QueuedEvent(event, processed = null, nodeFailure))
+              return
+            }
+            val processed = CompletableDeferred<Unit>()
+            waiting[processed] = own
+            try {
+              channel.sendOrClosed(QueuedEvent(event, processed, nodeFailure))
+              processed.await()
+            } finally {
+              waiting.remove(processed)
+            }
+          } catch (e: EventSinkClosedException) {
+            // As a direct emit would, [body]'s own send throws what the collector threw.
+            throw if (own) stop.load() ?: e else e
+          }
+        }
+
         val failureDeferred = async {
           try {
-            val sink = EventSink { event, nodeFailure ->
-              val processed = if (event.partial) null else CompletableDeferred<Unit>()
-              channel.send(QueuedEvent(event, processed, nodeFailure))
-              processed?.await()
-            }
-            // Every context derived from the root copies the sink, so tools can run nodes. A copy
-            // of
-            // the holder starts without the live run, so pass it on.
+            val sink = EventSink { event, nodeFailure -> send(event, nodeFailure, own = false) }
+            val ownSink =
+              if (ownEventsInStep) {
+                EventSink { event, nodeFailure -> send(event, nodeFailure, own = true) }
+              } else {
+                sink
+              }
+            // Every context derived from this one copies the sink. A copy of the holder starts
+            // without the live run, so pass it on.
             val frameworkData =
               context.frameworkData.copy(eventSink = InvocationEventSink(sink)).also {
                 it.liveRun = context.frameworkData.liveRun
               }
-            runRootLoop(node, context.copy(frameworkData = frameworkData), sink)
+            body(context.copy(frameworkData = frameworkData), ownSink)
           } finally {
+            bodyEnded.store(true)
             // Explicit cause: no-arg close() fails to link against kotlinx-coroutines < 1.11.
             val unused = channel.close(cause = null)
           }
         }
-        // If emit throws, the scope cancels all nodes.
-        channel.consumeEach { (event, processed, nodeFailure) ->
-          try {
-            emit(event)
-          } catch (e: CancellationException) {
-            throw e
-          } catch (e: Exception) {
-            // A cancelled node cannot record its failure, so attach the failure here.
-            if (nodeFailure != null) e.addSuppressed(nodeFailure)
-            // The queue can also contain other error events, so attach their failures.
-            while (true) {
-              val queued = channel.tryReceive().getOrNull() ?: break
-              queued.nodeFailure?.let { e.addSuppressed(it) }
+        var callerStop: Throwable? = null
+        try {
+          for ((event, processed, nodeFailure) in channel) {
+            try {
+              emit(event)
+            } catch (e: Exception) {
+              if (e !is CancellationException) {
+                // A cancelled node cannot record its failure, so attach the failure here.
+                if (nodeFailure != null) e.addSuppressed(nodeFailure)
+                // The queue can also contain other error events, so attach their failures.
+                while (true) {
+                  val queued = channel.tryReceive().getOrNull() ?: break
+                  queued.nodeFailure?.let { e.addSuppressed(it) }
+                }
+              }
+              throw e
             }
-            throw e
+            processed?.complete(Unit)
           }
-          processed?.complete(Unit)
+        } catch (e: Throwable) {
+          // Only the collector stops while this job is active; otherwise the job was cancelled.
+          val collectorStopped = currentCoroutineContext().isActive
+          stop.store(e)
+          // Lets go every sender at once, even one that ignores cancellation.
+          channel.cancel(EventSinkClosedException())
+          var bodyWaits = false
+          for ((processed, own) in waiting) {
+            // An own sender let go already but not yet resumed waits no more.
+            val released =
+              processed.completeExceptionally(if (own) e else EventSinkClosedException())
+            bodyWaits = bodyWaits || (own && released)
+          }
+          if (!collectorStopped || !ownEventsInStep) throw e
+          if (!bodyWaits) {
+            // An idle [body] is cancelled, but a failure it already returned still ends the flow,
+            // as its emit would have taken the stop: an Error wins. Else the failure ends it, and
+            // the Runner's catch operator attaches the stop to it as suppressed.
+            failureDeferred.cancel()
+            val ended =
+              try {
+                failureDeferred.await()
+              } catch (cancelled: CancellationException) {
+                null
+              }
+            if (ended == null || e is Error) throw e
+            throw ended
+          }
+          // [body] then ends on its own, as when its emit throws.
+          callerStop = e
         }
-        failureDeferred.await()
+        val bodyFailure = failureDeferred.await()
+        // The collector's exception still ends the flow when [body] ends without its own.
+        if (bodyFailure == null && callerStop != null) throw callerStop
+        bodyFailure
       }
       if (failure != null) throw failure
     }
@@ -713,6 +802,15 @@ private data class QueuedEvent(
   val processed: CompletableDeferred<Unit>?,
   val nodeFailure: Exception?,
 )
+
+/** Sends [event], throwing [EventSinkClosedException] when the channel was closed meanwhile. */
+private suspend fun Channel<QueuedEvent>.sendOrClosed(event: QueuedEvent) {
+  try {
+    send(event)
+  } catch (e: ClosedSendChannelException) {
+    throw EventSinkClosedException(cause = e)
+  }
+}
 
 /** Whether this is a standalone run's sink, from which a handoff can't leave the run yet. */
 internal val EventSink.isStandaloneRun: Boolean

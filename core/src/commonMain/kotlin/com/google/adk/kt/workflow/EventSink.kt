@@ -17,6 +17,7 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.events.Event
+import kotlinx.coroutines.CancellationException
 
 /** Destination for events emitted during a workflow execution. */
 internal fun interface EventSink {
@@ -28,3 +29,11 @@ internal fun interface EventSink {
 
   suspend fun send(event: Event) = send(event, nodeFailure = null)
 }
+
+/**
+ * Thrown by a run's event sink once the run's caller stopped collecting, so a live tool that still
+ * sends then stops with the run instead of failing; [cause] is what reported the closed sink, if
+ * anything did.
+ */
+internal class EventSinkClosedException(override val cause: Throwable? = null) :
+  CancellationException("The run's caller stopped collecting its events.")

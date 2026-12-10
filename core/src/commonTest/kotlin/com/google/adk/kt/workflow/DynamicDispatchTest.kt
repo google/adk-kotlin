@@ -59,6 +59,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +72,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** A leaf node that interrupts by surfacing a long-running tool id instead of an output. */
 private class InterruptingChild(override val name: String, private val interruptId: String) : Node {
@@ -2279,7 +2281,7 @@ class DynamicDispatchTest {
   }
 
   @Test
-  fun runNode_fromToolCallOfLiveRun_failsNamingTheLiveRun() {
+  fun runNode_fromToolCallOfLiveClassicRoot_failsAskingForTheNodePath() {
     // Arrange: a live run answers a failed tool call with an error, so the tool records the
     // failure.
     var error: IllegalStateException? = null
@@ -2304,15 +2306,17 @@ class DynamicDispatchTest {
       InMemoryRunner(
         App(
           appName = "agent_app",
-          rootNode = LlmAgent(name = "agent", model = model, tools = listOf(tool)),
+          rootAgent = LlmAgent(name = "agent", model = model, tools = listOf(tool)),
         )
       )
 
     // Act
-    val unused = runBlocking { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+    val unused = runBlocking {
+      withTimeout(10.seconds) { runner.runLive("u", "s", LiveRequestQueue()).toList() }
+    }
 
     // Assert
-    assertContains(error?.message.orEmpty(), "live run")
+    assertContains(error?.message.orEmpty(), "App(rootNode = agent)")
   }
 
   @Test

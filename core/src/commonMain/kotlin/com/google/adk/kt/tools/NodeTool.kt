@@ -42,8 +42,9 @@ import kotlin.jvm.JvmOverloads
 /**
  * A tool that runs a workflow [Node], such as a [Workflow], on the model's arguments and answers
  * with the node's output. It works only for an agent on the node path, such as an app's root node
- * or a workflow step, and not in a live run. Each call runs the node under that agent's path, on a
- * `<tool>@<callId>` branch that keeps the node's messages out of the model's history.
+ * or a workflow step, live or not. Each call runs the node under that agent's path (at the top
+ * level when the agent runs live as an app's root), on a `<tool>@<callId>` branch that keeps the
+ * node's messages out of the model's history.
  *
  * @property node the node to run, which needs an input schema unless it is a [FunctionNode] whose
  *   input type is `Unit`
@@ -104,9 +105,9 @@ constructor(val node: Node, name: String? = null, description: String? = null) :
    * the node rejects them. A request to skip summarization, from the node or one of its workflow
    * steps, reaches the calling agent. If the node fails, this rethrows its exception.
    *
-   * @throws IllegalStateException if the calling agent is not on the node path or runs live, if
-   *   this tool runs as a workflow step through `asNode`, if the node pauses for input or hands off
-   *   with `transfer_to_agent`, or if a workflow or `waitForOutput` node ends without an output.
+   * @throws IllegalStateException if the calling agent is not on the node path, if this tool runs
+   *   as a workflow step through `asNode`, if the node pauses for input or hands off with
+   *   `transfer_to_agent`, or if a workflow or `waitForOutput` node ends without an output.
    */
   @OptIn(FrameworkInternalApi::class)
   override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
