@@ -43,8 +43,7 @@ fun interface SpeechToText {
 sealed interface SttEvent {
   /**
    * A transcript of the current utterance, which [CascadeLive] forwards to the client as an input
-   * transcription and, if final, also sends to the model as the user's turn; [CascadeLive] ignores
-   * an empty final.
+   * transcription; a non-empty final one is also sent to the model as the user's turn.
    *
    * @property text While [partial], the whole hypothesis so far (not a delta), replacing the
    *   previous one; otherwise the utterance's final transcript, or empty if interim transcripts

@@ -14,15 +14,33 @@
  * limitations under the License.
  */
 
+@file:OptIn(ExperimentalCascadeLiveApi::class)
+
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.models.CascadeLive
+import com.google.adk.kt.models.CascadeLiveConnection
 import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.FakeTts
+import com.google.adk.kt.models.HeldTts
+import com.google.adk.kt.models.LiveConnection
+import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.Model
+import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
+import com.google.adk.kt.models.ScriptedReasoner
+import com.google.adk.kt.models.SpeechToText
+import com.google.adk.kt.models.SttEvent
+import com.google.adk.kt.models.TextToSpeech
+import com.google.adk.kt.models.audio
+import com.google.adk.kt.models.call
+import com.google.adk.kt.models.modelText
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
@@ -50,17 +68,24 @@ import com.google.adk.kt.types.Transcription
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.test.Test
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 
 /**
  * Covers handing a live conversation from one agent to another.
@@ -663,6 +688,512 @@ class LlmAgentLiveTransferTest {
       assertThat(transfers.flatMap { e -> e.functionResponses().map { it.id } })
         .containsExactly("r1")
     }
+  }
+
+  @Test
+  fun runLive_transferWhileTheSpeechNeverEnds_handsOverAtTheSpeechWaitBound() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel = speechCascade(listOf(listOf(transferCall("weather_agent"))))
+      val parent = LlmAgent(name = "router", model = parentModel, subAgents = listOf(child))
+      val runner = InMemoryRunner(agent = parent)
+
+      val events = withTimeout(1.minutes) { runner.runLive("u", "s", userStillSpeaking()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(events.filter { it.author == "weather_agent" }.map { it.contentText() })
+        .contains("sunny")
+      // No end of speech arrives, so only the bound stops the wait, and its answer is still sent.
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+      assertThat(parentModel.answersSent()).containsExactly(TRANSFER_TO_AGENT_TOOL_NAME)
+    }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheUserSpeaks_doesNotEndTheWaitAtTheAgentsTurnEnd() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      // CascadeLive turns ending in a call omit turn-complete; this transfer uses a callback.
+      // The turn ends after its words, while the user is still speaking.
+      val parentModel = speechCascade(listOf(listOf(modelText("Transferring."))))
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          afterModelCallbacks = listOf(handOffOnTransferring()),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", userStillSpeaking()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+    }
+  }
+
+  @Test
+  fun runLive_speechWaitBoundWhileTheFinishedSpeechIsScreened_letsTheScreeningFinish() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel = speechCascade(listOf(listOf(transferCall("weather_agent"))))
+      val queue = userStillSpeaking()
+      // The speech ends just before the wait limit, and its screening outlasts the limit.
+      launch {
+        delay(SPEECH_WAIT_TIMEOUT - 500.milliseconds)
+        queue.sendRealtime(audio("what is it"))
+      }
+      val refusal = Content(Role.MODEL, listOf(Part(text = "not now")))
+      val slowBlock = BeforeModelCallback { _, request ->
+        if (request.contents.lastOrNull()?.parts?.any { it.text == "what is it" } == true) {
+          delay(1.seconds)
+          CallbackChoice.Break(LlmResponse(content = refusal))
+        } else {
+          CallbackChoice.Continue(request)
+        }
+      }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          beforeModelCallbacks = listOf(slowBlock),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", queue).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      // The wait limit did not cut screening short, so its reply was stored before the handover.
+      val stored = runner.storedEvents()
+      val reply = stored.indexOfFirst {
+        it.content?.parts?.any { p -> p.text == "not now" } == true
+      }
+      assertThat(reply).isIn(0 until stored.indexOfFirst { it.author == "weather_agent" })
+    }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheSpeechNeverEnds_handsOverAtTheSpeechWaitBound() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      // The turn keeps producing speech, so it never completes.
+      val parentModel = speechCascade(listOf(listOf(modelText("Transferring."))), HeldTts())
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          afterModelCallbacks = listOf(handOffOnTransferring()),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", userStillSpeaking()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+      assertThat(runner.storedEvents().mapNotNull { it.actions.transferToAgent })
+        .containsExactly("weather_agent")
+    }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheUserSpeaks_isDroppedWhenTheFinishedSpeechIsBlocked() {
+    runTest { assertBlockedSpeechDropsTheCallbackTransfer(screensPastTheBound = false) }
+  }
+
+  @Test
+  fun runLive_callbackTransferWhileTheUserSpeaks_isDroppedWhenScreeningPastTheBoundBlocks() {
+    runTest { assertBlockedSpeechDropsTheCallbackTransfer(screensPastTheBound = true) }
+  }
+
+  /**
+   * Requests a transfer in an after-model callback while the user speaks, then blocks the finished
+   * speech, screening it past [SPEECH_WAIT_TIMEOUT] when [screensPastTheBound] is true. Verifies
+   * that the parent restarts without a transfer and that the child never connects.
+   */
+  private suspend fun assertBlockedSpeechDropsTheCallbackTransfer(screensPastTheBound: Boolean) =
+    coroutineScope {
+      val (child, childModel) = talkingChild("weather_agent")
+      val queue = userStillSpeaking("forbidden")
+      val parentModel =
+        speechCascade(listOf(listOf(modelText("Transferring."))), HeldTts()) { connections ->
+          // The restarted session only ends the run.
+          if (connections > 1) queue.close()
+        }
+      val refusal = Content(Role.MODEL, listOf(Part(text = "blocked")))
+      val block = BeforeModelCallback { _, request ->
+        if (request.contents.lastOrNull()?.parts?.any { it.text == "forbidden" } == true) {
+          if (screensPastTheBound) delay(1.seconds)
+          CallbackChoice.Break(LlmResponse(content = refusal))
+        } else {
+          CallbackChoice.Continue(request)
+        }
+      }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          beforeModelCallbacks = listOf(block),
+          afterModelCallbacks = listOf(handOffOnTransferring()),
+        )
+      val runner = InMemoryRunner(agent = parent)
+      var finished = false
+
+      val events =
+        withTimeout(1.minutes) {
+          runner
+            .runLive("u", "s", queue)
+            .onEach { event ->
+              // The user finishes the blocked sentence after the transfer is set.
+              if (!finished && event.outputTranscription?.text == "Transferring.") {
+                finished = true
+                launch {
+                  if (screensPastTheBound) delay(SPEECH_WAIT_TIMEOUT - 500.milliseconds)
+                  queue.sendRealtime(audio("forbidden"))
+                }
+              }
+            }
+            .toList()
+        }
+
+      assertThat(parentModel.connections).hasSize(2)
+      assertThat(childModel.connections).isEmpty()
+      assertThat(events.map { it.contentText() }).contains("blocked")
+      assertThat(events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(runner.storedEvents().mapNotNull { it.actions.transferToAgent }).isEmpty()
+    }
+
+  @Test
+  fun runLive_backgroundTransferReleasedByTheFirstPartial_waitsForTheFinishedSpeech() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val release = CompletableDeferred<Unit>()
+      val route =
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          release.await()
+          "routed"
+        }
+      // The model calls the tool before the user starts speaking.
+      val parentModel =
+        speechCascade(listOf(listOf(call("route", emptyMap(), id = "r1"))), gated = false)
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio("hello"))
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused =
+        withTimeout(1.minutes) {
+          runner
+            .runLive("u", "s", queue)
+            .onEach { event ->
+              // The user starts speaking after the tool call is issued.
+              if (event.content?.parts?.any { it.functionCall?.name == "route" } == true) {
+                queue.sendRealtime(audio("what..."))
+              }
+              // The background transfer finishes while the caller receives the first partial.
+              if (event.inputTranscription?.text == "what") {
+                release.complete(Unit)
+                delay(10.milliseconds)
+                launch {
+                  delay(1.seconds)
+                  queue.sendRealtime(audio("what is it"))
+                }
+              }
+            }
+            .toList()
+        }
+
+      assertThat(runner.storedEvents().mapNotNull { it.inputTranscription?.text })
+        .contains("what is it")
+      // The child's history contains the finished speech, showing the handover waited for it.
+      val history = childModel.connections.single().sent.filterIsInstance<List<*>>().flatten()
+      assertThat(history.filterIsInstance<Content>().flatMap { it.parts }.mapNotNull { it.text })
+        .contains("what is it")
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhileABlockingToolRuns_handsOverWithoutWaitingForIt() {
+    runTest { assertBackgroundTransferSkipsTheBlockingCall(BlockingCallCase.GEMINI_LIVE) }
+  }
+
+  @Test
+  fun runLive_cascadeBackgroundTransferWhileABlockingToolRuns_handsOverWithoutWaitingForIt() {
+    runTest { assertBackgroundTransferSkipsTheBlockingCall(BlockingCallCase.CASCADE) }
+  }
+
+  @Test
+  fun runLive_cascadeBackgroundTransferWhileTheUserSpeaksAndABlockingToolRuns_handsOverAtTheBound() {
+    runTest {
+      assertBackgroundTransferSkipsTheBlockingCall(BlockingCallCase.CASCADE_WHILE_SPEAKING)
+    }
+  }
+
+  @Test
+  fun runLive_cascadeSequentialBackgroundTransferWhileTheUserSpeaks_handsOverAtTheBound() {
+    runTest {
+      assertBackgroundTransferSkipsTheBlockingCall(
+        BlockingCallCase.CASCADE_SEQUENTIAL_WHILE_SPEAKING
+      )
+    }
+  }
+
+  /** Scenario in which [assertBackgroundTransferSkipsTheBlockingCall] runs the parent agent. */
+  private enum class BlockingCallCase {
+    /** Runs on Gemini Live. */
+    GEMINI_LIVE,
+    /** Runs on CascadeLive with no speech pending at the handover. */
+    CASCADE,
+    /** Runs on CascadeLive while the user is still speaking. */
+    CASCADE_WHILE_SPEAKING,
+    /**
+     * Runs like [CASCADE_WHILE_SPEAKING], but in sequential mode, where the blocking call first
+     * waits for an earlier sequential call that is still running.
+     */
+    CASCADE_SEQUENTIAL_WHILE_SPEAKING,
+  }
+
+  /**
+   * Tests a background transfer that arrives during a blocking call in the turn for [case]. When
+   * the user is still speaking, the handover waits for the speech-wait bound; otherwise, it does
+   * not wait for the call.
+   */
+  private suspend fun TestScope.assertBackgroundTransferSkipsTheBlockingCall(
+    case: BlockingCallCase
+  ) {
+    val (child, childModel) = talkingChild("weather_agent")
+    var blockingFinished = false
+    val blocking =
+      DummyTool(name = "lookup", declares = true) { _, _ ->
+        delay(1.hours)
+        blockingFinished = true
+        "looked up"
+      }
+    val route = nonBlockingTool("route", transferTo = "weather_agent") { "routed" }
+    // Long-running, so the next turn starts when `quick` answers while `slow` still runs.
+    val slow =
+      DummyTool(name = "slow", isLongRunning = true, declares = true) { _, _ ->
+        // Outlasts the speech-wait bound; handover then waits for it as a call in its model turn.
+        delay(SPEECH_WAIT_TIMEOUT + 500.milliseconds)
+        "slow"
+      }
+    val quick = DummyTool(name = "quick", declares = true) { _, _ -> "quick" }
+    // A model transfer call in the same turn keeps `lookup` in the turn, not the background.
+    val calls =
+      listOf(
+        Part(functionCall = FunctionCall("route", id = "r1")),
+        Part(functionCall = FunctionCall("lookup", id = "l1")),
+      ) + modelTransferToAgentResponse("weather_agent").content!!.parts
+    val turn = LlmResponse(content = Content(Role.MODEL, calls))
+    val sequential = case == BlockingCallCase.CASCADE_SEQUENTIAL_WHILE_SPEAKING
+    val speaking = sequential || case == BlockingCallCase.CASCADE_WHILE_SPEAKING
+    val queue = if (speaking) userStillSpeaking() else LiveRequestQueue()
+    // A final transcript starts the turn, leaving no pending speech at the handover.
+    if (case == BlockingCallCase.CASCADE) queue.sendRealtime(audio("hello"))
+    val parentModel =
+      when (case) {
+        BlockingCallCase.GEMINI_LIVE -> DummyLiveModel(listOf(Respond(turn), awaitToolResponse()))
+        BlockingCallCase.CASCADE -> speechCascade(listOf(listOf(turn)), gated = false)
+        BlockingCallCase.CASCADE_WHILE_SPEAKING -> speechCascade(listOf(listOf(turn)))
+        BlockingCallCase.CASCADE_SEQUENTIAL_WHILE_SPEAKING -> {
+          val earlier =
+            Content(
+              Role.MODEL,
+              listOf(
+                Part(functionCall = FunctionCall("quick", id = "q1")),
+                Part(functionCall = FunctionCall("slow", id = "s1")),
+              ),
+            )
+          speechCascade(listOf(listOf(LlmResponse(content = earlier)), listOf(turn)))
+        }
+      }
+    val parent =
+      LlmAgent(
+        name = "router",
+        model = parentModel,
+        subAgents = listOf(child),
+        tools = listOf(route, blocking, quick, slow),
+      )
+    val runner = InMemoryRunner(agent = parent)
+    val mode = if (sequential) ToolExecutionMode.SEQUENTIAL else ToolExecutionMode.PARALLEL
+
+    val unused = runner.runLive("u", "s", queue, RunConfig(toolExecutionMode = mode)).toList()
+
+    assertThat(childModel.connections).hasSize(1)
+    // The handover did not wait for the blocking call to finish.
+    assertThat(blockingFinished).isFalse()
+    if (speaking) {
+      // The call blocks the reader from reading speech end, so the bound applies.
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+    } else {
+      assertThat(testScheduler.currentTime).isLessThan(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundSpeechWaitBoundWhileTheFinishedSpeechIsScreened_letsTheScreeningFinish() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel = speechCascade(listOf(listOf(call("route", emptyMap(), id = "r1"))))
+      val route = nonBlockingTool("route", transferTo = "weather_agent") { "routed" }
+      val queue = userStillSpeaking()
+      // The speech ends just before the wait limit, and its screening outlasts the limit.
+      launch {
+        delay(SPEECH_WAIT_TIMEOUT - 500.milliseconds)
+        queue.sendRealtime(audio("what is it"))
+      }
+      val refusal = Content(Role.MODEL, listOf(Part(text = "not now")))
+      val slowBlock = BeforeModelCallback { _, request ->
+        if (request.contents.lastOrNull()?.parts?.any { it.text == "what is it" } == true) {
+          delay(1.seconds)
+          CallbackChoice.Break(LlmResponse(content = refusal))
+        } else {
+          CallbackChoice.Continue(request)
+        }
+      }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+          beforeModelCallbacks = listOf(slowBlock),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", queue).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      // The wait limit did not cut screening short, so its reply was stored before the handover.
+      val stored = runner.storedEvents()
+      val reply = stored.indexOfFirst {
+        it.content?.parts?.any { p -> p.text == "not now" } == true
+      }
+      assertThat(reply).isIn(0 until stored.indexOfFirst { it.author == "weather_agent" })
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhileTheSpeechNeverEnds_handsOverAtTheSpeechWaitBound() {
+    runTest {
+      val (child, childModel) = talkingChild("weather_agent")
+      val parentModel = speechCascade(listOf(listOf(call("route", emptyMap(), id = "r1"))))
+      val route = nonBlockingTool("route", transferTo = "weather_agent") { "routed" }
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = parent)
+
+      val unused = withTimeout(1.minutes) { runner.runLive("u", "s", userStillSpeaking()).toList() }
+
+      assertThat(childModel.connections).hasSize(1)
+      // No end of speech arrives, so only the bound stops the wait, and the answer is still sent.
+      assertThat(testScheduler.currentTime).isAtLeast(SPEECH_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(testScheduler.currentTime)
+        .isLessThan((SPEECH_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+      assertThat(parentModel.answersSent()).containsExactly("route")
+    }
+  }
+
+  /**
+   * A model that opens [delegate]'s connections unwrapped so the live flow recognizes them as
+   * CascadeLive connections. It stores each connection in [connections] and reports the updated
+   * count to [onConnect].
+   */
+  private class CascadeCapture(
+    private val delegate: Model,
+    private val onConnect: (connections: Int) -> Unit,
+  ) : Model by delegate {
+    val connections = mutableListOf<CascadeLiveConnection>()
+
+    override suspend fun connect(request: LlmRequest): LiveConnection {
+      val connection = delegate.connect(request) as CascadeLiveConnection
+      connections += connection
+      onConnect(connections.size)
+      return connection
+    }
+
+    /** Names of the function responses recorded in the connections' conversations. */
+    suspend fun answersSent(): List<String> =
+      connections
+        .flatMap { it.conversation() }
+        .flatMap { it.parts }
+        .mapNotNull { it.functionResponse?.name }
+  }
+
+  /**
+   * A [CascadeLive] whose speech-to-text emits each audio chunk's text as a transcript (partial
+   * when the text ends with "...") and whose model runs [turns] with [tts]. When [gated] is true,
+   * each turn starts only after the first partial transcript so that the model's output follows the
+   * user's unfinished speech.
+   */
+  private fun speechCascade(
+    turns: List<List<LlmResponse>>,
+    tts: TextToSpeech = FakeTts(),
+    gated: Boolean = true,
+    onConnect: (connections: Int) -> Unit = {},
+  ): CascadeCapture {
+    val partialSent = CompletableDeferred<Unit>()
+    val reasoner = ScriptedReasoner(turns)
+    val gatedReasoner =
+      object : Model by reasoner {
+        override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+          if (gated) partialSent.await()
+          emitAll(reasoner.generateContent(request, stream))
+        }
+      }
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          val text = chunk.blob.data!!.decodeToString()
+          val partial = text.endsWith("...")
+          emit(SttEvent.Transcript(text.removeSuffix("..."), partial))
+          if (partial) partialSent.complete(Unit)
+        }
+      }
+    }
+    return CascadeCapture(CascadeLive(gatedReasoner, stt, tts), onConnect)
+  }
+
+  /** A queue where the user says "hello" and then starts saying [words] without finishing. */
+  private fun userStillSpeaking(words: String = "what"): LiveRequestQueue {
+    val queue = LiveRequestQueue()
+    queue.sendRealtime(audio("hello"))
+    queue.sendRealtime(audio("$words..."))
+    return queue
+  }
+
+  /** The model call that transfers to [agentName]. */
+  private fun transferCall(agentName: String) =
+    call(TRANSFER_TO_AGENT_TOOL_NAME, mapOf("agent_name" to agentName))
+
+  /**
+   * An after-model callback that transfers to `weather_agent` when the model outputs
+   * "Transferring.".
+   */
+  private fun handOffOnTransferring() = AfterModelCallback { context, response ->
+    if (response.outputTranscription?.text == "Transferring.") {
+      context.actions.transferToAgent = "weather_agent"
+    }
+    response
   }
 
   @Test

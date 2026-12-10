@@ -28,15 +28,17 @@ import com.google.adk.kt.events.generateRequestConfirmationEvent
 import com.google.adk.kt.events.getLongRunningFunctionIds
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.models.CascadeLiveConnection
 import com.google.adk.kt.models.ContentInput
-import com.google.adk.kt.models.HandoverAnswerRecorder
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.RealtimeInput
+import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
 import com.google.adk.kt.models.liveSocketLossCause
 import com.google.adk.kt.models.toTracePayload
 import com.google.adk.kt.models.withInlineDataSummarized
+import com.google.adk.kt.models.withoutModelOutput
 import com.google.adk.kt.processors.LlmRequestProcessor
 import com.google.adk.kt.processors.LlmResponseProcessor
 import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
@@ -250,6 +252,19 @@ internal class LlmAgentTurn(
 
   /** Speech stored ahead of a tool call, so the connection's own finished copy is skipped. */
   @Volatile private var storedInput: String? = null
+
+  /**
+   * The current attempt's connection when it is a [CascadeLiveConnection], whose model reads only
+   * finished speech. Connections that wrap a [CascadeLiveConnection] are not recognized. Set only
+   * while collecting the flow returned by [collectLiveTurns].
+   */
+  @Volatile private var cascadeConnection: CascadeLiveConnection? = null
+
+  /**
+   * Whether the reader is running a turn's blocking calls or waiting for earlier sequential calls
+   * first, so it is not reading responses.
+   */
+  @Volatile private var runningTurnCalls = false
 
   /** The background calls of the model's current turn, which a handover in it waits for. */
   private val turnCallIds = AtomicReference<Set<String>>(emptySet())
@@ -1069,6 +1084,8 @@ internal class LlmAgentTurn(
     // Set while the emitter hands the caller an event that is not the receiver's latest.
     val emittingOther = AtomicBoolean(false)
     return channelFlow {
+        // Set before reader, sender, and tool coroutines start; cleared when the attempt ends.
+        cascadeConnection = connection as? CascadeLiveConnection
         val deliver: suspend (Event) -> Unit = { event -> handOver(Delivery(event)) }
         val saves = RecordingSaves(this, deliver, liveRun(), nodePath())
         recordingSaves.store(saves)
@@ -1215,8 +1232,15 @@ internal class LlmAgentTurn(
                   throw e
                 }
                 // A background answer's handover ends the reading; the handover follows below.
-                if (pendingHandover.load()?.event === next.event) {
-                  receiver.cancel()
+                val handover = pendingHandover.load()
+                if (handover?.event === next.event) {
+                  if (handover.speechEnd.isCompleted) {
+                    receiver.cancel()
+                  } else {
+                    // A blocking call can keep the reader from reading speech end; bound the wait.
+                    withTimeoutOrNull(SPEECH_WAIT_TIMEOUT) { receiver.join() }
+                    if (runningTurnCalls) receiver.cancel()
+                  }
                   break
                 }
               }
@@ -1321,6 +1345,8 @@ internal class LlmAgentTurn(
           delivery.handled.complete(Unit)
         }
       }
+      // Prevent a later attempt or tool delivery at close from reaching this connection.
+      .onCompletion { cascadeConnection = null }
   }
 
   /**
@@ -1406,23 +1432,31 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Handles one [response] that [receiveTurns] read: stores or screens the user's speech, emits the
-   * response, and releases a held transfer or hands over when it is due.
+   * Handles one [received] response that [receiveTurns] read: stores or screens the user's speech,
+   * emits the response, and releases a held transfer or hands over when it is due.
    *
-   * @return how the reading stops after [response], including at the end of a go-away's [drain], or
+   * @return how the reading stops after [received], including at the end of a go-away's [drain], or
    *   null to read on.
    */
   private suspend fun handleTurnResponse(
     request: LlmRequest,
-    response: LlmResponse,
+    received: LlmResponse,
     queue: LiveRequestQueue,
     result: LiveAttemptResult,
     drain: GoAwayDrain,
     emitEvent: suspend (Event) -> Unit,
   ): LiveTurnsEnd? {
-    // A background answer's handover ends the reading, so nothing read after it is handled.
+    // A background answer's handover stops reading once the user's speech ends.
     val pending = pendingHandover.load()
-    if (pending?.inBackground == true) return pending.end
+    if (pending?.inBackground == true && pending.speechEnd.isCompleted) return pending.end
+    val cascade = cascadeConnection
+    // CascadeLive: a speech signal stores nothing, and a pending handover drops agent output.
+    val response =
+      when {
+        cascade?.isSpeechSignal(received) == true -> LlmResponse()
+        cascade != null && pending != null -> received.withoutModelOutput()
+        else -> received
+      }
     val modelContent = response.content?.let { it.role != Role.USER } == true
     if (modelContent && modelTurnEnded.exchange(false)) turnCallIds.store(emptySet())
     val activityStart =
@@ -1461,7 +1495,10 @@ internal class LlmAgentTurn(
     // Cut-off audio or grounding comes before GeminiLiveConnection's finished copy, so wait.
     if (response.turnComplete == true || response.isBareInterruption()) storedInput = null
     spoken = spokenSoFar(spoken, response)
-    unfinishedInput = unfinishedInputSoFar(unfinishedInput, response)
+    // CascadeLive partials are whole hypotheses that the model never reads; record their
+    // speech before emitting so a handover recorded during emission waits for it.
+    if (cascade == null) unfinishedInput = unfinishedInputSoFar(unfinishedInput, response)
+    else cascade.onRead(received)
     val screensOutput = shouldScreenModelOutput(response, spoken)
     if (drain.isDraining) {
       if (response.content?.hasFunctionCall() == true) {
@@ -1498,7 +1535,8 @@ internal class LlmAgentTurn(
     if (!drain.isDraining) releaseHeldOutput(request, queue, emitEvent)
     // The speech is screened only once it is finished, so a transfer set meanwhile waits.
     val holdTransfer: ((String) -> Unit)? =
-      if (unfinishedInput.isEmpty() && storedInput == null) null
+      if (cascade != null) ::recordTransferAfterSpeech.takeIf { cascade.speechPending }
+      else if (unfinishedInput.isEmpty() && storedInput == null) null
       else { target -> heldTransfer = heldTransfer ?: target }
     val blocked =
       handleLiveResponse(
@@ -1515,6 +1553,8 @@ internal class LlmAgentTurn(
       val unused = emitAsFinishedInput(request, unfinishedInput, response, queue, emitEvent)
       unfinishedInput = ""
     }
+    // End the speech only after emitting so a transfer set during handling still waits.
+    cascade?.onHandled(received)
     // A held transfer goes only after the finished speech passed, or once the turn is over.
     val speechDone =
       unscreenable || response.turnComplete == true || response.inputTranscription?.finished == true
@@ -1522,8 +1562,14 @@ internal class LlmAgentTurn(
       val released = releaseHeldTransfer()
       if (released != null) emitEvent(released.event)
     }
-    val handover = pendingHandover.load()
+    // A handover while the user is speaking waits for the speech, unless a block ends the turn.
+    val handover = pendingHandover.load()?.takeIf { it.speechEnd.isCompleted || blocked }
     if (handover != null) {
+      // Drop a callback transfer that waited for blocked speech; the turn starts over.
+      if (blocked && handover.dropsOnBlock) {
+        pendingHandover.store(null)
+        return LiveTurnsEnd.BLOCKED
+      }
       // A background answer's handover runs once the reading has stopped; see collectLiveTurns.
       if (!handover.inBackground) {
         stoppingCallsAround(handover) {
@@ -1609,7 +1655,29 @@ internal class LlmAgentTurn(
     val held = heldTransfer ?: return null
     heldTransfer = null
     val event = createModelResponseEvent().copy(actions = EventActions(transferToAgent = held))
-    return PendingHandover(null, event, held).takeIf { pendingHandover.compareAndSet(null, it) }
+    return PendingHandover(null, event, held).takeIf { recordHandover(it) }
+  }
+
+  /**
+   * Records a callback transfer to [target] as a handover that waits for the user's speech to end.
+   * The transfer event is emitted only at the handover, after the speech finishes.
+   */
+  private fun recordTransferAfterSpeech(target: String) {
+    val event = createModelResponseEvent().copy(actions = EventActions(transferToAgent = target))
+    val unused = recordHandover(PendingHandover(null, event, target, dropsOnBlock = true))
+  }
+
+  /**
+   * Records [handover] if none is already pending, waiting for any unfinished user speech reported
+   * by the connection.
+   */
+  private fun recordHandover(handover: PendingHandover): Boolean {
+    val cascade = cascadeConnection
+    // Ready at once unless the user is speaking; the receiver may read it before the gate is set.
+    if (cascade == null || !cascade.speechPending) handover.speechEnd.complete(Unit)
+    if (!pendingHandover.compareAndSet(null, handover)) return false
+    cascade?.awaitSpeechEnd(handover.speechEnd)
+    return true
   }
 
   /** The user's unfinished speech in this turn, [unfinished], updated with [response]. */
@@ -1737,7 +1805,7 @@ internal class LlmAgentTurn(
   private fun recordModelHandover(event: Event, transferTo: String?): Boolean {
     // An answer to wait for only when there is one; a non-tool transfer has none.
     val answer = event.content?.takeIf { c -> c.parts.any { it.functionResponse != null } }
-    return pendingHandover.compareAndSet(null, PendingHandover(answer, event, transferTo))
+    return recordHandover(PendingHandover(answer, event, transferTo))
   }
 
   /**
@@ -1748,7 +1816,7 @@ internal class LlmAgentTurn(
     val target = event.actions.transferToAgent
     if (target == null && !event.signalsTaskCompleted()) return pendingHandover.load() == null
     val handover = PendingHandover(event.content, event, target, inBackground = true)
-    return pendingHandover.compareAndSet(null, handover)
+    return recordHandover(handover)
   }
 
   /**
@@ -2125,7 +2193,7 @@ internal class LlmAgentTurn(
         // The connection closes on handover, so a reply to this answer would be discarded.
         val handover = pendingHandover.load()?.takeIf { input.answersTools && it.answer == sent }
         sendingToConnection {
-          if (handover != null && connection is HandoverAnswerRecorder) {
+          if (handover != null && connection is CascadeLiveConnection) {
             connection.recordHandoverAnswer(toSend)
           } else {
             connection.sendContent(toSend, input.partial)
@@ -2943,24 +3011,30 @@ internal class LlmAgentTurn(
         }
       }
     }
-    // A blocking call kept in the turn still runs after the earlier sequential calls.
-    if (sequential && functionCalls.any { runsInBackground(tools[it.name], false) }) {
-      liveTools?.awaitLastSequential(toolFinishTimeout())
-      if (liveTools?.isPaused == true) return null
-    }
     val functionResponseEvent =
       functionCalls
         .takeIf { it.isNotEmpty() }
         ?.let { calls ->
           // A live run runs tools through its streaming tools, so a returned Flow streams.
           val runner: ToolRunner = if (liveTools == null) DEFAULT_TOOL_RUNNER else liveTools::run
-          // A failed live call gets an error answer, so it cannot end the conversation.
-          context.handleFunctionCallsWith(
-            calls,
-            tools,
-            toolRunner = runner,
-            onCallFailed = if (liveTools == null) null else liveTools::onCallFailed,
-          )
+          // A background handover may cancel the reader while it awaits or runs these calls.
+          runningTurnCalls = true
+          try {
+            // A blocking call kept in the turn still runs after the earlier sequential calls.
+            if (sequential && calls.any { runsInBackground(tools[it.name], false) }) {
+              liveTools?.awaitLastSequential(toolFinishTimeout())
+              if (liveTools?.isPaused == true) return null
+            }
+            // A failed live call gets an error answer, so it cannot end the conversation.
+            context.handleFunctionCallsWith(
+              calls,
+              tools,
+              toolRunner = runner,
+              onCallFailed = if (liveTools == null) null else liveTools::onCallFailed,
+            )
+          } finally {
+            runningTurnCalls = false
+          }
         }
         // A live answer names the session its call came from, as in ADK Python.
         ?.copy(liveSessionId = liveSessionId)
@@ -3208,14 +3282,23 @@ private data class PendingSend(
  * (in a sequence, the step). It holds the tool's [answer], the [event] that carries it, whether
  * that event is a background call's answer ([inBackground]), and the signal the sender completes
  * once it has written that answer.
+ *
+ * @property dropsOnBlock whether this handover is dropped if a callback blocks the user's speech.
  */
 private class PendingHandover(
   val answer: Content?,
   val event: Event,
   val transferTo: String?,
   val inBackground: Boolean = false,
+  val dropsOnBlock: Boolean = false,
 ) {
   val written = CompletableDeferred<Unit>()
+
+  /**
+   * Completes when any user speech in progress at the handover ends, or immediately if none is in
+   * progress; see `recordHandover`.
+   */
+  val speechEnd = CompletableDeferred<Unit>()
 
   /**
    * The calls [answer] answers, dropped if unwritten on a background handover, write failure, or

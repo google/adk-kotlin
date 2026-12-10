@@ -17,6 +17,7 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Tool
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -157,3 +158,23 @@ internal fun <T> singleCollectorFlow(
     guard.unlock()
   }
 }
+
+/**
+ * Returns this response with model output, errors, and turn signals removed, leaving only the
+ * user's speech. Keeps a bare interruption because it carries no model output and lets the client
+ * stop playback.
+ */
+internal fun LlmResponse.withoutModelOutput(): LlmResponse =
+  copy(
+    content = content?.takeIf { it.role == Role.USER },
+    errorCode = null,
+    errorMessage = null,
+    outputTranscription = null,
+    usageMetadata = null,
+    finishReason = null,
+    groundingMetadata = null,
+    citationMetadata = null,
+    interrupted = interrupted && content == null && groundingMetadata == null,
+    turnComplete = null,
+    turnCompleteReason = null,
+  )

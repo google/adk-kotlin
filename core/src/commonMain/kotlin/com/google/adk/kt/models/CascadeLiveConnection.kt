@@ -30,6 +30,8 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Transcription
 import com.google.genai.kotlin.GenAiApiException
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Duration
@@ -38,6 +40,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -56,17 +59,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-
-/** A [LiveConnection] that can record a tool answer for a handover without replying to it. */
-internal interface HandoverAnswerRecorder {
-  /**
-   * Records [answer] (the function responses preceding a transfer or `task_completed` handover) in
-   * the conversation without starting a model turn, because the handover closes this connection.
-   * Input waiting for [answer] or arriving after it is also recorded without starting one; the
-   * agent or step taking over reads typed input and tool answers from the session.
-   */
-  suspend fun recordHandoverAnswer(answer: Content)
-}
 
 /**
  * The [LiveConnection] of a [CascadeLive] model: [stt] recognizes the user's turns, [model] answers
@@ -87,7 +79,7 @@ internal class CascadeLiveConnection(
   // Time since an arbitrary start, for the playback estimate; tests substitute a settable clock.
   private val now: () -> Duration =
     TimeSource.Monotonic.markNow().let { start -> start::elapsedNow },
-) : SingleCollectorLiveConnection(), HandoverAnswerRecorder {
+) : SingleCollectorLiveConnection() {
 
   /**
    * Runs every coroutine that reads or writes the state below, one at a time, so the state needs no
@@ -97,6 +89,12 @@ internal class CascadeLiveConnection(
 
   /** Scope for the speech-to-text pump and the turns; the caller's context without its Job. */
   private val scope = CoroutineScope(callerContext.minusKey(Job) + Job() + serial)
+
+  /**
+   * Tracks the user's speech as read by the live flow; markers that end a wait are sent through
+   * [respond].
+   */
+  private val speech = FinishedInputSpeech(scope, ::respond)
 
   /**
    * The conversation replayed to [model] on every turn: completed turns only, with the model's text
@@ -162,7 +160,8 @@ internal class CascadeLiveConnection(
   private var closed = false
 
   /**
-   * Whether [recordHandoverAnswer] has run; once set, the connection starts no more model turns.
+   * Whether a handover has been recorded via [awaitSpeechEnd] or [recordHandoverAnswer]. Once set,
+   * the connection starts no further model turns.
    */
   private var handedOver = false
 
@@ -194,21 +193,73 @@ internal class CascadeLiveConnection(
     val input = ContentInput(content, partial)
     // A partial is a prefix of a turn still being typed, which the session never records either.
     if (input.partial) return
-    withContext(serial) { addInput(input.content.withUserRole()) }
+    withContext(serial) {
+      // Before the input, so a wait ended by this typed turn finishes before the turn's reply.
+      speech.onSent(input.content)
+      addInput(input.content.withUserRole())
+    }
   }
 
-  override suspend fun recordHandoverAnswer(answer: Content) {
+  /** Whether the user is mid-utterance based on the speech the live flow has handled so far. */
+  internal val speechPending: Boolean
+    get() = speech.speechPending
+
+  /**
+   * Completes [end] when the live flow reads the end of the in-progress utterance, or immediately
+   * if none is in progress. Because the recorded handover closes this connection, subsequent input
+   * does not start a turn.
+   */
+  // The linter cannot detect that `scope` runs the launched block on `serial`.
+  @Suppress("UnsafeCoroutineCrossing")
+  internal fun awaitSpeechEnd(end: CompletableDeferred<Unit>) {
+    scope.launch { markHandedOver() }
+    speech.awaitSpeechEnd(end)
+  }
+
+  /**
+   * Whether [response] only signals the end of the user's speech, so the live flow stores nothing
+   * for it.
+   */
+  internal fun isSpeechSignal(response: LlmResponse): Boolean = response.isWordlessFinishedInput()
+
+  /**
+   * Called when the live flow reads [response], before emitting it; records the start of the user's
+   * speech.
+   */
+  internal fun onRead(response: LlmResponse) = speech.onRead(response)
+
+  /**
+   * Called after the live flow emits and screens the speech in [response]; records the end of that
+   * speech.
+   */
+  internal fun onHandled(response: LlmResponse) = speech.onHandled(response)
+
+  /**
+   * Records [answer] (the function responses preceding a transfer or `task_completed` handover) in
+   * the conversation without starting a model turn, because the handover closes this connection.
+   * Input waiting for [answer] or arriving after it is also recorded without starting one; the
+   * agent or step taking over reads typed input and tool answers from the session.
+   */
+  internal suspend fun recordHandoverAnswer(answer: Content) {
     withContext(serial) {
-      handedOver = true
-      // Input received before the answer may have queued a turn; the next agent answers it.
-      val unused = inputReady.tryReceive()
-      // Cancel a turn that has not spoken yet: its output would be discarded,
-      // and a speech onset would report it as interrupted.
-      if (state == TurnState.THINKING) {
-        turn?.cancel()
-        state = TurnState.LISTENING
-      }
+      markHandedOver()
       addInput(answer.withUserRole())
+    }
+  }
+
+  /**
+   * Records on [serial] that a handover is closing this connection. No further model turns start
+   * afterward, and any turn still thinking is cancelled while a speaking turn continues.
+   */
+  private fun markHandedOver() {
+    handedOver = true
+    // Input received before the handover may have queued a turn; the next agent answers it.
+    val unused = inputReady.tryReceive()
+    // Cancel a turn that has not spoken yet: its output would be discarded,
+    // and a speech onset would report it as interrupted.
+    if (state == TurnState.THINKING) {
+      turn?.cancel()
+      state = TurnState.LISTENING
     }
   }
 
@@ -343,7 +394,14 @@ internal class CascadeLiveConnection(
       while (true) {
         // A segment end with no audio before it opens no session.
         val first = audioIn.receive() as? AudioItem.Frame ?: continue
-        stt.transcribe(audioSegment(first.blob)).collect { onSttEvent(it) }
+        var unfinished = false
+        stt.transcribe(audioSegment(first.blob)).collect { event ->
+          if (event is SttEvent.Transcript) unfinished = event.partial
+          onSttEvent(event)
+        }
+        // Partials with no final still end with the segment, so the live flow stops waiting.
+        if (unfinished)
+          respond(LlmResponse(inputTranscription = Transcription("", finished = true)))
       }
     } catch (e: Throwable) {
       // The connection's own cancellation propagates even if the STT wrapped it; the rest fail it.
@@ -375,8 +433,6 @@ internal class CascadeLiveConnection(
   private fun onSttEvent(event: SttEvent) {
     when (event) {
       is SttEvent.Transcript -> {
-        // An empty final marks a dropped utterance with nothing to show or answer.
-        if (!event.partial && event.text.isEmpty()) return
         // A partial one is the whole hypothesis so far, unlike GeminiLiveConnection's deltas.
         respond(
           LlmResponse(
@@ -384,7 +440,8 @@ internal class CascadeLiveConnection(
             partial = event.partial,
           )
         )
-        if (!event.partial) {
+        // An empty final only ends the utterance, so it does not start a turn.
+        if (!event.partial && event.text.isNotEmpty()) {
           addInput(Content(role = Role.USER, parts = listOf(Part(text = event.text))))
         }
       }
@@ -676,6 +733,7 @@ internal class CascadeLiveConnection(
   /** Queues [response] for [receive], unless the connection has closed. */
   private fun respond(response: LlmResponse) {
     if (closed) return
+    speech.onQueued(response)
     val unused = out.trySend(response)
   }
 
@@ -711,6 +769,127 @@ internal class CascadeLiveConnection(
     private val logger = LoggerFactory.getLogger(CascadeLiveConnection::class)
   }
 }
+
+/**
+ * Tracks user speech read by the live flow from a [CascadeLiveConnection] so a handover can wait
+ * for the speech to end. Either a typed turn after an open partial transcript or
+ * [SPEECH_WAIT_TIMEOUT] ends the wait by queuing a marker through [inject], ensuring the live flow
+ * reads all earlier responses first.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+private class FinishedInputSpeech(
+  private val scope: CoroutineScope,
+  private val inject: (LlmResponse) -> Unit,
+) {
+  private val state = AtomicReference(State())
+
+  /** Marker queued by [onSent] for a typed turn, matched by identity. */
+  private val typedTurnEnd = LlmResponse()
+
+  /**
+   * Whether the most recent speech queued for the live flow is an unfinished partial transcript.
+   * Accessed only on `serial`.
+   */
+  private var openSpeechQueued = false
+
+  val speechPending: Boolean
+    get() = state.load().pending
+
+  // Both the marker and deferred are only read or completed, which is thread-safe.
+  @Suppress("UnsafeCoroutineCrossing")
+  fun awaitSpeechEnd(end: CompletableDeferred<Unit>) {
+    if (end.isCompleted) return
+    val wait = Wait(end)
+    while (true) {
+      val current = state.load()
+      if (!current.pending) {
+        end.complete(Unit)
+        return
+      }
+      if (state.compareAndSet(current, current.copy(wait = wait))) break
+    }
+    val timer = scope.launch {
+      delay(SPEECH_WAIT_TIMEOUT)
+      if (!end.isCompleted) inject(wait.cut)
+    }
+    // Stop the timer however the wait ends, even if it ended before the timer started.
+    end.invokeOnCompletion { timer.cancel() }
+  }
+
+  fun onRead(response: LlmResponse) {
+    val transcription = response.inputTranscription ?: return
+    if (transcription.finished == true || transcription.text.isNullOrEmpty()) return
+    while (true) {
+      val current = state.load()
+      if (current.pending || state.compareAndSet(current, current.copy(pending = true))) return
+    }
+  }
+
+  fun onHandled(response: LlmResponse) {
+    while (true) {
+      val current = state.load()
+      val wait = current.wait
+      val next =
+        when {
+          // The wait ended unread; the speech itself may still be in progress.
+          response === wait?.cut -> current.copy(wait = null)
+          // A typed turn ends the user's speech after any earlier queued speech.
+          response === typedTurnEnd -> State()
+          // A bare interruption only means the user resumed speaking; it does not end the speech.
+          response.inputTranscription?.finished == true -> State()
+          else -> return
+        }
+      if (!state.compareAndSet(current, next)) continue
+      if (wait != null && next.wait == null) wait.end.complete(Unit)
+      return
+    }
+  }
+
+  /**
+   * Ends the user's speech for a typed turn [content] by queuing a marker behind an open partial
+   * transcript so that speech is read first. Does nothing when no partial transcript is open, and
+   * ignores tool responses.
+   */
+  fun onSent(content: Content) {
+    if (content.parts.firstOrNull()?.functionResponse != null) return
+    if (openSpeechQueued) inject(typedTurnEnd)
+  }
+
+  /**
+   * Called on `serial` for each response queued for the live flow to track whether an unfinished
+   * partial transcript is open.
+   */
+  fun onQueued(response: LlmResponse) {
+    val transcription = response.inputTranscription
+    when {
+      response === typedTurnEnd || transcription?.finished == true -> openSpeechQueued = false
+      !transcription?.text.isNullOrEmpty() -> openSpeechQueued = true
+    }
+  }
+
+  /**
+   * Represents a handover waiting for the user's speech to end; [cut] is the identity-matched
+   * marker that ends the wait unread.
+   */
+  private class Wait(val end: CompletableDeferred<Unit>) {
+    val cut = LlmResponse()
+  }
+
+  private data class State(val pending: Boolean = false, val wait: Wait? = null)
+}
+
+/**
+ * Maximum duration a handover waits for unfinished user speech to end on a [CascadeLiveConnection].
+ * Speech-to-text ends an utterance within a second or two of silence, so this bound only covers
+ * cases where no end arrives; speech after the timeout reaches the next agent.
+ */
+internal val SPEECH_WAIT_TIMEOUT = 5.seconds
+
+/** Whether this response is only a finished input transcription without words. */
+private fun LlmResponse.isWordlessFinishedInput(): Boolean =
+  inputTranscription?.finished == true &&
+    inputTranscription.text.isNullOrEmpty() &&
+    copy(inputTranscription = null) == LlmResponse()
 
 /** The sample rate assumed for PCM audio whose MIME type has no `rate=`. */
 private const val DEFAULT_PCM_RATE = 24000
