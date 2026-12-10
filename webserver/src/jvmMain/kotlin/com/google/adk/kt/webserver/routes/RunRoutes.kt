@@ -33,9 +33,12 @@ import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_FO
 import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_LOADED
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.pluginOrNull
+import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.application
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.writeStringUtf8
@@ -43,10 +46,14 @@ import java.lang.invoke.MethodHandles
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
 
 private val logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass())
@@ -100,61 +107,114 @@ internal fun Route.runRoutes(
     }
   }
 
-  post("/run_sse") {
-    val request = call.receiveRequiredBodyOrRespond<AgentRunRequest>() ?: return@post
-    // A new id names no session yet; any other must name one, which the runner checks again.
-    val runner =
-      servedApps.runnerOrNull(
-        request.appName,
-        ReadFailureWrappingSessionService(sessionService),
-        artifactService,
-        plugins,
-        autoCreateSession = request.sessionId == null,
-      ) ?: return@post call.respond(HttpStatusCode.NotFound, "Agent not found")
-    // Checked before the stream opens, since the status line leaves with the first byte.
-    sessionError(sessionService, request)?.let { error ->
-      return@post call.respond(error.code, error.message)
+  route("/run_sse") {
+    // Cancel waiting runs if the client closes before the first event leaves. Skip when the
+    // embedder already installed HttpRequestLifecycle app-wide, which Ktor rejects on a route.
+    if (application.pluginOrNull(HttpRequestLifecycle) == null) {
+      install(HttpRequestLifecycle) { cancelCallOnClose = true }
     }
+    post {
+      val request = call.receiveRequiredBodyOrRespond<AgentRunRequest>() ?: return@post
+      // A new id names no session yet; any other must name one, which the runner checks again.
+      val runner =
+        servedApps.runnerOrNull(
+          request.appName,
+          ReadFailureWrappingSessionService(sessionService),
+          artifactService,
+          plugins,
+          autoCreateSession = request.sessionId == null,
+        ) ?: return@post call.respond(HttpStatusCode.NotFound, "Agent not found")
+      // Checked before the stream opens, since the status line leaves with the first byte.
+      sessionError(sessionService, request)?.let { error ->
+        return@post call.respond(error.code, error.message)
+      }
 
-    val runConfig =
-      RunConfig(streamingMode = if (request.streaming) StreamingMode.SSE else StreamingMode.NONE)
+      val runConfig =
+        RunConfig(streamingMode = if (request.streaming) StreamingMode.SSE else StreamingMode.NONE)
 
-    val sessionId = request.sessionId ?: UUID.randomUUID().toString()
+      val sessionId = request.sessionId ?: UUID.randomUUID().toString()
 
-    // LF frames like ADK Python (Ktor's SSE writes CRLF), via non-blocking respondBytesWriter.
-    call.respondBytesWriter(contentType = ContentType.Text.EventStream) {
-      // No flowOn here, unlike /run: Ktor runs response writers on Dispatchers.IO.
-      runner
-        .runAsync(
-          request.userId,
-          sessionId,
-          request.invocationId,
-          request.newMessage,
-          request.stateDelta,
-          runConfig,
-        )
-        // An event that cannot be encoded is reported rather than ending the stream in silence.
-        .map { event -> adkJson.encodeToString(event) }
-        // Upstream only, so a failed write below is not reported as a failed run.
-        .catch { failure ->
-          // The status line left with the headers, so the caller hears about this in the stream.
-          val error =
-            if (failure is SessionReadFailure) {
-              logger.warn("Loading the session for a run failed: {}", failure.cause.typeName)
-              SseError(ERR_SESSION_NOT_LOADED.message)
-            } else {
-              val type = failure.typeName
-              // Type only: the message can carry caller or model content, which a log must not.
-              logger.warn("Run failed after the stream opened: {}", type)
-              SseError("$type: ${failure.message.orEmpty()}")
+      // Wait for the first frame before opening respondBytesWriter so Netty's response write
+      // timeout (10 s by default) does not expire on an unflushed header while the run produces it.
+      // LF frames like ADK Python (Ktor's SSE writes CRLF), via non-blocking respondBytesWriter.
+      val sseFrames =
+        runner
+          .runAsync(
+            request.userId,
+            sessionId,
+            request.invocationId,
+            request.newMessage,
+            request.stateDelta,
+            runConfig,
+          )
+          // An event that cannot be encoded is reported rather than ending the stream in silence.
+          .map { event -> "data: ${adkJson.encodeToString(event)}\n\n" }
+          // Upstream only, so a failed send is not reported as a failed run.
+          .catch { failure ->
+            // Reported in the stream so /run_sse callers always receive run failures as SSE.
+            val error =
+              if (failure is SessionReadFailure) {
+                logger.warn("Loading the session for a run failed: {}", failure.cause.typeName)
+                SseError(ERR_SESSION_NOT_LOADED.message)
+              } else {
+                val type = failure.typeName
+                // Type only: the message can carry caller or model content, which a log must not.
+                logger.warn("SSE run failed: {}", type)
+                SseError("$type: ${failure.message.orEmpty()}")
+              }
+            emit("data: ${adkJson.encodeToString(error)}\n\n")
+          }
+
+      val frames = Channel<String>(Channel.RENDEZVOUS)
+      @Suppress("GlobalCoroutineDispatchers") // A blocking tool must not hold the call thread.
+      val producer =
+        call.launch(currentCoroutineContext().minusKey(Job) + Dispatchers.IO) {
+          try {
+            sseFrames.collect { frame -> frames.send(frame) }
+            // Explicit cause: no-arg close() fails to link against kotlinx-coroutines < 1.11.
+            val unused = frames.close(cause = null)
+          } catch (e: CancellationException) {
+            val unused = frames.close(cause = e)
+            throw e
+          } catch (e: Throwable) {
+            val unused = frames.close(cause = e)
+          }
+        }
+
+      var writerStarted = false
+      try {
+        val first = frames.receiveCatching()
+        // Rethrow cancellations or errors that escaped .catch instead of answering 200 empty.
+        first.exceptionOrNull()?.let { throw it }
+        val firstFrame = first.getOrNull()
+
+        if (firstFrame == null) {
+          call.respondBytesWriter(contentType = ContentType.Text.EventStream) {}
+          return@post
+        }
+
+        // Engines like TestApplicationEngine run the writer block asynchronously after
+        // respondBytesWriter returns, so transfer cleanup ownership to the writer block.
+        call.respondBytesWriter(contentType = ContentType.Text.EventStream) {
+          try {
+            writeStringUtf8(firstFrame)
+            flush()
+            for (frame in frames) {
+              writeStringUtf8(frame)
+              flush()
             }
-          writeStringUtf8("data: ${adkJson.encodeToString(error)}\n\n")
-          flush()
+          } finally {
+            // Explicit cause: no-arg cancel() fails to link against kotlinx-coroutines < 1.11.
+            producer.cancel(cause = null)
+          }
         }
-        .collect { data ->
-          writeStringUtf8("data: $data\n\n")
-          flush()
+        writerStarted = true
+      } finally {
+        if (!writerStarted) {
+          // Explicit cause: no-arg cancel() fails to link against kotlinx-coroutines < 1.11.
+          producer.cancel(cause = null)
         }
+      }
     }
   }
 }

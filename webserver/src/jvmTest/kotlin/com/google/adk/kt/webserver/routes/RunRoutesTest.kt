@@ -16,8 +16,11 @@
 
 package com.google.adk.kt.webserver.routes
 
+import com.google.adk.kt.agents.BaseAgent
+import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.apps.App
+import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
@@ -36,26 +39,47 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.webserver.AdkServerConfig
 import com.google.adk.kt.webserver.adkApiModule
 import com.google.common.truth.Truth.assertThat
+import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.install
 import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.netty.Netty
+import io.ktor.server.request.path
+import io.ktor.server.response.ApplicationSendPipeline
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.PrintStream
+import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import java.util.logging.SimpleFormatter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -102,6 +126,16 @@ class RunRoutesTest {
     assertThat(send(post(SESSION_PATH, body = null)).statusCode()).isEqualTo(200)
 
     val response = send(post("/run", RUN_BODY))
+
+    assertThat(response.statusCode()).isEqualTo(200)
+    assertThat(metTheOtherCall).containsExactly(true, true)
+  }
+
+  @Test
+  fun runSse_parallelBlockingToolCalls_runConcurrently() {
+    assertThat(send(post(SESSION_PATH, body = null)).statusCode()).isEqualTo(200)
+
+    val response = send(post("/run_sse", RUN_BODY))
 
     assertThat(response.statusCode()).isEqualTo(200)
     assertThat(metTheOtherCall).containsExactly(true, true)
@@ -159,7 +193,7 @@ class RunRoutesTest {
     val response = send(post("/run_sse", RUN_BODY))
     sessions.deleteAfterEventlessRead = false
 
-    // The status line left before the run, so the stream carries the error.
+    // Run failures are reported as SSE frames, so the stream opens with the error frame.
     assertThat(response.statusCode()).isEqualTo(200)
     assertThat(response.body())
       .isEqualTo("data: {\"error\":\"SessionNotFoundException: Session not found\"}\n\n")
@@ -203,6 +237,299 @@ class RunRoutesTest {
   @Test
   fun runSse_sessionStoreFails_answersFixedErrorWithoutCallingTheModel() {
     assertSessionStoreFailureAnswersFixedError("/run_sse")
+  }
+
+  @Test
+  fun runSse_slowEventsPastWriteTimeout_streamsIncrementally() {
+    val allowSecondEvent = CompletableDeferred<Unit>()
+    val slowAgent = scriptedAgent { context ->
+      delay(PAST_WRITE_TIMEOUT_MILLIS)
+      emit(textEvent(context, "first"))
+      allowSecondEvent.await()
+      delay(PAST_WRITE_TIMEOUT_MILLIS)
+      emit(textEvent(context, "second"))
+    }
+
+    withServer(slowAgent) { serverPort ->
+      val response =
+        httpClient.send(
+          post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort),
+          HttpResponse.BodyHandlers.ofInputStream(),
+        )
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      assertThat(response.headers().firstValue("Content-Type").orElse(""))
+        .startsWith("text/event-stream")
+      response.body().use { stream ->
+        val firstFrame = readSseFrame(stream)
+        assertThat(firstFrame).isNotNull()
+        assertThat(firstFrame).startsWith("data: {")
+        assertThat(firstFrame).doesNotContain("\r")
+        assertThat(firstFrame).contains("first")
+
+        // Only unblock the second event after the first frame has already arrived on the wire.
+        allowSecondEvent.complete(Unit)
+
+        val secondFrame = readSseFrame(stream)
+        assertThat(secondFrame).isNotNull()
+        assertThat(secondFrame).startsWith("data: {")
+        assertThat(secondFrame).doesNotContain("\r")
+        assertThat(secondFrame).contains("second")
+        assertThat(readSseFrame(stream)).isNull()
+      }
+    }
+  }
+
+  @Test
+  fun runSse_errorAfterWriteTimeout_streamsErrorFrame() {
+    val failingAgent = scriptedAgent {
+      delay(PAST_WRITE_TIMEOUT_MILLIS)
+      throw IllegalStateException("slow failure")
+    }
+
+    withServer(failingAgent) { serverPort ->
+      val response = send(post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort))
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      assertThat(response.body())
+        .isEqualTo("data: {\"error\":\"IllegalStateException: slow failure\"}\n\n")
+    }
+  }
+
+  @Test
+  fun runSse_errorAfterFirstEvent_streamsEventThenErrorFrame() {
+    val failingMidStreamAgent = scriptedAgent { context ->
+      emit(textEvent(context, "first"))
+      delay(PAST_WRITE_TIMEOUT_MILLIS)
+      throw IllegalStateException("mid-stream failure")
+    }
+
+    withServer(failingMidStreamAgent) { serverPort ->
+      val response = send(post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort))
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      val frames = response.body().split("\n\n").filter { it.isNotEmpty() }
+      assertThat(frames).hasSize(2)
+      assertThat(frames[0]).startsWith("data: {")
+      assertThat(frames[0]).contains("first")
+      assertThat(frames[1])
+        .isEqualTo("data: {\"error\":\"IllegalStateException: mid-stream failure\"}")
+    }
+  }
+
+  @Test
+  fun runSse_emptyRunAfterWriteTimeout_returnsOkWithEmptyBody() {
+    val emptyAgent = scriptedAgent { delay(PAST_WRITE_TIMEOUT_MILLIS) }
+
+    withServer(emptyAgent) { serverPort ->
+      val response = send(post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort))
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      assertThat(response.headers().firstValue("Content-Type").orElse(""))
+        .startsWith("text/event-stream")
+      assertThat(response.body()).isEmpty()
+    }
+  }
+
+  @Test
+  fun runSse_clientDisconnectsMidStream_cancelsRun() {
+    val runCancelled = CountDownLatch(1)
+    val streamingAgent = scriptedAgent { context ->
+      try {
+        var index = 0
+        while (true) {
+          emit(textEvent(context, "chunk-${index++}"))
+          delay(50)
+        }
+      } catch (e: CancellationException) {
+        runCancelled.countDown()
+        throw e
+      }
+    }
+
+    withServer(streamingAgent) { serverPort ->
+      Socket(LOOPBACK, serverPort).use { socket ->
+        socket.soTimeout = WAIT_MILLIS.toInt()
+        socket.setSoLinger(true, 0)
+        sendRawRunSsePost(socket, serverPort)
+
+        val reader = socket.getInputStream().bufferedReader(UTF_8)
+        var sawFirstChunk = false
+        while (!sawFirstChunk) {
+          val line = reader.readLine() ?: break
+          if ("chunk-0" in line) sawFirstChunk = true
+        }
+        assertThat(sawFirstChunk).isTrue()
+      }
+
+      assertThat(runCancelled.await(WAIT_MILLIS, MILLISECONDS)).isTrue()
+    }
+  }
+
+  @Test
+  fun runSse_clientDisconnectsBeforeFirstEvent_cancelsRun() {
+    val runStarted = CountDownLatch(1)
+    val runCancelled = CountDownLatch(1)
+    val waitingAgent = scriptedAgent {
+      runStarted.countDown()
+      try {
+        awaitCancellation()
+      } catch (e: CancellationException) {
+        runCancelled.countDown()
+        throw e
+      }
+    }
+
+    withServer(waitingAgent) { serverPort ->
+      Socket(LOOPBACK, serverPort).use { socket ->
+        socket.setSoLinger(true, 0)
+        sendRawRunSsePost(socket, serverPort)
+        assertThat(runStarted.await(WAIT_MILLIS, MILLISECONDS)).isTrue()
+      }
+
+      assertThat(runCancelled.await(WAIT_MILLIS, MILLISECONDS)).isTrue()
+    }
+  }
+
+  @Test
+  fun runSse_appWideHttpRequestLifecycle_doesNotFailStartup() {
+    val agent = scriptedAgent { context -> emit(textEvent(context, "ok")) }
+
+    withServer(
+      agent,
+      configureApp = { install(HttpRequestLifecycle) { cancelCallOnClose = true } },
+    ) { serverPort ->
+      val response = send(post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort))
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      assertThat(response.body()).contains("ok")
+    }
+  }
+
+  @Test
+  fun runSse_responseSendFailsBeforeWriterRuns_cancelsProducer() {
+    val runCancelled = CountDownLatch(1)
+    val failedOnce = AtomicBoolean(false)
+    val waitingAfterFirstEventAgent = scriptedAgent { context ->
+      try {
+        emit(textEvent(context, "first"))
+        awaitCancellation()
+      } catch (e: CancellationException) {
+        runCancelled.countDown()
+        throw e
+      }
+    }
+
+    withServer(
+      waitingAfterFirstEventAgent,
+      configureApp = {
+        sendPipeline.intercept(ApplicationSendPipeline.Before) {
+          if (context.request.path() == "/run_sse" && failedOnce.compareAndSet(false, true)) {
+            throw IllegalStateException("send failed")
+          }
+        }
+      },
+    ) { serverPort ->
+      val response = send(post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort))
+
+      assertThat(response.statusCode()).isEqualTo(500)
+      assertThat(runCancelled.await(WAIT_MILLIS, MILLISECONDS)).isTrue()
+    }
+  }
+
+  private fun sendRawRunSsePost(socket: Socket, serverPort: Int) {
+    val bodyBytes = RUN_BODY_WITHOUT_SESSION.toByteArray(UTF_8)
+    val request =
+      "POST /run_sse HTTP/1.1\r\n" +
+        "Host: $LOOPBACK:$serverPort\r\n" +
+        "Content-Type: application/json\r\n" +
+        "Content-Length: ${bodyBytes.size}\r\n" +
+        "Connection: close\r\n" +
+        "\r\n"
+    val out = socket.getOutputStream()
+    out.write(request.toByteArray(UTF_8))
+    out.write(bodyBytes)
+    out.flush()
+  }
+
+  @Test
+  fun runSse_pipelineCoroutineContext_propagatesToAgent() {
+    val observedName = AtomicReference<String?>(null)
+    val contextAgent = scriptedAgent { context ->
+      observedName.set(currentCoroutineContext()[CoroutineName]?.name)
+      emit(textEvent(context, "ok"))
+    }
+
+    withServer(
+      contextAgent,
+      configureApp = {
+        intercept(ApplicationCallPipeline.Plugins) {
+          withContext(CoroutineName("caller-plugin-context")) { proceed() }
+        }
+      },
+    ) { serverPort ->
+      val response = send(post("/run_sse", RUN_BODY_WITHOUT_SESSION, serverPort))
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      assertThat(observedName.get()).isEqualTo("caller-plugin-context")
+    }
+  }
+
+  /** Serves [agent] on Netty with a short write timeout so timeout regressions fail fast. */
+  private fun withServer(
+    agent: BaseAgent,
+    configureApp: Application.() -> Unit = {},
+    block: (Int) -> Unit,
+  ) {
+    val customServer =
+      embeddedServer(
+        Netty,
+        configure = {
+          connector {
+            port = EPHEMERAL_PORT
+            host = LOOPBACK
+          }
+          responseWriteTimeoutSeconds = WRITE_TIMEOUT_SECONDS
+        },
+      ) {
+        configureApp()
+        adkApiModule(AdkServerConfig.inMemory(App(appName = APP_NAME, rootAgent = agent)))
+      }
+    customServer.start(wait = false)
+    try {
+      val customPort = runBlocking { customServer.engine.resolvedConnectors().first().port }
+      block(customPort)
+    } finally {
+      customServer.stop(STOP_GRACE_MILLIS, STOP_TIMEOUT_MILLIS)
+    }
+  }
+
+  private fun scriptedAgent(
+    run: suspend FlowCollector<Event>.(InvocationContext) -> Unit
+  ): BaseAgent =
+    object : BaseAgent(name = "agent", description = "Scripted test agent") {
+      override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow { run(context) }
+    }
+
+  private fun textEvent(context: InvocationContext, text: String): Event =
+    Event(
+      invocationId = context.invocationId,
+      author = "agent",
+      content = Content(role = Role.MODEL, parts = listOf(Part(text = text))),
+      turnComplete = true,
+    )
+
+  /** Reads one `\n\n`-terminated SSE frame verbatim, or null at EOF before any bytes arrive. */
+  private fun readSseFrame(stream: InputStream): String? {
+    val buffer = ByteArrayOutputStream()
+    var prev = -1
+    while (true) {
+      val b = stream.read()
+      if (b == -1) return if (buffer.size() == 0) null else buffer.toString(UTF_8)
+      buffer.write(b)
+      if (prev == '\n'.code && b == '\n'.code) return buffer.toString(UTF_8)
+      prev = b
+    }
   }
 
   private fun assertSessionStoreFailureAnswersFixedError(path: String) {
@@ -250,8 +577,8 @@ class RunRoutesTest {
     return result to "$logs$stderr"
   }
 
-  private fun post(path: String, body: String?): HttpRequest =
-    HttpRequest.newBuilder(URI("http://$LOOPBACK:$port$path"))
+  private fun post(path: String, body: String?, targetPort: Int = port): HttpRequest =
+    HttpRequest.newBuilder(URI("http://$LOOPBACK:$targetPort$path"))
       .header("Content-Type", "application/json")
       .POST(body?.let(HttpRequest.BodyPublishers::ofString) ?: HttpRequest.BodyPublishers.noBody())
       .build()
@@ -260,7 +587,7 @@ class RunRoutesTest {
     HttpRequest.newBuilder(URI("http://$LOOPBACK:$port$path")).GET().build()
 
   private fun send(request: HttpRequest): HttpResponse<String> =
-    HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
+    httpClient.send(request, HttpResponse.BodyHandlers.ofString())
 
   /**
    * Keeps sessions in memory and counts reads in [reads]. Once [failReads] is set, every read
@@ -337,8 +664,12 @@ class RunRoutesTest {
       """{"appName":"$APP_NAME","userId":"u","newMessage":{"role":"user","parts":[{"text":"go"}]}}"""
     const val STORE_DETAILS = "jdbc://db.internal:5432 password=hunter2"
     const val WAIT_MILLIS = 5_000L
+    const val WRITE_TIMEOUT_SECONDS = 1
+    const val PAST_WRITE_TIMEOUT_MILLIS = 1_500L
     const val STOP_GRACE_MILLIS = 500L
     const val STOP_TIMEOUT_MILLIS = 2000L
+
+    val httpClient: HttpClient = HttpClient.newHttpClient()
 
     val TWO_CALLS =
       LlmResponse(
