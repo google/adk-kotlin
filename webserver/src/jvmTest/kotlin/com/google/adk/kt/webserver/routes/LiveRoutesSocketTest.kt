@@ -52,12 +52,15 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import io.ktor.server.request.path
 import io.ktor.server.request.uri
+import io.ktor.utils.io.InternalAPI
 import io.ktor.websocket.CloseReason
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.io.PrintStream
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
@@ -169,9 +172,8 @@ private class SocketClient(
     sendUnlessClosed { socket.sendText(text, last) }
   }
 
-  /** Sends [text] [count] times as the fragments of one message. */
-  fun sendTextInFragments(text: String, count: Int) {
-    repeat(count) { i -> sendText(text, last = i == count - 1) }
+  fun sendTextAllowingReset(text: String) {
+    sendUnlessClosed(allowReset = true) { socket.sendText(text, true) }
   }
 
   fun sendBinary(data: ByteArray) {
@@ -193,10 +195,22 @@ private class SocketClient(
 
   fun closeReason(): CloseReason = closed.get(TIMEOUT.inWholeMilliseconds, TimeUnit.MILLISECONDS)
 
+  /** The server's close reason, or null if the socket reset with a transport [IOException]. */
+  fun closeReasonOrNullOnReset(): CloseReason? =
+    try {
+      closeReason()
+    } catch (e: ExecutionException) {
+      if (isTransportIoError(e.cause)) null else throw e
+    }
+
   /**
-   * Runs [send] and rethrows its failure unless the server's close arrives, which cuts sends off.
+   * Runs [send] and rethrows its failure unless the server closed the socket (or reset it when
+   * [allowReset] is set), which cuts sends off.
    */
-  private fun sendUnlessClosed(send: () -> CompletableFuture<WebSocket>) {
+  private fun sendUnlessClosed(
+    allowReset: Boolean = false,
+    send: () -> CompletableFuture<WebSocket>,
+  ) {
     try {
       send().get(TIMEOUT.inWholeMilliseconds, TimeUnit.MILLISECONDS)
     } catch (sendFailure: ExecutionException) {
@@ -207,11 +221,14 @@ private class SocketClient(
         } catch (e: TimeoutException) {
           false
         } catch (e: ExecutionException) {
-          false
+          allowReset && isTransportIoError(sendFailure.cause) && isTransportIoError(e.cause)
         }
       if (!closedByServer) throw sendFailure
     }
   }
+
+  private fun isTransportIoError(cause: Throwable?): Boolean =
+    cause is IOException && cause !is ProtocolException
 }
 
 /**
@@ -468,6 +485,27 @@ class LiveRoutesSocketTest {
     }
   }
 
+  /**
+   * Verifies the server rejected an oversized message on [client]. Ktor's Netty upgrade can close
+   * TCP before flushing the 1009 close frame, so the client may observe 1006 or a transport reset
+   * while the server log still records the size-cap rejection.
+   */
+  private fun assertClosedAsTooBig(client: SocketClient) {
+    val close = client.closeReasonOrNullOnReset()
+    awaitLiveCallEnd()
+
+    if (close != null) {
+      // Ktor marks CLOSED_ABNORMALLY internal/deprecated to discourage sending it; we only assert
+      // receipt.
+      @OptIn(InternalAPI::class) @Suppress("DEPRECATION")
+      assertThat(close.code)
+        .isAnyOf(CloseReason.Codes.TOO_BIG.code, CloseReason.Codes.CLOSED_ABNORMALLY.code)
+    }
+    assertThat(serverLog.toString()).contains(TOO_BIG_LOG)
+    // Ktor already closed the socket, so the route must not log a failure.
+    assertThat(serverLog.toString()).doesNotContain(RUN_FAILED_LOG)
+  }
+
   @Test
   fun runLive_deeplyNestedFrame_closesWithNotConsistent() {
     val client = connect(IDLE_APP)
@@ -547,29 +585,25 @@ class LiveRoutesSocketTest {
   fun runLive_frameOverTheSizeCap_closesWithTooBig() {
     val client = connect(IDLE_APP)
 
-    client.sendText("x".repeat(MAX_LIVE_FRAME_BYTES.toInt() + 1))
-    val close = client.closeReason()
-    awaitLiveCallEnd()
+    client.sendTextAllowingReset("x".repeat(MAX_LIVE_FRAME_BYTES.toInt() + 1))
 
-    assertThat(close.code).isEqualTo(CloseReason.Codes.TOO_BIG.code)
-    assertThat(serverLog.toString()).contains(TOO_BIG_LOG)
-    // Ktor already closed the socket, so the route must not log a failure.
-    assertThat(serverLog.toString()).doesNotContain(RUN_FAILED_LOG)
+    assertClosedAsTooBig(client)
   }
 
   @Test
   fun runLive_messageFragmentedPastTheSizeCap_closesWithTooBig() {
     val client = connect(IDLE_APP)
     val fragment = "x".repeat(1024 * 1024)
-    val fragments = (MAX_LIVE_FRAME_BYTES / fragment.length).toInt() + 1
+    check(MAX_LIVE_FRAME_BYTES % fragment.length == 0L) {
+      "MAX_LIVE_FRAME_BYTES ($MAX_LIVE_FRAME_BYTES) must be a multiple of ${fragment.length}"
+    }
+    val fullFragments = (MAX_LIVE_FRAME_BYTES / fragment.length).toInt()
 
-    client.sendTextInFragments(fragment, fragments)
-    val close = client.closeReason()
-    awaitLiveCallEnd()
+    repeat(fullFragments) { client.sendText(fragment, last = false) }
+    // Cross the cap with one final byte so no trailing writes race Ktor's socket close.
+    client.sendTextAllowingReset("x")
 
-    assertThat(close.code).isEqualTo(CloseReason.Codes.TOO_BIG.code)
-    assertThat(serverLog.toString()).contains(TOO_BIG_LOG)
-    assertThat(serverLog.toString()).doesNotContain(RUN_FAILED_LOG)
+    assertClosedAsTooBig(client)
   }
 
   @Test
