@@ -336,11 +336,13 @@ internal constructor(
   override suspend fun connect(request: LlmRequest): LiveConnection {
     val modelName = request.model?.name ?: name
     logger.debug { "Opening live connection to $modelName." }
+    val agentConfig =
+      if (client.enterprise) request.config.sanitizeForVertexAi() else request.config
     val config =
       request.liveConnectConfig
         .let { live -> speechConfig?.let { live.copy(speechConfig = it) } ?: live }
         .let { live -> if (client.enterprise) live.resumingTransparently() else live }
-        .carryingAgentConfig(request.config)
+        .carryingAgentConfig(agentConfig)
         .toGenaiSdk()
         .copy(httpOptions = requestHttpOptions.withApiVersion(requestApiVersion))
     val callerContext = currentCoroutineContext().minusKey(Job)
@@ -690,7 +692,16 @@ internal fun LlmRequest.prepareGenerateContentRequest(vertexAi: Boolean): LlmReq
 
 /** Sanitizes the request for the Vertex AI backend; see [withoutPartMetadata]. */
 internal fun LlmRequest.sanitizeForVertexAi(): LlmRequest =
-  copy(contents = contents.map { it.withoutPartMetadata() }.toMutableList())
+  copy(
+    contents = contents.map { it.withoutPartMetadata() }.toMutableList(),
+    config = config.sanitizeForVertexAi(),
+  )
+
+/** Sanitizes the system instruction for the Vertex AI backend; see [withoutPartMetadata]. */
+private fun GenerateContentConfig.sanitizeForVertexAi(): GenerateContentConfig {
+  val instruction = systemInstruction?.withoutPartMetadata()
+  return if (instruction === systemInstruction) this else copy(systemInstruction = instruction)
+}
 
 /**
  * Returns this content without part metadata. The GenAI SDK rejects it for Vertex AI before
