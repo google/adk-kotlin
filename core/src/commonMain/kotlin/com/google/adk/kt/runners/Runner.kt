@@ -110,8 +110,7 @@ interface Runner : AutoCloseable {
    * [RunConfig.maxLlmCalls] limit; a node starts with no input and runs until it ends. The returned
    * flow fails with [UnsupportedOperationException] for a task agent inside a node root that
    * delegates to task sub-agents (before anything connects when the root's graph holds it,
-   * otherwise when it starts), for a graph agent node's transfer unless the node is single-turn,
-   * and for a [Runner] that does not override this.
+   * otherwise when it starts), and for a [Runner] that does not override this.
    *
    * @param userId The user ID of the session.
    * @param sessionId The session ID, fetched (or created, if the runner creates missing sessions)

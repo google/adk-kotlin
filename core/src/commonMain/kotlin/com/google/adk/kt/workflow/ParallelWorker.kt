@@ -75,9 +75,7 @@ internal fun checkMaxParallelWorkers(maxParallelWorkers: Int?) {
 
 /** Node that fans [node] out over a list input. */
 internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: Int?) : Node {
-  // A graph node's transfer can't run live yet, and that covers the agent this node fans out.
-  private val graphFanOut = ParallelWorker(node, maxParallelWorkers)
-  private val fanOut = ParallelWorker(node, maxParallelWorkers, rejectsLiveTransfer = false)
+  private val fanOut = ParallelWorker(node, maxParallelWorkers)
 
   override val name: String = node.name
   override val description: String = node.description
@@ -90,21 +88,12 @@ internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: I
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
     // A parallel node that runNode starts escapes the check runLive makes before anything connects.
     if (context.invocationContext.liveRun != null) requireRunnableLive(this@ParallelWorkerNode)
-    // Only a graph node rejects the transfer, nested parallel nodes included; a root or a
-    // runNode-started parallel node follows it, as in ADK Python.
-    val scheduler =
-      generateSequence(context.parent) { it.parent }.firstOrNull { it.node !is ParallelWorkerNode }
-    val worker = if (scheduler?.node is Workflow) graphFanOut else fanOut
-    emit(worker.mapOverItems(context, nodeInput))
+    emit(fanOut.mapOverItems(context, nodeInput))
   }
 }
 
 /** Executes [worker] concurrently for each item in a list input and collects outputs in order. */
-internal class ParallelWorker(
-  private val worker: Node,
-  private val maxParallelWorkers: Int?,
-  private val rejectsLiveTransfer: Boolean = true,
-) {
+internal class ParallelWorker(private val worker: Node, private val maxParallelWorkers: Int?) {
 
   /** Maps [worker] over [nodeInput]: a list, a text-only [Content] read as JSON, or one item. */
   suspend fun mapOverItems(context: Context, nodeInput: Any?): List<Any?> {
@@ -162,14 +151,7 @@ internal class ParallelWorker(
     private suspend fun runItem(index: Int, item: Any?, runId: String): Context {
       val ctx =
         try {
-          context.runNodeForContext(
-            worker,
-            item,
-            runId,
-            useSubBranch = true,
-            // A graph node's transfer can't run live yet; see ParallelWorkerNode.
-            rejectsLiveTransfer = rejectsLiveTransfer,
-          )
+          context.runNodeForContext(worker, item, runId, useSubBranch = true)
         } catch (e: CancellationException) {
           currentCoroutineContext().ensureActive()
           stopOthers(index)

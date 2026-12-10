@@ -2760,34 +2760,117 @@ class WorkflowLiveTest {
     assertEquals(listOf("confirm connect", "confirm close", "book connect", "book close"), log)
   }
 
+  /** A task agent on [model] whose chat sub-agent `helper` runs on [helperModel]. */
+  private fun router(model: LiveNodeModel, helperModel: LiveNodeModel) =
+    LlmAgent(
+      name = "router",
+      model = model,
+      subAgents = listOf(LlmAgent(name = "helper", model = helperModel, description = "Helps.")),
+      mode = AgentMode.TASK,
+    )
+
+  /** A model turn that transfers to [agent]. */
+  private fun transferTo(agent: String) =
+    modelFunctionCall("transfer_to_agent", mapOf("agent_name" to agent))
+
   @Test
-  fun taskNode_inTheGraph_liveTransfer_failsOnceItsConnectionCloses() = runBlocking {
-    // Arrange: the task hands the user to a chat sub-agent, which a graph node can't run live yet.
+  fun taskNode_inTheGraph_liveTransfer_runsTheTargetLiveOnceItsConnectionCloses() = runBlocking {
+    // Arrange: the task hears the user, then hands them to its chat sub-agent, which answers.
     val log = mutableListOf<String>()
     val helperModel = LiveNodeModel("helper", listOf(listOf(modelMessage("helped"))), log = log)
     val routerModel =
-      LiveNodeModel(
-        "router",
-        listOf(listOf(modelFunctionCall("transfer_to_agent", mapOf("agent_name" to "helper")))),
-        log = log,
-      )
-    val router =
-      LlmAgent(
-        name = "router",
-        model = routerModel,
-        subAgents = listOf(LlmAgent(name = "helper", model = helperModel, description = "Helps.")),
-        mode = AgentMode.TASK,
-      )
+      LiveNodeModel("router", listOf(listOf(heard("I need help"), transferTo("helper"))), log = log)
+    val router = router(routerModel, helperModel)
     val queue = LiveRequestQueue()
     queue.sendContent(userMessage("help me"))
 
-    val failure =
-      assertFailsWith<UnsupportedOperationException> {
-        runLiveWorkflow(Workflow("wf", listOf(Edge(Start, router))), queue)
+    // Act: the user hangs up once the helper has answered.
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, router), Edge(router, CaptureInput("capture")))),
+        queue,
+      ) { event ->
+        if (event.contentText() == "helped") queue.close()
       }
 
-    assertEquals("Agent node 'router' cannot transfer in a live run yet.", failure.message)
-    assertEquals(listOf("router connect", "router close"), log)
+    // Assert: the helper talks on its own connection, as a child of the task in the task's scope.
+    assertEquals(listOf("router connect", "router close", "helper connect", "helper close"), log)
+    assertEquals(listOf("helped"), events.filter { it.author == "helper" }.replies())
+    assertContains(helperModel.connections.single().receivedTexts(), "I need help")
+    assertEquals(
+      setOf("wf@1/router@1/helper@1" to "wf@1/router@1"),
+      events.filter { it.author == "helper" }.map { it.nodeInfo?.path to it.isolationScope }.toSet(),
+    )
+    // The helper ends without an output, so the task still waits for one and capture never runs.
+    assertEquals(emptyList(), events.mapNotNull { it.output })
+  }
+
+  @Test
+  fun taskNode_inTheGraph_liveTransferHandedBack_finishesAndGoesOnThroughItsEdge() = runBlocking {
+    // Arrange: the helper hands the user back once thanked, and the task then finishes.
+    val log = mutableListOf<String>()
+    val helperModel =
+      LiveNodeModel("helper", listOf(listOf(modelMessage("Moved it."), transferTo("router"))), log)
+    val routerModel =
+      LiveNodeModel(
+        "router",
+        listOf(listOf(transferTo("helper")), listOf(finishTask("result" to "moved"))),
+        log,
+      )
+    val router = router(routerModel, helperModel)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("move my visit"))
+
+    // Act: the queue stays open, so only the workflow's end ends the run.
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, router), Edge(router, CaptureInput("capture")))),
+        queue,
+      ) { event ->
+        if (event.contentText() == "Moved it.") queue.sendContent(userMessage("thanks"))
+      }
+
+    // Assert: the task's second run hands its output on through the task node's edge.
+    assertEquals(
+      listOf(mapOf("result" to "moved"), mapOf("received" to mapOf("result" to "moved"))),
+      events.mapNotNull { it.output },
+    )
+    assertEquals(
+      listOf(
+        "router connect",
+        "router close",
+        "helper connect",
+        "helper close",
+        "router connect",
+        "router close",
+      ),
+      log,
+    )
+    assertEquals(
+      listOf("wf@1/router@2"),
+      events.filter { it.output != null && it.author == "router" }.map { it.nodeInfo?.path },
+    )
+  }
+
+  @Test
+  fun taskNode_terminalInTheGraph_liveTransferHandedBack_givesTheWorkflowItsOutput() = runBlocking {
+    val helperModel = LiveNodeModel("helper", listOf(listOf(transferTo("router"))))
+    val routerModel =
+      LiveNodeModel(
+        "router",
+        listOf(listOf(transferTo("helper")), listOf(finishTask("result" to "moved"))),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("move my visit"))
+
+    val events =
+      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, router(routerModel, helperModel)))), queue)
+
+    // The task's second run stands for the terminal node, so its one output is the workflow's.
+    val output = events.single { it.output != null }
+    assertEquals(mapOf("result" to "moved"), output.output)
+    assertEquals(listOf("wf@1/router@2", "wf@1"), output.nodeInfo?.outputFor)
+    assertEquals(2, routerModel.connections.size)
   }
 
   @Test

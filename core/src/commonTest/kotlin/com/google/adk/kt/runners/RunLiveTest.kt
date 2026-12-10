@@ -79,8 +79,6 @@ import com.google.adk.kt.types.ProactivityConfig
 import com.google.adk.kt.types.UsageMetadata
 import com.google.adk.kt.workflow.Edge
 import com.google.adk.kt.workflow.Node
-import com.google.adk.kt.workflow.NodeConfig
-import com.google.adk.kt.workflow.RetryConfig
 import com.google.adk.kt.workflow.Start
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.node
@@ -1582,7 +1580,6 @@ class RunLiveTest {
     vararg nodes: Node,
     plugins: List<Plugin> = emptyList(),
     sessionService: SessionService = InMemorySessionService(),
-    config: NodeConfig = NodeConfig(),
   ) =
     InMemoryRunner(
       app =
@@ -1592,7 +1589,6 @@ class RunLiveTest {
             Workflow(
               name = "wf",
               edges = (listOf<Node>(Start) + nodes).zipWithNext { from, to -> Edge(from, to) },
-              config = config,
             ),
           plugins = plugins,
         ),
@@ -2062,36 +2058,14 @@ class RunLiveTest {
   }
 
   @Test
-  fun runLive_workflowChatNodeTransfers_failsBeforeTheTargetRuns(): Unit = runBlocking {
-    var billingCalls = 0
-    val billing =
-      DummyModel("billing") {
-        billingCalls++
-        flowOf(paid)
-      }
+  fun runLive_workflowChatNodeTransfers_runsTheTargetLive(): Unit = runBlocking {
+    val billing = liveBillingModel()
 
-    assertTransferFailsLive(workflowRunner(coordinator(billing)))
-    assertThat(billingCalls).isEqualTo(0)
+    val events = runLiveUntilReply(workflowRunner(coordinator(billing)), "paid")
+
+    assertThat(events.filter { it.author == "billing" }.map { it.contentText() }).contains("paid")
+    assertThat(billing.connections).hasSize(1)
   }
-
-  @Test
-  fun runLive_workflowChatNodeTransfersUnderARetryConfig_stillFailsBeforeTheTargetRuns(): Unit =
-    runBlocking {
-      var billingCalls = 0
-      val billing =
-        DummyModel("billing") {
-          billingCalls++
-          flowOf(paid)
-        }
-      val coordinatorModel = transferringModel()
-      val retrying = NodeConfig(retryConfig = RetryConfig(maxAttempts = 2))
-
-      assertTransferFailsLive(
-        workflowRunner(coordinator(billing, coordinatorModel), config = retrying)
-      )
-      assertThat(coordinatorModel.calls).isEqualTo(1)
-      assertThat(billingCalls).isEqualTo(0)
-    }
 
   @Test
   fun runAsync_workflowChatNodeTransfers_runsTheTargetTurnBased(): Unit = runBlocking {
@@ -2229,17 +2203,22 @@ class RunLiveTest {
     }
 
   @Test
-  fun runLive_workflowParallelNodesAgentTransfers_failsBeforeTheTargetRuns(): Unit = runBlocking {
-    var billingCalls = 0
-    val billing =
-      DummyModel("billing") {
-        billingCalls++
-        flowOf(paid)
-      }
+  fun runLive_workflowParallelNodesAgentTransfers_runsTheTargetLive(): Unit = runBlocking {
+    val billing = liveBillingModel()
+    val nestedBilling = liveBillingModel()
 
-    assertTransferFailsLive(workflowRunner(parallelNode(coordinator(billing))))
-    assertTransferFailsLive(workflowRunner(parallelNode(parallelNode(coordinator(billing)))))
-    assertThat(billingCalls).isEqualTo(0)
+    val events = runLiveUntilReply(workflowRunner(parallelNode(coordinator(billing))), "paid")
+    val nestedEvents =
+      runLiveUntilReply(
+        workflowRunner(parallelNode(parallelNode(coordinator(nestedBilling)))),
+        "paid",
+      )
+
+    assertThat(events.filter { it.author == "billing" }.map { it.contentText() }).contains("paid")
+    assertThat(nestedEvents.filter { it.author == "billing" }.map { it.contentText() })
+      .contains("paid")
+    assertThat(billing.connections).hasSize(1)
+    assertThat(nestedBilling.connections).hasSize(1)
   }
 
   @Test
@@ -2427,13 +2406,22 @@ class RunLiveTest {
 
   private val paid = LlmResponse(content = modelMessage("paid"))
 
-  /** Asserts that running [runner] live fails at the coordinator's transfer. */
-  private suspend fun assertTransferFailsLive(runner: InMemoryRunner) {
-    val failure = assertFailsWith<UnsupportedOperationException> { runLiveUntilTheRootEnds(runner) }
+  /** A live-only model for `billing` that answers "paid", so a turn-based call fails. */
+  private fun liveBillingModel() =
+    DummyLiveModel(
+      listOf(Respond(LlmResponse(content = modelMessage("paid"), turnComplete = true))),
+      "billing",
+    )
 
-    assertThat(failure)
-      .hasMessageThat()
-      .isEqualTo("Agent node 'coordinator' cannot transfer in a live run yet.")
+  /** Runs [runner] live until an event says [reply], then hangs up. */
+  private suspend fun runLiveUntilReply(runner: InMemoryRunner, reply: String): List<Event> {
+    val queue = LiveRequestQueue()
+    return withTimeout(5.seconds) {
+      runner
+        .runLive("u", "s", queue)
+        .onEach { if (it.contentText() == reply) queue.close() }
+        .toList()
+    }
   }
 
   /** A task agent that delegates to the task agent `payer`. */
@@ -2450,11 +2438,11 @@ class RunLiveTest {
   private fun transferringModel() =
     EitherWayModel("coordinator", modelTransferToAgentResponse("billing"))
 
-  /** A chat agent on [model] that transfers to its sub-agent `billing`, on [billingModel]. */
-  private fun coordinator(billingModel: Model, model: Model = transferringModel()) =
+  /** A chat agent that transfers to its sub-agent `billing`, on [billingModel]. */
+  private fun coordinator(billingModel: Model) =
     LlmAgent(
       name = "coordinator",
-      model = model,
+      model = transferringModel(),
       subAgents = listOf(LlmAgent(name = "billing", model = billingModel)),
     )
 
