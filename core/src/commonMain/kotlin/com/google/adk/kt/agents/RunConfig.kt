@@ -18,6 +18,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.sessions.GetSessionConfig
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 
@@ -83,6 +84,9 @@ enum class ToolExecutionMode {
  * @property live Settings that only a live run reads.
  * @property toolExecutionMode How multiple tool calls in a single turn run,
  *   [ToolExecutionMode.PARALLEL] or [ToolExecutionMode.SEQUENTIAL].
+ * @property getSessionConfig Limits the events a run loads with its session, and so the history its
+ *   agents see; null loads every event. The runner passes it to
+ *   [com.google.adk.kt.sessions.SessionService.getSession].
  */
 data class RunConfig
 @JvmOverloads
@@ -92,6 +96,7 @@ constructor(
   val customMetadata: Map<String, Any>? = null,
   val live: LiveRunConfig = LiveRunConfig(),
   val toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL,
+  val getSessionConfig: GetSessionConfig? = null,
 ) {
   init {
     require(maxLlmCalls != Int.MAX_VALUE) { "maxLlmCalls should be less than Int.MAX_VALUE." }
@@ -115,6 +120,7 @@ constructor(
       .customMetadata(customMetadata)
       .live(live)
       .toolExecutionMode(toolExecutionMode)
+      .getSessionConfig(getSessionConfig)
 
   /**
    * Fluent builder for [RunConfig], provided primarily for Java callers. Any property left unset
@@ -128,6 +134,7 @@ constructor(
     private var customMetadata: Map<String, Any>? = null
     private var live: LiveRunConfig = LiveRunConfig()
     private var toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL
+    private var getSessionConfig: GetSessionConfig? = null
 
     fun streamingMode(streamingMode: StreamingMode): Builder = apply {
       this.streamingMode = streamingMode
@@ -145,6 +152,10 @@ constructor(
       this.toolExecutionMode = toolExecutionMode
     }
 
+    fun getSessionConfig(getSessionConfig: GetSessionConfig?): Builder = apply {
+      this.getSessionConfig = getSessionConfig
+    }
+
     fun build(): RunConfig =
       RunConfig(
         streamingMode = streamingMode,
@@ -152,6 +163,7 @@ constructor(
         customMetadata = customMetadata,
         live = live,
         toolExecutionMode = toolExecutionMode,
+        getSessionConfig = getSessionConfig,
       )
   }
 

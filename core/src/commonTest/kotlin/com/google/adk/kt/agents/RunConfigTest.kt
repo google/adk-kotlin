@@ -17,6 +17,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.sessions.GetSessionConfig
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -34,6 +35,7 @@ class RunConfigTest {
     assertEquals(null, config.customMetadata)
     assertEquals(LiveRunConfig(), config.live)
     assertEquals(ToolExecutionMode.PARALLEL, config.toolExecutionMode)
+    assertEquals(null, config.getSessionConfig)
   }
 
   @Test
@@ -70,6 +72,7 @@ class RunConfigTest {
         customMetadata = mapOf("key" to "value"),
         live = LiveRunConfig(saveLiveBlob = true),
         toolExecutionMode = ToolExecutionMode.SEQUENTIAL,
+        getSessionConfig = GetSessionConfig(numRecentEvents = 3),
       )
 
     val rebuilt = config.toBuilder().build()
@@ -88,7 +91,7 @@ class RunConfigTest {
     // A tripwire for new RunConfig properties; the nested live text is derived.
     assertEquals(
       "RunConfig(streamingMode=NONE, maxLlmCalls=500, customMetadata=null, " +
-        "live=${LiveRunConfig()}, toolExecutionMode=PARALLEL)",
+        "live=${LiveRunConfig()}, toolExecutionMode=PARALLEL, getSessionConfig=null)",
       RunConfig().toString(),
     )
   }
@@ -104,6 +107,7 @@ class RunConfigTest {
     // Enumerated by hand because reflection is banned repo-wide; non-defaults catch drops.
     val customMetadata = mapOf<String, Any>("key" to "value")
     val live = LiveRunConfig(saveLiveBlob = true)
+    val getSessionConfig = GetSessionConfig(numRecentEvents = 2)
 
     val built =
       RunConfig.builder()
@@ -112,6 +116,7 @@ class RunConfigTest {
         .customMetadata(customMetadata)
         .live(live)
         .toolExecutionMode(ToolExecutionMode.SEQUENTIAL)
+        .getSessionConfig(getSessionConfig)
         .build()
 
     assertEquals(
@@ -121,6 +126,7 @@ class RunConfigTest {
         customMetadata = customMetadata,
         live = live,
         toolExecutionMode = ToolExecutionMode.SEQUENTIAL,
+        getSessionConfig = getSessionConfig,
       ),
       built,
     )
