@@ -62,6 +62,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -104,13 +105,13 @@ private class LiveToolRun(
 /**
  * A live model that calls [toolName] once as `fc_1`, handing every answer it hears to [onAnswer].
  */
-private fun callingModel(toolName: String, onAnswer: (Map<String, Any?>?) -> Unit = {}) =
+private fun callingModel(toolName: String, onAnswer: (FunctionResponse) -> Unit = {}) =
   DummyLiveModel.perConnection(
     scripts =
       listOf(listOf(DummyLiveStep.Respond(modelFunctionCallResponse(toolName, id = "fc_1")))),
     onSend = { _, message ->
       for (part in (message as? ContentInput)?.content?.parts.orEmpty()) {
-        part.functionResponse?.let { onAnswer(it.response) }
+        part.functionResponse?.let(onAnswer)
       }
     },
   )
@@ -269,8 +270,8 @@ class LiveToolRunNodeTest {
       val answers = mutableListOf<Map<String, Any?>?>()
       val model =
         callingModel(tool.name) { answer ->
-          answers += answer
-          if (answer != PENDING_ANSWER) queue.close()
+          answers += answer.response
+          if (answer.response != PENDING_ANSWER) queue.close()
         }
       val runner = InMemoryRunner(App(appName = "live_app", rootNode = buildRoot(model)))
       val events = withTimeout(10.seconds) { runner.runLive("u", "s", queue).toList() }
@@ -1705,6 +1706,39 @@ class LiveToolRunNodeTest {
     )
 
   private fun runner(root: Node) = InMemoryRunner(App(appName = "live_app", rootNode = root))
+
+  @Test
+  fun nodeTool_withLiveSettings_isDeclaredAndAnsweredWithThem(): Unit = runBlocking {
+    // Arrange
+    val sent = mutableListOf<FunctionResponse>()
+    val queue = LiveRequestQueue()
+    val model =
+      callingModel("child") { answer ->
+        sent += answer
+        queue.close()
+      }
+    val tool =
+      NodeTool(
+        node<Unit, String>("child") { _, _ -> "C" },
+        behavior = Behavior.BLOCKING,
+        responseScheduling = FunctionResponseScheduling.WHEN_IDLE,
+      )
+    val runner = InMemoryRunner(App(appName = "live_app", rootNode = liveAgent(model, tool)))
+
+    // Act
+    withTimeout(10.seconds) { runner.runLive("u", "s", queue).toList() }
+
+    // Assert: the model sees the tool as blocking and hears its answer when idle.
+    val declared =
+      model.connectRequests.first().config.tools.orEmpty().flatMap {
+        it.functionDeclarations.orEmpty()
+      }
+    assertEquals(Behavior.BLOCKING, declared.single { it.name == "child" }.behavior)
+    assertEquals(
+      listOf(mapOf("result" to "C") to FunctionResponseScheduling.WHEN_IDLE),
+      sent.map { it.response to it.scheduling },
+    )
+  }
 
   companion object {
     private val PENDING_ANSWER: Map<String, Any?> =

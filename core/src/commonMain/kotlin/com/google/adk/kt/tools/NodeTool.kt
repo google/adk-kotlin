@@ -19,12 +19,15 @@ package com.google.adk.kt.tools
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.acceptsNull
 import com.google.adk.kt.agents.BaseAgent
+import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.serialization.jsonElementToAny
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import com.google.adk.kt.workflow.BranchPath
@@ -38,6 +41,7 @@ import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.validateInput
 import com.google.adk.kt.workflow.validateNodeName
 import kotlin.jvm.JvmOverloads
+import kotlin.jvm.JvmStatic
 
 /**
  * A tool that runs a workflow [Node], such as a [Workflow], on the model's arguments and answers
@@ -51,6 +55,10 @@ import kotlin.jvm.JvmOverloads
  * @param name the tool's name; when null or empty, the node's name
  * @param description the tool's description; when null or empty, the node's description, or a
  *   generated one if that is empty too
+ * @property behavior how a live run declares this tool to the model, as [BaseTool.behavior]
+ *   describes
+ * @property responseScheduling when a live model reacts to this tool's responses, as
+ *   [BaseTool.responseScheduling] describes
  * @constructor throws [IllegalArgumentException] if [node] is an agent or a parallel node, lacks a
  *   required input schema, or is a [FunctionNode] taking a message or event, or if its name or
  *   [name] has '/', '@' or '.'
@@ -58,7 +66,13 @@ import kotlin.jvm.JvmOverloads
 @ExperimentalNodeToolApi
 class NodeTool
 @JvmOverloads
-constructor(val node: Node, name: String? = null, description: String? = null) :
+constructor(
+  val node: Node,
+  name: String? = null,
+  description: String? = null,
+  override val behavior: Behavior? = null,
+  override val responseScheduling: FunctionResponseScheduling? = null,
+) :
   BaseTool(
     name = name?.ifEmpty { null } ?: node.name,
     description =
@@ -166,6 +180,45 @@ constructor(val node: Node, name: String? = null, description: String? = null) :
     } catch (e: DynamicNodeFailedException) {
       throw e.error
     }
+  }
+
+  /**
+   * Fluent builder for [NodeTool], provided primarily for Java callers. Any property left unset
+   * falls back to the same default as the constructor.
+   */
+  @AdkJavaInteropApi
+  @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
+  class Builder {
+    private var node: Node? = null
+    private var name: String? = null
+    private var description: String? = null
+    private var behavior: Behavior? = null
+    private var responseScheduling: FunctionResponseScheduling? = null
+
+    fun node(node: Node): Builder = apply { this.node = node }
+
+    fun name(name: String?): Builder = apply { this.name = name }
+
+    fun description(description: String?): Builder = apply { this.description = description }
+
+    fun behavior(behavior: Behavior?): Builder = apply { this.behavior = behavior }
+
+    fun responseScheduling(responseScheduling: FunctionResponseScheduling?): Builder = apply {
+      this.responseScheduling = responseScheduling
+    }
+
+    fun build(): NodeTool =
+      NodeTool(
+        node = checkNotNull(node) { "NodeTool.Builder requires node to be set." },
+        name = name,
+        description = description,
+        behavior = behavior,
+        responseScheduling = responseScheduling,
+      )
+  }
+
+  companion object {
+    @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
   }
 }
 

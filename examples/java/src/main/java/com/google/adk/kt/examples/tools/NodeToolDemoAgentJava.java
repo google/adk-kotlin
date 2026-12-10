@@ -87,7 +87,7 @@ public final class NodeToolDemoAgentJava {
               When the user asks about an order, call the `track_order` tool with its order ID and
               answer with the status it returns. If the user gives no order ID, ask for one.\
               """)
-          .tools(new NodeTool(trackOrder))
+          .tools(NodeTool.builder().node(trackOrder).build())
           .build();
 
   /**

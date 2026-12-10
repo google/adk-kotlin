@@ -22,6 +22,7 @@ import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.InvocationEventSink
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
@@ -41,8 +42,10 @@ import com.google.adk.kt.testing.modelParallelFunctionCallsResponse
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testToolContext
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
@@ -61,6 +64,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -180,6 +184,57 @@ class NodeToolTest {
     )
 
   // -- Construction --
+
+  @Test
+  fun constructor_noLiveSettings_leavesBehaviorAndSchedulingUnset() {
+    val tool = NodeTool(EchoNode("echo"))
+
+    assertNull(tool.behavior)
+    assertNull(tool.responseScheduling)
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun builder_setsEveryProperty() {
+    val echo = EchoNode("echo")
+
+    val tool =
+      NodeTool.builder()
+        .node(echo)
+        .name("say")
+        .description("Says it back.")
+        .behavior(Behavior.NON_BLOCKING)
+        .responseScheduling(FunctionResponseScheduling.WHEN_IDLE)
+        .build()
+
+    assertSame(echo, tool.node)
+    assertEquals("say", tool.name)
+    assertEquals("Says it back.", tool.description)
+    assertEquals(Behavior.NON_BLOCKING, tool.behavior)
+    assertEquals(FunctionResponseScheduling.WHEN_IDLE, tool.responseScheduling)
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun builder_unsetProperties_matchConstructorDefaults() {
+    val echo = EchoNode("echo")
+
+    val built = NodeTool.builder().node(echo).build()
+    val constructed = NodeTool(echo)
+
+    assertEquals(constructed.name, built.name)
+    assertEquals(constructed.description, built.description)
+    assertEquals(constructed.behavior, built.behavior)
+    assertEquals(constructed.responseScheduling, built.responseScheduling)
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun builder_withoutNode_throws() {
+    val error = assertFailsWith<IllegalStateException> { NodeTool.builder().build() }
+
+    assertContains(error.message.orEmpty(), "requires node")
+  }
 
   @Test
   fun constructor_agent_isRejected() {
