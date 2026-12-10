@@ -4860,8 +4860,9 @@ class LlmAgentTurnTest {
   }
 
   @Test
-  fun runLive_unresumableUpdate_dropSurfacesInsteadOfResumingAnOlderHandle() = runBlocking {
-    // A withdrawn handle is cleared, so the next drop has nothing to resume and surfaces itself.
+  fun runLive_unresumableUpdate_dropResumesFromTheLastHandle() = runBlocking {
+    // An update without a handle keeps the last one, so the next drop resumes from it.
+    val queue = LiveRequestQueue()
     val connection =
       ScriptedConn("c0") {
         emit(handleUpdate("h-old"))
@@ -4874,14 +4875,17 @@ class LlmAgentTurnTest {
         )
         throw connectionDrop()
       }
-    val model = RecordingLiveModel(connection)
+    val resumed =
+      ScriptedConn("c1") {
+        queue.close()
+        it.closed.await()
+      }
+    val model = RecordingLiveModel(connection, resumed)
     val agent = LlmAgent(name = "live_agent", model = model)
 
-    val failure =
-      assertFailsWith<GenAiApiException> { agent.runLive(liveContextFor(agent)).toList() }
+    agent.runLive(liveContextFor(agent, queue)).toList()
 
-    assertEquals(1006, failure.code)
-    assertEquals(1, model.connectCalls)
+    assertEquals("h-old", model.connectedRequests[1].liveConnectConfig.sessionResumption?.handle)
   }
 
   @Test

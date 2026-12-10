@@ -199,6 +199,12 @@ internal class LlmAgentTurn(
   private val resumptionHandle = AtomicReference<String?>(null)
 
   /**
+   * Whether this turn sent the caller's audio, which the history holds only as its transcription.
+   * Audio sent before the turn does not count, even when a caller's handle resumes its session.
+   */
+  @Volatile private var sentAudio = false
+
+  /**
    * The transfer or `task_completed` the model or a background call's answer asked for, kept so
    * that a drop before the handover does not lose it.
    */
@@ -480,10 +486,10 @@ internal class LlmAgentTurn(
    * draining the context's [LiveRequestQueue] onto the connection while reading one model turn at a
    * time, and screening both with the model callbacks.
    *
-   * A connection that drops or retires resumes from the resumption handle when there is one;
-   * without one, a server go-away continues in a fresh session and a drop fails the run. A blocked
-   * turn always continues in a fresh session, and a transfer hands the conversation to another
-   * agent that can run live.
+   * A connection that drops or retires resumes from the resumption handle; a go-away continues in a
+   * fresh session when there is none, or when the last update carried none and the history holds
+   * this session's speech, and a drop without one fails the run. A blocked turn always continues in
+   * a fresh session, and a transfer hands the conversation to another agent that can run live.
    */
   // finishLiveRun stops the tools under NonCancellable, so the finally's stop survives.
   @Suppress("SuspendInFinally")
@@ -711,6 +717,11 @@ internal class LlmAgentTurn(
         emitRecordingsNow(collector, "a drop")
         throw droppedBy
       }
+      // The kept handle predates the turn, so a fresh session replays it, unless the history lacks
+      // speech this session heard.
+      val historyHoldsSpeech =
+        request.liveConnectConfig.inputAudioTranscription != null || !sentAudio
+      if (goAway && result.unresumable && historyHoldsSpeech) resumptionHandle.store(null)
       // A go-away with no handle cannot resume, so it reopens a fresh session.
       val freshRestart = goAway && resumptionHandle.load() == null
       // A clean close with a handle reconnects; with none the run ends.
@@ -1010,7 +1021,7 @@ internal class LlmAgentTurn(
     emitRecordingsNow(collector, "exhausted reconnects")
     // The exhausting failure surfaces as itself; a go-away resets the count and never gets here.
     failure?.let { throw it }
-    error("live connection could not be resumed after $MAX_RECONNECT_ATTEMPTS attempts")
+    error("live session reconnected $MAX_RECONNECT_ATTEMPTS times without completing a turn")
   }
 
   /**
@@ -1383,9 +1394,11 @@ internal class LlmAgentTurn(
         }
         .takeWhile { response ->
           if (liveTools?.isPaused == true) return@takeWhile false
-          // Store any handle update as-is, so a withdrawn handle clears it, as ADK Python does.
-          response.liveSessionResumptionUpdate?.let {
-            resumptionHandle.store(it.newHandle?.takeIf { h -> h.isNotEmpty() })
+          // An update without a handle means the session can't be resumed; the last handle stays.
+          response.liveSessionResumptionUpdate?.let { update ->
+            val handle = update.newHandle?.takeIf { it.isNotEmpty() }
+            if (handle != null) resumptionHandle.store(handle)
+            result.unresumable = handle == null
           }
           // A go-away warns of a close; it is not an event.
           val goAway = response.goAway
@@ -1587,10 +1600,11 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Ends the drain at a tool call without running it. It drops the handle so the session restarts
-   * fresh with the user's question last, and the model answers it again. Without input
-   * transcription a fresh history would lack the spoken turns, so it resumes from the handle before
-   * the question instead, keeping the conversation; the model then waits for the user to ask again.
+   * Ends the drain at a tool call without running it, dropping the handle so the session restarts
+   * fresh with the user's question last and the model answers it again. Without input transcription
+   * a fresh history would lack the spoken turns, so it keeps the handle before the question and the
+   * model waits for the user to ask again. [runLiveSession] still drops that handle after an update
+   * without one when this session heard no speech.
    *
    * @return [LiveTurnsEnd.BLOCKED] when a callback blocks the user's unfinished speech, else
    *   [LiveTurnsEnd.GO_AWAY].
@@ -2157,6 +2171,8 @@ internal class LlmAgentTurn(
           modelTurnEnded.store(true)
           nodePath()?.let(liveRun()::recordTurnBoundary)
         }
+        // Before the write, since the server may hear part of a write that fails.
+        if (input is RealtimeInput.Audio) sentAudio = true
         sendingToConnection { connection.sendRealtime(input) }
       }
       is ContentInput -> {
@@ -3106,6 +3122,8 @@ private enum class LiveTurnsEnd {
  *   [CONNECTION_TEARDOWN_TIMEOUT] after the failed write, so the write failed on its own.
  * @property droppedBy the transport drop or lost socket that ended the connection, as the
  *   connection raised it, which the run may resume.
+ * @property unresumable whether the server's last resumption update carried no handle, so the kept
+ *   handle predates the turn in progress.
  * @property writeFailed completed once a write fails, after which the sender writes nothing more to
  *   the connection.
  */
@@ -3116,6 +3134,7 @@ private class LiveAttemptResult {
   @Volatile var closedByCaller: Boolean = false
   @Volatile var writeFailure: Throwable? = null
   @Volatile var outlivedWriteFailure: Boolean = false
+  @Volatile var unresumable: Boolean = false
   val writeFailed = CompletableDeferred<Unit>()
 
   /** Whether a write failure or transport drop ended this attempt's writes. */
