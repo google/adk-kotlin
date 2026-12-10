@@ -3278,6 +3278,79 @@ class LlmAgentTurnTest {
     }
 
   @Test
+  fun runLive_blockedTurnWithInputQueuedBeforeAnUpFrontClose_restartsAndSendsTheRest() =
+    runBlocking {
+      val firstSent = CompletableDeferred<Unit>()
+      // Blocks its turn once it reads the first input, while that input's write is still open.
+      val first =
+        object : SingleCollectorLiveConnection() {
+          override fun responses(): Flow<LlmResponse> = flow {
+            firstSent.await()
+            emit(LlmResponse(outputTranscription = Transcription(text = "secret")))
+            awaitCancellation()
+          }
+
+          override suspend fun sendHistory(history: List<Content>) {}
+
+          override suspend fun sendContent(content: Content, partial: Boolean) {
+            firstSent.complete(Unit)
+            awaitCancellation()
+          }
+
+          override suspend fun sendRealtime(input: RealtimeInput) {}
+
+          override suspend fun closeSession() {}
+        }
+      val second = RecordingLiveConnection(untilClosed = true)
+      val model = RecordingLiveModel(first, second)
+      val agent =
+        LlmAgent(name = "LiveAgent", model = model, afterModelCallbacks = listOf(blockSecret()))
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("first"))
+      queue.sendContent(userMessage("second"))
+      // A close sent up front still delivers the input queued before it.
+      queue.close()
+
+      withTimeout(10.seconds) { agent.runLive(liveContextFor(agent, queue)).toList() }
+
+      assertEquals(2, model.connectCalls)
+      assertTrue("second" in second.sentTexts())
+    }
+
+  @Test
+  fun runLive_turnBlockedAfterTheSenderReadTheClose_endsWithoutReconnecting() = runBlocking {
+    val closed = CompletableDeferred<Unit>()
+    // Blocks its turn only after the sender has read the caller's close and closed the session.
+    val first =
+      object : SingleCollectorLiveConnection() {
+        override fun responses(): Flow<LlmResponse> = flow {
+          closed.await()
+          emit(LlmResponse(outputTranscription = Transcription(text = "secret")))
+        }
+
+        override suspend fun sendHistory(history: List<Content>) {}
+
+        override suspend fun sendContent(content: Content, partial: Boolean) {}
+
+        override suspend fun sendRealtime(input: RealtimeInput) {}
+
+        override suspend fun closeSession() {
+          closed.complete(Unit)
+        }
+      }
+    val model = RecordingLiveModel(first, RecordingLiveConnection(untilClosed = true))
+    val agent =
+      LlmAgent(name = "LiveAgent", model = model, afterModelCallbacks = listOf(blockSecret()))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("first"))
+    queue.close()
+
+    withTimeout(10.seconds) { agent.runLive(liveContextFor(agent, queue)).toList() }
+
+    assertEquals(1, model.connectCalls)
+  }
+
+  @Test
   fun runLive_repeatedRestarts_doNotNestFlows() = runBlocking {
     val queue = LiveRequestQueue()
     val model =

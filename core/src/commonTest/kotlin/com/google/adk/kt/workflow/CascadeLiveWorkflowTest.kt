@@ -27,6 +27,7 @@ import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.CascadeLive
+import com.google.adk.kt.models.CascadeLiveConnection
 import com.google.adk.kt.models.FakeStt
 import com.google.adk.kt.models.FakeTts
 import com.google.adk.kt.models.LiveConnection
@@ -36,15 +37,21 @@ import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.models.ScriptedReasoner
 import com.google.adk.kt.models.SingleCollectorLiveConnection
+import com.google.adk.kt.models.SpeechToText
+import com.google.adk.kt.models.SttEvent
 import com.google.adk.kt.models.audio
 import com.google.adk.kt.models.call
 import com.google.adk.kt.models.hasCall
 import com.google.adk.kt.models.modelText
 import com.google.adk.kt.models.replayed
+import com.google.adk.kt.models.settle
 import com.google.adk.kt.models.shortResponseTurns
 import com.google.adk.kt.runners.InMemoryRunner
+import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
@@ -54,13 +61,18 @@ import com.google.adk.kt.types.Role
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -177,6 +189,100 @@ class CascadeLiveWorkflowTest {
       assertThat(chatReasoner.requests.flatMap { it.shortResponseTurns() }).isEmpty()
     }
 
+  @Test
+  fun listenOnlyCascadeTaskNode_pausedByABackgroundTool_storesTheSpeechItHeld() =
+    runBlocking<Unit> {
+      val secondTurnStarted = CompletableDeferred<Unit>()
+      val pauseNow = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("pausing_bg", emptyMap(), id = "fc-p")),
+            listOf(modelText("Turn two.")),
+          )
+        )
+      // The second turn never ends, so speech during it is still held when the tool pauses.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+            flow {
+              if (scripted.requests.isNotEmpty()) {
+                secondTurnStarted.complete(Unit)
+                awaitCancellation()
+              }
+              emitAll(scripted.generateContent(request, stream))
+            }
+        }
+      val pausingTool =
+        object : BaseTool("pausing_bg", "Pauses on signal.", isLongRunning = true) {
+          override val behavior = Behavior.NON_BLOCKING
+
+          override fun declaration() = FunctionDeclaration(name, description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            pauseNow.await()
+            throw NodeInterruptedException()
+          }
+        }
+      val heldTranscribed = CompletableDeferred<Unit>()
+      // Signals once the connection has taken the transcript to hold it.
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            val text = chunk.blob.data!!.decodeToString()
+            emit(SttEvent.Transcript(text, partial = false))
+            if (text == HELD_ON_PAUSE) heldTranscribed.complete(Unit)
+          }
+        }
+      }
+      val cascade = CascadeLive(reasoner, stt, tts = null)
+      lateinit var connection: CascadeLiveConnection
+      val model =
+        object : Model by cascade {
+          override suspend fun connect(request: LlmRequest): LiveConnection =
+            (cascade.connect(request) as CascadeLiveConnection).also { connection = it }
+        }
+      val voice =
+        LlmAgent(name = "voice", model = model, mode = AgentMode.TASK, tools = listOf(pausingTool))
+      val sessionService = InMemorySessionService()
+      val runner =
+        InMemoryRunner(
+          app =
+            App(appName = "wf_pause", rootNode = Workflow("wf_pause", listOf(Edge(Start, voice)))),
+          sessionService = sessionService,
+        )
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio("first"))
+      var sentSecond = false
+      withTimeout(30.seconds) {
+        coroutineScope {
+          val unused =
+            runner
+              .runLive("u", "s", queue, RunConfig(streamingMode = StreamingMode.BIDI))
+              .onEach { event ->
+                if (!sentSecond && event.functionCalls().isNotEmpty()) {
+                  sentSecond = true
+                  queue.sendRealtime(audio("start second turn"))
+                  launch {
+                    secondTurnStarted.await()
+                    queue.sendRealtime(audio(HELD_ON_PAUSE))
+                    heldTranscribed.await()
+                    // Allows the live flow to read the end of the held speech before the pause.
+                    connection.settle()
+                    pauseNow.complete(Unit)
+                  }
+                }
+              }
+              .toList()
+        }
+      }
+
+      val session = sessionService.getSession(SessionKey("wf_pause", "u", "s"))!!
+      assertThat(session.events.mapNotNull { it.inputTranscription?.text })
+        .containsExactly("first", "start second turn", HELD_ON_PAUSE)
+        .inOrder()
+    }
+
   private fun cascade(reasoner: Model) = CascadeLive(reasoner, FakeStt(), FakeTts())
 
   /** `Start -> prep -> summarizer -> voice`, where `voice` is a task agent node. */
@@ -274,6 +380,7 @@ class CascadeLiveWorkflowTest {
 
   companion object {
     private const val PREP_MARKER = "PREP_PAPAYA_17"
+    private const val HELD_ON_PAUSE = "said while the tool pauses"
     private const val SUMMARY_MARKER = "SUMMARY_MANGO_42"
 
     /** A task node sees only its own node input as the leading user turn, not earlier nodes'. */

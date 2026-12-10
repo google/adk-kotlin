@@ -244,10 +244,11 @@ internal class LlmAgentTurn(
   private val pendingTurnEnd = AtomicReference<Event?>(null)
 
   /**
-   * The completed turn a callback put in place of blocked output or speech in a run that records,
-   * held until the connection has closed and the turn's recordings are saved, so it follows them.
+   * The completed turns callbacks put in place of blocked output or speech in a run that records,
+   * in order, held until the connection has closed and the turn's recordings are saved, so they
+   * follow them.
    */
-  private val pendingBlockedTurn = AtomicReference<Event?>(null)
+  private val pendingBlockedTurns = AtomicReference(emptyList<Event>())
 
   /**
    * The model's output transcription so far in this turn, which the after-model callbacks screen.
@@ -689,7 +690,9 @@ internal class LlmAgentTurn(
 
       // A blocked turn starts a fresh session; it is not a drop. A recorded handover wins.
       if (
-        (emittedBlocked || result.end == LiveTurnsEnd.BLOCKED) && pendingHandover.load() == null
+        (emittedBlocked || result.end == LiveTurnsEnd.BLOCKED) &&
+          pendingHandover.load() == null &&
+          !result.closedByCaller
       ) {
         return true
       }
@@ -1146,7 +1149,9 @@ internal class LlmAgentTurn(
               answerTaken.store(delivery.taken)
               // Read while the caller holds another event, so a typed turn must not wait on it.
               if (emittingOther.load()) delivery.taken.complete(Unit)
-              handOver(delivery)
+              val cascade = cascadeConnection
+              if (cascade == null) handOver(delivery)
+              else cascade.handOverRead(delivery::claim) { handOver(delivery) }
             }
           } catch (e: Throwable) {
             if (e !is CancellationException) {
@@ -1349,6 +1354,35 @@ internal class LlmAgentTurn(
         // Joined so the sender has stopped before the caller restarts or reconnects.
         sender.cancelAndJoin()
         toolEvents?.cancelAndJoin()
+        var awaitedBlocked = false
+        if (sendDrop == null && connection is CascadeLiveConnection) {
+          // Join so any close it started finishes before the speech drain reads what was queued.
+          deadline.join()
+          try {
+            // Store before any handover, restart, or pause so the next agent or session has it.
+            for (speech in connection.drainFinishedSpeech(close)) {
+              val blocked =
+                if (speech.screenOnly) {
+                  // The caller already has this speech's event, so it is only screened.
+                  screenSpokenInput(request, speech.text, deliver)
+                } else {
+                  emitAsFinishedInput(request, speech.text, LlmResponse(), queue, deliver)
+                }
+              if (blocked && speech.awaited) awaitedBlocked = true
+            }
+          } catch (e: Throwable) {
+            if (e !is CancellationException && !saves.finish(saveWaitLeft())) storeTimedOut = true
+            throw e
+          }
+        }
+        // As in handleTurnResponse, drop a callback's transfer that waited for this speech.
+        if (awaitedBlocked && handover?.dropsOnBlock == true) {
+          pendingHandover.store(null)
+          result.end = LiveTurnsEnd.BLOCKED
+        } else if (handover?.callsDeferred == true) {
+          // Stops calls stoppingCallsAround left running for a transfer the speech drain kept.
+          stoppingCallsAround(handover) {}
+        }
         // Recordings still saving go out before a transfer, restart, reconnect or the run's end.
         if (!saves.finish(saveWaitLeft())) storeTimedOut = true
         recordingSaves.store(null)
@@ -1601,7 +1635,7 @@ internal class LlmAgentTurn(
       unfinishedInput = ""
     }
     // End the speech only after emitting so a transfer set during handling still waits.
-    cascade?.onHandled(received)
+    val releasedHeldSpeech = cascade?.onHandled(received) == true
     // A held transfer goes only after the finished speech passed, or once the turn is over.
     val speechDone =
       unscreenable || response.turnComplete == true || response.inputTranscription?.finished == true
@@ -1610,7 +1644,10 @@ internal class LlmAgentTurn(
       if (released != null) emitEvent(released.event)
     }
     // A handover while the user is speaking waits for the speech, unless a block ends the turn.
-    val handover = pendingHandover.load()?.takeIf { it.speechEnd.isCompleted || blocked }
+    val handover =
+      pendingHandover.load()?.takeIf {
+        it.speechEnd.isCompleted || (blocked && !releasedHeldSpeech)
+      }
     if (handover != null) {
       // Drop a callback transfer that waited for blocked speech; the turn starts over.
       if (blocked && handover.dropsOnBlock) {
@@ -1623,13 +1660,17 @@ internal class LlmAgentTurn(
           // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
           if (!drain.isDraining && liveTools?.isPaused != true) {
             handOverConnection(handover, queue, result.writeFailed)
+            // A hang-up leaving the queue empty ends the run, even if the speech drain blocks it.
+            if (handover.dropsOnBlock && queue.isDrainedAfterClose()) result.closedByCaller = true
           }
         }
       }
       return handover.end
     }
+    // Released speech precedes the awaited speech; if blocked, a pending handover keeps waiting.
+    val keepsWaiting = releasedHeldSpeech && pendingHandover.load() != null
     // A handover beats a blocked input in the same response: any answer is already queued.
-    if (blocked) return LiveTurnsEnd.BLOCKED
+    if (blocked && !keepsWaiting) return LiveTurnsEnd.BLOCKED
     return if (drain.isDraining && drain.isOverAfter(response)) LiveTurnsEnd.GO_AWAY else null
   }
 
@@ -1834,14 +1875,26 @@ internal class LlmAgentTurn(
     val heard = response.inputTranscription
     if (heard?.finished == true && !heard.text.isNullOrEmpty()) {
       // Screened after its own event is emitted, so the user's words still reach the caller.
-      val spokenInput = Content(Role.USER, listOf(Part(text = heard.text)))
-      val screened = screenUserContent(request, spokenInput)
-      if (screened is CallbackChoice.Break) {
-        emitOrHoldBlockedTurn(screened.value, emitEvent)
-        return true
-      }
+      if (screenSpokenInput(request, heard.text, emitEvent)) return true
     }
     return false
+  }
+
+  /**
+   * Runs the before-model callbacks on the user's spoken [speech] and emits their blocked reply, if
+   * any.
+   *
+   * @return whether a callback blocked it.
+   */
+  private suspend fun screenSpokenInput(
+    request: LlmRequest,
+    speech: String,
+    emitEvent: suspend (Event) -> Unit,
+  ): Boolean {
+    val screened = screenUserContent(request, Content(Role.USER, listOf(Part(text = speech))))
+    if (screened !is CallbackChoice.Break) return false
+    emitOrHoldBlockedTurn(screened.value, emitEvent)
+    return true
   }
 
   /**
@@ -1872,17 +1925,18 @@ internal class LlmAgentTurn(
    * records: then it is held for [emitBlockedTurn], so it follows the turn's recordings.
    */
   private suspend fun emitOrHoldBlockedTurn(blocked: Event, emitEvent: suspend (Event) -> Unit) {
-    if (audioCache == null) emitEvent(blocked) else pendingBlockedTurn.store(blocked)
+    if (audioCache == null) emitEvent(blocked) else pendingBlockedTurns.mutate { it + blocked }
   }
 
   /**
-   * Emits the turn a callback blocked, if one is held, after saving the turn's recordings, and
-   * returns whether one was emitted.
+   * Emits the turns callbacks blocked, if any are held, after saving the turn's recordings, and
+   * returns whether any was emitted.
    */
   private suspend fun emitBlockedTurn(collector: FlowCollector<Event>): Boolean {
-    val blocked = pendingBlockedTurn.exchange(null) ?: return false
+    val blocked = pendingBlockedTurns.exchange(emptyList())
+    if (blocked.isEmpty()) return false
     emitRecordingsNow(collector, "a blocked turn")
-    collector.emit(blocked)
+    for (turn in blocked) collector.emit(turn)
     return true
   }
 
@@ -1989,9 +2043,17 @@ internal class LlmAgentTurn(
    * Waits up to [LiveRunConfig.toolFinishTimeout] for the background calls of [handover]'s turn,
    * then runs [settle], the pause before it, and stops this agent's calls: before it for a
    * transfer, so no answer reaches the next agent, and after it for a `task_completed`, so the
-   * calls that finish meanwhile keep their answers. The handover's own answer stays queued.
+   * calls that finish meanwhile keep their answers. The handover's own answer stays queued. If the
+   * speech drain may still drop the transfer, only [settle] runs; a second invocation stops its
+   * calls.
    */
   private suspend inline fun stoppingCallsAround(handover: PendingHandover, settle: () -> Unit) {
+    // The speech drain may still drop this transfer, so the calls keep running until it decides.
+    val unscreened = cascadeConnection?.awaitsUnscreenedSpeech == true
+    if (handover.dropsOnBlock && !handover.callsDeferred && unscreened) {
+      handover.callsDeferred = true
+      return settle()
+    }
     // As if they ran in the turn, so their work and state changes come before the handover.
     liveTools?.awaitCalls(turnCallIds.load(), toolFinishTimeout())
     val keep = handover.backgroundCallIds
@@ -3157,7 +3219,7 @@ private enum class LiveTurnsEnd {
  * @property completedATurn whether the connection delivered at least one turn-complete, which marks
  *   a healthy session and resets the idle reconnect count.
  * @property closedByCaller whether the sender drained the caller's closed queue, or the caller hung
- *   up during a background handover's settle, after which nothing is resumed.
+ *   up while a background or callback handover was settling, after which nothing is resumed.
  * @property writeFailure the error of a failed write of a turn already stored in the session, or of
  *   any write the connection outlived; it fails the run wherever the run would end, but not where
  *   it resumes, restarts or continues after a go-away.
@@ -3362,6 +3424,9 @@ private class PendingHandover(
    * progress; see `recordHandover`.
    */
   val speechEnd = CompletableDeferred<Unit>()
+
+  /** Whether `stoppingCallsAround` left this transfer's calls running for the speech drain. */
+  @Volatile var callsDeferred = false
 
   /**
    * The calls [answer] answers, dropped if unwritten on a background handover, write failure, or

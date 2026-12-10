@@ -128,6 +128,20 @@ class LiveRequestQueue : AutoCloseable {
   internal val closed: Deferred<Unit>
     get() = _closed
 
+  /**
+   * Whether the caller has closed the queue and every request sent before the close has been
+   * received. A queued marker, such as one from [holdBackgroundAnswers], still counts as unread.
+   */
+  internal suspend fun isDrainedAfterClose(): Boolean =
+    isClosed &&
+      receiving.withLock {
+        if (releasedAnswers.isNotEmpty() || redelivery.load() != null) return@withLock false
+        val next = channel.tryReceive()
+        // Peeked under [receiving], so the next receive still returns it first.
+        next.getOrNull()?.let { redelivery.store(it) }
+        next.isClosed
+      }
+
   /** Returns the next queued item, as [receiveRequest] does, paired with its origin. */
   internal suspend fun receiveQueued(): QueuedLiveRequest? = receiving.withLock {
     nextKeptRequest()

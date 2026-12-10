@@ -99,6 +99,26 @@ class LiveRequestQueueTest {
   }
 
   @Test
+  fun isDrainedAfterClose_withARequestStillQueued_isFalseAndKeepsTheRequest() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("still queued"))
+    queue.close()
+
+    assertFalse(queue.isDrainedAfterClose())
+    val request = assertNotNull(queue.receiveRequest(), "the checked request was lost")
+    assertEquals("still queued", assertIs<ContentInput>(request.input).content.parts.single().text)
+    assertNull(queue.receiveRequest())
+    assertTrue(queue.isDrainedAfterClose())
+  }
+
+  @Test
+  fun isDrainedAfterClose_beforeTheClose_isFalse() = runBlocking {
+    val queue = LiveRequestQueue()
+
+    assertFalse(queue.isDrainedAfterClose())
+  }
+
+  @Test
   fun close_calledTwice_isHarmless() = runBlocking {
     val queue = LiveRequestQueue()
 

@@ -128,4 +128,23 @@ class CascadeLiveTest {
 
     assertThat(error).hasMessageThat().contains("tts")
   }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun builder_nullTts_buildsAListenOnlyCascade() =
+    runBlocking<Unit> {
+      val reasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val cascade = CascadeLive.builder().model(reasoner).stt(FakeStt()).tts(null).build()
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio(UTTERANCE))
+
+      val run = runCascadeLive(cascade, queue) { !it.turnComplete }
+
+      assertThat(run.session.events.mapNotNull { it.outputTranscription?.text })
+        .containsExactly(ANSWER)
+      assertThat(
+          run.events.none { event -> event.content?.parts.orEmpty().any { it.inlineData != null } }
+        )
+        .isTrue()
+    }
 }

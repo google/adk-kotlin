@@ -25,6 +25,8 @@ import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
+import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.BeforeToolCallback
@@ -32,6 +34,7 @@ import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.nonBlockingTool
@@ -50,6 +53,7 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Tool
+import com.google.adk.kt.types.Transcription
 import com.google.common.truth.Truth.assertThat
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
@@ -61,6 +65,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -71,12 +76,16 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -99,7 +108,7 @@ class CascadeLiveConnectionTest {
   private suspend fun runCascade(
     reasoner: Model,
     stt: SpeechToText,
-    tts: TextToSpeech,
+    tts: TextToSpeech?,
     utterances: List<String> = listOf(UTTERANCE),
     tools: List<BaseTool> = emptyList(),
     send: LiveRequestQueue.(String) -> Unit = { sendRealtime(audio(it)) },
@@ -1613,6 +1622,34 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
+  fun finishedSpeechReceivedByACollectorCancelledBeforeItsBodyRuns_isDrained() =
+    runBlocking<Unit> {
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))))
+      connection.sendRealtime(audio(UTTERANCE))
+      connection.settle()
+
+      // Cancelled before the speech arrives, as if cancelled between its receipt and the reader.
+      val received = mutableListOf<LlmResponse>()
+      val reader =
+        launch(start = CoroutineStart.UNDISPATCHED) {
+          coroutineContext.job.cancel()
+          connection.receive().collect { received += it }
+        }
+      reader.join()
+
+      assertThat(received).isEmpty()
+      assertThat(
+          connection
+            .drainFinishedSpeech {
+              connection.closeSession()
+              true
+            }
+            .map { it.text }
+        )
+        .containsExactly(UTTERANCE)
+    }
+
+  @Test
   fun userTurnWhileACallAwaitsItsResponse_followsTheResponse() =
     runBlocking<Unit> {
       val reasoner =
@@ -3073,6 +3110,2753 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
+  fun noTts_answersWithAStoredOutputTranscriptionAndNoAudio() =
+    runBlocking<Unit> {
+      val reasoner = ScriptedReasoner(listOf(fragments("Sunny ", ANSWER)))
+
+      val run = runCascade(reasoner, FakeStt(), tts = null)
+
+      assertThat(run.events.audioParts()).isEmpty()
+      assertThat(run.events.outputTranscriptions())
+        .containsExactly(
+          Triple("Sunny ", false, true),
+          Triple("and 70.", false, true),
+          Triple(ANSWER, true, false),
+        )
+        .inOrder()
+      assertThat(run.session.events.mapNotNull { it.outputTranscription?.text })
+        .containsExactly(ANSWER)
+      assertThat(run.session.events.none { it.content.hasMedia() }).isTrue()
+      assertThat(run.events.last().turnComplete).isTrue()
+    }
+
+  @Test
+  fun noTts_speechDuringAThinkingTurn_isAnsweredByTheNextTurnWithoutAnInterruption() =
+    runBlocking<Unit> {
+      val run = speakWhileThinking(tts = null, clientOnset = false, turns = 2)
+
+      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.requests).hasSize(2)
+      assertThat(run.requests.last().replayed())
+        .containsExactly("user:$UTTERANCE", "model:$ANSWER", "user:$FOLLOW_UP", "user:$AND_FRIDAY")
+        .inOrder()
+      // Speech finished during a reply is stored after the reply, in the order the reasoner reads.
+      assertThat(run.session.stored())
+        .containsExactly(
+          "in:$UTTERANCE",
+          "out:$ANSWER",
+          "in:$FOLLOW_UP",
+          "in:$AND_FRIDAY",
+          "out:$SECOND_ANSWER",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun noTts_clientActivityStartDuringAThinkingTurn_doesNotInterruptIt() =
+    runBlocking<Unit> {
+      val run = speakWhileThinking(tts = null, clientOnset = true, turns = 2)
+
+      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.requests.last().replayed())
+        .containsExactly("user:$UTTERANCE", "model:$ANSWER", "user:$FOLLOW_UP", "user:$AND_FRIDAY")
+        .inOrder()
+      assertThat(run.session.stored())
+        .containsExactly(
+          "in:$UTTERANCE",
+          "out:$ANSWER",
+          "in:$FOLLOW_UP",
+          "in:$AND_FRIDAY",
+          "out:$SECOND_ANSWER",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun withTts_speechDuringAThinkingTurn_interruptsIt() =
+    runBlocking<Unit> {
+      val run = speakWhileThinking(tts = FakeTts(), clientOnset = false, turns = 1)
+
+      assertThat(run.events.any { it.interrupted }).isTrue()
+      // The interrupted turn recorded nothing, so the follow-ups come right after the question.
+      assertThat(run.requests.last().replayed())
+        .containsExactly("user:$UTTERANCE", "user:$FOLLOW_UP", "user:$AND_FRIDAY")
+        .inOrder()
+    }
+
+  @Test
+  fun noTts_speechDuringATurnEndingInACall_followsTheResponse() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileThinking(
+          tts = null,
+          clientOnset = false,
+          turns = 1,
+          firstTurn = listOf(call("get_weather", emptyMap())),
+          tools = listOf(weatherTool()),
+        )
+
+      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.requests).hasSize(2)
+      assertThat(run.requests.last().replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:get_weather",
+          "response:get_weather",
+          "user:$FOLLOW_UP",
+          "user:$AND_FRIDAY",
+        )
+        .inOrder()
+      assertThat(run.session.stored())
+        .containsExactly(
+          "in:$UTTERANCE",
+          "call:get_weather",
+          "response:get_weather",
+          "in:$FOLLOW_UP",
+          "in:$AND_FRIDAY",
+          "out:$SECOND_ANSWER",
+        )
+        .inOrder()
+    }
+
+  /** Result of [speakWhileThinking]: the run and every request the reasoner received. */
+  private class ThinkingRun(
+    val events: List<Event>,
+    val session: Session,
+    val requests: List<LlmRequest>,
+  )
+
+  /**
+   * Runs `Runner.runLive` and says [FOLLOW_UP] and [AND_FRIDAY] while the reasoner's first turn
+   * (scripted as [firstTurn]) is held before answering. Each utterance begins with speech onset
+   * from the STT, or from the client when [clientOnset] is true. Returns after [turns]
+   * turn-completes.
+   */
+  private suspend fun speakWhileThinking(
+    tts: TextToSpeech?,
+    clientOnset: Boolean,
+    turns: Int,
+    firstTurn: List<LlmResponse> = listOf(modelText(ANSWER)),
+    tools: List<BaseTool> = emptyList(),
+  ): ThinkingRun = coroutineScope {
+    val thinking = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val reasoner = ScriptedReasoner(listOf(firstTurn, listOf(modelText(SECOND_ANSWER))))
+    val heldReasoner =
+      object : Model by reasoner {
+        override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+          if (reasoner.requests.isEmpty()) {
+            thinking.complete(Unit)
+            release.await()
+          }
+          emitAll(reasoner.generateContent(request, stream))
+        }
+      }
+    val lastHeard = CompletableDeferred<Unit>()
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          val text = chunk.blob.data!!.decodeToString()
+          if (!clientOnset) emit(SttEvent.SpeechStarted)
+          emit(SttEvent.Transcript(text, partial = false))
+          if (text == AND_FRIDAY) lastHeard.complete(Unit)
+        }
+      }
+    }
+    val model = ConnectionCapturingModel(CascadeLive(heldReasoner, stt, tts))
+    val queue = LiveRequestQueue()
+    queue.sendRealtime(audio(UTTERANCE))
+    launch {
+      withTimeout(TIMEOUT) { thinking.await() }
+      for (text in listOf(FOLLOW_UP, AND_FRIDAY)) {
+        if (clientOnset) queue.sendRealtime(RealtimeInput.ActivityStart)
+        queue.sendRealtime(audio(text))
+      }
+      withTimeout(TIMEOUT) { lastHeard.await() }
+      model.connection.settle()
+      release.complete(Unit)
+    }
+    var completed = 0
+    val run =
+      runCascadeLive(model, queue, tools, audioConfig()) { event ->
+        !(event.turnComplete && ++completed == turns)
+      }
+    ThinkingRun(run.events, run.session, reasoner.requests.toList())
+  }
+
+  @Test
+  fun noTts_speechDuringATextReply_isStoredAfterItSoALaterHistoryKeepsTheTurnsApart() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          listOf(modelText(ANSWER)),
+          laterTurns = listOf(listOf(call("transfer_to_agent", mapOf("agent_name" to "child")))),
+        )
+
+      assertThat(run.session.stored().take(3))
+        .containsExactly("in:$UTTERANCE", "out:$ANSWER", "in:$FOLLOW_UP")
+        .inOrder()
+      // Each turn remains a separate content, without merging user or model turns.
+      assertThat(run.childRequests.single().replayed().take(4))
+        .containsExactly(
+          "user:$UTTERANCE",
+          "user:For context:",
+          "user:[root_agent] said: $ANSWER",
+          "user:$FOLLOW_UP",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun noTts_twoUtterancesDuringATurnEndingInACallbackTransfer_bothReachTheSubAgent() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          listOf(modelText(TRANSFERRING)),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          followUps = listOf(FOLLOW_UP, AND_FRIDAY),
+        )
+
+      assertThat(run.session.stored())
+        .containsExactly("in:$UTTERANCE", "in:$FOLLOW_UP", "in:$AND_FRIDAY", "out:$ANSWER")
+        .inOrder()
+      assertThat(run.childRequests.single().replayed().single())
+        .isEqualTo("user:$UTTERANCE$FOLLOW_UP$AND_FRIDAY")
+    }
+
+  @Test
+  fun noTts_speechDuringATurnEndingInALongRunningCall_isStoredAfterTheCall() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          listOf(call("start_job", emptyMap())),
+          laterTurns = listOf(listOf(modelText(SECOND_ANSWER))),
+          tools = listOf(DummyTool(name = "start_job", isLongRunning = true)),
+          until = { it.outputTranscription?.text == SECOND_ANSWER && !it.partial },
+        )
+
+      assertThat(run.session.stored())
+        .containsAtLeast("in:$UTTERANCE", "call:start_job", "in:$FOLLOW_UP", "out:$SECOND_ANSWER")
+        .inOrder()
+    }
+
+  @Test
+  fun noTts_speechDuringATurnThatTheCallerCloses_isStored() =
+    runBlocking<Unit> {
+      val run = speakWhileRootThinks(firstTurn = null)
+
+      assertThat(run.session.stored()).containsExactly("in:$UTTERANCE", "in:$FOLLOW_UP").inOrder()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  @Test
+  fun noTts_speechDuringAFailingTurn_isStoredBeforeTheError() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          firstTurn = emptyList(),
+          failure = IllegalStateException("model unavailable"),
+          until = { it.errorCode != null },
+        )
+
+      assertThat(run.session.stored()).containsExactly("in:$UTTERANCE", "in:$FOLLOW_UP").inOrder()
+      assertThat(run.events.indexOfFirst { it.errorCode == "CASCADE_TURN_FAILED" })
+        .isGreaterThan(run.events.indexOfFirst { it.inputTranscription?.text == FOLLOW_UP })
+    }
+
+  @Test
+  fun noTts_heldSpeechThenAPartialOnlySegment_isStoredBeforeABackgroundTransfer() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val release = CompletableDeferred<Unit>()
+      val partialsQueued = CompletableDeferred<Unit>()
+      val reasoner = ScriptedReasoner(listOf(listOf(call("route", emptyMap()))))
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, partialsStt(partialsQueued), tts = null),
+          tools =
+            listOf(
+              nonBlockingTool("route", transferTo = "child") {
+                release.await()
+                ANSWER
+              }
+            ),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(UTTERANCE))
+      var sentFollowUp = false
+      coroutineScope {
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+              if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+                sentFollowUp = true
+                // Held while the background call is due, followed by a segment with only partials.
+                queue.sendRealtime(audio(FOLLOW_UP))
+                queue.sendRealtime(RealtimeInput.ActivityEnd)
+                queue.sendRealtime(audio(PARTIALS))
+                launch {
+                  partialsQueued.await()
+                  queue.sendRealtime(RealtimeInput.ActivityEnd)
+                  release.complete(Unit)
+                }
+              }
+              event.author == "child" && event.turnComplete
+            }
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).contains("in:$FOLLOW_UP")
+      assertThat(stored.indexOf("in:$FOLLOW_UP")).isLessThan(stored.indexOf("out:$ANSWER"))
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_heldSpeechDuringALongTurn_isStoredAtOnceWhenABackgroundTransferArrives() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val release = CompletableDeferred<Unit>()
+      val secondTurnStarted = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(listOf(call("route", emptyMap())), listOf(modelText(SECOND_ANSWER)))
+        )
+      // The second turn outlasts the speech wait bound, so only a release that ignores it counts.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            if (scripted.requests.isNotEmpty()) {
+              secondTurnStarted.complete(Unit)
+              awaitCancellation()
+            }
+            emitAll(scripted.generateContent(request, stream))
+          }
+        }
+      val route =
+        object : BaseTool("route", "A tool.", isLongRunning = true) {
+          override val behavior = Behavior.NON_BLOCKING
+
+          override fun declaration() = FunctionDeclaration(name, description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            context.actions.transferToAgent = "child"
+            release.await()
+            return ANSWER
+          }
+        }
+      val stt = FakeStt()
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, stt, tts = null),
+          tools = listOf(route),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(UTTERANCE))
+      var sentFollowUp = false
+      var released: TimeSource.Monotonic.ValueTimeMark? = null
+      var handedOverAfter: Duration? = null
+      coroutineScope {
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+              if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+                sentFollowUp = true
+                queue.sendRealtime(audio(FOLLOW_UP))
+                launch {
+                  secondTurnStarted.await()
+                  queue.sendRealtime(audio(AND_FRIDAY))
+                  waitUntil { AND_FRIDAY in stt.heard }
+                  released = TimeSource.Monotonic.markNow()
+                  release.complete(Unit)
+                }
+              }
+              // The child's first event, not the tool's transfer event, marks the handover.
+              if (event.author == "child" && handedOverAfter == null) {
+                handedOverAfter = released!!.elapsedNow()
+              }
+              event.author == "child" && event.turnComplete
+            }
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).containsAtLeast("in:$FOLLOW_UP", "in:$AND_FRIDAY")
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$AND_FRIDAY")
+      assertThat(handedOverAfter!!).isLessThan(SPEECH_WAIT_TIMEOUT - 1.seconds)
+    }
+
+  @Test
+  fun noTts_heldSpeechThenAPartialOnlySegment_isStoredBeforeATransferCall() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          listOf(call("transfer_to_agent", mapOf("agent_name" to "child"))),
+          followUps = listOf(FOLLOW_UP, PARTIAL_ONLY),
+        )
+
+      assertThat(run.session.stored())
+        .containsExactly(
+          "in:$UTTERANCE",
+          "call:transfer_to_agent",
+          "response:transfer_to_agent",
+          "in:$FOLLOW_UP",
+          "out:$ANSWER",
+        )
+        .inOrder()
+      assertThat(run.childRequests.single().replayed().last()).isEqualTo("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_heldSpeechThenAPartialOnlySegment_isStoredBeforeACallbackTransfer() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          listOf(modelText(TRANSFERRING)),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          followUps = listOf(FOLLOW_UP, PARTIAL_ONLY),
+        )
+
+      assertThat(run.session.stored())
+        .containsExactly("in:$UTTERANCE", "in:$FOLLOW_UP", "out:$ANSWER")
+        .inOrder()
+      // With no reply stored between them, the sub-agent's history merges the two user turns.
+      assertThat(run.childRequests.single().replayed().single())
+        .isEqualTo("user:$UTTERANCE$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_heldSpeechThenAPartialOnlySegment_isStoredBeforeABlockedTurnRestarts() =
+    runBlocking<Unit> {
+      val run =
+        speakWhileRootThinks(
+          listOf(modelText(BAD_WORDS)),
+          laterTurns = listOf(listOf(modelText(ANSWER)), listOf(modelText(ANSWER))),
+          afterModelCallbacks = listOf(blockBadWords()),
+          followUps = listOf(FOLLOW_UP, PARTIAL_ONLY),
+          until = {
+            it.outputTranscription?.text == ANSWER && it.outputTranscription.finished == true
+          },
+        )
+
+      assertThat(run.session.stored())
+        .containsExactly("in:$UTTERANCE", "out:$BLOCKED", "in:$FOLLOW_UP", "out:$ANSWER")
+        .inOrder()
+      assertThat(run.rootRequests.last().replayed())
+        .containsExactly("user:$UTTERANCE", "model:$BLOCKED", "user:$FOLLOW_UP")
+        .inOrder()
+    }
+
+  @Test
+  fun noTts_heldSpeechWhileABackgroundCallStaysDue_isStoredBeforeAParallelTransfer() =
+    runBlocking<Unit> {
+      val slowStarted = CompletableDeferred<Unit>()
+      val releaseRoute = CompletableDeferred<Unit>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(parallelCalls("slow_bg", "route")), listOf(modelText(HOLD_ON)))
+        )
+      val heard = CompletableDeferred<Unit>()
+      // Partials come first, so the live flow sees speech in progress until the held final ends it.
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect {
+            val text = it.blob.data!!.decodeToString()
+            emit(SttEvent.Transcript("and", partial = true))
+            emit(SttEvent.Transcript(text, partial = false))
+            if (text == FOLLOW_UP) heard.complete(Unit)
+          }
+        }
+      }
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, stt, tts = null),
+          tools =
+            listOf(
+              nonBlockingTool("slow_bg") {
+                slowStarted.complete(Unit)
+                awaitCancellation()
+              },
+              nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+            ),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio(UTTERANCE))
+      var released: TimeSource.Monotonic.ValueTimeMark? = null
+      var handedOverAfter: Duration? = null
+      coroutineScope {
+        launch {
+          withTimeout(TIMEOUT) { slowStarted.await() }
+          // Held while both calls are due; `slow_bg` stays due past the speech wait bound.
+          queue.sendRealtime(audio(FOLLOW_UP))
+          withTimeout(TIMEOUT) { heard.await() }
+          released = TimeSource.Monotonic.markNow()
+          releaseRoute.complete(Unit)
+        }
+        val config = audioConfig().copy(live = LiveRunConfig(toolFinishTimeout = 100.milliseconds))
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, config).firstOrNull {
+              if (it.author == "child" && handedOverAfter == null) {
+                handedOverAfter = released!!.elapsedNow()
+              }
+              it.author == "child" && it.turnComplete
+            }
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).contains("in:$FOLLOW_UP")
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
+      // The held final ends the speech, so the handover does not wait for the bound.
+      assertThat(handedOverAfter!!).isLessThan(SPEECH_WAIT_TIMEOUT - 1.seconds)
+    }
+
+  @Test
+  fun noTts_heldSpeechWhenATypedTurnReleasesATransferCall_isStoredBeforeTheTransfer() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      // The user types just before the transfer's answer is written, which ends the speech wait.
+      val typeBeforeAnswer = BeforeToolCallback { _, tool, args ->
+        if (tool.name == "transfer_to_agent") queue.sendContent(user(TRANSFER_ME))
+        CallbackChoice.Continue(args)
+      }
+
+      val run =
+        speakWhileRootThinks(
+          listOf(call("transfer_to_agent", mapOf("agent_name" to "child"))),
+          laterTurns = listOf(listOf(modelText(HOLD_ON))),
+          beforeToolCallbacks = listOf(typeBeforeAnswer),
+          queue = queue,
+        )
+
+      assertThat(run.session.stored()).contains("in:$FOLLOW_UP")
+      assertThat(run.childRequests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_heldSpeechAfterPartials_doesNotMakeATransferCallWaitForTheBound() =
+    runBlocking<Unit> {
+      val started = TimeSource.Monotonic.markNow()
+
+      val run =
+        speakWhileRootThinks(
+          listOf(call("transfer_to_agent", mapOf("agent_name" to "child"))),
+          followUps = listOf(PARTIAL_THEN_FINAL),
+        )
+
+      assertThat(run.session.stored()).contains("in:$FOLLOW_UP")
+      assertThat(run.childRequests.single().replayed().last()).isEqualTo("user:$FOLLOW_UP")
+      // The held final ends the speech the partials started, so the handover does not need to wait.
+      assertThat(started.elapsedNow()).isLessThan(SPEECH_WAIT_TIMEOUT - 1.seconds)
+    }
+
+  @Test
+  fun noTts_heldSpeechReleasedWhileABackgroundTransferIsEmitted_reachesTheSubAgent() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val releaseRoute = CompletableDeferred<Unit>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("route", emptyMap())), listOf(modelText(SECOND_ANSWER)))
+        )
+      val stt = FakeStt()
+      val model = ConnectionCapturingModel(CascadeLive(reasoner, stt, tts = null))
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = model,
+          tools = listOf(nonBlockingTool("route", transferTo = "child") { releaseRoute.await() }),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(UTTERANCE))
+      var sentFollowUp = false
+      coroutineScope {
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+              if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+                sentFollowUp = true
+                queue.sendRealtime(audio(FOLLOW_UP))
+                launch {
+                  waitUntil { FOLLOW_UP in stt.heard }
+                  releaseRoute.complete(Unit)
+                }
+              }
+              event.author == "child" && event.turnComplete
+            }
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).contains("in:$FOLLOW_UP")
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_speechFinishedWhileABackgroundTransferIsEmitted_reachesTheSubAgent() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val releaseRoute = CompletableDeferred<String>()
+      val reasoner = ScriptedReasoner(listOf(listOf(call("route", emptyMap()))))
+      // Long-running, so no response is due and speech after the call turn is not held.
+      val route =
+        object : BaseTool("route", "A tool.", isLongRunning = true) {
+          override val behavior = Behavior.NON_BLOCKING
+
+          override fun declaration() = FunctionDeclaration(name, description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            context.actions.transferToAgent = "child"
+            return releaseRoute.await()
+          }
+        }
+      val stt = FakeStt()
+      val model = ConnectionCapturingModel(CascadeLive(reasoner, stt, tts = null))
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = model,
+          tools = listOf(route),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(UTTERANCE))
+      var released = false
+      coroutineScope {
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+              if (!released && event.functionCalls().isNotEmpty()) {
+                released = true
+                launch {
+                  model.connection.settle()
+                  releaseRoute.complete(ANSWER)
+                }
+              }
+              // The speech finishes while the recorded handover event is still being handled.
+              if (
+                event.actions.transferToAgent == "child" && event.functionResponses().isNotEmpty()
+              ) {
+                queue.sendRealtime(audio(FOLLOW_UP))
+                waitUntil { FOLLOW_UP in stt.heard }
+                model.connection.settle()
+              }
+              event.author == "child" && event.turnComplete
+            }
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).contains("in:$FOLLOW_UP")
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_speechQueuedBehindABackgroundTransferAndARecording_isStoredOnce() =
+    runBlocking<Unit> {
+      val run = runSpeechQueuedBehindABackgroundTransfer(recordingBetween = true)
+
+      assertThat(run.session.stored().count { it == "in:$FOLLOW_UP" }).isEqualTo(1)
+      assertThat(run.childRequests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_speechTakenJustBeforeABackgroundTransferCancelsTheReader_isStoredOnce() =
+    runBlocking<Unit> {
+      val run = runSpeechQueuedBehindABackgroundTransfer(recordingBetween = false)
+
+      assertThat(run.session.stored().count { it == "in:$FOLLOW_UP" }).isEqualTo(1)
+      assertThat(run.childRequests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_speechTakenJustBeforeABackgroundTransferCancelsTheReader_isScreenedOnce() =
+    runBlocking<Unit> {
+      val run =
+        runSpeechQueuedBehindABackgroundTransfer(recordingBetween = false, blockSpeech = true)
+
+      assertThat(run.session.stored().count { it == "in:$FOLLOW_UP" }).isEqualTo(1)
+      // One blocked reply for the typed turn and one for the speech.
+      assertThat(run.events.count { it.content?.parts?.any { p -> p.text == BLOCKED } == true })
+        .isEqualTo(2)
+    }
+
+  @Test
+  fun noTts_blockedReplyCutOffByABackgroundTransferAfterItsSpeech_stillReachesTheCaller() =
+    runBlocking<Unit> {
+      val run =
+        runSpeechQueuedBehindABackgroundTransfer(
+          recordingBetween = false,
+          blockSpeech = true,
+          answerAfterSpeech = true,
+        )
+
+      assertThat(run.session.stored().count { it == "in:$FOLLOW_UP" }).isEqualTo(1)
+      // One blocked reply for the typed turn and one for the speech.
+      assertThat(run.events.count { it.content?.parts?.any { p -> p.text == BLOCKED } == true })
+        .isEqualTo(2)
+    }
+
+  /**
+   * While the caller holds a blocked typed turn's reply, queues a background transfer answer,
+   * followed by a saved recording when [recordingBetween] is true, and then the finished
+   * [FOLLOW_UP]. The transfer's handover then cancels the reader: if a recording is in between,
+   * cancellation happens while the reader is still waiting to hand over [FOLLOW_UP]; otherwise, it
+   * happens just after the emitter takes it. With [blockSpeech], a callback also blocks
+   * [FOLLOW_UP]; with [answerAfterSpeech], the answer and the typed turn are queued instead while
+   * the caller handles [FOLLOW_UP].
+   */
+  private suspend fun runSpeechQueuedBehindABackgroundTransfer(
+    recordingBetween: Boolean,
+    blockSpeech: Boolean = false,
+    answerAfterSpeech: Boolean = false,
+  ): RootRun = coroutineScope {
+    val queue = LiveRequestQueue()
+    val releaseRoute = CompletableDeferred<String>()
+    val saveGate = CompletableDeferred<Unit>()
+    val sttGate = CompletableDeferred<Unit>()
+    val reasoner =
+      ScriptedReasoner(
+        listOf(
+          listOf(modelText(ANSWER)),
+          listOf(call("route", emptyMap())),
+          listOf(modelText(SECOND_ANSWER)),
+        )
+      )
+    // Long-running, so no response is due and speech after the call turn is not held.
+    val route =
+      object : BaseTool("route", "A tool.", isLongRunning = true) {
+        override val behavior = Behavior.NON_BLOCKING
+
+        override fun declaration() = FunctionDeclaration(name, description)
+
+        override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+          context.actions.transferToAgent = "child"
+          return releaseRoute.await()
+        }
+      }
+    val heard = mutableListOf<String>()
+    // Final-only, so speech never stays pending; FOLLOW_UP waits for its gate.
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          val text = chunk.blob.data!!.decodeToString()
+          heard += text
+          if (text == FOLLOW_UP) sttGate.await()
+          emit(SttEvent.Transcript(text, partial = false))
+        }
+      }
+    }
+    val inner = InMemoryArtifactService()
+    val artifacts =
+      object : ArtifactService by inner {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int {
+          saveGate.await()
+          return inner.saveArtifact(sessionKey, filename, artifact)
+        }
+      }
+    val model = ConnectionCapturingModel(CascadeLive(reasoner, stt, tts = null))
+    val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+    val sessionService = InMemorySessionService()
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = model,
+        tools = listOf(route),
+        subAgents = listOf(childAgent(childReasoner)),
+        beforeModelCallbacks =
+          listOf(blockInput(WHAT_IS_IT)) +
+            listOfNotNull(blockInput(FOLLOW_UP).takeIf { blockSpeech }),
+      )
+    val runner =
+      InMemoryRunner(
+        agent = root,
+        appName = APP,
+        sessionService = sessionService,
+        artifactService = artifacts,
+      )
+    val config =
+      RunConfig(
+        streamingMode = StreamingMode.BIDI,
+        live =
+          LiveRunConfig(
+            responseModalities = listOf(Modality.AUDIO),
+            saveLiveBlob = recordingBetween,
+          ),
+      )
+    queue.sendRealtime(audio(UTTERANCE))
+    var answered = false
+    var called = false
+    var held = false
+    var recorded = false
+    val events = mutableListOf<Event>()
+    withTimeout(TIMEOUT) {
+      val unused =
+        runner.runLive(USER, SESSION, queue, config).firstOrNull { event ->
+          events += event
+          // With `recordingBetween`, the first turn's end starts a gated recording save.
+          if (!answered && event.turnComplete) {
+            answered = true
+            queue.sendRealtime(audio(CALL_THE_TOOL))
+          }
+          if (!called && event.functionCalls().isNotEmpty()) {
+            called = true
+            queue.sendRealtime(audio(FOLLOW_UP))
+            if (answerAfterSpeech) sttGate.complete(Unit) else queue.sendContent(user(WHAT_IS_IT))
+          }
+          // The answer and then a typed turn's blocked reply queue ahead of the speech's reply.
+          if (answerAfterSpeech && event.inputTranscription?.text == FOLLOW_UP) {
+            releaseRoute.complete(ANSWER)
+            model.connection.settle()
+            queue.sendContent(user(WHAT_IS_IT))
+            model.connection.settle()
+          }
+          // Holding the typed reply lets the handover cancel the reader mid-send of the speech's.
+          if (
+            answerAfterSpeech && !held && event.content?.parts?.any { it.text == BLOCKED } == true
+          ) {
+            held = true
+            yield()
+          }
+          // Each producer queues behind this reply in turn.
+          if (
+            !answerAfterSpeech && !held && event.content?.parts?.any { it.text == BLOCKED } == true
+          ) {
+            held = true
+            releaseRoute.complete(ANSWER)
+            model.connection.settle()
+            if (recordingBetween) {
+              saveGate.complete(Unit)
+              model.connection.settle()
+            }
+            sttGate.complete(Unit)
+            waitUntil { FOLLOW_UP in heard }
+            model.connection.settle()
+          }
+          // Lets the transfer's handover run while the recording is being handled.
+          if (!recorded && event.content.hasMedia()) {
+            recorded = true
+            yield()
+          }
+          event.author == "child" && event.turnComplete
+        }
+    }
+    RootRun(
+      events,
+      sessionService.getSession(SessionKey(APP, USER, SESSION))!!,
+      reasoner.requests,
+      childReasoner.requests,
+    )
+  }
+
+  @Test
+  fun noTts_heldSpeechThenATypedTurn_storesTheTypedTurnFirst() =
+    runBlocking<Unit> {
+      val thinking = CompletableDeferred<Unit>()
+      val release = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(listOf(listOf(modelText(ANSWER)), listOf(modelText(SECOND_ANSWER))))
+      val held =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            if (scripted.requests.isEmpty()) {
+              thinking.complete(Unit)
+              release.await()
+            }
+            emitAll(scripted.generateContent(request, stream))
+          }
+        }
+      val stt = FakeStt()
+      val model = ConnectionCapturingModel(CascadeLive(held, stt, tts = null))
+      val sessionService = InMemorySessionService()
+      val runner =
+        InMemoryRunner(
+          agent = LlmAgent(name = "root_agent", model = model),
+          appName = APP,
+          sessionService = sessionService,
+        )
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio(UTTERANCE))
+      coroutineScope {
+        launch {
+          withTimeout(TIMEOUT) { thinking.await() }
+          queue.sendRealtime(audio(FOLLOW_UP))
+          waitUntil { FOLLOW_UP in stt.heard }
+          model.connection.settle()
+          queue.sendContent(user(TRANSFER_ME))
+          withTimeout(TIMEOUT) {
+            while (
+              model.connection.conversation().none { it.parts.any { p -> p.text == TRANSFER_ME } }
+            ) {
+              delay(10)
+            }
+          }
+          model.connection.settle()
+          release.complete(Unit)
+        }
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull {
+              it.outputTranscription?.text == SECOND_ANSWER &&
+                it.outputTranscription.finished == true
+            }
+        }
+      }
+
+      val events = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.events
+      val userTurns = events.mapNotNull { event ->
+        event.inputTranscription?.takeIf { it.finished == true }?.let { "in:${it.text}" }
+          ?: event.content
+            ?.takeIf { it.role == Role.USER }
+            ?.parts
+            ?.firstNotNullOfOrNull { it.text }
+            ?.let { "typed:$it" }
+      }
+      // Known limitation: the typed turn is stored on arrival, before speech held earlier.
+      assertThat(userTurns)
+        .containsExactly("in:$UTTERANCE", "typed:$TRANSFER_ME", "in:$FOLLOW_UP")
+        .inOrder()
+      assertThat(scripted.requests.last().replayed())
+        .containsExactly("user:$UTTERANCE", "model:$ANSWER", "user:$FOLLOW_UP", "user:$TRANSFER_ME")
+        .inOrder()
+    }
+
+  @Test
+  fun speechWaitCutWhileTheCallerHoldsABlockedReply_storesAndScreensTheFinalSpeech() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val partialsQueued = CompletableDeferred<Unit>()
+      val replyHeld = CompletableDeferred<Unit>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("get_weather", emptyMap())),
+            listOf(call("transfer_to_agent", mapOf("agent_name" to "child"), id = "fc-2")),
+            listOf(modelText(HOLD_ON)),
+          )
+        )
+      val emitter = CompletableDeferred<Unit>()
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val screened = mutableListOf<String>()
+      // Blocks the typed turn and records every user input the callbacks screen.
+      val screen = BeforeModelCallback { _, request ->
+        val text = request.contents.singleOrNull()?.parts?.firstNotNullOfOrNull { it.text }
+        if (text != null) screened += text
+        if (text == TRANSFER_ME) {
+          CallbackChoice.Break(
+            LlmResponse(content = Content(role = Role.MODEL, parts = listOf(Part(text = BLOCKED))))
+          )
+        } else {
+          CallbackChoice.Continue(request)
+        }
+      }
+      // Releases the held reply after the speech-wait bound has passed.
+      launch {
+        replyHeld.await()
+        delay(SPEECH_WAIT_TIMEOUT + 1.seconds)
+        emitter.complete(Unit)
+      }
+      // The final speech arrives only after the caller holds the blocked reply.
+      val partials = partialsStt(partialsQueued)
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            if (chunk.blob.data!!.decodeToString() == WHAT_IS_IT) {
+              replyHeld.await()
+              emit(SttEvent.Transcript(WHAT_IS_IT, partial = false))
+            } else {
+              emitAll(partials.transcribe(flowOf(chunk)))
+            }
+          }
+        }
+      }
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, stt, FakeTts()),
+          tools = listOf(toolHeldForPartials(queue, partialsQueued)),
+          subAgents = listOf(childAgent(childReasoner)),
+          beforeModelCallbacks = listOf(screen),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(CALL_THE_TOOL))
+      var typed = false
+
+      withTimeout(TIMEOUT + SPEECH_WAIT_TIMEOUT) {
+        val unused =
+          runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+            // The transfer waits for the speech the partials started; the user speaks, then types.
+            if (!typed && event.actions.transferToAgent == "child") {
+              typed = true
+              queue.sendRealtime(audio(WHAT_IS_IT))
+              queue.sendContent(user(TRANSFER_ME))
+            }
+            // The held reply keeps the receiver sending final speech until the bound cancels it.
+            if (
+              event.content?.parts?.any { it.text == BLOCKED } == true && !replyHeld.isCompleted
+            ) {
+              replyHeld.complete(Unit)
+              emitter.await()
+            }
+            event.author == "child" && event.turnComplete
+          }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.events
+      assertThat(stored.mapNotNull { it.inputTranscription?.text }).contains(WHAT_IS_IT)
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$WHAT_IS_IT")
+      assertThat(screened).contains(WHAT_IS_IT)
+    }
+
+  @Test
+  fun backgroundTransferWhileABlockingCallOutlastsTheSpeechWait_storesSpeechFinishedInTheWait() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val partialQueued = CompletableDeferred<Unit>()
+      val lookupStarted = CompletableDeferred<Unit>()
+      val finalQueued = CompletableDeferred<Unit>()
+      var finalQueuedBeforeTheBound: Boolean? = null
+      val calls =
+        listOf(
+          Part(functionCall = FunctionCall(id = "fc-1", name = "route", args = emptyMap())),
+          Part(functionCall = FunctionCall(id = "fc-2", name = "lookup", args = emptyMap())),
+          Part(
+            functionCall =
+              FunctionCall(
+                id = "fc-3",
+                name = "transfer_to_agent",
+                args = mapOf("agent_name" to "child"),
+              )
+          ),
+        )
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(LlmResponse(content = Content(Role.MODEL, calls)))))
+      // The calls are emitted after the unfinished speech, so the flow reads it first.
+      val gatedReasoner =
+        object : Model by reasoner {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            partialQueued.await()
+            emitAll(reasoner.generateContent(request, stream))
+          }
+        }
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            val text = chunk.blob.data!!.decodeToString()
+            if (text == PARTIALS) {
+              emit(SttEvent.Transcript("what is", partial = true))
+              partialQueued.complete(Unit)
+            } else {
+              emit(SttEvent.Transcript(text, partial = false))
+              if (text == WHAT_IS_IT) finalQueued.complete(Unit)
+            }
+          }
+        }
+      }
+      // A same-turn transfer call keeps this tool in the turn, where it blocks the reader.
+      val lookup =
+        DummyTool(name = "lookup", declares = true) { _, _ ->
+          lookupStarted.complete(Unit)
+          try {
+            awaitCancellation()
+          } finally {
+            finalQueuedBeforeTheBound = finalQueued.isCompleted
+          }
+        }
+      val route = nonBlockingTool("route", transferTo = "child") { lookupStarted.await() }
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(gatedReasoner, stt, FakeTts()),
+          tools = listOf(route, lookup),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(CALL_THE_TOOL))
+      queue.sendRealtime(audio(PARTIALS))
+      var spoke = false
+
+      withTimeout(TIMEOUT + SPEECH_WAIT_TIMEOUT) {
+        val unused =
+          runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+            // The handover waits for the speech, which finishes while `lookup` blocks the reader.
+            if (!spoke && event.actions.transferToAgent == "child") {
+              spoke = true
+              queue.sendRealtime(audio(WHAT_IS_IT))
+            }
+            event.author == "child" && event.turnComplete
+          }
+      }
+
+      // The final speech was queued before the bound cancelled the reader inside `lookup`.
+      assertThat(finalQueuedBeforeTheBound).isTrue()
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.events
+      assertThat(
+          stored.mapNotNull { it.inputTranscription?.takeIf { t -> t.finished == true }?.text }
+        )
+        .containsExactly(CALL_THE_TOOL, WHAT_IS_IT)
+        .inOrder()
+      val transfer = stored.indexOfFirst { it.actions.transferToAgent == "child" }
+      val childStart = stored.indexOfFirst { it.author == "child" }
+      assertThat(stored.indexOfFirst { it.inputTranscription?.text == WHAT_IS_IT })
+        .isIn(transfer + 1 until childStart)
+      assertThat(childReasoner.requests.single().replayed().last()).isEqualTo("user:$WHAT_IS_IT")
+    }
+
+  @Test
+  fun noTts_speechDroppedByACancelledReaderThenLaterSpeech_isStoredInOrder() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val releaseRoute = CompletableDeferred<String>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("route", emptyMap())), listOf(modelText(SECOND_ANSWER)))
+        )
+      val stt = FakeStt()
+      val model = ConnectionCapturingModel(CascadeLive(reasoner, stt, tts = null))
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = model,
+          tools = listOf(nonBlockingTool("route", transferTo = "child") { releaseRoute.await() }),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(UTTERANCE))
+      var sentFollowUp = false
+      var saidFriday = false
+      // The settle pause leaves time to speak again after the reader stops.
+      val config = audioConfig().copy(live = LiveRunConfig(handoverDelay = 300.milliseconds))
+      coroutineScope {
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner.runLive(USER, SESSION, queue, config).firstOrNull { event ->
+              if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+                sentFollowUp = true
+                queue.sendRealtime(audio(FOLLOW_UP))
+                launch {
+                  waitUntil { FOLLOW_UP in stt.heard }
+                  model.connection.settle()
+                  releaseRoute.complete(ANSWER)
+                }
+              }
+              // The answer releases FOLLOW_UP as the reader stops; AND_FRIDAY follows it.
+              if (!saidFriday && event.actions.transferToAgent == "child") {
+                saidFriday = true
+                queue.sendRealtime(audio(AND_FRIDAY))
+              }
+              event.author == "child" && event.turnComplete
+            }
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).containsAtLeast("in:$FOLLOW_UP", "in:$AND_FRIDAY").inOrder()
+    }
+
+  @Test
+  fun sttFailureWhileATransferSettles_stillHandsOver() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("transfer_to_agent", mapOf("agent_name" to "child")))))
+      var sttFailed = false
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            val text = chunk.blob.data!!.decodeToString()
+            if (text == STT_FAILS) {
+              sttFailed = true
+              throw IllegalStateException("stt down")
+            }
+            emit(SttEvent.Transcript(text, partial = false))
+          }
+        }
+      }
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, stt, FakeTts()),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      queue.sendRealtime(audio(UTTERANCE))
+      // The settle pause gives the failing speech-to-text time to close the connection.
+      val config =
+        RunConfig(
+          streamingMode = StreamingMode.BIDI,
+          live = LiveRunConfig(handoverDelay = 2.seconds),
+        )
+      var sentFailure = false
+
+      val childTurn =
+        withTimeout(TIMEOUT) {
+          runner.runLive(USER, SESSION, queue, config).firstOrNull { event ->
+            if (!sentFailure && event.actions.transferToAgent == "child") {
+              sentFailure = true
+              queue.sendRealtime(audio(STT_FAILS))
+            }
+            event.author == "child" && event.turnComplete
+          }
+        }
+
+      assertThat(sttFailed).isTrue()
+      assertThat(childTurn).isNotNull()
+    }
+
+  @Test
+  fun speechFinishedWhileATransferSettles_failsTheRunWhenItsScreeningThrows() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(modelText(ANSWER)),
+            listOf(call("transfer_to_agent", mapOf("agent_name" to "child"))),
+          )
+        )
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val savedRecordings = mutableListOf<Int>()
+      val inner = InMemoryArtifactService()
+      // The first recording is still saving on drain failure; it is stored only once saves finish.
+      val artifacts =
+        object : ArtifactService by inner {
+          var saves = 0
+
+          override suspend fun saveArtifact(
+            sessionKey: SessionKey,
+            filename: String,
+            artifact: Part,
+          ): Int {
+            val index = saves++
+            if (index == 0) delay(4.seconds)
+            return inner.saveArtifact(sessionKey, filename, artifact).also {
+              savedRecordings += index
+            }
+          }
+        }
+      // Throws while screening speech drained after reading stopped.
+      val screen = BeforeModelCallback { _, request ->
+        val text = request.contents.singleOrNull()?.parts?.firstNotNullOfOrNull { it.text }
+        if (text == FOLLOW_UP) throw IllegalStateException(SCREENING_FAILED)
+        CallbackChoice.Continue(request)
+      }
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, FakeStt(), FakeTts()),
+          subAgents = listOf(childAgent(childReasoner)),
+          beforeModelCallbacks = listOf(screen),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, artifactService = artifacts)
+      queue.sendRealtime(audio(UTTERANCE))
+      // The settle pause leaves time to speak again after the reading stops.
+      val config =
+        RunConfig(
+          streamingMode = StreamingMode.BIDI,
+          live =
+            LiveRunConfig(
+              handoverDelay = 2.seconds,
+              responseModalities = listOf(Modality.AUDIO),
+              saveLiveBlob = true,
+            ),
+        )
+      var asked = false
+      var spoke = false
+
+      val failure =
+        assertFailsWith<IllegalStateException> {
+          withTimeout(TIMEOUT) {
+            runner.runLive(USER, SESSION, queue, config).firstOrNull { event ->
+              if (!asked && event.turnComplete) {
+                asked = true
+                queue.sendRealtime(audio(TRANSFER_ME))
+              }
+              if (!spoke && event.actions.transferToAgent == "child") {
+                spoke = true
+                queue.sendRealtime(audio(FOLLOW_UP))
+              }
+              event.author == "child" && event.turnComplete
+            }
+          }
+        }
+
+      assertThat(failure).hasMessageThat().isEqualTo(SCREENING_FAILED)
+      assertThat(childReasoner.requests).isEmpty()
+      assertThat(savedRecordings).contains(0)
+    }
+
+  @Test
+  fun noTts_callbackTransferWaitingForHeldSpeech_isDroppedWhenThatSpeechIsBlocked() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val partialsQueued = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("get_weather", emptyMap())),
+            listOf(modelText(TRANSFERRING)),
+            listOf(modelText(SECOND_ANSWER)),
+          )
+        )
+      // The second turn stays open after emitting text, so the user's finished speech is held.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            emitAll(scripted.generateContent(request, stream))
+            if (scripted.requests.size == 2) awaitCancellation()
+          }
+        }
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, partialsStt(partialsQueued), tts = null),
+          tools = listOf(toolHeldForPartials(queue, partialsQueued)),
+          subAgents = listOf(childAgent(childReasoner)),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          beforeModelCallbacks = listOf(blockInput(WHAT_IS_IT)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(CALL_THE_TOOL))
+      var spoke = false
+      var typed = false
+
+      val events =
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .transformWhile { event ->
+              emit(event)
+              // The callback already set the transfer, so the user finishes the sentence now.
+              if (!spoke && event.outputTranscription?.text == TRANSFERRING) {
+                spoke = true
+                queue.sendRealtime(audio(WHAT_IS_IT))
+              }
+              // Whichever agent runs after the block answers this typed turn.
+              if (!typed && event.content?.parts?.any { it.text == BLOCKED } == true) {
+                typed = true
+                queue.sendContent(user(TRANSFER_ME))
+              }
+              val answered = event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+              !answered && !(event.author == "child" && event.turnComplete)
+            }
+            .toList()
+        }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.events
+      assertThat((events + stored).mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(childReasoner.requests).isEmpty()
+      assertThat(stored.mapNotNull { it.inputTranscription?.text })
+        .containsExactly(CALL_THE_TOOL, WHAT_IS_IT)
+        .inOrder()
+      assertThat(events.last().author).isEqualTo("root_agent")
+    }
+
+  @Test
+  fun noTts_callbackTransferDroppedForBlockedHeldSpeech_leavesABackgroundCallRunning() =
+    runBlocking<Unit> {
+      val run = runHeldSpeechTransferBesideABackgroundJob(blocksTheSpeech = true)
+
+      assertThat(run.jobCancelled).isFalse()
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.rootRequests.last().replayed()).contains("response:start_job")
+    }
+
+  @Test
+  fun noTts_callbackTransferAfterHeldSpeech_letsTheTurnsBackgroundCallFinishFirst() =
+    runBlocking<Unit> {
+      val run = runHeldSpeechTransferBesideABackgroundJob(blocksTheSpeech = false)
+
+      assertThat(run.jobCancelled).isFalse()
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+    }
+
+  /** Result of [runHeldSpeechTransferBesideABackgroundJob]. */
+  private class JobRun(
+    val events: List<Event>,
+    val jobCancelled: Boolean,
+    val rootRequests: List<LlmRequest>,
+  )
+
+  /**
+   * Runs a listen-only `root_agent` whose first turn starts the background `start_job` call, then
+   * has a callback transfer wait for the user's speech (held by the connection). When
+   * [blocksTheSpeech] is true, a callback blocks that speech and the job is released at the block;
+   * otherwise the job finishes shortly after the speech, before the transfer.
+   */
+  private suspend fun runHeldSpeechTransferBesideABackgroundJob(blocksTheSpeech: Boolean): JobRun =
+    coroutineScope {
+      val queue = LiveRequestQueue()
+      val partialsQueued = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(
+            listOf(parallelCalls("start_job", "get_weather")),
+            listOf(modelText(TRANSFERRING)),
+            listOf(modelText(SECOND_ANSWER)),
+          )
+        )
+      // The second turn stays open after emitting text, so the user's finished speech is held.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            emitAll(scripted.generateContent(request, stream))
+            if (scripted.requests.size == 2) awaitCancellation()
+          }
+        }
+      val releaseJob = CompletableDeferred<Unit>()
+      val jobCancelled = CompletableDeferred<Unit>()
+      // Runs in the background until released; the cascade does not wait for it.
+      val job =
+        object : BaseTool("start_job", "Runs a job.", isLongRunning = true) {
+          override val behavior = Behavior.NON_BLOCKING
+
+          override fun declaration() = FunctionDeclaration(name = name, description = description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            try {
+              releaseJob.await()
+            } catch (e: CancellationException) {
+              jobCancelled.complete(Unit)
+              throw e
+            }
+            return mapOf("status" to "done")
+          }
+        }
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, partialsStt(partialsQueued), tts = null),
+          tools = listOf(job, toolHeldForPartials(queue, partialsQueued)),
+          subAgents = listOf(childAgent(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))))),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          beforeModelCallbacks =
+            if (blocksTheSpeech) listOf(blockInput(WHAT_IS_IT)) else emptyList(),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      queue.sendRealtime(audio(CALL_THE_TOOL))
+      var spoke = false
+      // A cancelled job never answers, so the caller hangs up instead of waiting out the timeout.
+      val hangUpOnCancel = launch {
+        jobCancelled.await()
+        queue.close()
+      }
+
+      val events =
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .transformWhile { event ->
+              emit(event)
+              if (!spoke && event.outputTranscription?.text == TRANSFERRING) {
+                spoke = true
+                queue.sendRealtime(audio(WHAT_IS_IT))
+              }
+              // Unblocked: the drain emits this after the settle pause, which the job outlasts.
+              if (!blocksTheSpeech && event.inputTranscription?.text == WHAT_IS_IT) {
+                releaseJob.complete(Unit)
+              }
+              // Still running at the block, the job answers the restarted root.
+              if (event.content?.parts?.any { it.text == BLOCKED } == true)
+                releaseJob.complete(Unit)
+              val answered = event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+              !answered && !(event.author == "child" && event.turnComplete)
+            }
+            .toList()
+        }
+      hangUpOnCancel.cancel()
+      JobRun(events, jobCancelled.isCompleted, scripted.requests.toList())
+    }
+
+  @Test
+  fun callbackTransferCutByTheSpeechWait_isDroppedWhenTheSpeechItAwaitedIsBlocked() =
+    runBlocking<Unit> {
+      val run = runCallbackTransferCutByTheSpeechWait(blocked = WHAT_IS_IT)
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  @Test
+  fun callbackTransferCutByTheSpeechWait_survivesALaterDrainedSpeechBeingBlocked() =
+    runBlocking<Unit> {
+      val run = runCallbackTransferCutByTheSpeechWait(blocked = FOLLOW_UP)
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+      assertThat(run.childRequests).isNotEmpty()
+    }
+
+  @Test
+  fun callbackTransferCutByTheSpeechWait_survivesWhenItsSpeechEndsWordlessBeforeABlockedOne() =
+    runBlocking<Unit> {
+      val run = runCallbackTransferCutByTheSpeechWait(blocked = FOLLOW_UP, awaitedWordless = true)
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+      assertThat(run.childRequests).isNotEmpty()
+    }
+
+  /**
+   * Runs a callback transfer waiting for speech; its final [WHAT_IS_IT] (empty with
+   * [awaitedWordless]) and then [FOLLOW_UP] arrive after the speech wait cuts the wait short, so
+   * the connection drains both during the settle pause. The delays keep wall-clock margins: 1
+   * second past [SPEECH_WAIT_TIMEOUT] and 1.5 seconds before the 3-second pause ends. A callback
+   * blocks [blocked], and a typed turn after the block ends the run.
+   */
+  private suspend fun runCallbackTransferCutByTheSpeechWait(
+    blocked: String,
+    awaitedWordless: Boolean = false,
+  ): RootRun {
+    val queue = LiveRequestQueue()
+    val partialsQueued = CompletableDeferred<Unit>()
+    val reasoner =
+      ScriptedReasoner(
+        listOf(listOf(call("get_weather", emptyMap())), listOf(modelText(TRANSFERRING))) +
+          // Each drained final also starts a turn on the closing connection.
+          List(3) { listOf(modelText(SECOND_ANSWER)) }
+      )
+    val childReasoner = ScriptedReasoner(List(2) { listOf(modelText(ANSWER)) })
+    // The final speech arrives only after the speech wait has cut short the transfer's wait.
+    val partials = partialsStt(partialsQueued)
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          val text = chunk.blob.data!!.decodeToString()
+          when (text) {
+            WHAT_IS_IT -> delay(SPEECH_WAIT_TIMEOUT + 1.seconds)
+            FOLLOW_UP -> delay(500.milliseconds)
+            else -> return@collect emitAll(partials.transcribe(flowOf(chunk)))
+          }
+          val final = if (awaitedWordless && text == WHAT_IS_IT) "" else text
+          emit(SttEvent.Transcript(final, partial = false))
+        }
+      }
+    }
+    val sessionService = InMemorySessionService()
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = CascadeLive(reasoner, stt, FakeTts()),
+        tools = listOf(toolHeldForPartials(queue, partialsQueued)),
+        subAgents = listOf(childAgent(childReasoner)),
+        afterModelCallbacks = listOf(transferToChildOnTransferring()),
+        beforeModelCallbacks = listOf(blockInput(blocked)),
+      )
+    val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+    queue.sendRealtime(audio(CALL_THE_TOOL))
+    // The settle pause outlasts the delayed finals, so the connection drains them.
+    val config =
+      RunConfig(streamingMode = StreamingMode.BIDI, live = LiveRunConfig(handoverDelay = 3.seconds))
+    var spoke = false
+    var typed = false
+
+    val events =
+      withTimeout(TIMEOUT) {
+        runner
+          .runLive(USER, SESSION, queue, config)
+          .transformWhile { event ->
+            emit(event)
+            if (!spoke && event.outputTranscription?.text == TRANSFERRING) {
+              spoke = true
+              queue.sendRealtime(audio(WHAT_IS_IT))
+              queue.sendRealtime(audio(FOLLOW_UP))
+            }
+            // Whichever agent runs after the block answers this typed turn.
+            if (!typed && event.content?.parts?.any { it.text == BLOCKED } == true) {
+              typed = true
+              queue.sendContent(user(TRANSFER_ME))
+            }
+            val answered =
+              typed && event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+            !answered && !(event.author == "child" && event.turnComplete)
+          }
+          .toList()
+      }
+    assertThat(typed).isTrue()
+    return RootRun(
+      events,
+      sessionService.getSession(SessionKey(APP, USER, SESSION))!!,
+      reasoner.requests.toList(),
+      childReasoner.requests.toList(),
+    )
+  }
+
+  @Test
+  fun callbackTransferWhoseWaitTimesOutWhileAResponseIsHandled_isDroppedForBlockedSpeech() =
+    runBlocking<Unit> {
+      val run = runCallbackTransferWhoseWaitEndsWhileHandling { _, _ ->
+        delay(SPEECH_WAIT_TIMEOUT + 1.seconds)
+      }
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  @Test
+  fun callbackTransferWhoseWaitATypedTurnEndsWhileAResponseIsHandled_isDroppedForBlockedSpeech() =
+    runBlocking<Unit> {
+      val run = runCallbackTransferWhoseWaitEndsWhileHandling { queue, connection ->
+        queue.sendContent(user(TRANSFER_ME))
+        // The connection queues the typed turn's end marker before adding the turn.
+        withTimeout(TIMEOUT) {
+          while (connection.conversation().none { it.parts.any { p -> p.text == TRANSFER_ME } }) {
+            delay(10)
+          }
+        }
+      }
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  /**
+   * Runs a callback transfer waiting for the user's speech, then holds the caller on a partial
+   * transcript so the receiver is still handling it while [endWait] ends the wait; an [endWait]
+   * that outlasts [SPEECH_WAIT_TIMEOUT] by a second has that second as its wall-clock margin. The
+   * final speech, [WHAT_IS_IT], is blocked and arrives during the 3-second settle pause. A typed
+   * turn after the block ends the run.
+   */
+  private suspend fun runCallbackTransferWhoseWaitEndsWhileHandling(
+    endWait: suspend (LiveRequestQueue, CascadeLiveConnection) -> Unit
+  ): RootRun {
+    val queue = LiveRequestQueue()
+    val partialsQueued = CompletableDeferred<Unit>()
+    val reasoner =
+      ScriptedReasoner(
+        listOf(listOf(call("get_weather", emptyMap())), listOf(modelText(TRANSFERRING))) +
+          // A typed turn or the drained final also starts a turn on the closing connection.
+          List(4) { listOf(modelText(SECOND_ANSWER)) }
+      )
+    val childReasoner = ScriptedReasoner(List(2) { listOf(modelText(ANSWER)) })
+    val partials = partialsStt(partialsQueued)
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          if (chunk.blob.data!!.decodeToString() == MORE_PARTIALS) {
+            emit(SttEvent.Transcript(MORE_PARTIAL_TEXT, partial = true))
+          } else {
+            emitAll(partials.transcribe(flowOf(chunk)))
+          }
+        }
+      }
+    }
+    val sessionService = InMemorySessionService()
+    val model = ConnectionCapturingModel(CascadeLive(reasoner, stt, FakeTts()))
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = model,
+        tools = listOf(toolHeldForPartials(queue, partialsQueued)),
+        subAgents = listOf(childAgent(childReasoner)),
+        afterModelCallbacks = listOf(transferToChildOnTransferring()),
+        beforeModelCallbacks = listOf(blockInput(WHAT_IS_IT)),
+      )
+    val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+    queue.sendRealtime(audio(CALL_THE_TOOL))
+    // The settle pause outlasts the final transcript, which the connection then drains.
+    val config =
+      RunConfig(streamingMode = StreamingMode.BIDI, live = LiveRunConfig(handoverDelay = 3.seconds))
+    var spoke = false
+    var held = false
+    var typed = false
+
+    val events =
+      withTimeout(TIMEOUT + SPEECH_WAIT_TIMEOUT) {
+        runner
+          .runLive(USER, SESSION, queue, config)
+          .transformWhile { event ->
+            emit(event)
+            if (!spoke && event.outputTranscription?.text == TRANSFERRING) {
+              spoke = true
+              queue.sendRealtime(audio(MORE_PARTIALS))
+            }
+            // The receiver pauses until the caller takes this partial while the wait ends.
+            if (!held && event.inputTranscription?.text == MORE_PARTIAL_TEXT) {
+              held = true
+              endWait(queue, model.connection)
+              queue.sendRealtime(audio(WHAT_IS_IT))
+            }
+            // Whichever agent runs after the block answers this typed turn.
+            if (!typed && event.content?.parts?.any { it.text == BLOCKED } == true) {
+              typed = true
+              queue.sendContent(user(TRANSFER_ME))
+            }
+            val answered =
+              typed && event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+            !answered && !(event.author == "child" && event.turnComplete)
+          }
+          .toList()
+      }
+    assertThat(typed).isTrue()
+    return RootRun(
+      events,
+      sessionService.getSession(SessionKey(APP, USER, SESSION))!!,
+      reasoner.requests.toList(),
+      childReasoner.requests.toList(),
+    )
+  }
+
+  @Test
+  fun noTts_heldSpeechReleasedMidUtterance_doesNotEndThatUtterancesWait() =
+    runBlocking<Unit> {
+      val run =
+        runHeldSpeechReleasedWhileATransferWaits(blockInput(NEW_FINAL), typeAfterBlock = true)
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+      assertThat(run.session.stored()).containsAtLeast("in:$HELD_FIRST", "in:$NEW_FINAL").inOrder()
+    }
+
+  @Test
+  fun noTts_typedTurnAfterAReleaseMidUtterance_endsThatSpeechBeforeItsReplyTransfers() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val turnStarted = CompletableDeferred<Unit>()
+      val speak = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+            listOf(modelText(TRANSFERRING)),
+          ) + List(3) { listOf(modelText(SECOND_ANSWER)) }
+        )
+      // The first turn replies once the user is mid-utterance; its end releases held speech.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            if (scripted.requests.isEmpty()) {
+              turnStarted.complete(Unit)
+              speak.await()
+            }
+            emitAll(scripted.generateContent(request, stream))
+          }
+        }
+      val childReasoner = ScriptedReasoner(List(2) { listOf(modelText(ANSWER)) })
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, partialTextStt(), tts = null),
+          subAgents = listOf(childAgent(childReasoner)),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          beforeModelCallbacks = listOf(blockInput(NEW_FINAL)),
+        )
+      queue.sendRealtime(audio(UTTERANCE))
+      var typed = false
+      var spoke = false
+      var retyped = false
+
+      val events = coroutineScope {
+        launch {
+          turnStarted.await()
+          queue.sendRealtime(audio(HELD_FIRST))
+          queue.sendRealtime(audio(NEW_PARTIAL))
+        }
+        withTimeout(TIMEOUT) {
+          InMemoryRunner(agent = root, appName = APP)
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .transformWhile { event ->
+              emit(event)
+              if (event.inputTranscription?.text == NEW_PARTIAL) speak.complete(Unit)
+              val reply = event.outputTranscription?.text.takeIf { !event.partial }
+              // The held speech is answered while the newer utterance is still open.
+              if (!typed && reply == SECOND_ANSWER) {
+                typed = true
+                queue.sendContent(user(TRANSFER_ME))
+              }
+              if (!spoke && event.outputTranscription?.text == TRANSFERRING) {
+                spoke = true
+                queue.sendRealtime(audio(NEW_FINAL))
+              }
+              // Whichever agent runs after the block answers this typed turn.
+              if (!retyped && event.content?.parts?.any { it.text == BLOCKED } == true) {
+                retyped = true
+                queue.sendContent(user(TRANSFER_ME))
+              }
+              !(retyped && reply == SECOND_ANSWER) &&
+                !(event.author == "child" && event.turnComplete)
+            }
+            .toList()
+        }
+      }
+
+      // The typed turn ended the newer utterance, so its blocked final does not drop the transfer.
+      assertThat(events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+      assertThat(childReasoner.requests).isNotEmpty()
+    }
+
+  @Test
+  fun noTts_speechHeldBeforeACallbackTransfer_isNotTheAwaitedSpeechWhenItsReleaseIsBlocked() =
+    runBlocking<Unit> {
+      val run = runHeldSpeechReleasedWhileATransferWaits(blockInput(HELD_FIRST))
+
+      val finalSpeech = run.events.indexOfFirst { it.inputTranscription?.text == NEW_FINAL }
+      val transfer = run.events.indexOfFirst { it.actions.transferToAgent == "child" }
+      assertThat(run.events.any { it.content?.parts?.any { p -> p.text == BLOCKED } == true })
+        .isTrue()
+      assertThat(finalSpeech).isAtLeast(0)
+      assertThat(transfer).isGreaterThan(finalSpeech)
+    }
+
+  @Test
+  fun noTts_speechHeldBeforeACallbackTransfer_isNotTheAwaitedSpeechWhenDrained() =
+    runBlocking<Unit> {
+      val run =
+        runHeldSpeechReleasedWhileATransferWaits(blockContaining(HELD_FIRST), turnStaysOpen = true)
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+      assertThat(run.session.stored()).containsAtLeast("in:$HELD_FIRST", "in:$NEW_FINAL").inOrder()
+    }
+
+  @Test
+  fun noTts_awaitedSpeechDrainedBehindEarlierHeldSpeech_dropsTheTransferWhenBlocked() =
+    runBlocking<Unit> {
+      val run =
+        runHeldSpeechReleasedWhileATransferWaits(
+          blockContaining(NEW_FINAL),
+          turnStaysOpen = true,
+          cutAt = { it.outputTranscription?.text == TRANSFERRING },
+          typeAfterBlock = true,
+        )
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  @Test
+  fun noTts_drainedSpeechBlockedTwiceInARunThatRecords_getsEveryBlockedTurn() =
+    runBlocking<Unit> {
+      val blockBoth = BeforeModelCallback { _, request ->
+        val input = request.contents.singleOrNull()?.parts?.firstNotNullOfOrNull { it.text }
+        if (input != null && (HELD_FIRST in input || NEW_FINAL in input)) {
+          CallbackChoice.Break(
+            LlmResponse(content = Content(role = Role.MODEL, parts = listOf(Part(text = BLOCKED))))
+          )
+        } else {
+          CallbackChoice.Continue(request)
+        }
+      }
+      suspend fun blockedTurns(records: Boolean) =
+        runHeldSpeechReleasedWhileATransferWaits(
+            blockBoth,
+            turnStaysOpen = true,
+            cutAt = { it.outputTranscription?.text == TRANSFERRING },
+            typeAfterBlock = true,
+            records = records,
+          )
+          .events
+          .count { it.content?.parts?.any { p -> p.text == BLOCKED } == true }
+
+      val unrecorded = blockedTurns(false)
+      assertThat(unrecorded).isAtLeast(2)
+      assertThat(blockedTurns(true)).isEqualTo(unrecorded)
+    }
+
+  @Test
+  fun noTts_awaitedSpeechDrainedAfterEarlierHeldSpeechWasRead_dropsTheTransferWhenBlocked() =
+    runBlocking<Unit> {
+      // The earlier speech is released and read in the flow before the typed turn ends the wait.
+      val run =
+        runHeldSpeechReleasedWhileATransferWaits(
+          blockContaining(NEW_FINAL),
+          cutAt = { it.inputTranscription?.text == HELD_FIRST },
+          typeAfterBlock = true,
+        )
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  @Test
+  fun noTts_emptyFinalBeforeACallbackTransfer_isNotCountedAsHeldSpeech() =
+    runBlocking<Unit> {
+      val run =
+        runHeldSpeechReleasedWhileATransferWaits(
+          blockContaining(NEW_FINAL),
+          turnStaysOpen = true,
+          typeAfterBlock = true,
+          heldFirst = EMPTY_FINAL,
+        )
+
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.childRequests).isEmpty()
+    }
+
+  @Test
+  fun noTts_hangUpWhileAwaitedHeldSpeechIsDrainedAndBlocked_endsWithoutARestart() =
+    runBlocking<Unit> {
+      val run = runHangUpDuringTheSettlePause(senderBusy = false)
+
+      // The drain blocks the awaited speech and drops the transfer; the hang-up then ends the run.
+      assertThat(run.events.any { it.content?.parts?.any { p -> p.text == BLOCKED } == true })
+        .isTrue()
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.connects).isEqualTo(1)
+    }
+
+  @Test
+  fun noTts_hangUpWhileTheSenderIsBusyDuringTheSettlePause_endsWithoutARestart() =
+    runBlocking<Unit> {
+      val run = runHangUpDuringTheSettlePause(senderBusy = true)
+
+      assertThat(run.events.any { it.content?.parts?.any { p -> p.text == BLOCKED } == true })
+        .isTrue()
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.connects).isEqualTo(1)
+    }
+
+  @Test
+  fun noTts_hangUpJustBeforeTheSettlePauseWhileTheSenderIsBusy_endsWithoutARestart() =
+    runBlocking<Unit> {
+      val run = runHangUpDuringTheSettlePause(senderBusy = true, closeBeforeThePause = true)
+
+      assertThat(run.speechPendingAtClose).isTrue()
+      assertThat(run.events.any { it.content?.parts?.any { p -> p.text == BLOCKED } == true })
+        .isTrue()
+      assertThat(run.events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(run.connects).isEqualTo(1)
+    }
+
+  @Test
+  fun noTts_hangUpWithInputStillQueuedBeforeTheSettlePause_restartsToSendIt() =
+    runBlocking<Unit> {
+      val run =
+        runHangUpDuringTheSettlePause(
+          senderBusy = true,
+          closeBeforeThePause = true,
+          inputQueued = true,
+        )
+
+      assertThat(run.speechPendingAtClose).isTrue()
+      assertThat(run.connects).isEqualTo(2)
+    }
+
+  /**
+   * Result of [runHangUpDuringTheSettlePause]: the run's events, its connection count, and whether
+   * the speech was still pending when the caller hung up.
+   */
+  private class HangUpRun(
+    val events: List<Event>,
+    val connects: Int,
+    val speechPendingAtClose: Boolean,
+  )
+
+  /**
+   * Runs a listen-only `root_agent` whose callback transfer waits for speech held by the
+   * connection, with its final [NEW_FINAL] blocked. The caller hangs up during the transfer's
+   * settle pause; with [senderBusy], this occurs while a callback screening a typed turn keeps the
+   * sender busy. With [closeBeforeThePause], the caller hangs up before the reader ends the speech,
+   * after queuing [WHAT_IS_IT] if [inputQueued].
+   */
+  private suspend fun runHangUpDuringTheSettlePause(
+    senderBusy: Boolean,
+    closeBeforeThePause: Boolean = false,
+    inputQueued: Boolean = false,
+  ): HangUpRun = coroutineScope {
+    val queue = LiveRequestQueue()
+    val turnStarted = CompletableDeferred<Unit>()
+    val speak = CompletableDeferred<Unit>()
+    val screeningTyped = CompletableDeferred<Unit>()
+    val scripted =
+      ScriptedReasoner(
+        listOf(listOf(modelText(TRANSFERRING))) + List(3) { listOf(modelText(SECOND_ANSWER)) }
+      )
+    // The first turn speaks once the user is mid-utterance, then stays open so speech is held.
+    val reasoner =
+      object : Model by scripted {
+        override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+          val first = scripted.requests.isEmpty()
+          if (first) {
+            turnStarted.complete(Unit)
+            speak.await()
+          }
+          emitAll(scripted.generateContent(request, stream))
+          if (first) awaitCancellation()
+        }
+      }
+    // Holds the sender once during the typed turn's screening until it is cancelled.
+    val holdTyped = BeforeModelCallback { _, request ->
+      val text = request.contents.singleOrNull()?.parts?.firstNotNullOfOrNull { it.text }
+      if (text == TRANSFER_ME && screeningTyped.complete(Unit)) awaitCancellation()
+      CallbackChoice.Continue(request)
+    }
+    val finalHeard = CompletableDeferred<Unit>()
+    val stt = partialTextStt { if (it == NEW_FINAL) finalHeard.complete(Unit) }
+    val cascade = CascadeLive(reasoner, stt, tts = null)
+    var connects = 0
+    var speechPendingAtClose = false
+    lateinit var connection: CascadeLiveConnection
+    val model =
+      object : Model by cascade {
+        override suspend fun connect(request: LlmRequest): LiveConnection {
+          connects++
+          return (cascade.connect(request) as CascadeLiveConnection).also { connection = it }
+        }
+      }
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = model,
+        subAgents = listOf(childAgent(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))))),
+        afterModelCallbacks = listOf(transferToChildOnTransferring()),
+        beforeModelCallbacks = listOf(blockInput(NEW_FINAL), holdTyped),
+      )
+    queue.sendRealtime(audio(UTTERANCE))
+    // The awaited speech is held, so the transfer settles; the caller hangs up during the pause.
+    val config =
+      RunConfig(streamingMode = StreamingMode.BIDI, live = LiveRunConfig(handoverDelay = TIMEOUT))
+    launch {
+      turnStarted.await()
+      queue.sendRealtime(audio(NEW_PARTIAL))
+    }
+
+    val events =
+      withTimeout(TIMEOUT) {
+        InMemoryRunner(agent = root, appName = APP)
+          .runLive(USER, SESSION, queue, config)
+          .onEach { event ->
+            if (event.inputTranscription?.text == NEW_PARTIAL) speak.complete(Unit)
+            if (event.outputTranscription?.text == TRANSFERRING) {
+              queue.sendRealtime(audio(NEW_FINAL))
+              if (closeBeforeThePause) {
+                // Holding this event keeps the reader from ending the speech until the hang-up.
+                finalHeard.await()
+                if (senderBusy) {
+                  queue.sendContent(user(TRANSFER_ME))
+                  screeningTyped.await()
+                }
+                if (inputQueued) queue.sendContent(user(WHAT_IS_IT))
+                speechPendingAtClose = connection.speechPending
+                queue.close()
+              } else {
+                launch {
+                  finalHeard.await()
+                  // The reader marks the speech ended just before it enters the settle pause.
+                  waitUntil { !connection.speechPending }
+                  if (senderBusy) {
+                    queue.sendContent(user(TRANSFER_ME))
+                    screeningTyped.await()
+                  }
+                  queue.close()
+                }
+              }
+            }
+          }
+          .toList()
+      }
+    HangUpRun(events, connects, speechPendingAtClose)
+  }
+
+  @Test
+  fun noTts_heldSpeech_isStoredBeforeTheReplyThatAnswersIt() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val turnStarted = CompletableDeferred<Unit>()
+      val speak = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+            listOf(modelText(ANSWER)),
+          )
+        )
+      // The first turn replies only once the user is mid-utterance.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            if (scripted.requests.isEmpty()) {
+              turnStarted.complete(Unit)
+              speak.await()
+            }
+            emitAll(scripted.generateContent(request, stream))
+          }
+        }
+      val sessionService = InMemorySessionService()
+      val runner =
+        InMemoryRunner(
+          agent =
+            LlmAgent(
+              name = "root_agent",
+              model = CascadeLive(reasoner, partialTextStt(), tts = null),
+            ),
+          appName = APP,
+          sessionService = sessionService,
+        )
+      queue.sendRealtime(audio(UTTERANCE))
+      var finished = false
+
+      coroutineScope {
+        launch {
+          turnStarted.await()
+          queue.sendRealtime(audio(HELD_FIRST))
+          queue.sendRealtime(audio(NEW_PARTIAL))
+        }
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .transformWhile { event ->
+              emit(event)
+              if (event.inputTranscription?.text == NEW_PARTIAL) speak.complete(Unit)
+              val reply = event.outputTranscription?.text.takeIf { !event.partial }
+              // The second reply answers the held speech, and then the newer utterance finishes.
+              if (!finished && reply == SECOND_ANSWER) {
+                finished = true
+                queue.sendRealtime(audio(NEW_FINAL))
+              }
+              !(finished && reply == ANSWER)
+            }
+            .toList()
+        }
+      }
+
+      assertThat(sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored())
+        .containsExactly(
+          "in:$UTTERANCE",
+          "out:$ANSWER",
+          "in:$HELD_FIRST",
+          "out:$SECOND_ANSWER",
+          "in:$NEW_FINAL",
+          "out:$ANSWER",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun noTts_releasedHeldSpeech_startsNoSpeechWait() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val turnStarted = CompletableDeferred<Unit>()
+      val heard = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(listOf(listOf(modelText(ANSWER)), listOf(modelText(TRANSFERRING))))
+      // The first turn replies once the user's speech is held, so ending the turn releases it.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            if (scripted.requests.isEmpty()) {
+              turnStarted.complete(Unit)
+              heard.await()
+            }
+            emitAll(scripted.generateContent(request, stream))
+          }
+        }
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            val text = chunk.blob.data!!.decodeToString()
+            emit(SttEvent.Transcript(text, partial = false))
+            if (text == HELD_FIRST) heard.complete(Unit)
+          }
+        }
+      }
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, stt, tts = null),
+          subAgents = listOf(childAgent(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))))),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      queue.sendRealtime(audio(UTTERANCE))
+      var transferring: TimeSource.Monotonic.ValueTimeMark? = null
+
+      coroutineScope {
+        launch {
+          turnStarted.await()
+          queue.sendRealtime(audio(HELD_FIRST))
+        }
+        withTimeout(TIMEOUT) {
+          val unused =
+            runner
+              .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+              .firstOrNull { event ->
+                if (event.outputTranscription?.text == TRANSFERRING) {
+                  transferring = transferring ?: TimeSource.Monotonic.markNow()
+                }
+                event.actions.transferToAgent == "child"
+              }
+        }
+      }
+
+      // No speech is in progress, so the transfer does not block on the speech wait.
+      assertThat(transferring!!.elapsedNow()).isLessThan(SPEECH_WAIT_TIMEOUT / 2)
+    }
+
+  @Test
+  fun callbackTransferRecordedAfterATypedTurnEndedTheSpeech_isDroppedForBlockedSpeech() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val partialsQueued = CompletableDeferred<Unit>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("get_weather", emptyMap())), listOf(modelText(TRANSFERRING))) +
+            // The typed turn and drained final also start turns on the closing connection.
+            List(4) { listOf(modelText(SECOND_ANSWER)) }
+        )
+      val childReasoner = ScriptedReasoner(List(2) { listOf(modelText(ANSWER)) })
+      val inCallback = CompletableDeferred<Unit>()
+      val typed = CompletableDeferred<Unit>()
+      // The user types while the callback runs, before the callback records the transfer.
+      val transferAfterTyping = AfterModelCallback { context, response ->
+        if (response.outputTranscription?.text == TRANSFERRING) {
+          inCallback.complete(Unit)
+          typed.await()
+          context.actions.transferToAgent = "child"
+        }
+        response
+      }
+      val model =
+        ConnectionCapturingModel(CascadeLive(reasoner, partialsStt(partialsQueued), FakeTts()))
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = model,
+          tools = listOf(toolHeldForPartials(queue, partialsQueued)),
+          subAgents = listOf(childAgent(childReasoner)),
+          afterModelCallbacks = listOf(transferAfterTyping),
+          beforeModelCallbacks = listOf(blockInput(WHAT_IS_IT)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      queue.sendRealtime(audio(CALL_THE_TOOL))
+      // The settle pause outlasts the final transcript, which the connection then drains.
+      val config =
+        RunConfig(
+          streamingMode = StreamingMode.BIDI,
+          live = LiveRunConfig(handoverDelay = 3.seconds),
+        )
+      var answeredBlock = false
+
+      val events = coroutineScope {
+        launch {
+          inCallback.await()
+          queue.sendContent(user(TRANSFER_ME))
+          // The connection queues the typed turn's end marker before adding the turn.
+          withTimeout(TIMEOUT) {
+            while (
+              model.connection.conversation().none { it.parts.any { p -> p.text == TRANSFER_ME } }
+            ) {
+              delay(10)
+            }
+          }
+          typed.complete(Unit)
+          queue.sendRealtime(audio(WHAT_IS_IT))
+        }
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, config)
+            .transformWhile { event ->
+              emit(event)
+              // Whichever agent runs after the block answers this typed turn.
+              if (!answeredBlock && event.content?.parts?.any { it.text == BLOCKED } == true) {
+                answeredBlock = true
+                queue.sendContent(user(TRANSFER_ME))
+              }
+              val answered =
+                answeredBlock && event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+              !answered && !(event.author == "child" && event.turnComplete)
+            }
+            .toList()
+        }
+      }
+
+      assertThat(events.mapNotNull { it.actions.transferToAgent }).isEmpty()
+      assertThat(childReasoner.requests).isEmpty()
+    }
+
+  /**
+   * Runs a listen-only `root_agent` that holds [heldFirst] during its first turn, then replies with
+   * [TRANSFERRING] after a newer utterance starts so a callback transfer waits for that utterance.
+   * The turn then ends and releases the held speech, or stays open if [turnStaysOpen]. [NEW_FINAL]
+   * ends that utterance once the handled release leaves it in progress (or once the transfer is
+   * read, if [turnStaysOpen]); with [cutAt], that happens only after a typed turn sent at the first
+   * matching event ends the wait, and [NEW_FINAL] must arrive within the 2-second settle pause to
+   * be drained. With [records], the run saves its audio.
+   */
+  private suspend fun runHeldSpeechReleasedWhileATransferWaits(
+    screen: BeforeModelCallback,
+    turnStaysOpen: Boolean = false,
+    cutAt: ((Event) -> Boolean)? = null,
+    typeAfterBlock: Boolean = false,
+    heldFirst: String = HELD_FIRST,
+    records: Boolean = false,
+  ): RootRun = coroutineScope {
+    val queue = LiveRequestQueue()
+    val turnStarted = CompletableDeferred<Unit>()
+    val speak = CompletableDeferred<Unit>()
+    val scripted =
+      ScriptedReasoner(
+        // The closing connection also answers the held input, newer utterance, and typed turn.
+        listOf(listOf(modelText(TRANSFERRING))) + List(6) { listOf(modelText(SECOND_ANSWER)) }
+      )
+    // The first turn replies only after the user is mid-utterance.
+    val reasoner =
+      object : Model by scripted {
+        override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+          val first = scripted.requests.isEmpty()
+          if (first) {
+            turnStarted.complete(Unit)
+            speak.await()
+          }
+          emitAll(scripted.generateContent(request, stream))
+          if (first && turnStaysOpen) awaitCancellation()
+        }
+      }
+    val childReasoner = ScriptedReasoner(List(2) { listOf(modelText(ANSWER)) })
+    val sessionService = InMemorySessionService()
+    val model = ConnectionCapturingModel(CascadeLive(reasoner, partialTextStt(), tts = null))
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = model,
+        subAgents = listOf(childAgent(childReasoner)),
+        afterModelCallbacks = listOf(transferToChildOnTransferring()),
+        beforeModelCallbacks = listOf(screen),
+      )
+    val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+    queue.sendRealtime(audio(UTTERANCE))
+    // The settle pause outlasts the final transcript, which the connection then drains.
+    val live =
+      LiveRunConfig(
+        handoverDelay = if (cutAt != null) 2.seconds else 100.milliseconds,
+        saveLiveBlob = records,
+      )
+    val finalAt: (Event) -> Boolean =
+      if (turnStaysOpen) { event -> event.outputTranscription?.text == TRANSFERRING }
+      else { event -> event.inputTranscription?.text == heldFirst }
+    var cut = false
+    var spoke = false
+    var typed = false
+    // During the open turn, an utterance is held and then a newer one starts.
+    launch {
+      turnStarted.await()
+      queue.sendRealtime(audio(heldFirst))
+      queue.sendRealtime(audio(NEW_PARTIAL))
+    }
+
+    val events =
+      withTimeout(TIMEOUT) {
+        runner
+          .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI, live = live))
+          .transformWhile { event ->
+            emit(event)
+            if (event.inputTranscription?.text == NEW_PARTIAL) speak.complete(Unit)
+            if (!cut && cutAt?.invoke(event) == true) {
+              cut = true
+              spoke = true
+              queue.sendContent(user(TRANSFER_ME))
+              launch {
+                // Wait until the typed turn ends the speech the transfer awaited.
+                waitUntil { !model.connection.speechPending }
+                queue.sendRealtime(audio(NEW_FINAL))
+              }
+            }
+            if (!spoke && finalAt(event)) {
+              spoke = true
+              if (turnStaysOpen) {
+                queue.sendRealtime(audio(NEW_FINAL))
+              } else {
+                launch {
+                  // Speaks only if the handled release left the newer utterance in progress.
+                  model.connection.settle()
+                  if (model.connection.speechPending) queue.sendRealtime(audio(NEW_FINAL))
+                }
+              }
+            }
+            // A typed turn receives a reply from whichever agent runs once the wait ends.
+            val blockEnded =
+              typeAfterBlock && event.content?.parts?.any { it.text == BLOCKED } == true
+            if (!typed && (blockEnded || event.actions.transferToAgent == "child")) {
+              typed = true
+              queue.sendContent(user(TRANSFER_ME))
+            }
+            val answered =
+              typed && event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+            !answered && !(event.author == "child" && event.turnComplete)
+          }
+          .toList()
+      }
+    RootRun(
+      events,
+      sessionService.getSession(SessionKey(APP, USER, SESSION))!!,
+      scripted.requests.toList(),
+      childReasoner.requests.toList(),
+    )
+  }
+
+  /** Before-model callback that blocks with [BLOCKED] whenever user input contains [text]. */
+  private fun blockContaining(text: String) = BeforeModelCallback { _, request ->
+    val input = request.contents.singleOrNull()?.parts?.firstNotNullOfOrNull { it.text }
+    if (input?.contains(text) == true) {
+      CallbackChoice.Break(
+        LlmResponse(content = Content(role = Role.MODEL, parts = listOf(Part(text = BLOCKED))))
+      )
+    } else {
+      CallbackChoice.Continue(request)
+    }
+  }
+
+  /** Speech-to-text that reports [NEW_PARTIAL] as partial and all other transcripts as final. */
+  private fun partialTextStt(emitted: (String) -> Unit = {}) = SpeechToText { audio ->
+    flow {
+      audio.collect { chunk ->
+        val text = chunk.blob.data!!.decodeToString()
+        emit(
+          SttEvent.Transcript(text.takeUnless { it == EMPTY_FINAL }.orEmpty(), text == NEW_PARTIAL)
+        )
+        emitted(text)
+      }
+    }
+  }
+
+  @Test
+  fun noTts_heldSpeechWhenTheCallerHangsUpMidUtterance_isStoredInOrder() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val turnStarted = CompletableDeferred<Unit>()
+      val speak = CompletableDeferred<Unit>()
+      val scripted = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      // The first turn answers once the user has started a newer utterance that never finishes.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            turnStarted.complete(Unit)
+            speak.await()
+            emitAll(scripted.generateContent(request, stream))
+          }
+        }
+      val sessionService = InMemorySessionService()
+      val runner =
+        InMemoryRunner(
+          agent =
+            LlmAgent(
+              name = "root_agent",
+              model = CascadeLive(reasoner, partialTextStt(), tts = null),
+            ),
+          appName = APP,
+          sessionService = sessionService,
+        )
+      queue.sendRealtime(audio(UTTERANCE))
+
+      coroutineScope {
+        launch {
+          turnStarted.await()
+          queue.sendRealtime(audio(HELD_FIRST))
+          queue.sendRealtime(audio(NEW_PARTIAL))
+        }
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .onEach { event ->
+              if (event.inputTranscription?.text == NEW_PARTIAL) speak.complete(Unit)
+              // Ending the turn released the held speech; the caller hangs up mid-utterance.
+              if (event.outputTranscription?.text == ANSWER && !event.partial) queue.close()
+            }
+            .toList()
+        }
+      }
+
+      val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
+      assertThat(stored).containsAtLeast("in:$UTTERANCE", "out:$ANSWER", "in:$HELD_FIRST").inOrder()
+    }
+
+  @Test
+  fun noTts_speechHeldBeforeACallbackTransfer_doesNotDropItWhenAPartialOnlySegmentEnds() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val turnStarted = CompletableDeferred<Unit>()
+      val speak = CompletableDeferred<Unit>()
+      val scripted =
+        ScriptedReasoner(
+          listOf(listOf(modelText(TRANSFERRING))) + List(3) { listOf(modelText(SECOND_ANSWER)) }
+        )
+      // The first turn speaks once the user is mid-utterance, then stays open so speech is held.
+      val reasoner =
+        object : Model by scripted {
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            val first = scripted.requests.isEmpty()
+            if (first) {
+              turnStarted.complete(Unit)
+              speak.await()
+            }
+            emitAll(scripted.generateContent(request, stream))
+            if (first) awaitCancellation()
+          }
+        }
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            val text = chunk.blob.data!!.decodeToString()
+            emit(
+              SttEvent.Transcript(if (text == PARTIAL_ONLY) "wait" else text, text == PARTIAL_ONLY)
+            )
+          }
+        }
+      }
+      val childReasoner = ScriptedReasoner(List(2) { listOf(modelText(ANSWER)) })
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, stt, tts = null),
+          subAgents = listOf(childAgent(childReasoner)),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          beforeModelCallbacks = listOf(blockInput(HELD_FIRST)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      queue.sendRealtime(audio(UTTERANCE))
+      var ended = false
+      var typed = false
+
+      val events = coroutineScope {
+        // The held speech precedes the transfer; the speech the transfer awaits has no words.
+        launch {
+          turnStarted.await()
+          queue.sendRealtime(audio(HELD_FIRST))
+          queue.sendRealtime(RealtimeInput.ActivityEnd)
+          queue.sendRealtime(audio(PARTIAL_ONLY))
+        }
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .transformWhile { event ->
+              emit(event)
+              if (event.inputTranscription?.text == "wait") speak.complete(Unit)
+              if (!ended && event.outputTranscription?.text == TRANSFERRING) {
+                ended = true
+                queue.sendRealtime(RealtimeInput.ActivityEnd)
+              }
+              // Whichever agent runs after the block answers this typed turn.
+              if (!typed && event.content?.parts?.any { it.text == BLOCKED } == true) {
+                typed = true
+                queue.sendContent(user(TRANSFER_ME))
+              }
+              val answered =
+                typed && event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+              !answered && !(event.author == "child" && event.turnComplete)
+            }
+            .toList()
+        }
+      }
+
+      assertThat(events.any { it.content?.parts?.any { p -> p.text == BLOCKED } == true }).isTrue()
+      assertThat(events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+    }
+
+  @Test
+  fun callbackTransferWhoseSpeechPassed_survivesSpeechBlockedDuringTheSettlePause() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val partialsQueued = CompletableDeferred<Unit>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("get_weather", emptyMap())),
+            listOf(modelText(TRANSFERRING)),
+            listOf(modelText(SECOND_ANSWER)),
+          )
+        )
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, partialsStt(partialsQueued), FakeTts()),
+          tools = listOf(toolHeldForPartials(queue, partialsQueued)),
+          subAgents = listOf(childAgent(childReasoner)),
+          afterModelCallbacks = listOf(transferToChildOnTransferring()),
+          beforeModelCallbacks = listOf(blockInput(FOLLOW_UP)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      queue.sendRealtime(audio(CALL_THE_TOOL))
+      // The settle pause leaves time to speak again after the reading stops.
+      val config =
+        RunConfig(
+          streamingMode = StreamingMode.BIDI,
+          live = LiveRunConfig(handoverDelay = 2.seconds),
+        )
+      var sentFinal = false
+      var spoke = false
+      var typed = false
+
+      val events =
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, config)
+            .transformWhile { event ->
+              emit(event)
+              if (!sentFinal && event.outputTranscription?.text == TRANSFERRING) {
+                sentFinal = true
+                queue.sendRealtime(audio(WHAT_IS_IT))
+              }
+              // The speech the transfer awaited passed, so this arrives during the settle pause.
+              if (!spoke && event.inputTranscription?.text == WHAT_IS_IT) {
+                spoke = true
+                queue.sendRealtime(audio(FOLLOW_UP))
+              }
+              // Whichever agent runs after the block answers this typed turn.
+              if (!typed && event.content?.parts?.any { it.text == BLOCKED } == true) {
+                typed = true
+                queue.sendContent(user(TRANSFER_ME))
+              }
+              val answered = event.outputTranscription?.text == SECOND_ANSWER && !event.partial
+              !answered && !(event.author == "child" && event.turnComplete)
+            }
+            .toList()
+        }
+
+      assertThat(events.any { it.content?.parts?.any { p -> p.text == BLOCKED } == true }).isTrue()
+      assertThat(events.mapNotNull { it.actions.transferToAgent }).containsExactly("child")
+      assertThat(childReasoner.requests).isNotEmpty()
+    }
+
+  /** Before-model callback that blocks the user input [text] with the reply [BLOCKED]. */
+  private fun blockInput(text: String) = BeforeModelCallback { _, request ->
+    if (request.contents.singleOrNull()?.parts?.firstNotNullOfOrNull { it.text } == text) {
+      CallbackChoice.Break(
+        LlmResponse(content = Content(role = Role.MODEL, parts = listOf(Part(text = BLOCKED))))
+      )
+    } else {
+      CallbackChoice.Continue(request)
+    }
+  }
+
+  /** After-model callback that replaces the output [BAD_WORDS] with [BLOCKED]. */
+  private fun blockBadWords() = AfterModelCallback { _, response ->
+    if (response.outputTranscription?.text == BAD_WORDS) {
+      response.copy(outputTranscription = Transcription(text = BLOCKED, finished = true))
+    } else {
+      response
+    }
+  }
+
+  /** Result of [speakWhileRootThinks]: the run and the requests each agent's reasoner received. */
+  private class RootRun(
+    val events: List<Event>,
+    val session: Session,
+    val rootRequests: List<LlmRequest>,
+    val childRequests: List<LlmRequest>,
+  )
+
+  /**
+   * Runs a listen-only `root_agent` with a `child` sub-agent through `Runner.runLive`, speaking
+   * [followUps] while the root's first turn is held before answering (with no speech onset and with
+   * partials only for [PARTIAL_ONLY] or [PARTIAL_THEN_FINAL]). The first turn then answers with
+   * [firstTurn] or fails with [failure], and later turns answer with [laterTurns]; the root offers
+   * [tools], and the run ends at the first event accepted by [until]. When [firstTurn] is null, the
+   * caller closes the queue instead.
+   */
+  private suspend fun speakWhileRootThinks(
+    firstTurn: List<LlmResponse>?,
+    laterTurns: List<List<LlmResponse>> = emptyList(),
+    afterModelCallbacks: List<AfterModelCallback> = emptyList(),
+    followUps: List<String> = listOf(FOLLOW_UP),
+    failure: Exception? = null,
+    tools: List<BaseTool> = emptyList(),
+    beforeToolCallbacks: List<BeforeToolCallback> = emptyList(),
+    queue: LiveRequestQueue = LiveRequestQueue(),
+    until: (Event) -> Boolean = { it.author == "child" && it.turnComplete },
+  ): RootRun = coroutineScope {
+    val thinking = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val reasoner = ScriptedReasoner(listOfNotNull(firstTurn) + laterTurns)
+    val heldReasoner =
+      object : Model by reasoner {
+        override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+          val first = reasoner.requests.isEmpty()
+          thinking.complete(Unit)
+          release.await()
+          if (first && failure != null) throw failure
+          emitAll(reasoner.generateContent(request, stream))
+        }
+      }
+    val followUpsHeard = CompletableDeferred<Unit>()
+    val stt = SpeechToText { audio ->
+      flow {
+        audio.collect { chunk ->
+          val text = chunk.blob.data!!.decodeToString()
+          if (text == PARTIAL_ONLY) {
+            emit(SttEvent.Transcript("wait", partial = true))
+          } else if (text == PARTIAL_THEN_FINAL) {
+            emit(SttEvent.Transcript("and", partial = true))
+            emit(SttEvent.Transcript(FOLLOW_UP, partial = false))
+          } else {
+            emit(SttEvent.Transcript(text, partial = false))
+          }
+          if (text == followUps.last()) followUpsHeard.complete(Unit)
+        }
+      }
+    }
+    val model = ConnectionCapturingModel(CascadeLive(heldReasoner, stt, tts = null))
+    val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+    val sessionService = InMemorySessionService()
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = model,
+        tools = tools,
+        subAgents = listOf(childAgent(childReasoner)),
+        afterModelCallbacks = afterModelCallbacks,
+        beforeToolCallbacks = beforeToolCallbacks,
+      )
+    val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+    queue.sendRealtime(audio(UTTERANCE))
+    launch {
+      withTimeout(TIMEOUT) { thinking.await() }
+      // Each follow-up is its own segment, so a partial-only follow-up ends with its segment.
+      for (followUp in followUps) {
+        queue.sendRealtime(audio(followUp))
+        queue.sendRealtime(RealtimeInput.ActivityEnd)
+      }
+      withTimeout(TIMEOUT) { followUpsHeard.await() }
+      model.connection.settle()
+      if (firstTurn == null) queue.close() else release.complete(Unit)
+    }
+    val events = mutableListOf<Event>()
+    withTimeout(TIMEOUT) {
+      val unused =
+        runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+          events += event
+          until(event)
+        }
+    }
+    RootRun(
+      events,
+      sessionService.getSession(SessionKey(APP, USER, SESSION))!!,
+      reasoner.requests.toList(),
+      childReasoner.requests.toList(),
+    )
+  }
+
+  @Test
   fun receive_reportsCloseInsteadOfSpinning() =
     runBlocking<Unit> {
       val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))))
@@ -3329,7 +6113,7 @@ class CascadeLiveConnectionTest {
   private suspend fun connect(
     reasoner: Model,
     stt: SpeechToText = FakeStt(),
-    tts: TextToSpeech = FakeTts(),
+    tts: TextToSpeech? = FakeTts(),
     request: LlmRequest = LlmRequest(),
   ): CascadeLiveConnection =
     CascadeLiveConnection(request, reasoner, stt, tts, currentCoroutineContext())
@@ -3469,13 +6253,33 @@ class CascadeLiveConnectionTest {
     private const val MAX_EVENTS = 20
     private const val FOLLOW_UP = "and tomorrow"
     private const val SPOKEN_FOLLOW_UP = "and the day after"
+    private const val AND_FRIDAY = "and Friday"
+    private const val BAD_WORDS = "Bad words."
+    private const val BLOCKED = "Blocked."
+    /** Audio that the root's test speech-to-text reads as a single partial transcript only. */
+    private const val PARTIAL_ONLY = "<partial only>"
+    /** Audio that makes the test speech-to-text fail. */
+    private const val STT_FAILS = "<stt fails>"
+    /**
+     * Audio that the root's test speech-to-text reads as a partial transcript, then [FOLLOW_UP] as
+     * final.
+     */
+    private const val PARTIAL_THEN_FINAL = "<partial then final>"
+    private const val SECOND_ANSWER = "Rain on both."
     private const val CALL_THE_TOOL = "call the tool"
     private const val WHAT_IS_IT = "what is it"
     private const val TRANSFERRING = "Transferring."
     private const val HOLD_ON = "Hold on."
     private const val TRANSFER_ME = "transfer me"
+    private const val SCREENING_FAILED = "screening failed"
     /** Audio that the test speech-to-text reads as speech onset and two partial transcripts. */
     private const val PARTIALS = "<partials>"
+    private const val MORE_PARTIALS = "<more partials>"
+    private const val MORE_PARTIAL_TEXT = "what is i"
+    private const val HELD_FIRST = "it is cold"
+    private const val NEW_PARTIAL = "and"
+    private const val NEW_FINAL = "and on Friday"
+    private const val EMPTY_FINAL = "<empty final>"
 
     private fun audioConfig() =
       RunConfig(
@@ -3497,6 +6301,16 @@ class CascadeLiveConnectionTest {
       mapNotNull { event ->
         event.outputTranscription?.let { Triple(it.text, it.finished, event.partial) }
       }
+
+    /** The stored session as input and output transcriptions, calls, and responses, in order. */
+    private fun Session.stored(): List<String> = events.flatMap { event ->
+      listOfNotNull(
+        event.inputTranscription?.takeIf { it.finished == true }?.let { "in:${it.text}" },
+        event.outputTranscription?.takeIf { it.finished == true }?.let { "out:${it.text}" },
+      ) +
+        event.functionCalls().map { "call:${it.name}" } +
+        event.functionResponses().map { "response:${it.name}" }
+    }
 
     private fun Content?.hasMedia(): Boolean =
       this?.parts?.any { it.fileData != null || it.inlineData != null } == true
