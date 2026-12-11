@@ -229,6 +229,18 @@ private class AsksOnItems(override val name: String, private val asking: Set<Lon
   }
 }
 
+/** Waits for output, ending its first run of each item in [waiting] without one; counts runs. */
+private class WaitsOnItems(override val name: String, private val waiting: Set<Long>) : Node {
+  override val waitForOutput: Boolean = true
+  val runsByItem = mutableMapOf<Any?, Int>()
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    val runs = (runsByItem[nodeInput] ?: 0) + 1
+    runsByItem[nodeInput] = runs
+    if (nodeInput !in waiting || runs > 1) emit("done-$nodeInput")
+  }
+}
+
 /** Dispatches [child] concurrently once per input item and emits the results in input order. */
 private class DispatchEachConcurrently(override val name: String, private val child: Node) : Node {
   override val rerunOnResume: Boolean = true
@@ -2747,6 +2759,52 @@ class WorkflowHitlTest {
     assertEquals(mapOf<Any?, Int>(1L to 1, 2L to 1, 3L to 1), runsBeforeAnswer)
     assertEquals(mapOf<Any?, Int>(1L to 1, 2L to 1, 3L to 1), worker.runsByItem)
     assertEquals(listOf("done-1", "two", "done-3"), events.replyInput())
+  }
+
+  @Test
+  fun parallelNode_itemLeftWaiting_runsTheNextNodeOnlyOnceTheItemOutputs() {
+    // Arrange: item 2 ends its first run without the output it waits for.
+    val worker = WaitsOnItems("worker", waiting = setOf(2L))
+    val session = WorkflowSession(fanOutWorkflow(parallelNode(worker)))
+    val firstEvents = session.turn(userMessage("go"))
+
+    // Act
+    val events = session.turn(userMessage("more"))
+
+    // Assert: the parallel node output nothing until item 2 had its output.
+    assertTrue(firstEvents.none { it.nodeInfo?.path == "wf@1/reply@1" })
+    assertEquals(listOf("done-1", "done-2", "done-3"), events.replyInput())
+  }
+
+  @Test
+  fun parallelNode_chatAgentItems_outputNoListAndRunNoNextNode() {
+    // Arrange: a chat agent replies without ever producing an output, as in the graph itself.
+    val chat =
+      LlmAgent(
+        name = "worker",
+        model = DummyModel("model") { flowOf(LlmResponse(content = modelMessage("Hi."))) },
+        mode = AgentMode.CHAT,
+      )
+    val session = WorkflowSession(fanOutWorkflow(parallelNode(chat)))
+
+    // Act
+    val events = session.turn(userMessage("go"))
+
+    // Assert: every item replied, but the parallel node waits, so `reply` never runs.
+    assertEquals(3, events.count { it.content?.text() == "Hi." })
+    assertTrue(events.none { it.nodeInfo?.path == "wf@1/reply@1" })
+  }
+
+  @Test
+  fun parallelNodeUnderCap_itemLeftWaiting_startsNoQueuedItem() {
+    val worker = WaitsOnItems("worker", waiting = setOf(1L))
+    val session = WorkflowSession(fanOutWorkflow(parallelNode(worker, maxParallelWorkers = 1)))
+
+    val events = session.turn(userMessage("go"))
+
+    // Assert: as after an interrupt, items 2 and 3 wait for item 1 instead of starting.
+    assertTrue(events.none { it.nodeInfo?.path == "wf@1/reply@1" })
+    assertEquals(mapOf<Any?, Int>(1L to 1), worker.runsByItem)
   }
 
   @Test

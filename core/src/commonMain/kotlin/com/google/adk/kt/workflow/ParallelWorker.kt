@@ -48,9 +48,11 @@ import kotlinx.coroutines.sync.Semaphore
  * taking [Content], is read as JSON so a JSON list fans out; text that is not JSON arrives as a
  * string. Any other non-list input runs as a single item.
  *
- * The returned node takes [node]'s name, description, [Node.stateSchema] and
+ * The returned node takes [node]'s name, description, [Node.stateSchema], [Node.waitForOutput] and
  * [Node.requiresAllPredecessors], and declares no input or output schema. [node]'s [Node.config]
- * and schemas apply to each item; the fan-out itself has a default [NodeConfig].
+ * and schemas apply to each item; the fan-out itself has a default [NodeConfig]. An item that ends
+ * without the output it waits for, such as a task whose caller hung up, leaves the returned node
+ * waiting with no output.
  *
  * @param node Single-item node to execute for each list element.
  * @param maxParallelWorkers Maximum number of items to run concurrently; `null` means no limit.
@@ -82,6 +84,9 @@ internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: I
   override val rerunOnResume: Boolean = true
   override val stateSchema: Schema? = node.stateSchema
 
+  override val waitForOutput: Boolean
+    get() = node.waitForOutput
+
   override val requiresAllPredecessors: Boolean
     get() = node.requiresAllPredecessors
 
@@ -93,13 +98,21 @@ internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: I
 /** Executes [worker] concurrently for each item in a list input and collects outputs in order. */
 internal class ParallelWorker(private val worker: Node, private val maxParallelWorkers: Int?) {
 
-  /** Maps [worker] over [nodeInput]: a list, a text-only [Content] read as JSON, or one item. */
-  suspend fun mapOverItems(context: Context, nodeInput: Any?): List<Any?> {
+  /**
+   * Maps [worker] over [nodeInput]: a list, a text-only [Content] read as JSON, or one item.
+   * Returns `null`, no output, while an item still waits for its output, so the caller waits too.
+   */
+  suspend fun mapOverItems(context: Context, nodeInput: Any?): List<Any?>? {
     val input = if (nodeInput is Content) unwrapContent(nodeInput) else nodeInput
     val items = if (input is List<*>) input else listOf(input)
     if (items.isEmpty()) return emptyList()
-    return FanOut(context, items).run().map { it.output }
+    val itemContexts = FanOut(context, items).run()
+    return if (itemContexts.any(::stillWaits)) null else itemContexts.map { it.output }
   }
+
+  /** Whether [item] ended without the output or route that [worker] waits for. */
+  private fun stillWaits(item: Context): Boolean =
+    worker.waitForOutput && !item.hasProducedOutput && item.routes == null
 
   /**
    * Reads a text-only [content], such as a user message, as JSON so a JSON list fans out, unless
@@ -122,7 +135,7 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
 
   /**
    * One fan-out over [items]. An item that fails or cancels itself cancels the others; after an
-   * interrupt, items waiting for a slot don't start and running ones finish.
+   * interrupt or a waiting item, items waiting for a slot don't start and running ones finish.
    */
   // The item coroutines share tasks, finished, firstStopped and interrupted, all within run()'s
   // coroutineScope: tasks is complete before any item starts (LAZY), and the others are atomics.
@@ -159,8 +172,8 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
       val state = ctx.requireNodeState()
       if (state.failure != null) {
         stopOthers(index)
-      } else if (state.interruptIds.isNotEmpty()) {
-        // Queued items no longer start; running ones finish so their interrupt ids merge.
+      } else if (state.interruptIds.isNotEmpty() || stillWaits(ctx)) {
+        // Queued items no longer start; running ones finish so their outcomes merge.
         interrupted.store(true)
       }
       return ctx
@@ -181,7 +194,7 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
           limit.acquire()
           task.invokeOnCompletion { limit.release() }
         }
-        // An interrupt stops only items that had to wait for a slot.
+        // An interrupt or a waiting item stops only items that had to wait for a slot.
         val queued = maxParallelWorkers != null && index >= maxParallelWorkers
         if (firstStopped.load() == -1 && !(queued && interrupted.load())) task.start()
         else task.cancel()
@@ -204,7 +217,7 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
               return@mapNotNull it
             }
             // Only an item that cancelled itself propagates its cancellation, not a queued item
-            // cancelled after an interrupt or a failure.
+            // cancelled after an interrupt, a waiting item or a failure.
             if (firstStopped.load() == index && ownCancellation == null) ownCancellation = e
             null
           }
