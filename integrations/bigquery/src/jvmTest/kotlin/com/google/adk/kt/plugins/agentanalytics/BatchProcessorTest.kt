@@ -18,7 +18,9 @@ package com.google.adk.kt.plugins.agentanalytics
 
 import java.time.Duration as JavaDuration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
 import java.util.logging.LogRecord
@@ -43,14 +45,19 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 class BatchProcessorTest {
 
@@ -226,6 +233,134 @@ class BatchProcessorTest {
   }
 
   @Test
+  fun partialResult_retriesOnlyTheRowsLeftAndCountsItsDropsOnce(): Unit = runBlocking {
+    val rows = (0..2).map(::row)
+    val tooLarge = mapOf(BatchProcessor.ROW_TOO_LARGE to 1)
+    val writer =
+      FakeRowWriter(WriteResult.Partial(tooLarge, retryRows = listOf(rows[2])), WriteResult.Written)
+    val processor = processor(writer, batchSize = 3, retryConfig = noDelayRetries(maxRetries = 3))
+    for (row in rows) processor.append(row, isTerminal = false)
+
+    processor.flush()
+
+    assertEquals(listOf(rows, listOf(rows[2])), writer.batches)
+    assertSame(rows[2], writer.batches[1].single())
+    assertEquals(mapOf(BatchProcessor.ROW_TOO_LARGE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun partialResult_withNoRowsLeft_finishesTheBatchWithoutAnotherWrite(): Unit = runBlocking {
+    val rejected = mapOf(BatchProcessor.NON_RETRYABLE to 1)
+    val writer = FakeRowWriter(WriteResult.Partial(rejected))
+    val processor = processor(writer, batchSize = 2, retryConfig = noDelayRetries(maxRetries = 3))
+    repeat(2) { processor.append(row(it), isTerminal = false) }
+
+    processor.flush()
+
+    assertEquals(1, writer.batches.size)
+    assertEquals(mapOf(BatchProcessor.NON_RETRYABLE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun partialResult_whoseRetriesRunOut_dropsOnlyTheRowsStillLeft(): Unit = runBlocking {
+    val rows = (0..2).map(::row)
+    val tooLarge = mapOf(BatchProcessor.ROW_TOO_LARGE to 1)
+    val writer =
+      FakeRowWriter(
+        WriteResult.Partial(tooLarge, retryRows = rows.drop(1)),
+        WriteResult.Partial(retryRows = listOf(rows[2])),
+        WriteResult.Retryable,
+      )
+    val processor = processor(writer, batchSize = 3, retryConfig = noDelayRetries(maxRetries = 2))
+    for (row in rows) processor.append(row, isTerminal = false)
+
+    processor.flush()
+
+    assertEquals(listOf(3, 2, 1), writer.batches.map { it.size })
+    assertEquals(
+      mapOf(BatchProcessor.ROW_TOO_LARGE to 1L, BatchProcessor.RETRY_EXHAUSTED to 1L),
+      drops.snapshot().nonZero(),
+    )
+  }
+
+  @Test
+  fun flush_whileARowOfAPartialResultIsRetried_waitsForIt(): Unit = runBlocking {
+    val scheduler = TestCoroutineScheduler()
+    val retry = CompletableDeferred<Unit>()
+    val writer =
+      object : RowWriter {
+        var writes = 0
+
+        override suspend fun write(rows: List<Map<String, Any?>>): WriteResult {
+          // Drops the row appended after the flush and leaves the row before it to retry.
+          if (writes++ == 0) {
+            return WriteResult.Partial(mapOf(BatchProcessor.ROW_TOO_LARGE to 1), rows.take(1))
+          }
+          retry.await()
+          return WriteResult.Written
+        }
+
+        override fun release() {}
+
+        override fun close() {}
+      }
+    val processor =
+      processor(
+        writer,
+        batchSize = 2,
+        retryConfig = noDelayRetries(maxRetries = 3),
+        context = StandardTestDispatcher(scheduler),
+      )
+    processor.append(row(0), isTerminal = false)
+    // Undispatched, so the flush takes its target before row 1 is appended.
+    val flush = launch(start = CoroutineStart.UNDISPATCHED) { processor.flush() }
+    processor.append(row(1), isTerminal = false)
+
+    scheduler.runCurrent()
+    yield()
+    val completedBeforeTheRetry = flush.isCompleted
+    assertTrue(retry.complete(Unit))
+    scheduler.runCurrent()
+
+    withTimeout(5.seconds) { flush.join() }
+    assertFalse(completedBeforeTheRetry)
+    assertEquals(2, writer.writes)
+  }
+
+  @Test
+  fun shutdown_afterTheTimeoutWhileARowOfAPartialResultIsRetried_countsEachRowOnce(): Unit =
+    runBlocking {
+      val retrying = CompletableDeferred<Unit>()
+      val writer =
+        object : RowWriter {
+          var writes = 0
+
+          override suspend fun write(rows: List<Map<String, Any?>>): WriteResult {
+            if (writes++ == 0) {
+              return WriteResult.Partial(mapOf(BatchProcessor.ROW_TOO_LARGE to 1), rows.drop(1))
+            }
+            val unused = retrying.complete(Unit)
+            awaitCancellation()
+          }
+
+          override fun release() {}
+
+          override fun close() {}
+        }
+      val processor = processor(writer, batchSize = 2, retryConfig = noDelayRetries(maxRetries = 3))
+      repeat(2) { processor.append(row(it), isTerminal = false) }
+      withTimeout(5.seconds) { retrying.await() }
+
+      processor.shutdown(100.milliseconds)
+
+      // The row being retried times out; the row dropped before it is not counted again.
+      assertEquals(
+        mapOf(BatchProcessor.ROW_TOO_LARGE to 1L, BatchProcessor.SHUTDOWN_TIMEOUT to 1L),
+        drops.snapshot().nonZero(),
+      )
+    }
+
+  @Test
   fun droppedResult_isCountedWithoutRetrying(): Unit = runBlocking {
     val writer = FakeRowWriter(WriteResult.Dropped(BatchProcessor.PERMISSION_DENIED))
     val processor = processor(writer, retryConfig = noDelayRetries(maxRetries = 3))
@@ -298,6 +433,91 @@ class BatchProcessorTest {
   }
 
   @Test
+  fun flush_waitsForThePreparationBeforeTheWrite(): Unit = runBlocking {
+    val prepareStarted = CompletableDeferred<Unit>()
+    val isReady = CompletableDeferred<Boolean>()
+    val writer = FakeRowWriter()
+    val processor =
+      processor(
+        writer,
+        prepare = {
+          val unused = prepareStarted.complete(Unit)
+          isReady.await()
+        },
+      )
+    processor.append(row(0), isTerminal = false)
+
+    val flush = launch { processor.flush() }
+    withTimeout(5.seconds) { prepareStarted.await() }
+    // The flush runs on this event loop until it waits for the row.
+    yield()
+    assertFalse(flush.isCompleted)
+    assertEquals(emptyList(), writer.batches)
+    assertTrue(isReady.complete(true))
+
+    withTimeout(5.seconds) { flush.join() }
+    assertEquals(listOf(listOf(row(0))), writer.batches)
+  }
+
+  @Test
+  fun prepareThatReturnsFalse_dropsTheBatchAsSetupUnavailableWithoutWritingIt(): Unit =
+    runBlocking {
+      val writer = FakeRowWriter()
+      val processor = processor(writer, batchSize = 2, prepare = { false })
+      repeat(2) { processor.append(row(it), isTerminal = false) }
+
+      withTimeout(5.seconds) { processor.flush() }
+
+      assertEquals(emptyList(), writer.batches)
+      assertEquals(mapOf(BatchProcessor.SETUP_UNAVAILABLE to 2L), drops.snapshot().nonZero())
+    }
+
+  @Test
+  fun prepareThatReturnsTrueAfterFalse_writesTheNextBatch(): Unit = runBlocking {
+    val answers = ArrayDeque(listOf(false, true))
+    val writer = FakeRowWriter()
+    val processor = processor(writer, prepare = { answers.removeFirst() })
+    processor.append(row(0), isTerminal = false)
+    withTimeout(5.seconds) { processor.flush() }
+
+    processor.append(row(1), isTerminal = false)
+    withTimeout(5.seconds) { processor.flush() }
+
+    assertEquals(listOf(listOf(row(1))), writer.batches)
+    assertEquals(mapOf(BatchProcessor.SETUP_UNAVAILABLE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun prepareException_dropsItsBatchAndLaterRowsAreStillWritten(): Unit = runBlocking {
+    val writer = FakeRowWriter()
+    val processor = processor(writer, prepare = failingOnce(IllegalStateException("boom")))
+    processor.append(row(0), isTerminal = false)
+    withTimeout(5.seconds) { processor.flush() }
+
+    processor.append(row(1), isTerminal = false)
+    withTimeout(5.seconds) { processor.flush() }
+
+    assertEquals(listOf(listOf(row(1))), writer.batches)
+    assertEquals(mapOf(BatchProcessor.SETUP_UNAVAILABLE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun prepareCancelledFromOutside_dropsItsBatchAndLaterRowsAreStillWritten(): Unit = runBlocking {
+    // A cancelled call throws CancellationException although the worker is still active.
+    val cancelled = CancellationException("call cancelled")
+    val writer = FakeRowWriter()
+    val processor = processor(writer, prepare = failingOnce(cancelled))
+    processor.append(row(0), isTerminal = false)
+    withTimeout(5.seconds) { processor.flush() }
+
+    processor.append(row(1), isTerminal = false)
+    withTimeout(5.seconds) { processor.flush() }
+
+    assertEquals(listOf(listOf(row(1))), writer.batches)
+    assertEquals(mapOf(BatchProcessor.SETUP_UNAVAILABLE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
   fun shutdown_writesTheQueuedRows() {
     val writer = FakeRowWriter()
     val processor = processor(writer, batchSize = 2)
@@ -353,6 +573,82 @@ class BatchProcessorTest {
   }
 
   @Test
+  fun shutdown_afterTheTimeoutDuringThePreparation_cancelsItAndDropsTheRowsLeft(): Unit =
+    runBlocking {
+      val prepareStarted = CompletableDeferred<Unit>()
+      val prepareCancelled = CompletableDeferred<Unit>()
+      val writer = FakeRowWriter()
+      val processor =
+        processor(
+          writer,
+          prepare = {
+            val unusedStarted = prepareStarted.complete(Unit)
+            try {
+              awaitCancellation()
+            } finally {
+              val unusedCancelled = prepareCancelled.complete(Unit)
+            }
+          },
+        )
+      processor.append(row(0), isTerminal = false)
+      withTimeout(5.seconds) { prepareStarted.await() }
+      processor.append(row(1), isTerminal = false)
+
+      processor.shutdown(100.milliseconds)
+
+      withTimeout(5.seconds) { prepareCancelled.await() }
+      assertEquals(emptyList(), writer.batches)
+      // The row whose batch was being prepared for and the row behind it.
+      assertEquals(mapOf(BatchProcessor.SHUTDOWN_TIMEOUT to 2L), drops.snapshot().nonZero())
+    }
+
+  @Test
+  fun shutdown_afterTheTimeout_doesNotWriteABatchWhosePreparationEndsLate(): Unit = runBlocking {
+    val worker = CompletableDeferred<Job>()
+    val release = CompletableDeferred<Unit>()
+    val writer = FakeRowWriter()
+    val processor = processor(writer, prepare = unstoppablePrepare(worker, release))
+    processor.append(row(0), isTerminal = false)
+    val workerJob = withTimeout(5.seconds) { worker.await() }
+
+    processor.shutdown(100.milliseconds)
+    assertTrue(release.complete(Unit))
+    withTimeout(5.seconds) { workerJob.join() }
+
+    // The shutdown counted the row as dropped, so it must not be written as well.
+    assertEquals(emptyList(), writer.batches)
+    assertEquals(mapOf(BatchProcessor.SHUTDOWN_TIMEOUT to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun shutdown_afterTheTimeout_doesNotWriteABatchPreparedBeforeTheWorkerIsCancelled(): Unit =
+    runBlocking {
+      val worker = CompletableDeferred<Job>()
+      val release = CompletableDeferred<Unit>()
+      val writer = FakeRowWriter()
+      val processor = processor(writer, prepare = unstoppablePrepare(worker, release))
+      processor.append(row(0), isTerminal = false)
+      val workerJob = withTimeout(5.seconds) { worker.await() }
+      val workerEnded = CountDownLatch(1)
+      val unused = workerJob.invokeOnCompletion { workerEnded.countDown() }
+      val stopping = Thread.currentThread()
+      // The shutdown logs the rows that it gave up on, and only then cancels the worker.
+      val endThePreparation: (LogRecord) -> Unit = {
+        if (Thread.currentThread() === stopping) {
+          val unusedReleased = release.complete(Unit)
+          val unusedEnded = workerEnded.await(5, TimeUnit.SECONDS)
+        }
+      }
+
+      withLogListener(endThePreparation) { processor.shutdown(100.milliseconds) }
+
+      // The worker, not yet cancelled, must not write the row that the shutdown counted as dropped.
+      assertTrue(release.isCompleted)
+      assertEquals(emptyList(), writer.batches)
+      assertEquals(mapOf(BatchProcessor.SHUTDOWN_TIMEOUT to 1L), drops.snapshot().nonZero())
+    }
+
+  @Test
   fun shutdown_interrupted_dropsTheRowsLeftAsCancelled(): Unit = runBlocking {
     val writer = FakeRowWriter(gate = CompletableDeferred())
     val processor = processor(writer)
@@ -398,6 +694,20 @@ class BatchProcessorTest {
     val elapsed = measureTime { processor.shutdown(DRAIN_TIMEOUT) }
 
     assertTrue(elapsed < 5.seconds, "took $elapsed")
+  }
+
+  @Test
+  fun shutdown_withNothingAppended_doesNotPrepare() {
+    val preparations = AtomicInteger()
+    val countingPrepare: suspend () -> Boolean = {
+      preparations.incrementAndGet()
+      true
+    }
+    val processor = processor(FakeRowWriter(), prepare = countingPrepare)
+
+    processor.shutdown(DRAIN_TIMEOUT)
+
+    assertEquals(0, preparations.get())
   }
 
   @Test
@@ -469,8 +779,10 @@ class BatchProcessorTest {
         BatchProcessor.QUEUE_FULL,
         BatchProcessor.RETRY_EXHAUSTED,
         BatchProcessor.NON_RETRYABLE,
+        BatchProcessor.ROW_TOO_LARGE,
         BatchProcessor.PERMISSION_DENIED,
         BatchProcessor.NOT_FOUND,
+        BatchProcessor.SETUP_UNAVAILABLE,
         BatchProcessor.UNEXPECTED_ERROR,
         BatchProcessor.SHUTDOWN_TIMEOUT,
         BatchProcessor.SHUTDOWN_CANCELLED,
@@ -511,6 +823,7 @@ class BatchProcessorTest {
     retryConfig: RetryConfig = RetryConfig(maxRetries = 0),
     idleTimeout: Duration = 1.minutes,
     context: CoroutineContext = Dispatchers.Default,
+    prepare: suspend () -> Boolean = { true },
   ) =
     BatchProcessor(
         writer = writer,
@@ -521,8 +834,28 @@ class BatchProcessorTest {
         context = context,
         drops = drops,
         idleTimeout = idleTimeout,
+        prepare = prepare,
       )
       .also { processors += it }
+
+  /** Returns a preparation that throws [failure] the first time and succeeds after that. */
+  private fun failingOnce(failure: Throwable): suspend () -> Boolean {
+    val attempts = AtomicInteger()
+    return { if (attempts.getAndIncrement() == 0) throw failure else true }
+  }
+
+  /**
+   * Returns a preparation that puts the job of its worker in [worker] and then, like a blocking
+   * call, succeeds once [release] completes, even if the worker is cancelled meanwhile.
+   */
+  private fun unstoppablePrepare(
+    worker: CompletableDeferred<Job>,
+    release: CompletableDeferred<Unit>,
+  ): suspend () -> Boolean = {
+    val unused = worker.complete(currentCoroutineContext().job)
+    withContext(NonCancellable) { release.await() }
+    true
+  }
 
   private fun noDelayRetries(maxRetries: Int) =
     RetryConfig(
@@ -536,10 +869,16 @@ class BatchProcessorTest {
   /** Returns the records the processor logs while [block] runs. */
   private fun logRecordsDuring(block: () -> Unit): List<LogRecord> {
     val records = CopyOnWriteArrayList<LogRecord>()
+    withLogListener({ records += it }, block)
+    return records
+  }
+
+  /** Runs [block]; [listener] gets each record the processor logs, in the thread that logs it. */
+  private fun withLogListener(listener: (LogRecord) -> Unit, block: () -> Unit) {
     val handler =
       object : Handler() {
         override fun publish(record: LogRecord?) {
-          if (record != null) records += record
+          if (record != null) listener(record)
         }
 
         override fun flush() {}
@@ -553,7 +892,6 @@ class BatchProcessorTest {
     } finally {
       julLogger.removeHandler(handler)
     }
-    return records
   }
 
   private fun Map<String, Long>.nonZero(): Map<String, Long> = filterValues { it > 0 }

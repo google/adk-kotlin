@@ -20,9 +20,13 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.apps.App
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
+import com.google.adk.kt.callbacks.OnModelErrorCallback
+import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.CacheMetadata
@@ -70,6 +74,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
+import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import java.util.logging.SimpleFormatter
@@ -87,15 +92,19 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.joinAll
@@ -103,6 +112,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import org.mockito.kotlin.any
 import org.mockito.kotlin.check
@@ -147,8 +157,8 @@ class BigQueryAgentAnalyticsPluginTest {
     val result = plugin.beforeRun(invocationContext)
 
     assertEquals(CallbackChoice.Continue(Unit), result)
-    verify(mockBigQuery).getTable(tableId)
     val row = capturedRows().single()
+    verify(mockBigQuery).getTable(tableId)
     assertEquals("INVOCATION_STARTING", row["event_type"])
     assertEquals("test_agent", row["agent"])
     assertEquals("test_user_id", row["user_id"])
@@ -164,6 +174,7 @@ class BigQueryAgentAnalyticsPluginTest {
     val result = plugin.beforeRun(invocationContext)
 
     assertEquals(CallbackChoice.Continue(Unit), result)
+    val row = capturedRows().single()
     verify(mockBigQuery).getTable(tableId)
     verify(mockBigQuery)
       .create(
@@ -179,7 +190,6 @@ class BigQueryAgentAnalyticsPluginTest {
           assertEquals(BigQuerySchema.getDefaultClusteringFields(), definition.clustering?.fields)
         }
       )
-    val row = capturedRows().single()
     assertEquals("INVOCATION_STARTING", row["event_type"])
     assertEquals("test_agent", row["agent"])
     assertEquals("test_user_id", row["user_id"])
@@ -348,6 +358,7 @@ class BigQueryAgentAnalyticsPluginTest {
 
     plugin.beforeRun(invocationContext)
     plugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { plugin.flush() }
 
     verify(mockBigQuery, times(1)).getTable(tableId)
   }
@@ -371,8 +382,8 @@ class BigQueryAgentAnalyticsPluginTest {
 
     plugin.beforeRun(invocationContext)
 
-    verify(mockBigQuery).getTable(tableId)
     assertTrue(capturedRows().isEmpty())
+    verify(mockBigQuery).getTable(tableId)
   }
 
   @Test
@@ -418,6 +429,7 @@ class BigQueryAgentAnalyticsPluginTest {
 
     val jobs = List(10) { launch(Dispatchers.Default) { plugin.beforeRun(invocationContext) } }
     jobs.joinAll()
+    withTimeout(5.seconds) { plugin.flush() }
 
     verify(mockBigQuery, times(1)).getTable(tableId)
   }
@@ -431,11 +443,13 @@ class BigQueryAgentAnalyticsPluginTest {
     whenever(mockBigQuery.getTable(tableId)).thenThrow(RuntimeException("Bq Error"))
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     clearInvocations(mockBigQuery)
     testTimeSource += 5.seconds
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     verify(mockBigQuery, never()).getTable(any())
   }
@@ -449,13 +463,66 @@ class BigQueryAgentAnalyticsPluginTest {
     whenever(mockBigQuery.getTable(tableId)).thenThrow(RuntimeException("Bq Error"))
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     clearInvocations(mockBigQuery)
     testTimeSource += 11.seconds
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     verify(mockBigQuery, times(1)).getTable(tableId)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun failedSetup_dropsRowsLoggedBeforeItsRetryWithoutUploadingTheirParts(): Unit = runBlocking {
+    val offloader = TestOffloader()
+    val offloadPlugin =
+      newPlugin(config.copy(gcsBucketName = "my-bucket"), createOffloader = { offloader })
+    whenever(mockBigQuery.getTable(any<TableId>())).thenThrow(BigQueryException(503, "unavailable"))
+    val imageMessage =
+      Content(
+        role = "user",
+        parts = listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))),
+      )
+    offloadPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { offloadPlugin.flush() }
+
+    offloadPlugin.onUserMessage(invocationContext, imageMessage)
+
+    assertTrue(capturedRows(offloadPlugin).isEmpty())
+    assertEquals(emptyList(), offloader.paths)
+    assertEquals(mapOf("setup_unavailable" to 2L), offloadPlugin.getDropStats().nonZero())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeRun_returnsImmediatelyWhileTableSetupBlocks(): Unit = runBlocking {
+    val setupStarted = CountDownLatch(1)
+    val releaseSetup = CountDownLatch(1)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenAnswer {
+      setupStarted.countDown()
+      releaseSetup.await()
+      mockTable
+    }
+    val writer = RecordingRowWriter()
+    val backgroundPlugin = newPlugin(writer = writer, ioContext = Dispatchers.IO)
+
+    val callback = launch(Dispatchers.Default) { backgroundPlugin.beforeRun(invocationContext) }
+    try {
+      eventually { setupStarted.count == 0L }
+      // The callback returns although the table setup that its row waits for is still blocked.
+      withTimeout(5.seconds) { callback.join() }
+      assertTrue(writer.rows.isEmpty())
+    } finally {
+      releaseSetup.countDown()
+    }
+
+    assertEquals(
+      listOf<Any?>("INVOCATION_STARTING"),
+      capturedRows(backgroundPlugin, writer).map { it["event_type"] },
+    )
   }
 
   @Test
@@ -1033,32 +1100,74 @@ class BigQueryAgentAnalyticsPluginTest {
     whenever(mockBigQuery.update(any<TableInfo>())).thenThrow(BigQueryException(403, "denied"))
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
     testTimeSource += 11.seconds
     testPlugin.beforeRun(invocationContext)
 
-    verify(mockBigQuery, times(2)).update(any<TableInfo>())
     assertTrue(capturedRows(testPlugin).isEmpty())
+    verify(mockBigQuery, times(2)).update(any<TableInfo>())
   }
 
   @Test
   @Suppress("CheckReturnValue")
   fun cancelledViewCreation_stopsTheViewsAndRetriesSetupOnTheNextCallback(): Unit = runBlocking {
-    val testPlugin = newPlugin(config.copy(createViews = true), timeSource = TestTimeSource())
+    val writer = RecordingRowWriter()
+    val viewsConfig = config.copy(createViews = true, shutdownTimeout = Duration.ofMillis(100))
+    val testPlugin = newPlugin(viewsConfig, writer, ioContext = Dispatchers.IO)
     whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
-    val run = launch(start = CoroutineStart.LAZY) { testPlugin.beforeRun(invocationContext) }
+    val viewsStarted = AtomicInteger()
+    val releaseViews = CountDownLatch(1)
     stubViewQueries {
-      run.cancel()
+      viewsStarted.incrementAndGet()
+      releaseViews.await()
       null
     }
-
-    run.join()
-    verifyViewQueries(count = 1)
-    stubViewQueries { null }
+    testPlugin.beforeRun(invocationContext)
+    try {
+      // As many views as are created at once.
+      eventually { viewsStarted.get() == 4 }
+      // The close gives up on the setup after its timeout and cancels it.
+      testPlugin.close()
+    } finally {
+      releaseViews.countDown()
+    }
     testPlugin.beforeRun(invocationContext)
 
-    assertTrue(run.isCancelled)
+    assertEquals(1, capturedRows(testPlugin, writer).size)
+    assertEquals(mapOf(BatchProcessor.SHUTDOWN_TIMEOUT to 1L), testPlugin.getDropStats().nonZero())
     verify(mockBigQuery, times(2)).getTable(any<TableId>())
-    assertEquals(1, capturedRows(testPlugin).size)
+    // The cancelled setup started no view after its first four; the next setup creates all 19.
+    verifyViewQueries(count = 4 + 19)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun setupLeftRunningByAClose_keepsTheNextPipelinesSetupWaiting(): Unit = runBlocking {
+    val lookups = AtomicInteger()
+    val releaseFirstLookup = CountDownLatch(1)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenAnswer {
+      if (lookups.incrementAndGet() == 1) releaseFirstLookup.await()
+      mockTable
+    }
+    val writer = RecordingRowWriter()
+    val quickCloseConfig = config.copy(shutdownTimeout = Duration.ofMillis(100))
+    val testPlugin = newPlugin(quickCloseConfig, writer, ioContext = Dispatchers.IO)
+    try {
+      testPlugin.beforeRun(invocationContext)
+      eventually { lookups.get() == 1 }
+      // The close gives up on the setup, which keeps the setup lock while its lookup blocks.
+      testPlugin.close()
+      testPlugin.beforeRun(invocationContext)
+
+      // The setup of the new pipeline waits for that lock, and so does its row.
+      assertNull(withTimeoutOrNull(200.milliseconds) { testPlugin.flush() })
+      assertEquals(1, lookups.get())
+    } finally {
+      releaseFirstLookup.countDown()
+    }
+
+    assertEquals(1, capturedRows(testPlugin, writer).size)
+    assertEquals(mapOf(BatchProcessor.SHUTDOWN_TIMEOUT to 1L), testPlugin.getDropStats().nonZero())
   }
 
   @Test
@@ -1443,7 +1552,8 @@ class BigQueryAgentAnalyticsPluginTest {
   @Test
   @Suppress("CheckReturnValue")
   fun resumedRun_closesTheInvocationSpanOnASubAgentBranch(): Unit = runBlocking {
-    val resumedContext = testInvocationContext(agent = DummyAgent("sub"), branch = "test_agent.sub")
+    val resumedContext =
+      invocationContext.copy(agent = DummyAgent("sub"), branch = "test_agent.sub")
 
     plugin.onUserMessage(invocationContext, userText("approve"))
     plugin.beforeRun(resumedContext)
@@ -1498,10 +1608,10 @@ class BigQueryAgentAnalyticsPluginTest {
 
     viewsPlugin.beforeRun(invocationContext)
 
+    assertEquals(1, capturedRows(viewsPlugin).size)
     verify(mockBigQuery, times(2)).getTable(tableId)
     verify(mockBigQuery).update(any<TableInfo>())
     verifyViewQueries(count = 19)
-    assertEquals(1, capturedRows(viewsPlugin).size)
   }
 
   @Test
@@ -1546,6 +1656,7 @@ class BigQueryAgentAnalyticsPluginTest {
     val customClusterPlugin = newPlugin(config.copy(clusteringFields = listOf("event_type")))
 
     customClusterPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { customClusterPlugin.flush() }
 
     verify(mockBigQuery)
       .create(
@@ -1565,8 +1676,8 @@ class BigQueryAgentAnalyticsPluginTest {
 
     noUpgradePlugin.beforeRun(invocationContext)
 
-    verify(mockBigQuery, never()).update(any<TableInfo>())
     assertEquals(1, capturedRows(noUpgradePlugin, noUpgradeWriter).size)
+    verify(mockBigQuery, never()).update(any<TableInfo>())
   }
 
   @Test
@@ -1724,6 +1835,33 @@ class BigQueryAgentAnalyticsPluginTest {
 
   @Test
   @Suppress("CheckReturnValue")
+  fun close_whenCloseExecutorRejects_doesNotThrow(): Unit = runBlocking {
+    val rejecting = Executors.newSingleThreadExecutor().apply { shutdown() }
+    val writer = RecordingRowWriter()
+    // Built directly, since no other test replaces the executor that closes the writer.
+    val rejectedPlugin =
+      BigQueryAgentAnalyticsPlugin(
+          config,
+          mockBigQuery,
+          Dispatchers.Unconfined,
+          TimeSource.Monotonic,
+          createRowWriter = { writer },
+          closeExecutor = rejecting,
+        )
+        .also { plugins += it }
+    rejectedPlugin.beforeRun(invocationContext)
+
+    val logs = logRecordsDuring { rejectedPlugin.close() }
+
+    // The close still writes the row; only the writer stays open.
+    assertEquals(1, writer.rows.size)
+    assertEquals(0, writer.closeCount.get())
+    assertTrue(logs.any { it.level == Level.WARNING })
+    assertEquals(emptyMap(), rejectedPlugin.getDropStats().nonZero())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
   fun flush_whileCloseWaitsForAWrite_waitsForTheRowsToBeWritten(): Unit = runBlocking {
     val gate = CompletableDeferred<Unit>()
     val writer = RecordingRowWriter(gate = gate)
@@ -1861,10 +1999,21 @@ class BigQueryAgentAnalyticsPluginTest {
 
   @Test
   fun getDropStats_listsEveryReasonBeforeAnyDrop() {
-    assertEquals(
-      (BatchProcessor.DROP_REASONS + "setup_unavailable").associateWith { 0L },
-      plugin.getDropStats(),
-    )
+    val reasons =
+      listOf(
+        "non_retryable",
+        "not_found",
+        "permission_denied",
+        "queue_full",
+        "retry_exhausted",
+        "row_too_large",
+        "setup_unavailable",
+        "shutdown_cancelled",
+        "shutdown_timeout",
+        "unexpected_error",
+      )
+
+    assertEquals(reasons.associateWith { 0L }, plugin.getDropStats())
   }
 
   @Test
@@ -2090,6 +2239,7 @@ class BigQueryAgentAnalyticsPluginTest {
       .use {
         assertEquals(listOf(enabledConfig), createdFrom)
         it.beforeRun(invocationContext)
+        withTimeout(5.seconds) { it.flush() }
         assertEquals(mapOf("setup_unavailable" to 1L), it.getDropStats().nonZero())
       }
   }
@@ -2115,6 +2265,7 @@ class BigQueryAgentAnalyticsPluginTest {
     for (explicit in explicitPlugins) {
       explicit.use {
         it.beforeRun(invocationContext)
+        withTimeout(5.seconds) { it.flush() }
         assertEquals(mapOf("setup_unavailable" to 1L), it.getDropStats().nonZero())
       }
     }
@@ -2177,6 +2328,748 @@ class BigQueryAgentAnalyticsPluginTest {
       listOf("NullPointerException", "IllegalArgumentException", "BrokenMessageException"),
       rows.filter { it["event_type"] == "TOOL_ERROR" }.map { it["error_message"] },
     )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun runsSharingAnInvocationId_eachCloseTheirOwnSpans(): Unit = runBlocking {
+    val first = testInvocationContext(agent = DummyAgent("agent_a"), invocationId = "inv-shared")
+    val second = testInvocationContext(agent = DummyAgent("agent_b"), invocationId = "inv-shared")
+
+    plugin.beforeRun(first)
+    plugin.beforeAgent(CallbackContext(invocationContext = first))
+    plugin.beforeRun(second)
+    plugin.beforeAgent(CallbackContext(invocationContext = second))
+    plugin.afterAgent(CallbackContext(invocationContext = first))
+    plugin.afterRun(first)
+    plugin.afterAgent(CallbackContext(invocationContext = second))
+    plugin.afterRun(second)
+
+    val rowsByAgent = capturedRows().groupBy { it["agent"] }
+    assertEquals(setOf<Any?>("agent_a", "agent_b"), rowsByAgent.keys)
+    for (rows in rowsByAgent.values) assertCompletionsCloseTheirStartingSpans(rows)
+    assertNotEquals(
+      rowsByAgent.getValue("agent_a").first()["trace_id"],
+      rowsByAgent.getValue("agent_b").first()["trace_id"],
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_onAnotherContextOfItsRun_closesTheSpanOfItsCall(): Unit = runBlocking {
+    // A context of the run that is no copy of the one it started with.
+    val sibling = testInvocationContext(agent = mockAgent)
+    val tool = DummyTool("my_tool")
+    val startingContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    val closingContext = ToolContext(invocationContext = sibling, functionCallId = "c1")
+    plugin.beforeRun(invocationContext)
+    plugin.beforeTool(startingContext, tool, emptyMap())
+
+    plugin.afterTool(closingContext, tool, emptyMap(), emptyMap())
+
+    val rows = capturedRows()
+    assertEquals(
+      listOf<Any?>("INVOCATION_STARTING", "TOOL_STARTING", "TOOL_COMPLETED"),
+      rows.map { it["event_type"] },
+    )
+    assertClosesItsCall(starting = rows[1], closing = rows[2])
+    assertEquals(rows[1]["trace_id"], rows[2]["trace_id"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun runResumingAPausedInvocation_startsItsOwnTrace(): Unit = runBlocking {
+    val request = FunctionCall(name = "adk_request_confirmation", id = "c1")
+    val pausing =
+      Event(
+        author = "test_agent",
+        content = Content(role = "model", parts = listOf(Part(functionCall = request))),
+        longRunningToolIds = setOf("c1"),
+      )
+    val pausedRun = testInvocationContext(agent = mockAgent, invocationId = "inv-resumed")
+    val resumingRun = testInvocationContext(agent = mockAgent, invocationId = "inv-resumed")
+    plugin.beforeRun(pausedRun)
+    plugin.onEvent(pausedRun, pausing)
+    plugin.afterRun(pausedRun)
+
+    plugin.beforeRun(resumingRun)
+    plugin.afterRun(resumingRun)
+
+    val rows = capturedRows()
+    assertEquals(
+      listOf<Any?>(
+        "INVOCATION_STARTING",
+        "HITL_CONFIRMATION_REQUEST",
+        "TOOL_PAUSED",
+        "INVOCATION_COMPLETED",
+        "INVOCATION_STARTING",
+        "INVOCATION_COMPLETED",
+      ),
+      rows.map { it["event_type"] },
+    )
+    val traceIds = rows.map { it["trace_id"] }
+    assertEquals(1, traceIds.take(4).toSet().size)
+    assertEquals(1, traceIds.drop(4).toSet().size)
+    assertNotEquals(traceIds.first(), traceIds.last())
+  }
+
+  @Test
+  fun resumedInvocation_logsEachOfItsRunsUnderItsOwnTrace(): Unit = runBlocking {
+    val startJob = FunctionCall(name = "start_job", id = "call-lr")
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model =
+          ScriptedModel(
+            "model",
+            modelResponse(Content(role = "model", parts = listOf(Part(functionCall = startJob)))),
+            modelResponse(modelText("done")),
+          ),
+        tools = listOf(DummyTool("start_job", isLongRunning = true) { _, _ -> Unit }),
+      )
+    val app =
+      App(
+        appName = "test_app",
+        rootAgent = agent,
+        plugins = listOf(plugin),
+        resumabilityConfig = ResumabilityConfig(isResumable = true),
+      )
+    val jobResult =
+      FunctionResponse(name = "start_job", id = "call-lr", response = mapOf("status" to "done"))
+    val answer = Content(role = "user", parts = listOf(Part(functionResponse = jobResult)))
+
+    InMemoryRunner(app).use { runner ->
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).collect()
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = answer).collect()
+    }
+
+    val rows = capturedRows()
+    val resumeStart = rows.indexOfLast { it["event_type"] == "USER_MESSAGE_RECEIVED" }
+    val pausedRun = rows.take(resumeStart)
+    val resumedRun = rows.drop(resumeStart)
+    assertTrue(pausedRun.any { it["event_type"] == "TOOL_PAUSED" })
+    // The runner resumes the invocation rather than starting another.
+    assertEquals(pausedRun.first()["invocation_id"], resumedRun.first()["invocation_id"])
+    assertNotEquals(pausedRun.first()["trace_id"], resumedRun.first()["trace_id"])
+    assertCompletionsCloseTheirStartingSpans(pausedRun)
+    assertCompletionsCloseTheirStartingSpans(resumedRun)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun rowLoggedOutsideARun_carriesTheUuidOfItsInvocationIdAsItsTraceId(): Unit = runBlocking {
+    val minted =
+      testInvocationContext(
+        agent = mockAgent,
+        invocationId = "e-0AF76519-16CD-43DD-8448-EB211C80319C",
+      )
+
+    plugin.onEvent(minted, Event(author = "test_agent", content = modelText("answer")))
+
+    assertEquals("0af7651916cd43dd8448eb211c80319c", capturedRows().single()["trace_id"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun cancelledRun_leavesNoSpansToTheNextRunOnItsContext(): Unit = runBlocking {
+    val agentStarted = CompletableDeferred<Unit>()
+    val run = launch {
+      plugin.beforeRun(invocationContext)
+      plugin.beforeAgent(CallbackContext(invocationContext = invocationContext))
+      agentStarted.complete(Unit)
+      awaitCancellation()
+    }
+    agentStarted.await()
+
+    run.cancelAndJoin()
+    plugin.beforeRun(invocationContext)
+
+    val starts = capturedRows().filter { it["event_type"] == "INVOCATION_STARTING" }
+    assertEquals(2, starts.size)
+    // A run that found the spans of the cancelled one would start under its agent span.
+    assertNull(starts[1]["parent_span_id"])
+    assertNotEquals(starts[0]["trace_id"], starts[1]["trace_id"])
+  }
+
+  @Test
+  fun afterRun_cancelledWhileItWaitsForTheRowsToBeWritten_isCancelledToo(): Unit = runBlocking {
+    val gate = CompletableDeferred<Unit>()
+    val writer = RecordingRowWriter(gate = gate)
+    val gatedPlugin = newPlugin(writer = writer)
+    var returned = false
+    val run = launch {
+      gatedPlugin.afterRun(invocationContext)
+      returned = true
+    }
+    eventually { writer.rows.isNotEmpty() }
+
+    withTimeout(5.seconds) { run.cancelAndJoin() }
+
+    // The wait is guarded against failures, but not against the cancellation of the run.
+    assertFalse(returned)
+    gate.complete(Unit)
+  }
+
+  @Test
+  fun onRunError_cancelledWhileItWaitsForTheRowsToBeWritten_isCancelledToo(): Unit = runBlocking {
+    val gate = CompletableDeferred<Unit>()
+    val writer = RecordingRowWriter(gate = gate)
+    val gatedPlugin = newPlugin(writer = writer)
+    var returned = false
+    val run = launch {
+      gatedPlugin.onRunError(invocationContext, IllegalStateException("failed"))
+      returned = true
+    }
+    eventually { writer.rows.isNotEmpty() }
+
+    withTimeout(5.seconds) { run.cancelAndJoin() }
+
+    assertFalse(returned)
+    gate.complete(Unit)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun contentFormatterFailure_boundsTheErrorMessageTogetherWithItsNote(): Unit = runBlocking {
+    val failingConfig =
+      config.copy(maxContentLength = 64, contentFormatter = { _, _ -> error("cannot format") })
+    val failingPlugin = newPlugin(failingConfig)
+    val toolContext =
+      ToolContext(invocationContext = invocationContext, functionCallId = "call-123")
+    val longError = RuntimeException("x".repeat(1_000))
+
+    failingPlugin.onToolError(toolContext, DummyTool("my_tool"), emptyMap(), longError)
+
+    val row = capturedRows(failingPlugin).single()
+    val message = row["error_message"] as String
+    assertEquals(64, message.length)
+    assertTrue(message.endsWith(JsonFormatter.TRUNCATION_SUFFIX))
+    assertEquals(true, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun contentFormatterFailure_noteThatOverflowsAnUncutErrorMessage_flagsTheRowAsTruncated(): Unit =
+    runBlocking {
+      val failingConfig =
+        config.copy(maxContentLength = 60, contentFormatter = { _, _ -> error("cannot format") })
+      val failingPlugin = newPlugin(failingConfig)
+      val tool = DummyTool("my_tool")
+      val firstCall = ToolContext(invocationContext = invocationContext, functionCallId = "call-1")
+      val secondCall = ToolContext(invocationContext = invocationContext, functionCallId = "call-2")
+
+      failingPlugin.onToolError(firstCall, tool, emptyMap(), RuntimeException("failed"))
+      failingPlugin.onToolError(secondCall, tool, emptyMap(), RuntimeException("e".repeat(20)))
+
+      val (fitting, overflowing) = capturedRows(failingPlugin)
+      assertEquals(
+        "failed; content_formatter raised IllegalStateException",
+        fitting["error_message"],
+      )
+      assertEquals(false, fitting["is_truncated"])
+      assertEquals(
+        "e".repeat(20) + "; content_formatter raised...[TRUNCATED]",
+        overflowing["error_message"],
+      )
+      assertEquals(true, overflowing["is_truncated"])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersALoggedError_isReturnedAsIsWithoutACompletionRow(): Unit =
+    runBlocking {
+      val tool = DummyTool("my_tool")
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      val answer = mapOf<String, Any?>("status" to "recovered")
+      plugin.beforeTool(toolContext, tool, emptyMap())
+      plugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+      val returned = plugin.afterTool(toolContext, tool, emptyMap(), answer)
+
+      assertSame(answer, returned)
+      assertEquals(
+        listOf<Any?>("TOOL_STARTING", "TOOL_ERROR"),
+        capturedRows().map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_secondResultAfterALoggedError_logsItsCompletion(): Unit = runBlocking {
+    val tool = DummyTool("my_tool")
+    val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    plugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+    plugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+
+    plugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "done"))
+
+    assertEquals(
+      listOf<Any?>("TOOL_ERROR", "TOOL_COMPLETED"),
+      capturedRows().map { it["event_type"] },
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeTool_onAContextWhoseLastCallFailed_letsTheNewCallLogItsCompletion(): Unit =
+    runBlocking {
+      val tool = DummyTool("my_tool")
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      plugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+      plugin.beforeTool(toolContext, tool, emptyMap())
+      plugin.afterTool(toolContext, tool, emptyMap(), emptyMap())
+
+      assertEquals(
+        listOf<Any?>("TOOL_ERROR", "TOOL_STARTING", "TOOL_COMPLETED"),
+        capturedRows().map { it["event_type"] },
+      )
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersAnErrorTheAllowlistLeavesOut_logsItsCompletion(): Unit =
+    runBlocking {
+      val allowlist = setOf("TOOL_STARTING", "TOOL_COMPLETED")
+      val filteringPlugin = newPlugin(config.copy(eventAllowlist = allowlist))
+      val tool = DummyTool("my_tool")
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      filteringPlugin.beforeRun(invocationContext)
+      filteringPlugin.beforeTool(toolContext, tool, emptyMap())
+      filteringPlugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+      filteringPlugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+
+      val rows = capturedRows(filteringPlugin)
+      assertEquals(listOf<Any?>("TOOL_STARTING", "TOOL_COMPLETED"), rows.map { it["event_type"] })
+      assertClosesItsCall(starting = rows[0], closing = rows[1])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersAnErrorOnTheDenylist_logsItsCompletion(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("TOOL_ERROR")))
+    val tool = DummyTool("my_tool")
+    val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    filteringPlugin.beforeRun(invocationContext)
+    filteringPlugin.beforeTool(toolContext, tool, emptyMap())
+    filteringPlugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+
+    filteringPlugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+
+    val rows = capturedRows(filteringPlugin)
+    assertEquals(
+      listOf<Any?>("INVOCATION_STARTING", "TOOL_STARTING", "TOOL_COMPLETED"),
+      rows.map { it["event_type"] },
+    )
+    assertClosesItsCall(starting = rows[1], closing = rows[2])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterTool_resultThatAnswersAnErrorWhoseRowFailsToBeLogged_logsNoRow(): Unit = runBlocking {
+    var isClientDown = true
+    val flakyPlugin =
+      newPlugin(createRowWriter = { if (isClientDown) throw IOException("down") else rowWriter })
+    val tool = DummyTool("my_tool")
+    val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    flakyPlugin.beforeRun(invocationContext)
+    flakyPlugin.beforeTool(toolContext, tool, emptyMap())
+    flakyPlugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+    isClientDown = false
+
+    flakyPlugin.afterTool(toolContext, tool, emptyMap(), mapOf("status" to "recovered"))
+    flakyPlugin.afterRun(invocationContext)
+
+    // The error row closed the call, so a completion could only go on the enclosing span.
+    assertEquals(
+      listOf<Any?>("INVOCATION_COMPLETED"),
+      capturedRows(flakyPlugin).map { it["event_type"] },
+    )
+  }
+
+  @Test
+  fun toolErrorThatACallbackAnswers_logsTheErrorButNoCompletion(): Unit = runBlocking {
+    val callTool = FunctionCall(name = "flaky_tool", id = "call-flaky")
+    val answer = mapOf<String, Any?>("status" to "recovered")
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model =
+          ScriptedModel(
+            "model",
+            modelResponse(Content(role = "model", parts = listOf(Part(functionCall = callTool)))),
+            modelResponse(modelText("done")),
+          ),
+        tools = listOf(DummyTool("flaky_tool") { _, _ -> throw IllegalStateException("down") }),
+        onToolErrorCallbacks =
+          listOf(OnToolErrorCallback { _, _, _, _ -> CallbackChoice.Break(answer) }),
+      )
+
+    val events =
+      InMemoryRunner(agent, plugins = listOf(plugin)).use { runner ->
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+      }
+
+    val toolRows = capturedRows().filter { (it["event_type"] as String).startsWith("TOOL_") }
+    assertEquals(listOf<Any?>("TOOL_STARTING", "TOOL_ERROR"), toolRows.map { it["event_type"] })
+    assertEquals(answer, events.flatMap { it.functionResponses() }.single().response)
+  }
+
+  @Test
+  fun filteredToolErrorThatACallbackAnswers_logsACompletionThatClosesTheCall(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("TOOL_ERROR")))
+    val callTool = FunctionCall(name = "flaky_tool", id = "call-flaky")
+    val answerError = OnToolErrorCallback { _, _, _, _ ->
+      CallbackChoice.Break(mapOf("status" to "recovered"))
+    }
+    val flakyTool =
+      DummyTool("flaky_tool") { _, _ ->
+        delay(50)
+        throw IllegalStateException("down")
+      }
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model =
+          ScriptedModel(
+            "model",
+            modelResponse(Content(role = "model", parts = listOf(Part(functionCall = callTool)))),
+            modelResponse(modelText("done")),
+          ),
+        tools = listOf(flakyTool),
+        onToolErrorCallbacks = listOf(answerError),
+      )
+
+    InMemoryRunner(agent, plugins = listOf(filteringPlugin)).use { runner ->
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).collect()
+    }
+
+    val rows = capturedRows(filteringPlugin)
+    val toolRows = rows.filter { (it["event_type"] as String).startsWith("TOOL_") }
+    assertEquals(listOf<Any?>("TOOL_STARTING", "TOOL_COMPLETED"), toolRows.map { it["event_type"] })
+    assertClosesItsCall(starting = toolRows[0], closing = toolRows[1])
+    // The time is that since the tool started, not since its error.
+    val totalMs = latencyMs(toolRows[1], "total_ms")
+    assertTrue(totalMs >= 40, "completed after $totalMs ms")
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersALoggedError_isReturnedAsIsAndLoggedOnTheSpanOfTheCall(): Unit =
+    runBlocking {
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      val answer = fallbackResponse()
+      plugin.beforeRun(invocationContext)
+      plugin.beforeModel(callbackContext, LlmRequest())
+      plugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      val returned = plugin.afterModel(callbackContext, answer)
+
+      assertSame(answer, returned)
+      val rows = capturedRows()
+      assertEquals(
+        listOf<Any?>("INVOCATION_STARTING", "LLM_REQUEST", "LLM_ERROR", "LLM_RESPONSE"),
+        rows.map { it["event_type"] },
+      )
+      assertIsTheFallbackOnTheSpanOfItsCall(request = rows[1], response = rows[3])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersAnErrorWhoseRowIsLost_isLoggedOnTheSpanOfTheCall(): Unit =
+    runBlocking {
+      val unreadable =
+        object : RuntimeException() {
+          override val message: String
+            get() = throw IllegalStateException("broken getter")
+        }
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      plugin.beforeRun(invocationContext)
+      plugin.beforeModel(callbackContext, LlmRequest())
+      plugin.onModelError(callbackContext, LlmRequest(), unreadable)
+
+      plugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+
+      val rows = capturedRows()
+      assertEquals(
+        listOf<Any?>("INVOCATION_STARTING", "LLM_REQUEST", "LLM_RESPONSE"),
+        rows.map { it["event_type"] },
+      )
+      assertClosesItsCall(starting = rows[1], closing = rows[2])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeModel_onAContextWhoseLastCallFailed_letsTheNewCallLogItsResponseOnItsOwnSpan(): Unit =
+    runBlocking {
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      plugin.beforeRun(invocationContext)
+      plugin.beforeModel(callbackContext, LlmRequest())
+      plugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      plugin.beforeModel(callbackContext, LlmRequest())
+      plugin.afterModel(callbackContext, LlmResponse(content = modelText("answer")))
+
+      val rows = capturedRows()
+      assertEquals(
+        listOf<Any?>(
+          "INVOCATION_STARTING",
+          "LLM_REQUEST",
+          "LLM_ERROR",
+          "LLM_REQUEST",
+          "LLM_RESPONSE",
+        ),
+        rows.map { it["event_type"] },
+      )
+      // The response closes the new call, not the one that failed.
+      assertClosesItsCall(starting = rows[3], closing = rows[4])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersAnErrorTheAllowlistLeavesOut_logsItsResponse(): Unit =
+    runBlocking {
+      val allowlist = setOf("LLM_REQUEST", "LLM_RESPONSE")
+      val filteringPlugin = newPlugin(config.copy(eventAllowlist = allowlist))
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      filteringPlugin.beforeRun(invocationContext)
+      filteringPlugin.beforeModel(callbackContext, LlmRequest())
+      filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      filteringPlugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+
+      val rows = capturedRows(filteringPlugin)
+      assertEquals(listOf<Any?>("LLM_REQUEST", "LLM_RESPONSE"), rows.map { it["event_type"] })
+      assertClosesItsCall(starting = rows[0], closing = rows[1])
+      assertTrue(latencyMs(rows[1], "time_to_first_token_ms") >= 0)
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersAnErrorOnTheDenylist_logsItsResponse(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("LLM_ERROR")))
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    filteringPlugin.beforeRun(invocationContext)
+    filteringPlugin.beforeModel(callbackContext, LlmRequest())
+    filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+    filteringPlugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+
+    val rows = capturedRows(filteringPlugin)
+    assertEquals(
+      listOf<Any?>("INVOCATION_STARTING", "LLM_REQUEST", "LLM_RESPONSE"),
+      rows.map { it["event_type"] },
+    )
+    assertClosesItsCall(starting = rows[1], closing = rows[2])
+    assertTrue(latencyMs(rows[2], "time_to_first_token_ms") >= 0)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_chunksThatAnswerAFilteredError_areTimedFromTheStartOfTheModelCall(): Unit =
+    runBlocking {
+      val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("LLM_ERROR")))
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      filteringPlugin.beforeAgent(callbackContext)
+      delay(50)
+      filteringPlugin.beforeModel(callbackContext, LlmRequest())
+      delay(50)
+      filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      filteringPlugin.afterModel(
+        callbackContext,
+        LlmResponse(content = modelText("fall"), partial = true),
+      )
+      delay(50)
+      filteringPlugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+      filteringPlugin.afterAgent(callbackContext)
+
+      val rows = capturedRows(filteringPlugin)
+      val request = rows.ofType("LLM_REQUEST")
+      val responses = rows.filter { it["event_type"] == "LLM_RESPONSE" }
+      assertEquals(2, responses.size)
+      for (response in responses) assertClosesItsCall(starting = request, closing = response)
+      val (chunkRow, finalRow) = responses
+      val firstTokenMs = latencyMs(finalRow, "time_to_first_token_ms")
+      val totalMs = latencyMs(finalRow, "total_ms")
+      val agentTotalMs = latencyMs(rows.ofType("AGENT_COMPLETED"), "total_ms")
+      // The times are those since the model call started, not since its error or its agent's start.
+      assertTrue(firstTokenMs >= 40, "first token after $firstTokenMs ms")
+      assertTrue(agentTotalMs - totalMs >= 40, "call took $totalMs of the agent's $agentTotalMs ms")
+      // The final chunk keeps the time that the first one took to come.
+      assertEquals(latencyMs(chunkRow, "time_to_first_token_ms"), firstTokenMs)
+      assertTrue(totalMs - firstTokenMs >= 40, "first token after $firstTokenMs of $totalMs ms")
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun afterModel_responseThatAnswersAFilteredErrorAfterAChunk_keepsTheTimeOfThatChunk(): Unit =
+    runBlocking {
+      val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("LLM_ERROR")))
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      filteringPlugin.beforeRun(invocationContext)
+      filteringPlugin.beforeModel(callbackContext, LlmRequest())
+      filteringPlugin.afterModel(
+        callbackContext,
+        LlmResponse(content = modelText("Hel"), partial = true),
+      )
+      delay(50)
+      filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+
+      filteringPlugin.afterModel(callbackContext, LlmResponse(content = modelText("fallback")))
+
+      val rows = capturedRows(filteringPlugin)
+      val responses = rows.filter { it["event_type"] == "LLM_RESPONSE" }
+      assertEquals(2, responses.size)
+      val (chunkRow, finalRow) = responses
+      assertClosesItsCall(starting = rows.ofType("LLM_REQUEST"), closing = finalRow)
+      val firstTokenMs = latencyMs(finalRow, "time_to_first_token_ms")
+      val totalMs = latencyMs(finalRow, "total_ms")
+      assertEquals(latencyMs(chunkRow, "time_to_first_token_ms"), firstTokenMs)
+      assertTrue(totalMs - firstTokenMs >= 40, "first token after $firstTokenMs of $totalMs ms")
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun failedCallsWhoseErrorRowsAreFilteredOut_leaveTheNextCallsUnderTheAgentSpan(): Unit =
+    runBlocking {
+      val denylist = setOf("LLM_ERROR", "TOOL_ERROR")
+      val filteringPlugin = newPlugin(config.copy(eventDenylist = denylist))
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      val tool = DummyTool("my_tool")
+      filteringPlugin.beforeAgent(callbackContext)
+      filteringPlugin.beforeModel(callbackContext, LlmRequest())
+      filteringPlugin.onModelError(callbackContext, LlmRequest(), RuntimeException("LLM failed"))
+      filteringPlugin.beforeTool(toolContext, tool, emptyMap())
+      filteringPlugin.onToolError(toolContext, tool, emptyMap(), RuntimeException("failed"))
+      filteringPlugin.beforeModel(callbackContext, LlmRequest())
+
+      filteringPlugin.afterAgent(callbackContext)
+
+      val rows = capturedRows(filteringPlugin)
+      val agentSpan = assertNotNull(rows.ofType("AGENT_STARTING")["span_id"])
+      // No failed call left its span open for the call after it to start under.
+      assertEquals(agentSpan, rows.ofType("TOOL_STARTING")["parent_span_id"])
+      assertEquals(agentSpan, rows.last { it["event_type"] == "LLM_REQUEST" }["parent_span_id"])
+      val completed = rows.ofType("AGENT_COMPLETED")
+      assertEquals(agentSpan, completed["span_id"])
+      assertTrue(latencyMs(completed, "total_ms") >= 0)
+    }
+
+  @Test
+  fun modelErrorThatACallbackAnswers_logsTheErrorAndTheAnswerOnTheSpanOfTheCall(): Unit =
+    runBlocking {
+      val answerError = OnModelErrorCallback { _, _, _ -> CallbackChoice.Break(fallbackResponse()) }
+      val agent =
+        LlmAgent(
+          name = "test_agent",
+          model = FailingModel("model"),
+          onModelErrorCallbacks = listOf(answerError),
+        )
+
+      val events =
+        InMemoryRunner(agent, plugins = listOf(plugin)).use { runner ->
+          runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+        }
+
+      val rows = capturedRows()
+      val modelRows = rows.filter { (it["event_type"] as String).startsWith("LLM_") }
+      assertEquals(
+        listOf<Any?>("LLM_REQUEST", "LLM_ERROR", "LLM_RESPONSE"),
+        modelRows.map { it["event_type"] },
+      )
+      assertIsTheFallbackOnTheSpanOfItsCall(request = modelRows[0], response = modelRows[2])
+      assertEquals("fallback", events.single().content?.parts?.single()?.text)
+      assertCompletionsCloseTheirStartingSpans(rows)
+    }
+
+  @Test
+  fun filteredModelErrorThatACallbackAnswers_logsAResponseThatClosesTheCall(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("LLM_ERROR")))
+    val answerError = OnModelErrorCallback { _, _, _ ->
+      CallbackChoice.Break(modelResponse(modelText("fallback")))
+    }
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model = FailingModel("model"),
+        onModelErrorCallbacks = listOf(answerError),
+      )
+
+    InMemoryRunner(agent, plugins = listOf(filteringPlugin)).use { runner ->
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).collect()
+    }
+
+    val rows = capturedRows(filteringPlugin)
+    val modelRows = rows.filter { (it["event_type"] as String).startsWith("LLM_") }
+    assertEquals(listOf<Any?>("LLM_REQUEST", "LLM_RESPONSE"), modelRows.map { it["event_type"] })
+    assertClosesItsCall(starting = modelRows[0], closing = modelRows[1])
+    assertCompletionsCloseTheirStartingSpans(rows)
+  }
+
+  @Test
+  fun filteredModelErrorAfterAChunkThatACallbackAnswers_keepsTheTimeOfThatChunk(): Unit =
+    runBlocking {
+      val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("LLM_ERROR")))
+      val failingAfterAChunk =
+        object : Model {
+          override val name = "model"
+
+          override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+            flow {
+              emit(LlmResponse(content = modelText("Hel"), partial = true))
+              delay(50)
+              throw IllegalStateException("model unavailable")
+            }
+        }
+      val answerError = OnModelErrorCallback { _, _, _ ->
+        CallbackChoice.Break(modelResponse(modelText("fallback")))
+      }
+      val agent =
+        LlmAgent(
+          name = "test_agent",
+          model = failingAfterAChunk,
+          onModelErrorCallbacks = listOf(answerError),
+        )
+
+      InMemoryRunner(agent, plugins = listOf(filteringPlugin)).use { runner ->
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).collect()
+      }
+
+      val rows = capturedRows(filteringPlugin)
+      val request = rows.ofType("LLM_REQUEST")
+      val responses = rows.filter { it["event_type"] == "LLM_RESPONSE" }
+      assertEquals(2, responses.size)
+      for (response in responses) assertClosesItsCall(starting = request, closing = response)
+      val (chunkRow, finalRow) = responses
+      val firstTokenMs = latencyMs(finalRow, "time_to_first_token_ms")
+      val totalMs = latencyMs(finalRow, "total_ms")
+      assertEquals(latencyMs(chunkRow, "time_to_first_token_ms"), firstTokenMs)
+      assertTrue(totalMs - firstTokenMs >= 40, "first token after $firstTokenMs of $totalMs ms")
+      assertCompletionsCloseTheirStartingSpans(rows)
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun gcsOffload_withAPathPrefix_namesTheUploadedObjectsUnderIt(): Unit = runBlocking {
+    val offloader = TestOffloader()
+    val prefixedConfig =
+      config.copy(gcsBucketName = "my-bucket", gcsPathPrefix = "/exports//agents/")
+    val prefixedPlugin = newPlugin(prefixedConfig, createOffloader = { offloader })
+    val imageMessage =
+      Content(
+        role = "user",
+        parts = listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))),
+      )
+
+    prefixedPlugin.onUserMessage(invocationContext, imageMessage)
+
+    val row = capturedRows(prefixedPlugin).single()
+    val objectName =
+      Regex("exports/agents/\\d{4}-\\d{2}-\\d{2}/${row["trace_id"]}/${row["span_id"]}_.+")
+    assertTrue(objectName.matches(offloader.paths.single()))
   }
 
   /** Returns a plugin whose writers come from [createRowWriter], by default [writer]. */
@@ -2263,6 +3156,12 @@ class BigQueryAgentAnalyticsPluginTest {
   private fun contentOf(row: Map<String, Any?>): JsonNode =
     JsonFormatter.mapper.readTree(row["content"] as String)
 
+  /** Returns the value of [key] in the `latency_ms` of [row], which must have it. */
+  private fun latencyMs(row: Map<String, Any?>, key: String): Long {
+    val latency = JsonFormatter.mapper.readTree(assertNotNull(row["latency_ms"]) as String)
+    return assertNotNull(latency.get(key), key).asLong()
+  }
+
   private fun toolOf(row: Map<String, Any?>): String = contentOf(row).get("tool").asText()
 
   private fun userText(text: String) = Content(role = "user", parts = listOf(Part(text = text)))
@@ -2270,6 +3169,16 @@ class BigQueryAgentAnalyticsPluginTest {
   private fun modelText(text: String) = Content(role = "model", parts = listOf(Part(text = text)))
 
   private fun modelResponse(content: Content) = LlmResponse(content = content)
+
+  /** Returns the response with which a callback answers a failed model call. */
+  private fun fallbackResponse() =
+    LlmResponse(
+      content = modelText("fallback"),
+      usageMetadata =
+        UsageMetadata(promptTokenCount = 3, candidatesTokenCount = 4, totalTokenCount = 7),
+      finishReason = FinishReason.STOP,
+      modelVersion = "fallback-model-001",
+    )
 
   /** Asserts that each completion row of one invocation closes the span its starting row opened. */
   private fun assertCompletionsCloseTheirStartingSpans(rows: List<Map<String, Any?>>) {
@@ -2283,6 +3192,34 @@ class BigQueryAgentAnalyticsPluginTest {
     }
     assertEquals(1, rows.map { it["trace_id"] }.toSet().size)
   }
+
+  /**
+   * Asserts that [closing] closes the call that [starting] opened under a parent span: it has the
+   * span and the parent of the call, and the time that the call took.
+   */
+  private fun assertClosesItsCall(starting: Map<String, Any?>, closing: Map<String, Any?>) {
+    assertEquals(starting["span_id"], closing["span_id"])
+    assertNotNull(starting["parent_span_id"])
+    assertEquals(starting["parent_span_id"], closing["parent_span_id"])
+    assertTrue(latencyMs(closing, "total_ms") >= 0)
+  }
+
+  /**
+   * Asserts that [response], an `LLM_RESPONSE` row, holds what [fallbackResponse] does and is
+   * logged on the span of the call that [request], its `LLM_REQUEST` row, opened.
+   */
+  private fun assertIsTheFallbackOnTheSpanOfItsCall(
+    request: Map<String, Any?>,
+    response: Map<String, Any?>,
+  ) {
+    assertClosesItsCall(starting = request, closing = response)
+    assertTrue(latencyMs(response, "time_to_first_token_ms") >= 0)
+    assertEquals("text: 'fallback'", contentOf(response).get("response").asText())
+    val attributes = attributesOf(response)
+    assertEquals(7, attributes.at("/usage_metadata/total_token_count").asInt())
+    assertEquals("STOP", attributes.get("finish_reason").asText())
+    assertEquals("fallback-model-001", attributes.get("model_version").asText())
+  }
 }
 
 /** A model that replays one scripted response per call. */
@@ -2291,6 +3228,13 @@ private class ScriptedModel(override val name: String, vararg responses: LlmResp
 
   override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
     flowOf(synchronized(script) { script.removeFirst() })
+}
+
+/** A model whose every call fails. */
+private class FailingModel(override val name: String) : Model {
+  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
+    throw IllegalStateException("model unavailable")
+  }
 }
 
 /**

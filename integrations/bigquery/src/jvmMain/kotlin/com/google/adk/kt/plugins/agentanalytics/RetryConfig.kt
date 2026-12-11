@@ -25,8 +25,8 @@ import kotlin.jvm.JvmStatic
  * How [BigQueryAgentAnalyticsPlugin] retries a batch of rows that BigQuery failed to write.
  *
  * Each wait is the current delay times a random factor between 1 and 2, capped at [maxDelay]. A
- * retry after an unclear failure such as `DEADLINE_EXCEEDED` can write rows more than once, with
- * the same `event_id`; a timed-out append is not retried, since the client may still write it.
+ * retry after an unclear failure, such as `DEADLINE_EXCEEDED` or an append that timed out, can
+ * write rows more than once, with the same `event_id`.
  *
  * @property maxRetries Retries after the first attempt, not negative; `0` turns retrying off.
  * @property initialDelay Delay before the first retry, without the random factor; not negative.
