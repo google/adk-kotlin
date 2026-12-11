@@ -138,11 +138,10 @@ class StreamingResponseAggregatorTest {
   }
 
   // The last partialArgs chunk keeps willContinue=true; completion arrives on a separate empty
-  // willContinue=false marker, then trailing text follows. The marker must flush the call so it
-  // precedes the text. Without handling the marker, aggregate() flushes the call after the text,
-  // reversing their order (a single call alone would be masked by that end-of-stream flush).
+  // willContinue=false marker. The marker must close the call, so text sent while the call was open
+  // stays apart from the text after it.
   @Test
-  fun testStreamedCallEndedByEmptyMarker_flushesCallBeforeTrailingText() = runBlocking {
+  fun testStreamedCallEndedByEmptyMarker_separatesTextDuringAndAfterCall() = runBlocking {
     val aggregator = StreamingResponseAggregator()
 
     val unused1 =
@@ -157,20 +156,19 @@ class StreamingResponseAggregatorTest {
       aggregator.processResponse(
         createFcResp(createPartialFc(null, "$.destination", "Warsaw", willContinue = true))
       )
-    val unused4 = aggregator.processResponse(createFcResp(FunctionCall(willContinue = false)))
-    val unused5 = aggregator.processResponse(createResp("Booked."))
+    val unused4 = aggregator.processResponse(createResp("Checking."))
+    val unused5 = aggregator.processResponse(createFcResp(FunctionCall(willContinue = false)))
+    val unused6 = aggregator.processResponse(createResp("Booked."))
     val finalResp = aggregator.aggregate()
 
     assertNotNull(finalResp)
     val parts = finalResp.content?.parts
     assertNotNull(parts)
-    assertEquals(2, parts.size)
+    assertEquals(listOf("book_flight()", "Checking.", "Booked."), partsIn(finalResp))
     val fc = parts[0].functionCall
     assertNotNull(fc)
-    assertEquals("book_flight", fc.name)
     assertEquals("Krakow", fc.args["origin"])
     assertEquals("Warsaw", fc.args["destination"])
-    assertEquals("Booked.", parts[1].text)
   }
 
   // Two multi-arg streamed calls each ended by an empty willContinue=false marker must not drop the
@@ -726,6 +724,221 @@ class StreamingResponseAggregatorTest {
   }
 
   @Test
+  fun textAroundStreamedCall_keepsTheCallBetweenTheTexts() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 = aggregator.processResponse(createResp("Checking the weather."))
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused3 = aggregator.processResponse(createResp(" One moment."))
+    val unused4 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(
+      listOf("Checking the weather.", "get_weather()", " One moment."),
+      partsIn(finalResp),
+    )
+  }
+
+  @Test
+  fun textWhileACallIsOpenThenANewName_keepsTheTextAfterTheOpenCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createResp("hello"))
+    val unused3 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_time", "$.zone", "CET", willContinue = true))
+      )
+    val unused4 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather()", "hello", "get_time()"), partsIn(finalResp))
+  }
+
+  @Test
+  fun textWhileACallIsOpenThenACompleteCall_keepsTheTextBetweenTheCalls() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createResp("hello"))
+    val unused3 =
+      aggregator.processResponse(
+        createFcResp(FunctionCall(name = "get_time", args = mapOf("zone" to "CET")))
+      )
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather()", "hello", "get_time()"), partsIn(finalResp))
+  }
+
+  @Test
+  fun textWhileACallIsOpenThenACompleteCallWithoutName_keepsTheTextAfterTheCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createResp("hello"))
+    val unused3 = aggregator.processResponse(createFcResp(FunctionCall(args = mapOf("x" to "1"))))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather()", "hello"), partsIn(finalResp))
+  }
+
+  @Test
+  fun thoughtAndStreamedCallInOneChunk_keepsTheThoughtFirst() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        LlmResponse(
+          content =
+            Content(
+              parts =
+                listOf(
+                  Part(text = "Thinking...", thought = true),
+                  Part(
+                    functionCall =
+                      createPartialFc("my_tool", "$.query", "hello ", willContinue = true)
+                  ),
+                )
+            )
+        )
+      )
+    val unused2 = aggregator.processResponse(createResp(" Still thinking.", thought = true))
+    val unused3 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.query", "world", willContinue = false))
+      )
+    val finalResp = aggregator.aggregate()
+
+    val parts = assertNotNull(finalResp?.content?.parts)
+    assertEquals(listOf("Thinking...", "my_tool()", " Still thinking."), partsIn(finalResp))
+    assertEquals(true, parts[0].thought)
+    assertEquals(mapOf("query" to "hello world"), parts[1].functionCall?.args)
+    assertEquals(true, parts[2].thought)
+  }
+
+  @Test
+  fun streamEndsWithCallOpen_keepsTheCallBeforeLaterText() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createResp("Done."))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather()", "Done."), partsIn(finalResp))
+  }
+
+  @Test
+  fun dataPartWhileACallIsOpen_keepsTheDataPartAfterTheCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 =
+      aggregator.processResponse(
+        LlmResponse(
+          content =
+            Content(
+              parts = listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(7))))
+            )
+        )
+      )
+    val unused3 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather()", "image/png"), partsIn(finalResp))
+  }
+
+  @Test
+  fun namelessStreamedCallBetweenTexts_keepsTheTextsApart() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 = aggregator.processResponse(createResp("Before."))
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.x", "1", willContinue = true))
+      )
+    val unused3 = aggregator.processResponse(createResp(" After."))
+    val unused4 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("Before.", " After."), partsIn(finalResp))
+  }
+
+  @Test
+  fun textBeforeAndDuringAStreamedCall_keepTheirOwnSignatures() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+    val beforeSignature = byteArrayOf(1, 1, 1)
+    val duringSignature = byteArrayOf(2, 2, 2)
+
+    val unused1 =
+      aggregator.processResponse(createResp("Let me check.", signature = beforeSignature))
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused3 =
+      aggregator.processResponse(createResp(" Still here.", signature = duringSignature))
+    val unused4 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    val parts = assertNotNull(finalResp?.content?.parts)
+    assertEquals(listOf("Let me check.", "get_weather()", " Still here."), partsIn(finalResp))
+    assertTrue(beforeSignature.contentEquals(parts[0].thoughtSignature))
+    assertTrue(duringSignature.contentEquals(parts[2].thoughtSignature))
+  }
+
+  @Test
+  fun streamedCallOpenedAndClosedInOneChunk_staysAfterThePrecedingText() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 = aggregator.processResponse(createResp("Sure."))
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = false))
+      )
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("Sure.", "get_weather()"), partsIn(finalResp))
+  }
+
+  @Test
+  fun textBetweenClosedStreamedCalls_staysBetweenThem() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val unused3 = aggregator.processResponse(createResp("and"))
+    val unused4 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_time", "$.zone", "CET", willContinue = true))
+      )
+    val unused5 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather()", "and", "get_time()"), partsIn(finalResp))
+  }
+
+  @Test
   fun streamedFunctionCall_capturesThoughtSignature() = runBlocking {
     val aggregator = StreamingResponseAggregator()
     val signature = byteArrayOf(9, 8, 7)
@@ -1037,7 +1250,7 @@ class StreamingResponseAggregatorTest {
   }
 
   // A text chunk arriving mid-stream of a function call must not take the call's signature with it:
-  // the two runs flush together and each keeps its own.
+  // the call stays where it started, the text follows it, and each keeps its own signature.
   @Test
   fun textInterleavedWithStreamedCall_keepsBothSignatures() = runBlocking {
     val aggregator = StreamingResponseAggregator()
@@ -1077,10 +1290,10 @@ class StreamingResponseAggregatorTest {
 
     val parts = finalResp?.content?.parts
     assertEquals(2, parts?.size)
-    assertEquals("Working on it.", parts?.get(0)?.text)
-    assertTrue(textSignature.contentEquals(parts?.get(0)?.thoughtSignature))
-    assertEquals("search", parts?.get(1)?.functionCall?.name)
-    assertTrue(fcSignature.contentEquals(parts?.get(1)?.thoughtSignature))
+    assertEquals("search", parts?.get(0)?.functionCall?.name)
+    assertTrue(fcSignature.contentEquals(parts?.get(0)?.thoughtSignature))
+    assertEquals("Working on it.", parts?.get(1)?.text)
+    assertTrue(textSignature.contentEquals(parts?.get(1)?.thoughtSignature))
   }
 
   @Test
@@ -1420,6 +1633,12 @@ class StreamingResponseAggregatorTest {
   private fun functionCallsIn(response: LlmResponse?): List<Call> =
     response?.content?.parts.orEmpty().mapNotNull { part ->
       part.functionCall?.let { Call(it.name, it.args) }
+    }
+
+  /** Each part as its text, its call as `name()`, or its data's MIME type. */
+  private fun partsIn(response: LlmResponse?): List<String?> =
+    response?.content?.parts.orEmpty().map { part ->
+      part.functionCall?.let { "${it.name}()" } ?: part.inlineData?.mimeType ?: part.text
     }
 
   private fun createResp(

@@ -61,6 +61,8 @@ class StreamingResponseAggregator {
   private val currentFcArgs = mutableMapOf<String, Any?>()
   private var currentFcId: String? = null
   private var currentThoughtSignature: ByteArray? = null
+  // Where the call started in partsSequence, so parts that arrive later stay after it.
+  private var currentFcIndex = -1
 
   /**
    * Processes a single model response from a stream, adding its content to the aggregation buffer.
@@ -216,8 +218,14 @@ class StreamingResponseAggregator {
       flushTextBufferToSequence()
       flushFunctionCallToSequence()
     }
-    val callId = currentFcId ?: modelId ?: FunctionCall.generateId()
-    currentFcId = callId
+    val callId =
+      currentFcId
+        ?: run {
+          // Text before the call is complete; parts that arrive while the call is open go after it.
+          flushTextBufferToSequence()
+          currentFcIndex = partsSequence.size
+          (modelId ?: FunctionCall.generateId()).also { currentFcId = it }
+        }
     if (name != null) {
       currentFcName = name
     }
@@ -249,10 +257,11 @@ class StreamingResponseAggregator {
     val name = currentFcName
     if (name != null) {
       partsSequence.add(
+        currentFcIndex,
         Part(
           functionCall = FunctionCall(name = name, args = currentFcArgs.toMap(), id = currentFcId),
           thoughtSignature = currentThoughtSignature,
-        )
+        ),
       )
     }
 
@@ -261,6 +270,7 @@ class StreamingResponseAggregator {
     currentFcArgs.clear()
     currentFcId = null
     currentThoughtSignature = null
+    currentFcIndex = -1
   }
 
   private class ParsedArg(val value: Any?)

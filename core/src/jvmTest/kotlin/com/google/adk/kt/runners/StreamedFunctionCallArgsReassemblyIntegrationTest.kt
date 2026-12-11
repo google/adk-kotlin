@@ -263,12 +263,36 @@ class StreamedFunctionCallArgsReassemblyIntegrationTest {
     assertThat(turn.toolRuns).containsExactly(ToolRun("getTemperature", mapOf("city" to "Paris")))
   }
 
+  @Test
+  fun runAsync_textAroundStreamedCall_keepsTheCallBetweenTheTexts(): Unit = runBlocking {
+    // Arrange: the model writes text before the streamed call and more while it is open.
+    val models =
+      RecordingGeminiModels(
+        textChunk("Checking the weather.", finishReason = null),
+        fcChunk(partialArg("\$.city", "Paris", name = "getTemperature")),
+        textChunk(" One moment.", finishReason = null),
+        fcChunk(FunctionCall(), finishReason = FinishReason.STOP),
+      )
+
+    // Act
+    val turn = runToolTurn(models)
+
+    // Assert: the session event and the model turn sent back keep the parts in model order.
+    val expected = listOf("Checking the weather.", "getTemperature", " One moment.")
+    assertThat(turn.toolRuns).containsExactly(ToolRun("getTemperature", mapOf("city" to "Paris")))
+    assertThat(turn.finalCallEventParts.describe()).containsExactlyElementsIn(expected).inOrder()
+    val modelTurn =
+      models.requests[1].single { content -> content.parts.any { it.functionCall != null } }
+    assertThat(modelTurn.parts.describe()).containsExactlyElementsIn(expected).inOrder()
+  }
+
   /** What a tool turn left in the event stream, plus each tool run with its args. */
   private class ToolTurn(
     val partialCallIds: List<String?>,
     val finalCallIds: List<String?>,
     val responseIds: List<String?>,
     val toolRuns: List<ToolRun>,
+    val finalCallEventParts: List<Part>,
   )
 
   private data class ToolRun(val name: String, val args: Map<String, Any?>)
@@ -334,6 +358,13 @@ class StreamedFunctionCallArgsReassemblyIntegrationTest {
       finalCallIds = events.filterNot { it.partial }.flatMap { it.functionCalls() }.map { it.id },
       responseIds = events.flatMap { it.functionResponses() }.map { it.id },
       toolRuns = toolRuns,
+      finalCallEventParts =
+        events
+          .filterNot { it.partial }
+          .firstOrNull { it.functionCalls().isNotEmpty() }
+          ?.content
+          ?.parts
+          .orEmpty(),
     )
   }
 
@@ -366,8 +397,14 @@ class StreamedFunctionCallArgsReassemblyIntegrationTest {
         )
     )
 
-  private fun textChunk(text: String): GenerateContentResponse =
+  private fun textChunk(
+    text: String,
+    finishReason: FinishReason? = FinishReason.STOP,
+  ): GenerateContentResponse =
     GenerateContentResponse(
-      candidates = listOf(Candidate(content = modelMessage(text), finishReason = FinishReason.STOP))
+      candidates = listOf(Candidate(content = modelMessage(text), finishReason = finishReason))
     )
+
+  /** Each part as its text or its call's name. */
+  private fun List<Part>.describe(): List<String?> = map { it.functionCall?.name ?: it.text }
 }
