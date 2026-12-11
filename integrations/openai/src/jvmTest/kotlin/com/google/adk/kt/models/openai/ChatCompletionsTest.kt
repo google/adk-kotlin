@@ -770,6 +770,36 @@ class ChatCompletionsTest {
     }
 
   @Test
+  fun generateContent_streaming_callsSharingAnIdAtTwoIndexes_finalKeepsBoth() =
+    runBlocking<Unit> {
+      // A call is identified by its index, so two calls may share an id.
+      fun call(index: Int, name: String) =
+        ChatToolCall(
+          index = index,
+          id = "call_x",
+          function = ChatFunctionCall(name = name, arguments = "{}"),
+        )
+      val chunks =
+        listOf(
+          chunk(
+            ChatChoice(delta = ChatMessage(toolCalls = listOf(call(0, "first"), call(1, "second"))))
+          ),
+          chunk(ChatChoice(delta = ChatMessage(), finishReason = "tool_calls")),
+        )
+
+      val names =
+        ChatCompletions(FakeChatCompletionsClient(chunks = chunks), "gpt-4o")
+          .generateContent(userRequest("Hi"), stream = true)
+          .toList()
+          .last()
+          .content!!
+          .parts
+          .map { it.functionCall!!.name }
+
+      assertThat(names).containsExactly("first", "second").inOrder()
+    }
+
+  @Test
   fun toLlmResponse_toleratesLiteralNullArgumentsAndAnEmptyId() {
     val response =
       ChatCompletionResponse(

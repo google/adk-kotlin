@@ -286,6 +286,30 @@ class StreamedFunctionCallArgsReassemblyIntegrationTest {
     assertThat(modelTurn.parts.describe()).containsExactlyElementsIn(expected).inOrder()
   }
 
+  @Test
+  fun runAsync_callRepeatingAStreamedCallsModelId_runsTheToolOnce(): Unit = runBlocking {
+    // Arrange: the model streams a call, then sends it again whole under the same model id.
+    val models =
+      RecordingGeminiModels(
+        fcChunk(partialArg("\$.city", "Paris", name = "getTemperature", id = "call-1")),
+        fcChunk(FunctionCall()),
+        fcChunk(
+          FunctionCall(name = "getTemperature", args = mapOf("city" to "Rome"), id = "call-1"),
+          FinishReason.STOP,
+        ),
+      )
+
+    // Act
+    val turn = runToolTurn(models)
+
+    // Assert: the first call wins; the tool runs once and the model gets one call back.
+    assertThat(turn.toolRuns).containsExactly(ToolRun("getTemperature", mapOf("city" to "Paris")))
+    assertThat(turn.finalCallIds).containsExactly("call-1")
+    assertThat(turn.responseIds).containsExactly("call-1")
+    assertThat(models.requests[1].flatMap { it.parts }.mapNotNull { it.functionCall?.id })
+      .containsExactly("call-1")
+  }
+
   /** What a tool turn left in the event stream, plus each tool run with its args. */
   private class ToolTurn(
     val partialCallIds: List<String?>,
