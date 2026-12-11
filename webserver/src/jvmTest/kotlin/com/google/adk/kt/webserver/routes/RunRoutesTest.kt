@@ -173,6 +173,65 @@ class RunRoutesTest {
   }
 
   @Test
+  fun run_sharedStateDelta_refusedWithoutCallingTheModel() {
+    assertThat(send(post(SESSION_PATH, body = null)).statusCode()).isEqualTo(200)
+
+    val response = send(post("/run", runBody(delta = """{"app:x":"v"}""")))
+
+    assertThat(response.statusCode()).isEqualTo(400)
+    assertThat(model.calls.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun runSse_sharedStateDelta_refusedWithoutCallingTheModel() {
+    assertThat(send(post(SESSION_PATH, body = null)).statusCode()).isEqualTo(200)
+
+    val response = send(post("/run_sse", runBody(delta = """{"user:x":"v"}""")))
+
+    assertThat(response.statusCode()).isEqualTo(400)
+    assertThat(model.calls.get()).isEqualTo(0)
+  }
+
+  @Test
+  fun run_sharedKeyEchoedUnchanged_isDroppedAndTheRunProceeds() {
+    // The dev UI "Update state" flow sends back the state it read, shared keys included.
+    runBlocking {
+      val unused = sessions.createSession(SessionKey(APP_NAME, "u", "s"), mapOf("app:x" to "v"))
+    }
+
+    val response = send(post("/run", runBody(delta = """{"app:x":"v"}""")))
+
+    assertThat(response.statusCode()).isEqualTo(200)
+    assertThat(model.calls.get()).isEqualTo(2)
+  }
+
+  @Test
+  fun run_echoedRemovalOfAnAbsentSharedKey_isDroppedAndTheRunProceeds() {
+    // The dev UI echoes a removed key as the sentinel; it is already gone, so the run proceeds.
+    assertThat(send(post(SESSION_PATH, body = null)).statusCode()).isEqualTo(200)
+
+    val response =
+      send(post("/run", runBody(delta = """{"app:gone": {"__ADK_SENTINEL_REMOVED__": true}}""")))
+
+    assertThat(response.statusCode()).isEqualTo(200)
+    assertThat(model.calls.get()).isEqualTo(2)
+  }
+
+  @Test
+  fun createSession_sharedKeys_areDropped() {
+    val created =
+      send(
+        post("/apps/$APP_NAME/users/u/sessions/sc", """{"state":{"app:theme":"dark","own":"a"}}""")
+      )
+    assertThat(created.statusCode()).isEqualTo(200)
+
+    val fetched = send(get("/apps/$APP_NAME/users/u/sessions/sc"))
+
+    assertThat(fetched.body()).contains("\"own\":\"a\"")
+    assertThat(fetched.body()).doesNotContain("app:theme")
+  }
+
+  @Test
   fun runSse_storeFailsOnTheRunnersRead_streamsAFixedErrorAndLogsOnlyTheType() {
     sessions.failReads = true
 
@@ -588,6 +647,10 @@ class RunRoutesTest {
 
   private fun send(request: HttpRequest): HttpResponse<String> =
     httpClient.send(request, HttpResponse.BodyHandlers.ofString())
+
+  /** A run of session `s` carrying [delta] as its `stateDelta`. */
+  private fun runBody(delta: String): String =
+    """{"appName":"$APP_NAME","userId":"u","sessionId":"s","newMessage":{"role":"user","parts":[{"text":"go"}]},"stateDelta":$delta}"""
 
   /**
    * Keeps sessions in memory and counts reads in [reads]. Once [failReads] is set, every read

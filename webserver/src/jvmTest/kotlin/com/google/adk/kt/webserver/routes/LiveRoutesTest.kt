@@ -222,14 +222,17 @@ private fun ApplicationTestBuilder.installLiveRoutes(
  * The client returns as soon as it has closed, before the server has read what it sent, so a case
  * joins the job before asserting on the sink.
  */
-private fun ApplicationTestBuilder.installPumpRoute(onRequest: (LiveRequest) -> Unit): Job {
+private fun ApplicationTestBuilder.installPumpRoute(
+  stored: Map<String, Any> = emptyMap(),
+  onRequest: (LiveRequest) -> Unit,
+): Job {
   val pumped = Job()
   application {
     install(WebSockets)
     routing {
       webSocket(PUMP_PATH) {
         try {
-          pumpLiveRequests(onRequest)
+          pumpLiveRequests({ stored }, onRequest)
         } finally {
           pumped.complete()
         }
@@ -566,9 +569,123 @@ class LiveRoutesTest {
   }
 
   @Test
+  fun pumpLiveRequests_sharedStateChange_changedAppKeySnakeCase_closesAndPassesNothingOn() =
+    assertSharedStateFrameRefused("""{"state_delta":{"app:prompt":"injected"}}""")
+
+  @Test
+  fun pumpLiveRequests_sharedStateChange_nullUserKey_closesAndPassesNothingOn() =
+    assertSharedStateFrameRefused("""{"stateDelta":{"user:role":null}}""")
+
+  @Test
+  fun pumpLiveRequests_sharedStateChange_removedSentinel_closesAndPassesNothingOn() =
+    assertSharedStateFrameRefused(
+      """{"stateDelta":{"app:prompt":{"__ADK_SENTINEL_REMOVED__":true}}}"""
+    )
+
+  @Test
+  fun pumpLiveRequests_nullCamelCaseDelta_dropsTheSnakeCaseOne() = testApplication {
+    // A null `stateDelta` drops both spellings, so the snake_case delta never reaches the run.
+    val received = mutableListOf<LiveRequest>()
+    val pumped =
+      installPumpRoute(stored = mapOf("app:prompt" to "set-by-app"), onRequest = received::add)
+
+    liveClient().use { client ->
+      client.webSocket(PUMP_PATH) {
+        send(Frame.Text("""{"stateDelta":null,"state_delta":{"app:prompt":"injected"}}"""))
+        close()
+      }
+    }
+    withTimeout(COLLECT_TIMEOUT) { pumped.join() }
+
+    assertThat(received.single().stateDelta).isEmpty()
+  }
+
+  @Test
+  fun pumpLiveRequests_sharedStateChange_onAClose_closesAndPassesNothingOn() =
+    assertSharedStateFrameRefused("""{"close":true,"stateDelta":{"app:prompt":"injected"}}""")
+
+  @Test
+  fun pumpLiveRequests_sharedStateChange_afterARealtimeInput_closesAndPassesNothingOn() =
+    assertSharedStateFrameRefused(
+      """{"activityStart":{},"content":{"role":"user","parts":[{"text":"hi"}]},"stateDelta":{"app:prompt":"injected"}}"""
+    )
+
+  /** Asserts that [text], sent to a session with `app:prompt` and `user:role` set, closes it. */
+  private fun assertSharedStateFrameRefused(text: String) = testApplication {
+    val received = mutableListOf<LiveRequest>()
+    installPumpRoute(
+      stored = mapOf("app:prompt" to "set-by-app", "user:role" to "member"),
+      onRequest = received::add,
+    )
+
+    val code = serverCloseAfter(Frame.Text(text))?.code
+
+    assertThat(code).isEqualTo(CloseReason.Codes.NOT_CONSISTENT.code)
+    assertThat(received).isEmpty()
+  }
+
+  @Test
+  fun pumpLiveRequests_sharedKeyEchoedUnchanged_isDroppedAndTheRestPassedOn() = testApplication {
+    val received = mutableListOf<LiveRequest>()
+    val pumped =
+      installPumpRoute(stored = mapOf("app:prompt" to "set-by-app"), onRequest = received::add)
+
+    liveClient().use { client ->
+      client.webSocket(PUMP_PATH) {
+        send(Frame.Text("""{"stateDelta":{"app:prompt":"set-by-app","topic":"t"}}"""))
+        close()
+      }
+    }
+    withTimeout(COLLECT_TIMEOUT) { pumped.join() }
+
+    assertThat(received.single().stateDelta).containsExactly("topic", "t")
+  }
+
+  @Test
+  fun pumpLiveRequests_removalOfAnAbsentSharedKey_isDroppedAndTheRestPassedOn() = testApplication {
+    // A removal of a key that is already gone changes no shared state, so it is dropped, not
+    // refused.
+    val received = mutableListOf<LiveRequest>()
+    val pumped =
+      installPumpRoute(stored = mapOf("app:prompt" to "set-by-app"), onRequest = received::add)
+
+    liveClient().use { client ->
+      client.webSocket(PUMP_PATH) {
+        send(Frame.Text("""{"stateDelta":{"user:role":null,"topic":"t"}}"""))
+        close()
+      }
+    }
+    withTimeout(COLLECT_TIMEOUT) { pumped.join() }
+
+    assertThat(received.single().stateDelta).containsExactly("topic", "t")
+  }
+
+  @Test
+  fun pumpLiveRequests_sessionReadFailsForASharedKey_closesWithAFixedReason() = testApplication {
+    val received = mutableListOf<LiveRequest>()
+    application {
+      install(WebSockets)
+      routing {
+        webSocket(PUMP_PATH) {
+          pumpLiveRequests(
+            { throw IllegalStateException("jdbc://db password=hunter2") },
+            received::add,
+          )
+        }
+      }
+    }
+
+    val close = serverCloseAfter(Frame.Text("""{"stateDelta":{"app:prompt":"injected"}}"""))
+
+    assertThat(close)
+      .isEqualTo(CloseReason(CloseReason.Codes.INTERNAL_ERROR, "Session could not be loaded"))
+    assertThat(received).isEmpty()
+  }
+
+  @Test
   fun pumpLiveRequests_stateDeltaWithNullValue_isPassedOn() = testApplication {
     val received = mutableListOf<LiveRequest>()
-    val pumped = installPumpRoute(received::add)
+    val pumped = installPumpRoute(onRequest = received::add)
 
     liveClient().use { client ->
       client.webSocket(PUMP_PATH) {
@@ -641,7 +758,7 @@ class LiveRoutesTest {
   @Test
   fun pumpLiveRequests_framesAfterClose_areIgnored() = testApplication {
     val received = mutableListOf<LiveRequest>()
-    val pumped = installPumpRoute(received::add)
+    val pumped = installPumpRoute(onRequest = received::add)
 
     liveClient().use { client ->
       client.webSocket(PUMP_PATH) {
@@ -668,7 +785,7 @@ class LiveRoutesTest {
   @Test
   fun pumpLiveRequests_audioFrame_reachesTheSink() = testApplication {
     val received = mutableListOf<LiveRequest>()
-    val pumped = installPumpRoute(received::add)
+    val pumped = installPumpRoute(onRequest = received::add)
 
     liveClient().use { client ->
       client.webSocket(PUMP_PATH) {
@@ -686,7 +803,7 @@ class LiveRoutesTest {
   @Test
   fun pumpLiveRequests_blobWithContent_sendsBothRealtimeFirst() = testApplication {
     val received = mutableListOf<LiveRequest>()
-    val pumped = installPumpRoute(received::add)
+    val pumped = installPumpRoute(onRequest = received::add)
     val blob = """"blob":{"mime_type":"audio/pcm","data":"AQID"}"""
     val content = """"content":{"role":"user","parts":[{"text":"hi"}]}"""
 
@@ -707,7 +824,7 @@ class LiveRoutesTest {
   @Test
   fun pumpLiveRequests_clientDisconnects_returnsWithoutSending() = testApplication {
     val received = mutableListOf<LiveRequest>()
-    val pumped = installPumpRoute(received::add)
+    val pumped = installPumpRoute(onRequest = received::add)
 
     liveClient().use { client -> client.webSocket(PUMP_PATH) { close() } }
     withTimeout(COLLECT_TIMEOUT) { pumped.join() }
@@ -743,7 +860,7 @@ class LiveRoutesTest {
   @Test
   fun pumpLiveRequests_severalFrames_keepsOrder() = testApplication {
     val received = mutableListOf<LiveRequest>()
-    val pumped = installPumpRoute(received::add)
+    val pumped = installPumpRoute(onRequest = received::add)
 
     liveClient().use { client ->
       client.webSocket(PUMP_PATH) {

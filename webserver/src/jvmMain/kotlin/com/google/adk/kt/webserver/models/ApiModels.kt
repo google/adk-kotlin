@@ -46,6 +46,12 @@ data class VersionInfo(
   }
 }
 
+/**
+ * Body of `/run` and `/run_sse`.
+ *
+ * [stateDelta] may not change `app:` or `user:` state, which other sessions read: a run whose delta
+ * would is refused with 400. Such keys sent back unchanged from a session read are dropped.
+ */
 @Serializable
 data class AgentRunRequest(
   @JsonNames("app_name") val appName: String,
@@ -61,7 +67,7 @@ data class AgentRunRequest(
  * Body of the session-creation routes; every field is optional, and a request carrying no body at
  * all is valid. The `{sessionId}` route takes its id from the path, so [sessionId] is read only by
  * `POST /apps/{app}/users/{uid}/sessions`; top-level null values in [state] are dropped, because
- * session state cannot hold them.
+ * session state cannot hold them, and so are `app:` and `user:` keys, which other sessions read.
  */
 @Serializable
 internal data class CreateSessionRequest(

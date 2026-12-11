@@ -47,6 +47,7 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.jsonObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
@@ -185,25 +186,71 @@ class SessionRoutesTest {
   }
 
   @Test
-  fun createSession_withPrefixedState_routesEachKeyToItsScope() = testApplication {
-    // `app:` and `user:` are global and `temp:` is dropped, as on the reference server. A second
-    // session of the same app and user is what proves the first two were not kept session-local.
+  fun createSession_withPrefixedState_dropsSharedKeysAndKeepsTheSessionsOwn() = testApplication {
+    // A client may seed the session's own state but not `app:` or `user:` state, which other
+    // sessions read; `temp:` is dropped, as on the reference server. A second session of the same
+    // app and user would read shared keys the first one had written.
     application { sessionApp(InMemorySessionService()) }
 
-    client.post("/apps/testApp/users/testUser/sessions") {
-      jsonBody(
-        """{"sessionId":"s1","state":{"app:theme":"dark","user:tier":"gold","temp:x":1,"own":"a"}}"""
-      )
-    }
+    val created =
+      client.post("/apps/testApp/users/testUser/sessions") {
+        jsonBody(
+          """{"sessionId":"s1","state":{"app:theme":"dark","user:tier":"gold","temp:x":1,"own":"a"}}"""
+        )
+      }
     val second =
       client.post("/apps/testApp/users/testUser/sessions") { jsonBody("""{"sessionId":"s2"}""") }
     val first = client.get("/apps/testApp/users/testUser/sessions/s1")
 
-    assertThat(second.bodyAsText()).contains("\"app:theme\":\"dark\"")
-    assertThat(second.bodyAsText()).contains("\"user:tier\":\"gold\"")
-    assertThat(second.bodyAsText()).doesNotContain("own")
+    assertThat(created.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(second.bodyAsText()).doesNotContain("app:theme")
+    assertThat(second.bodyAsText()).doesNotContain("user:tier")
     assertThat(first.bodyAsText()).contains("\"own\":\"a\"")
+    assertThat(first.bodyAsText()).doesNotContain("app:theme")
     assertThat(first.bodyAsText()).doesNotContain("temp:x")
+  }
+
+  @Test
+  fun createSession_withSharedKeysOnThePathRoute_dropsThem() = testApplication {
+    application { sessionApp(InMemorySessionService()) }
+
+    val created =
+      client.post("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"state":{"app:theme":"dark","user:tier":"gold","own":"a"}}""")
+      }
+    val sameUser = client.post("/apps/testApp/users/testUser/sessions/s2")
+    val otherUser = client.post("/apps/testApp/users/other/sessions/s3")
+
+    assertThat(created.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(created.bodyAsText()).contains("\"own\":\"a\"")
+    for (response in listOf(created, sameUser, otherUser)) {
+      assertThat(response.bodyAsText()).doesNotContain("app:theme")
+      assertThat(response.bodyAsText()).doesNotContain("user:tier")
+    }
+  }
+
+  @Test
+  fun createSession_importingAnExportedSession_keepsTheStoredSharedState() = testApplication {
+    // The dev UI imports a session by posting an exported session's whole state, which carries the
+    // shared state a read merged in.
+    val service = InMemorySessionService()
+    val unused =
+      service.createSession(
+        SessionKey("testApp", "admin", "seed"),
+        mapOf("app:prompt" to "set-by-app"),
+      )
+    application { sessionApp(service) }
+    val exported = client.post("/apps/testApp/users/alice/sessions/a1").bodyAsText()
+    val state = adkJson.parseToJsonElement(exported).jsonObject.getValue("state")
+
+    val imported =
+      client.post("/apps/testApp/users/alice/sessions") {
+        jsonBody("""{"state":${state},"events":[]}""")
+      }
+
+    assertThat(state.toString()).contains("\"app:prompt\":\"set-by-app\"")
+    assertThat(imported.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(imported.bodyAsText()).contains("\"app:prompt\":\"set-by-app\"")
   }
 
   @Test

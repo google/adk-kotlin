@@ -31,6 +31,7 @@ import com.google.adk.kt.webserver.models.AgentRunRequest
 import com.google.adk.kt.webserver.models.SseError
 import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_FOUND
 import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_LOADED
+import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SHARED_STATE_DELTA
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.pluginOrNull
@@ -68,7 +69,7 @@ internal fun Route.runRoutes(
   route("/run") {
     post {
       val request = call.receiveRequiredBodyOrRespond<AgentRunRequest>() ?: return@post
-      // The runner reads the session once and refuses a missing one, which a delete can't race.
+      // The runner reads the session and refuses a missing one, which a delete can't race.
       val runner =
         servedApps.runnerOrNull(
           request.appName,
@@ -77,6 +78,22 @@ internal fun Route.runRoutes(
           plugins,
           autoCreateSession = request.sessionId == null,
         ) ?: return@post call.respond(HttpStatusCode.NotFound, "Agent not found")
+      // Only a delta with a shared key needs the session's state, so only that one reads it here.
+      val stored =
+        if (request.stateDelta.writesSharedState()) {
+          when (val read = readSessionState(sessionService, request)) {
+            is SessionStateRead.Read -> read.state
+            is SessionStateRead.Failed ->
+              return@post call.respond(read.error.code, read.error.message)
+          }
+        } else {
+          emptyMap()
+        }
+      // Drop unchanged shared-key echoes; refuse any other shared-state write before the run.
+      val stateDelta = request.stateDelta?.withoutEchoedSharedKeys(stored)
+      if (stateDelta.writesSharedState()) {
+        return@post call.respond(ERR_SHARED_STATE_DELTA.code, ERR_SHARED_STATE_DELTA.message)
+      }
 
       // The /run endpoint always returns the full event list; SSE is handled by /run_sse.
       val runConfig = RunConfig(streamingMode = StreamingMode.NONE)
@@ -92,7 +109,7 @@ internal fun Route.runRoutes(
               sessionId,
               request.invocationId,
               request.newMessage,
-              request.stateDelta,
+              stateDelta,
               runConfig,
             )
             .flowOn(Dispatchers.IO)
@@ -125,8 +142,16 @@ internal fun Route.runRoutes(
           autoCreateSession = request.sessionId == null,
         ) ?: return@post call.respond(HttpStatusCode.NotFound, "Agent not found")
       // Checked before the stream opens, since the status line leaves with the first byte.
-      sessionError(sessionService, request)?.let { error ->
-        return@post call.respond(error.code, error.message)
+      val stored =
+        when (val read = readSessionState(sessionService, request)) {
+          is SessionStateRead.Read -> read.state
+          is SessionStateRead.Failed ->
+            return@post call.respond(read.error.code, read.error.message)
+        }
+      // Drop unchanged shared-key echoes; refuse any other shared-state write before the run.
+      val stateDelta = request.stateDelta?.withoutEchoedSharedKeys(stored)
+      if (stateDelta.writesSharedState()) {
+        return@post call.respond(ERR_SHARED_STATE_DELTA.code, ERR_SHARED_STATE_DELTA.message)
       }
 
       val runConfig =
@@ -144,7 +169,7 @@ internal fun Route.runRoutes(
             sessionId,
             request.invocationId,
             request.newMessage,
-            request.stateDelta,
+            stateDelta,
             runConfig,
           )
           // An event that cannot be encoded is reported rather than ending the stream in silence.
@@ -219,15 +244,23 @@ internal fun Route.runRoutes(
   }
 }
 
+/** What reading a run's session found: its state, or the error to answer instead. */
+private sealed interface SessionStateRead {
+  data class Read(val state: Map<String, Any>) : SessionStateRead
+
+  data class Failed(val error: SessionRoutesError) : SessionStateRead
+}
+
 /**
- * The error to answer before [request]'s stream opens: its session is missing or failed to load.
- * Null when the request can run: its session exists, or it names none and runs in a new one.
+ * Reads [request]'s session without its events: [SessionStateRead.Failed] when it is missing or
+ * failed to load, else its state, which is empty when the request names no session and runs in a
+ * new one.
  */
-private suspend fun sessionError(
+private suspend fun readSessionState(
   sessionService: SessionService,
   request: AgentRunRequest,
-): SessionRoutesError? {
-  val sessionId = request.sessionId ?: return null
+): SessionStateRead {
+  val sessionId = request.sessionId ?: return SessionStateRead.Read(emptyMap())
   val key = SessionKey(request.appName, request.userId, sessionId)
   val session =
     try {
@@ -236,7 +269,8 @@ private suspend fun sessionError(
       throw e
     } catch (e: Exception) {
       logger.warn("Loading the session for a run failed: {}", e.typeName)
-      return ERR_SESSION_NOT_LOADED
+      return SessionStateRead.Failed(ERR_SESSION_NOT_LOADED)
     }
-  return if (session == null) ERR_SESSION_NOT_FOUND else null
+  return if (session == null) SessionStateRead.Failed(ERR_SESSION_NOT_FOUND)
+  else SessionStateRead.Read(session.state)
 }

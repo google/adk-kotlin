@@ -54,6 +54,12 @@ internal object SessionRoutesErrors {
   // A fixed message: the store's own can carry connection details.
   val ERR_SESSION_NOT_LOADED =
     SessionRoutesError("Session could not be loaded", HttpStatusCode.InternalServerError)
+  // Names the prefixes but not the keys, which are the caller's input.
+  val ERR_SHARED_STATE_DELTA =
+    SessionRoutesError(
+      "stateDelta may not change app- or user-scoped state",
+      HttpStatusCode.BadRequest,
+    )
   val ERR_SESSION_ALREADY_EXISTS =
     SessionRoutesError("Session already exists", HttpStatusCode.Conflict)
   val ERR_MALFORMED_BODY =
@@ -148,6 +154,14 @@ private suspend fun ApplicationCall.receiveSessionInitBody(): SessionInitBody {
   return SessionInitBody.Parsed(request, (tree as? JsonObject)?.get("events") as? JsonArray)
 }
 
+/**
+ * Drops `app:` and `user:` keys, which other sessions read. They are dropped rather than refused
+ * because the dev UI imports a session by posting an exported session's whole state, shared keys
+ * included, and a create has no stored session to tell that echo from a write.
+ */
+private fun Map<String, Any?>?.withoutSharedKeys(): Map<String, Any?>? =
+  this?.filterKeys { !isSharedStateKey(it) }
+
 /** Drops null-valued entries, which session state cannot hold. */
 private fun Map<String, Any?>?.droppingNullValues(): Map<String, Any>? =
   this?.mapNotNull { (key, value) -> value?.let { key to it } }?.toMap()
@@ -227,7 +241,7 @@ private suspend fun SessionService.createSeededSession(
   }
   val session =
     try {
-      createSession(key, request.state.droppingNullValues())
+      createSession(key, request.state.withoutSharedKeys().droppingNullValues())
     } catch (e: SessionException) {
       // Only a taken id is a 409; anything else is a genuine failure and stays a 500.
       if (e.message != SessionException.SESSION_ALREADY_EXISTS) throw e

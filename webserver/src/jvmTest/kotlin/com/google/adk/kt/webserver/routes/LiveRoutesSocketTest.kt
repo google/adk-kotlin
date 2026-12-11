@@ -92,6 +92,7 @@ private const val LOOPBACK = "127.0.0.1"
 private const val MODEL_APP = "model_app"
 private const val IDLE_APP = "idle_app"
 private const val ONE_SHOT_APP = "one_shot_app"
+private val APP_PROMPT_STATE = mapOf("app:prompt" to "set-by-app")
 private const val FAILING_APP = "failing_app"
 private const val CANCEL_APP = "cancel_app"
 private const val WORKFLOW_APP = "workflow_app"
@@ -103,6 +104,7 @@ private val APPS =
 
 // Lines the route logs, checked in the captured server log.
 private const val REJECTED_REQUEST_LOG = "Rejecting a live request"
+private const val SHARED_STATE_LOG = "it changes shared state"
 private const val TOO_BIG_LOG = "A live client sent a message over"
 private const val RUN_FAILED_LOG = "Live run failed"
 private const val SESSION_LOAD_FAILED_LOG = "Loading the session for a live run failed"
@@ -569,6 +571,41 @@ class LiveRoutesSocketTest {
     client.sendText("not json")
 
     assertThat(client.closeReason()).isEqualTo(INVALID_REQUEST)
+  }
+
+  @Test
+  fun runLive_frameChangingAppState_closesAndLeavesTheAppStateAlone() {
+    val unused = runBlocking {
+      sessions.createSession(SessionKey(IDLE_APP, "admin", "seed"), APP_PROMPT_STATE)
+    }
+    val client = connect(IDLE_APP)
+
+    client.sendText("""{"stateDelta":{"app:prompt":"injected"}}""")
+
+    assertThat(client.closeReason()).isEqualTo(INVALID_REQUEST)
+    awaitLiveCallEnd()
+    assertThat(serverLog.toString()).contains(SHARED_STATE_LOG)
+    val probe = runBlocking { sessions.createSession(SessionKey(IDLE_APP, "probe", null), null) }
+    assertThat(probe.state["app:prompt"]).isEqualTo("set-by-app")
+  }
+
+  @Test
+  fun runLive_appStateEchoedUnchanged_isDroppedAndTheRestApplied() {
+    val unused = runBlocking {
+      sessions.createSession(SessionKey(MODEL_APP, "admin", "seed"), APP_PROMPT_STATE)
+    }
+    val client = connect(MODEL_APP)
+
+    client.sendText(
+      """{"content":{"role":"user","parts":[{"text":"hi"}]},""" +
+        """"stateDelta":{"app:prompt":"set-by-app","topic":"t"}}"""
+    )
+    client.sendText(AUDIO_FRAME)
+
+    assertThat(client.nextFrameContaining("heard you")).isNotNull()
+    val state = runBlocking { sessions.getSession(SessionKey(MODEL_APP, "u", "s")) }!!.state
+    assertThat(state["topic"]).isEqualTo("t")
+    assertThat(state["app:prompt"]).isEqualTo("set-by-app")
   }
 
   @Test

@@ -22,6 +22,8 @@ import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.plugins.Plugin
+import com.google.adk.kt.sessions.GetSessionConfig
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionNotFoundException
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.types.AvatarConfig
@@ -55,6 +57,7 @@ import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -257,6 +260,16 @@ internal fun Route.liveRoutes(
             CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Agent not found")
           )
 
+      // Read for each frame whose delta has a shared key, to compare it with: the runner refuses a
+      // missing session itself, so one this read can't find has no state.
+      val sessionKey = SessionKey(params.appName, params.userId, params.sessionId)
+      val storedState = suspend {
+        sessionService
+          .getSession(sessionKey, GetSessionConfig(numRecentEvents = 0))
+          ?.state
+          .orEmpty()
+      }
+
       val requests = LiveRequestQueue()
       try {
         coroutineScope {
@@ -272,7 +285,7 @@ internal fun Route.liveRoutes(
           }
           // Safe: only this job reads incoming frames, and `requests` is thread-safe.
           @Suppress("UnsafeCoroutineCrossing")
-          val input = launch { pumpLiveRequests(requests::send) }
+          val input = launch { pumpLiveRequests(storedState, requests::send) }
           // Stop the other job when the run ends or a disconnect or rejected frame ends the pump.
           events.invokeOnCompletion { input.cancel() }
           input.invokeOnCompletion { events.cancel() }
@@ -292,9 +305,15 @@ internal fun Route.liveRoutes(
  * and including a close request. Later text frames are ignored until the client disconnects, so the
  * agent run can finish sending its events. A binary frame at any point, or a malformed text frame
  * before the close, closes the websocket.
+ *
+ * A frame whose state delta would change state other sessions read is malformed too, and none of
+ * its requests is passed on. Shared keys echoed back unchanged from the session's state, which
+ * [stored] reads only for a frame that has such keys, are dropped instead (see
+ * [withoutEchoedSharedKeys]).
  */
 internal suspend fun DefaultWebSocketServerSession.pumpLiveRequests(
-  onRequest: (LiveRequest) -> Unit
+  stored: suspend () -> Map<String, Any> = { emptyMap() },
+  onRequest: (LiveRequest) -> Unit,
 ) {
   var closeRequested = false
   try {
@@ -307,7 +326,7 @@ internal suspend fun DefaultWebSocketServerSession.pumpLiveRequests(
       }
       if (closeRequested || frame !is Frame.Text) continue
 
-      val requests =
+      val decoded =
         try {
           decodeLiveRequests(frame.data.decodeToString(throwOnInvalidSequence = true))
         } catch (e: Exception) {
@@ -321,6 +340,30 @@ internal suspend fun DefaultWebSocketServerSession.pumpLiveRequests(
           )
           return close(CloseReason(CloseReason.Codes.NOT_CONSISTENT, "Invalid live request"))
         }
+      val requests =
+        if (decoded.none { it.stateDelta.writesSharedState() }) {
+          decoded
+        } else {
+          val state =
+            try {
+              stored()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              logger.warn("Loading the session for a live run failed: {}", e.typeName)
+              return close(
+                CloseReason(CloseReason.Codes.INTERNAL_ERROR, ERR_SESSION_NOT_LOADED.message)
+              )
+            }
+          decoded.map { it.withoutEchoedSharedKeys(state) }
+        }
+      if (requests.any { it.stateDelta.writesSharedState() }) {
+        logger.warn(
+          "Rejecting a live request of {} bytes: it changes shared state",
+          frame.data.size,
+        )
+        return close(CloseReason(CloseReason.Codes.NOT_CONSISTENT, "Invalid live request"))
+      }
 
       for (request in requests) {
         onRequest(request)
@@ -338,6 +381,10 @@ internal suspend fun DefaultWebSocketServerSession.pumpLiveRequests(
     logger.info("A live client's connection failed: {}", e::class.simpleName)
   }
 }
+
+/** This request with its state delta's echoed shared keys dropped. */
+private fun LiveRequest.withoutEchoedSharedKeys(stored: Map<String, Any>): LiveRequest =
+  copy(stateDelta = stateDelta.withoutEchoedSharedKeys(stored))
 
 /** [message] cut to the 123 UTF-8 bytes a close reason may carry, never splitting a character. */
 internal fun closeReasonFor(message: String): String {
