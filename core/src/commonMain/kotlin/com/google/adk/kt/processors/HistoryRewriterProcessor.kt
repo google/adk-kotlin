@@ -465,7 +465,7 @@ internal class HistoryRewriterProcessor {
   /**
    * Returns the suffix of [events] that belongs to the current turn under [IncludeContents.NONE],
    * as ADK Python's `_get_current_turn_contents` does. The turn starts at the latest user input or
-   * event presented as another agent's reply, skipping transfers, the speech right before them, and
+   * event presented as another agent's reply, skipping transfers, the speech around them, and
    * posted-back results, and reaching back to the call such a result answers. Returns an empty list
    * if nothing can start it.
    */
@@ -495,7 +495,17 @@ internal class HistoryRewriterProcessor {
           isSubmittedResult ||
           isDirectTransfer(events[i]) ||
           isOutOfTurnAnswer(events[i]) ||
-          isSpeechBeforeOwnTransfer(events, i)
+          isSpeechBeforeOwnTransfer(events, i) ||
+          isSpeechAfterOwnTransfer(events, i) {
+            shouldIncludeEventInContext(
+              currentBranch,
+              it,
+              agentName,
+              toolCallIds,
+              nodePath,
+              isolationScope,
+            )
+          }
       ) {
         continue
       }
@@ -579,6 +589,37 @@ internal class HistoryRewriterProcessor {
       } ?: return false
     return isDirectTransfer(next)
   }
+
+  /**
+   * Whether the event at [index] is speech its author gave after their own transfer, with no other
+   * agent [visible] in between. A live agent may finish speaking after a background transfer, and a
+   * turn started on those words would drop the user input that led to the transfer.
+   */
+  private fun isSpeechAfterOwnTransfer(
+    events: List<Event>,
+    index: Int,
+    visible: (Event) -> Boolean,
+  ): Boolean {
+    val event = events[index]
+    if (transcriptionKind(event) != TranscriptionKind.OUTPUT) return false
+    for (i in index - 1 downTo 0) {
+      val earlier = events[i]
+      if (earlier.author == Role.USER) continue
+      if (isOwnTransfer(earlier, event)) return true
+      // An event this agent's context leaves out, such as another branch's, is not in between.
+      if (!visible(earlier)) continue
+      if (earlier.author != event.author) return false
+      if (earlier.functionCalls().isNotEmpty() || hasContent(earlier)) return false
+    }
+    return false
+  }
+
+  /** Whether [transfer] is one [speech]'s author made on the same branch and in its scope. */
+  private fun isOwnTransfer(transfer: Event, speech: Event): Boolean =
+    transfer.author == speech.author &&
+      transfer.branch == speech.branch &&
+      transfer.isolationScope == speech.isolationScope &&
+      isDirectTransfer(transfer)
 
   /**
    * Returns where the transcription run that ends at [end] starts, so the current turn keeps all of

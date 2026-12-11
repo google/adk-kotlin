@@ -981,6 +981,153 @@ class HistoryRewriterProcessorTest {
     )
   }
 
+  @Test
+  fun rewrite_includeContentsNone_otherAgentsSpeechAfterItsTransfer_doesNotStartTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", content = modelFunctionCall("route", id = "r1")),
+        heard("For two."),
+        Event(
+          author = "router",
+          content = userFunctionResponse("route", "r1"),
+          actions = EventActions(transferToAgent = "booking"),
+        ),
+        spoken("Sure, one moment.", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf("For two."), texts(contents).first())
+    assertEquals(listOf("For context:", "[router] said: Sure, one moment."), texts(contents).last())
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterAContentlessTransfer_doesNotStartTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", actions = EventActions(transferToAgent = "booking")),
+        spoken("Sure, one moment.", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf("Book a table."), texts(contents).first())
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterATransferAndAnotherBranchsEvent_doesNotStartTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", content = modelFunctionCall("monitor", id = "c1")),
+        heard("For two."),
+        Event(author = "router", actions = EventActions(transferToAgent = "booking")),
+        // A background tool's own event, which the booking agent's context leaves out.
+        Event(author = "monitor_node", branch = "monitor@c1", content = userMessage("watching")),
+        spoken("Sure, one moment.", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf("For two."), texts(contents).first())
+    assertEquals(listOf("For context:", "[router] said: Sure, one moment."), texts(contents).last())
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterATransferAndUserInput_doesNotStartTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", content = modelFunctionCall("route", id = "r1")),
+        Event(
+          author = "router",
+          content = userFunctionResponse("route", "r1"),
+          actions = EventActions(transferToAgent = "booking"),
+        ),
+        heard("Hurry."),
+        spoken("Sure, one moment.", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf("Hurry."), texts(contents).first())
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterItsOwnContentFollowsATransfer_startsTheTurn() {
+    val call = modelFunctionCall("transfer_to_agent", mapOf("agent_name" to "booking"), "t1")
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", content = call),
+        // The transfer failed, so the router answers on its own.
+        Event(author = "router", content = userFunctionResponse("transfer_to_agent", "t1")),
+        spoken("Sorry, I cannot book that.", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(
+      listOf(listOf("For context:", "[router] said: Sorry, I cannot book that.")),
+      texts(contents),
+    )
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterATransferInAnotherScope_startsTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        // A same-named agent's transfer in another isolation scope, not the speaker's own.
+        Event(
+          author = "router",
+          actions = EventActions(transferToAgent = "booking"),
+          isolationScope = "job-1",
+        ),
+        spoken("Anything else?", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf(listOf("For context:", "[router] said: Anything else?")), texts(contents))
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterATransferOnAnotherBranch_startsTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        // A same-named agent's transfer on another branch, not the speaker's own.
+        Event(
+          author = "router",
+          actions = EventActions(transferToAgent = "booking"),
+          branch = "flow.router",
+        ),
+        spoken("Anything else?", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf(listOf("For context:", "[router] said: Anything else?")), texts(contents))
+  }
+
+  @Test
+  fun rewrite_includeContentsNone_speechAfterAnotherAgentFollowsATransfer_startsTheTurn() {
+    val events =
+      listOf(
+        heard("Book a table."),
+        Event(author = "router", actions = EventActions(transferToAgent = "booking")),
+        spoken("Booked.", author = "booking"),
+        spoken("Anything else?", author = "router"),
+      )
+
+    val contents = rewrite(events, agentName = "booking", includeContents = IncludeContents.NONE)
+
+    assertEquals(listOf(listOf("For context:", "[router] said: Anything else?")), texts(contents))
+  }
+
   // A posted-back result continues its call's turn, even across a later user message.
   @Test
   fun rewrite_includeContentsNone_submittedResult_reachesBackToItsCall() {

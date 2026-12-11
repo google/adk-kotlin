@@ -627,7 +627,7 @@ class CascadeLiveConnectionBargeInTest {
       waitUntil { received.any { it.hasCall() } }
       connection.sendRealtime(audio(FOLLOW_UP))
       withTimeout(5.seconds) { tts.speaking.await() }
-      connection.awaitSpeechEnd(CompletableDeferred())
+      connection.startHandover(CompletableDeferred())
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.INTERRUPT))
       connection.settle()
@@ -1521,7 +1521,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       connection.settle()
       val end = CompletableDeferred<Unit>()
-      connection.awaitSpeechEnd(end)
+      connection.startHandover(end)
       connection.settle()
       connection.advance(SPEECH_WAIT_TIMEOUT * 2)
       connection.settle()
@@ -1548,7 +1548,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendRealtime(audio(StepStt.PARTIAL + "and"))
       waitUntil { connection.speechPending }
       val end = CompletableDeferred<Unit>()
-      connection.awaitSpeechEnd(end)
+      connection.startHandover(end)
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       connection.advance(SPEECH_WAIT_TIMEOUT * 2)
@@ -1968,7 +1968,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.advance(SPEECH_WAIT_TIMEOUT)
       waitBriefly { reasoner.requests.size == 2 }
       val end = CompletableDeferred<Unit>()
-      connection.awaitSpeechEnd(end)
+      connection.startHandover(end)
 
       // Without the bound's end of the utterance, the handover would wait a full bound of its own.
       waitBriefly { end.isCompleted }

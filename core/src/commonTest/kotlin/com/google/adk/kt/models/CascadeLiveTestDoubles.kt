@@ -39,6 +39,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -256,15 +257,31 @@ internal suspend fun waitUntil(predicate: () -> Boolean) {
   withTimeout(5.seconds) { while (!predicate()) delay(10) }
 }
 
-/** Speaks its first chunk, signals [speaking], then waits to be cancelled. */
-internal class SingleWordGatedTts : TextToSpeech {
+/** A CascadeLive-style model whose connections read playback time from [now]. */
+internal class ClockedCascadeLive(
+  private val model: Model,
+  private val stt: SpeechToText,
+  private val tts: TextToSpeech?,
+  private val now: () -> Duration,
+) : Model by model {
+  override suspend fun connect(request: LlmRequest): LiveConnection =
+    CascadeLiveConnection(request, model, stt, tts, currentCoroutineContext(), now)
+}
+
+/**
+ * Speaks its first chunk, as [audio] of 24 kHz PCM if set, signals [speaking], then waits to be
+ * cancelled.
+ */
+internal class SingleWordGatedTts(private val audio: Duration? = null) : TextToSpeech {
   val synthesized = mutableListOf<String>()
   val speaking = CompletableDeferred<Unit>()
 
   override fun synthesize(text: Flow<String>): Flow<TtsEvent> = flow {
     text.collect { chunk ->
       synthesized += chunk
-      emit(TtsEvent.Audio(AudioChunk(Blob(mimeType = MIME_TYPE, data = FakeTts.ttsAudio(chunk)))))
+      val bytes = audio?.let { ByteArray((it.inWholeMilliseconds * 48).toInt()) }
+      val data = bytes ?: FakeTts.ttsAudio(chunk)
+      emit(TtsEvent.Audio(AudioChunk(Blob(mimeType = MIME_TYPE, data = data))))
       emit(TtsEvent.SpokenOutput(chunk))
       speaking.complete(Unit)
       awaitCancellation()

@@ -44,6 +44,7 @@ import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
@@ -55,6 +56,7 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.Transcription
+import com.google.adk.kt.types.UsageMetadata
 import com.google.common.truth.Truth.assertThat
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
@@ -62,6 +64,7 @@ import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.fail
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
@@ -69,6 +72,7 @@ import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
@@ -92,6 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 
 /**
@@ -1487,6 +1492,78 @@ class CascadeLiveConnectionTest {
       assertThat(secondReasoner.requests.single().replayed().last()).isEqualTo("user:$WHAT_IS_IT")
     }
 
+  @Test
+  fun backgroundTaskCompletedWhileTheStepSpeaks_startsTheNextStepAfterTheReply() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val tts = HeldTts()
+      val finish = CompletableDeferred<Unit>()
+      val firstReasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("task_completed", emptyMap(), id = "fc-1")),
+            listOf(modelText(SECOND_ANSWER)),
+          )
+        )
+      val secondReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val first =
+        LlmAgent(
+          name = "first",
+          model = CascadeLive(firstReasoner, FakeStt(), tts),
+          tools = listOf(nonBlockingTool("task_completed") { finish.await() }),
+        )
+      val second =
+        LlmAgent(name = "second", model = CascadeLive(secondReasoner, FakeStt(), FakeTts()))
+      val sessionService = InMemorySessionService()
+      val runner =
+        InMemoryRunner(
+          agent = SequentialAgent(name = "steps", subAgents = listOf(first, second)),
+          appName = APP,
+          sessionService = sessionService,
+        )
+      queue.sendRealtime(audio(UTTERANCE))
+      var sentFollowUp = false
+
+      val events = coroutineScope {
+        withTimeout(TIMEOUT) {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .transformWhile { event ->
+              emit(event)
+              if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+                sentFollowUp = true
+                queue.sendRealtime(audio(FOLLOW_UP))
+                // The step completes while it speaks its reply to the follow-up.
+                launch {
+                  tts.speaking.await()
+                  finish.complete(Unit)
+                }
+              }
+              if (event.functionResponses().any { it.name == "task_completed" }) {
+                tts.release.complete(Unit)
+              }
+              !(event.author == "second" && event.turnComplete)
+            }
+            .toList()
+        }
+      }
+
+      val replyAt = events.indexOfFirst {
+        it.author == "first" &&
+          it.outputTranscription?.finished == true &&
+          it.outputTranscription?.text == SECOND_ANSWER
+      }
+      val turnEndAt = events.indexOfLast { it.author == "first" && it.turnComplete }
+      // The reply ends on its own rather than being cut off at the handover.
+      assertThat(events.none { it.author == "first" && it.interrupted }).isTrue()
+      assertThat(replyAt).isAtLeast(0)
+      assertThat(turnEndAt).isGreaterThan(replyAt)
+      assertThat(events.indexOfFirst { it.author == "second" }).isGreaterThan(turnEndAt)
+      assertThat(sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored())
+        .containsAtLeast("response:task_completed", "out:$SECOND_ANSWER", "out:$ANSWER")
+        .inOrder()
+    }
+
   /** Measures the time from the end of the user's speech to the handover that waited for it. */
   private class HandoverTimer {
     private var speechEnd: TimeMark? = null
@@ -1511,11 +1588,15 @@ class CascadeLiveConnectionTest {
   }
 
   /** Returns a sub-agent named `child` whose cascade reasons with [reasoner]. */
-  private fun childAgent(reasoner: Model) =
+  private fun childAgent(
+    reasoner: Model,
+    includeContents: LlmAgent.IncludeContents = LlmAgent.IncludeContents.DEFAULT,
+  ) =
     LlmAgent(
       name = "child",
       description = "Answers follow-ups.",
       model = CascadeLive(reasoner, FakeStt(), FakeTts()),
+      includeContents = includeContents,
     )
 
   /** After-model callback that transfers to `child` when the model says [TRANSFERRING]. */
@@ -1744,6 +1825,399 @@ class CascadeLiveConnectionTest {
           "user:$SPOKEN_FOLLOW_UP",
         )
         .inOrder()
+    }
+
+  @Test
+  fun handoverWhileListening_queuesTheReplyEndAtOnce() =
+    runBlocking<Unit> {
+      val connection = connect(ScriptedReasoner())
+      val replyEndQueued = CompletableDeferred<Unit>()
+
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      val first = withTimeout(TIMEOUT) { connection.receive().first() }
+      connection.closeSession()
+
+      assertThat(replyEndQueued.isCompleted).isTrue()
+      assertThat(connection.endsSpokenReply(first)).isTrue()
+    }
+
+  @Test
+  fun handoverWhileThinking_queuesTheReplyEndAtOnceAndCancelsTheTurn() =
+    runBlocking<Unit> {
+      val thinking =
+        object : Model {
+          override val name = "thinking"
+
+          override fun generateContent(request: LlmRequest, stream: Boolean) =
+            flow<LlmResponse> { awaitCancellation() }
+        }
+      val connection = connect(thinking)
+      connection.sendContent(user(UTTERANCE))
+      connection.settle()
+      val turn = checkNotNull(connection.currentTurn())
+      val replyEndQueued = CompletableDeferred<Unit>()
+
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      val first = withTimeout(TIMEOUT) { connection.receive().first() }
+      connection.closeSession()
+
+      assertThat(replyEndQueued.isCompleted).isTrue()
+      assertThat(connection.endsSpokenReply(first)).isTrue()
+      assertThat(turn.isCancelled).isTrue()
+    }
+
+  @Test
+  fun handoverWhileSpeaking_queuesTheReplyEndAfterTheReply() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), tts = tts)
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(TIMEOUT) { tts.speaking.await() }
+      val received = mutableListOf<LlmResponse>()
+      val collector = collectInto(connection, received)
+
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      connection.settle()
+      val queuedWhileSpeaking = replyEndQueued.isCompleted
+      tts.release.complete(Unit)
+      waitUntil { received.any(connection::endsSpokenReply) }
+      connection.closeSession()
+      collector.join()
+
+      assertThat(queuedWhileSpeaking).isFalse()
+      assertThat(replyEndQueued.isCompleted).isTrue()
+      val ended = received.indexOfFirst(connection::endsSpokenReply)
+      val before = received.subList(0, ended)
+      assertThat(
+          before.single { it.outputTranscription?.finished == true }.outputTranscription?.text
+        )
+        .isEqualTo(ANSWER)
+      assertThat(before.last().turnComplete).isTrue()
+      assertThat(received.none { it.interrupted }).isTrue()
+    }
+
+  @Test
+  fun handoverAfterAStaleNoiseOnset_queuesTheReplyEndAtOnce() =
+    runBlocking<Unit> {
+      val onsetSent = CompletableDeferred<Unit>()
+      // Noise: a speech onset with no transcript, in a segment that stays open.
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect {
+            emit(SttEvent.SpeechStarted)
+            onsetSent.complete(Unit)
+          }
+        }
+      }
+      val clock = FakeClock()
+      val connection =
+        CascadeLiveConnection(
+          LlmRequest(),
+          ScriptedReasoner(),
+          stt,
+          FakeTts(),
+          currentCoroutineContext(),
+          clock::now,
+        )
+      connection.sendRealtime(audio("noise"))
+      withTimeout(TIMEOUT) { onsetSent.await() }
+      connection.settle()
+      // No speech has followed the onset for longer than the speech-wait bound.
+      clock.value = SPEECH_WAIT_TIMEOUT + 1.seconds
+      val replyEndQueued = CompletableDeferred<Unit>()
+
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      // Well under the bound, so a wait for the noise's utterance would fail this.
+      val queued = withTimeoutOrNull(SPOKEN_REPLY_WAIT_TIMEOUT / 2) { replyEndQueued.await() }
+      connection.closeSession()
+
+      assertThat(queued).isNotNull()
+    }
+
+  @Test
+  fun handoverAfterAPartialEndedByATypedTurn_queuesTheReplyEndAtOnce() =
+    runBlocking<Unit> {
+      val onsetSent = CompletableDeferred<Unit>()
+      // An abandoned partial transcript, in a segment that stays open.
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect {
+            emit(SttEvent.Transcript("what", partial = true))
+            onsetSent.complete(Unit)
+          }
+        }
+      }
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), stt = stt)
+      connection.sendRealtime(audio("noise"))
+      withTimeout(TIMEOUT) { onsetSent.await() }
+      connection.settle()
+      connection.sendContent(user(UTTERANCE))
+      val replyEndQueued = CompletableDeferred<Unit>()
+
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      // Well under the bound, so a wait for the abandoned utterance would fail this.
+      val queued = withTimeoutOrNull(SPOKEN_REPLY_WAIT_TIMEOUT / 2) { replyEndQueued.await() }
+      connection.closeSession()
+
+      assertThat(queued).isNotNull()
+    }
+
+  /**
+   * Asserts that a client activity starting during a handover's reply wait, while the STT still
+   * finalizes the previous segment, holds the reply end until its own utterance ends. The previous
+   * segment's final comes before the STT reads that segment's end if [finalBeforeItsEnd].
+   */
+  private suspend fun CoroutineScope.assertActivityStartOutlivesTheLastSegment(
+    finalBeforeItsEnd: Boolean
+  ) {
+    val tts = HeldTts()
+    val firstSegmentAudio = CompletableDeferred<Unit>()
+    val finishFirstSegment = CompletableDeferred<Unit>()
+    // Each segment's final comes after its audio; the first one's only once released.
+    var sessions = 0
+    val stt = SpeechToText { audio ->
+      flow {
+        val session = ++sessions
+        var heard = ""
+        audio.collect { chunk ->
+          heard = chunk.blob.data!!.decodeToString()
+          emit(SttEvent.Transcript(heard, partial = true))
+          if (session == 1) {
+            firstSegmentAudio.complete(Unit)
+            if (finalBeforeItsEnd) {
+              finishFirstSegment.await()
+              emit(SttEvent.Transcript(heard, partial = false))
+            }
+          }
+        }
+        if (session == 1 && !finalBeforeItsEnd) finishFirstSegment.await()
+        if (session != 1 || !finalBeforeItsEnd) emit(SttEvent.Transcript(heard, partial = false))
+      }
+    }
+    val connection =
+      connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), stt = stt, tts = tts)
+    connection.sendContent(user(UTTERANCE))
+    withTimeout(TIMEOUT) { tts.speaking.await() }
+    val received = mutableListOf<LlmResponse>()
+    val collector = collectInto(connection, received)
+    val replyEndQueued = CompletableDeferred<Unit>()
+    connection.startHandover(CompletableDeferred(), replyEndQueued)
+
+    connection.sendRealtime(RealtimeInput.ActivityStart)
+    connection.sendRealtime(audio(FOLLOW_UP))
+    connection.sendRealtime(RealtimeInput.ActivityEnd)
+    withTimeout(TIMEOUT) { firstSegmentAudio.await() }
+    // A new barge-in starts before the first segment's session has finished.
+    connection.sendRealtime(RealtimeInput.ActivityStart)
+    finishFirstSegment.complete(Unit)
+    connection.settle()
+    val queuedDuringTheNewUtterance = replyEndQueued.isCompleted
+    connection.sendRealtime(audio(NEW_FINAL))
+    connection.sendRealtime(RealtimeInput.ActivityEnd)
+    withTimeout(TIMEOUT) { replyEndQueued.await() }
+    waitUntil { received.any(connection::endsSpokenReply) }
+    connection.closeSession()
+    collector.join()
+
+    assertThat(queuedDuringTheNewUtterance).isFalse()
+    val utterance = received.indexOfFirst { it.inputTranscription?.text == NEW_FINAL }
+    assertThat(utterance).isAtLeast(0)
+    assertThat(received.indexOfFirst(connection::endsSpokenReply)).isGreaterThan(utterance)
+  }
+
+  @Test
+  fun activityStartWhileTheLastSegmentFinalizes_queuesTheReplyEndAfterTheNewUtterance() =
+    runBlocking<Unit> { assertActivityStartOutlivesTheLastSegment(finalBeforeItsEnd = false) }
+
+  @Test
+  fun activityStartBeforeTheLastSegmentsFinal_queuesTheReplyEndAfterTheNewUtterance() =
+    runBlocking<Unit> { assertActivityStartOutlivesTheLastSegment(finalBeforeItsEnd = true) }
+
+  @Test
+  fun typedTurnDuringTheUtteranceWait_queuesTheReplyEndAtOnce() =
+    runBlocking<Unit> {
+      val partialSent = CompletableDeferred<Unit>()
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect {
+            emit(SttEvent.Transcript("what", partial = true))
+            partialSent.complete(Unit)
+          }
+        }
+      }
+      // Speech-wait timers never fire, so only the end of the utterance ends the wait.
+      val connection =
+        CascadeLiveConnection(
+          LlmRequest(),
+          ScriptedReasoner(),
+          stt,
+          FakeTts(),
+          currentCoroutineContext(),
+          FakeClock()::now,
+          sleep = { awaitCancellation() },
+        )
+      connection.sendRealtime(audio("what"))
+      withTimeout(TIMEOUT) { partialSent.await() }
+      connection.settle()
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      connection.settle()
+      val queuedWhileSpeaking = replyEndQueued.isCompleted
+
+      connection.sendContent(user(FOLLOW_UP))
+      // Well under the bound, so a wait the typed turn did not end would fail this.
+      val queued = withTimeoutOrNull(SPOKEN_REPLY_WAIT_TIMEOUT / 2) { replyEndQueued.await() }
+      connection.closeSession()
+
+      assertThat(queuedWhileSpeaking).isFalse()
+      assertThat(queued).isNotNull()
+    }
+
+  @Test
+  fun handoverDuringALongOpenActivity_queuesTheReplyEndAfterTheActivityEnds() =
+    runBlocking<Unit> {
+      val clock = FakeClock()
+      val connection =
+        CascadeLiveConnection(
+          LlmRequest(),
+          ScriptedReasoner(),
+          FakeStt(),
+          FakeTts(),
+          currentCoroutineContext(),
+          clock::now,
+        )
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.settle()
+      // The client's activity stays open past the speech-wait bound without any audio.
+      clock.value = SPEECH_WAIT_TIMEOUT + 1.seconds
+      val replyEndQueued = CompletableDeferred<Unit>()
+
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      connection.settle()
+      val queuedDuringTheActivity = replyEndQueued.isCompleted
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      // Well under the bound, so a wait that outlived the activity would fail this.
+      val queued = withTimeoutOrNull(SPOKEN_REPLY_WAIT_TIMEOUT / 2) { replyEndQueued.await() }
+      connection.closeSession()
+
+      assertThat(queuedDuringTheActivity).isFalse()
+      assertThat(queued).isNotNull()
+    }
+
+  @Test
+  fun activityStartWithinAnOpenSegment_waitsForTheActivityEnd() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      // The earlier audio's final comes late, after the client activity started in the segment.
+      val stt = SpeechToText { audio ->
+        flow {
+          var heard = ""
+          audio.collect { chunk ->
+            if (heard.isNotEmpty()) emit(SttEvent.Transcript(heard, partial = false))
+            heard = chunk.blob.data!!.decodeToString()
+            emit(SttEvent.Transcript(heard, partial = true))
+          }
+          emit(SttEvent.Transcript(heard, partial = false))
+        }
+      }
+      val connection =
+        connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), stt = stt, tts = tts)
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(TIMEOUT) { tts.speaking.await() }
+      val received = mutableListOf<LlmResponse>()
+      val collector = collectInto(connection, received)
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+
+      // Audio opens the segment before the client activity starts within it.
+      connection.sendRealtime(audio(UTTERANCE))
+      connection.settle()
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.sendRealtime(audio(FOLLOW_UP))
+      waitUntil { received.any { it.inputTranscription?.text == UTTERANCE && !it.partial } }
+      connection.settle()
+      val queuedDuringTheActivity = replyEndQueued.isCompleted
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      // Well under the bound, so a wait that outlived the activity would fail this.
+      val queued = withTimeoutOrNull(SPOKEN_REPLY_WAIT_TIMEOUT / 2) { replyEndQueued.await() }
+      waitUntil { received.any(connection::endsSpokenReply) }
+      connection.closeSession()
+      collector.join()
+
+      assertThat(queuedDuringTheActivity).isFalse()
+      assertThat(queued).isNotNull()
+      val followUp = received.indexOfFirst {
+        it.inputTranscription?.text == FOLLOW_UP && !it.partial
+      }
+      assertThat(followUp).isAtLeast(0)
+      assertThat(received.indexOfFirst(connection::endsSpokenReply)).isGreaterThan(followUp)
+    }
+
+  @Test
+  fun activityStartDuringTheReplyWait_queuesTheReplyEndAfterTheUtterance() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), tts = tts)
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(TIMEOUT) { tts.speaking.await() }
+      val received = mutableListOf<LlmResponse>()
+      val collector = collectInto(connection, received)
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.settle()
+      val queuedBeforeTheUtterance = replyEndQueued.isCompleted
+      connection.sendRealtime(audio(FOLLOW_UP))
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      withTimeout(TIMEOUT) { replyEndQueued.await() }
+      waitUntil { received.any(connection::endsSpokenReply) }
+      connection.closeSession()
+      collector.join()
+
+      assertThat(queuedBeforeTheUtterance).isFalse()
+      assertThat(received.any { it.interrupted }).isTrue()
+      val utterance = received.indexOfFirst { it.inputTranscription?.text == FOLLOW_UP }
+      assertThat(utterance).isAtLeast(0)
+      assertThat(received.indexOfFirst(connection::endsSpokenReply)).isGreaterThan(utterance)
+    }
+
+  @Test
+  fun activityWithoutAudioDuringTheReplyWait_queuesTheReplyEndAtOnce() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), tts = tts)
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(TIMEOUT) { tts.speaking.await() }
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      // Well under the bound, so an activity left open would fail this.
+      val queued = withTimeoutOrNull(SPOKEN_REPLY_WAIT_TIMEOUT / 2) { replyEndQueued.await() }
+      connection.closeSession()
+
+      assertThat(queued).isNotNull()
+    }
+
+  @Test
+  fun closeWhileTheReplyIsSpoken_endsTheReplyWait() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), tts = tts)
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(TIMEOUT) { tts.speaking.await() }
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      connection.settle()
+      val queuedWhileSpeaking = replyEndQueued.isCompleted
+
+      connection.closeSession()
+
+      assertThat(queuedWhileSpeaking).isFalse()
+      assertThat(replyEndQueued.isCompleted).isTrue()
     }
 
   @Test
@@ -4117,6 +4591,358 @@ class CascadeLiveConnectionTest {
         .inOrder()
       assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
     }
+
+  @Test
+  fun nonBlockingTransferToolReturningWhileTheRootSpeaks_letsTheReplyFinishFirst() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val releaseRoute = CompletableDeferred<Unit>()
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          tts,
+          releaseWhen = { tts.speaking.await() },
+          onEvent = { event, _ -> if (event.isTransfer()) tts.release.complete(Unit) },
+        )
+
+      run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
+      assertThat(run.events.none { it.interrupted }).isTrue()
+    }
+
+  @Test
+  fun transferToolReturningWhileTheRootSpeaks_toAChildWithoutContents_keepsTheUsersRequest() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val releaseRoute = CompletableDeferred<Unit>()
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          tts,
+          releaseWhen = { tts.speaking.await() },
+          onEvent = { event, _ -> if (event.isTransfer()) tts.release.complete(Unit) },
+          childIncludeContents = LlmAgent.IncludeContents.NONE,
+        )
+
+      run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
+      // The turn the child answers still starts at the user's request, not the root's reply.
+      val replayed = run.childRequests.single().replayed()
+      assertThat(replayed.first()).isEqualTo("user:$FOLLOW_UP")
+      assertThat(replayed.any { SECOND_ANSWER in it }).isTrue()
+    }
+
+  @Test
+  fun longRunningTransferToolReturningWhileTheRootSpeaks_letsTheReplyFinishFirst() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val releaseRoute = CompletableDeferred<Unit>()
+      val route =
+        object : BaseTool("route", "A tool.", isLongRunning = true) {
+          override fun declaration() = FunctionDeclaration(name, description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            context.actions.transferToAgent = "child"
+            releaseRoute.await()
+            // A long-running tool's Unit defers its answer, so return a result.
+            return "routed"
+          }
+        }
+
+      val run =
+        transferWhileTheRootSpeaks(
+          route,
+          releaseRoute,
+          tts,
+          releaseWhen = { tts.speaking.await() },
+          onEvent = { event, _ -> if (event.isTransfer()) tts.release.complete(Unit) },
+        )
+
+      run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
+      assertThat(run.events.none { it.interrupted }).isTrue()
+    }
+
+  @Test
+  fun transferAfterTheReplyFinishedButBeforeItsEndIsRead_keepsTheReply() =
+    runBlocking<Unit> {
+      val releaseRoute = CompletableDeferred<Unit>()
+      val readerHeld = CompletableDeferred<Unit>()
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          FakeTts(),
+          releaseWhen = { connection -> connection.awaitConversationEntry("model:$SECOND_ANSWER") },
+          onEvent = { event, _ -> if (event.isTransfer()) readerHeld.complete(Unit) },
+          afterModelCallbacks = listOf(holdReaderOnOutput(SECOND_ANSWER, readerHeld)),
+        )
+
+      run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
+      assertThat(run.events.none { it.interrupted }).isTrue()
+    }
+
+  @Test
+  fun transferAfterAReplyEndingInACallFinished_keepsTheWordsAndRunsNoCall() =
+    runBlocking<Unit> {
+      val releaseRoute = CompletableDeferred<Unit>()
+      val readerHeld = CompletableDeferred<Unit>()
+      var lookedUp = false
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          FakeTts(),
+          releaseWhen = { connection -> connection.awaitConversationEntry("call:lookup") },
+          onEvent = { event, _ -> if (event.isTransfer()) readerHeld.complete(Unit) },
+          reply = callingReply(),
+          tools = listOf(DummyTool(name = "lookup", declares = true) { _, _ -> lookedUp = true }),
+          afterModelCallbacks = listOf(holdReaderOnOutput(LET_ME_CHECK, readerHeld)),
+        )
+
+      // The call awaits its answer, so the turn has no end; the next agent answers instead.
+      run.assertRootReplyPrecedesTheChild(LET_ME_CHECK, endsTurn = false)
+      assertThat(lookedUp).isFalse()
+      assertThat(run.session.stored()).doesNotContain("call:lookup")
+      // Stripping the call leaves no contentless event carrying its finish reason.
+      val stray: (Event) -> Boolean = { it.author == "root_agent" && it.finishReason != null }
+      assertThat(run.events.filter(stray)).isEmpty()
+      assertThat(run.session.events.filter(stray)).isEmpty()
+    }
+
+  @Test
+  fun transferWhileTheRootSpeaksAReplyEndingInACall_completesTheTurnWithoutTheCall() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val releaseRoute = CompletableDeferred<Unit>()
+      var lookedUp = false
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          tts,
+          releaseWhen = { tts.speaking.await() },
+          onEvent = { event, _ -> if (event.isTransfer()) tts.release.complete(Unit) },
+          reply = callingReply(),
+          tools = listOf(DummyTool(name = "lookup", declares = true) { _, _ -> lookedUp = true }),
+        )
+
+      run.assertRootReplyPrecedesTheChild(LET_ME_CHECK)
+      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(lookedUp).isFalse()
+      assertThat(run.session.stored()).doesNotContain("call:lookup")
+    }
+
+  @Test
+  fun bargeInDuringTheReplyWait_reachesTheSessionAndTheSubAgent() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val releaseRoute = CompletableDeferred<Unit>()
+      val finishBargeIn = CompletableDeferred<Unit>()
+      // Far past the reply's audio, so the barge-in finds all of it heard.
+      val clock = FakeClock()
+      // Only the onset comes at once; the final transcript comes a while after the reply is cut.
+      val stt = SpeechToText { audio ->
+        flow {
+          audio.collect { chunk ->
+            val text = chunk.blob.data!!.decodeToString()
+            if (text == BARGE_IN) {
+              emit(SttEvent.SpeechStarted)
+              finishBargeIn.await()
+              delay(300.milliseconds)
+              emit(SttEvent.Transcript(NEW_FINAL, partial = false))
+            } else {
+              emit(SttEvent.Transcript(text, partial = false))
+            }
+          }
+        }
+      }
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          tts,
+          releaseWhen = { tts.speaking.await() },
+          onEvent = { event, queue ->
+            if (event.isTransfer()) {
+              clock.value = 1.hours
+              queue.sendRealtime(audio(BARGE_IN))
+            }
+            if (event.author == "root_agent" && event.interrupted) finishBargeIn.complete(Unit)
+          },
+          stt = stt,
+          now = clock::now,
+        )
+
+      assertThat(run.session.stored())
+        .containsAtLeast("response:route", "out:$SECOND_ANSWER", "in:$NEW_FINAL", "out:$ANSWER")
+        .inOrder()
+      assertThat(run.childRequests.single().replayed()).contains("user:$NEW_FINAL")
+    }
+
+  @Test
+  fun noTts_outputQueuedBeforeABackgroundTransferIsRead_isDiscarded() =
+    runBlocking<Unit> {
+      val releaseRoute = CompletableDeferred<Unit>()
+      val readerHeld = CompletableDeferred<Unit>()
+      val secondWordQueued = CompletableDeferred<Unit>()
+      // The reply's turn streams two words and then keeps thinking until the handover cancels it.
+      val reasoner =
+        object : Model {
+          override val name = "thinking"
+          var requests = 0
+
+          override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
+            if (requests++ == 0) {
+              emit(call("route", emptyMap()))
+              return@flow
+            }
+            emit(modelText("Rain ", partial = true))
+            emit(modelText("on ", partial = true))
+            secondWordQueued.complete(Unit)
+            awaitCancellation()
+          }
+        }
+
+      val run =
+        transferWhileTheRootSpeaks(
+          nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+          releaseRoute,
+          tts = null,
+          releaseWhen = { secondWordQueued.await() },
+          onEvent = { event, _ -> if (event.isTransfer()) readerHeld.complete(Unit) },
+          reasoner = reasoner,
+          afterModelCallbacks = listOf(holdReaderOnOutput("Rain ", readerHeld)),
+        )
+
+      // A turn cancelled at the handover had not spoken, so its unread words are discarded.
+      assertThat(run.events.none { it.outputTranscription?.text == "on " }).isTrue()
+      assertThat(run.childRequests).hasSize(1)
+    }
+
+  /** What [transferWhileTheRootSpeaks] showed the client, stored, and sent to the child's model. */
+  private class SpokenReplyRun(
+    val events: List<Event>,
+    val session: Session,
+    val childRequests: List<LlmRequest>,
+  ) {
+    /**
+     * Asserts that the root's finished [reply], and its turn end when it [endsTurn], reached the
+     * client before the child, and the session and the child's request after the route's answer.
+     */
+    fun assertRootReplyPrecedesTheChild(reply: String, endsTurn: Boolean = true) {
+      val replyAt = events.indexOfFirst {
+        it.author == "root_agent" &&
+          it.outputTranscription?.finished == true &&
+          it.outputTranscription?.text == reply
+      }
+      val childAt = events.indexOfFirst { it.author == "child" }
+      assertThat(replyAt).isAtLeast(0)
+      assertThat(childAt).isGreaterThan(replyAt)
+      if (endsTurn) {
+        val turnEnds =
+          events.subList(replyAt, childAt).filter { it.author == "root_agent" && it.turnComplete }
+        assertThat(turnEnds).isNotEmpty()
+      }
+      assertThat(session.stored())
+        .containsAtLeast("response:route", "out:$reply", "out:$ANSWER")
+        .inOrder()
+      assertThat(childRequests.single().replayed().any { reply in it }).isTrue()
+    }
+  }
+
+  /** The root's reply to the follow-up: [LET_ME_CHECK], then a call to `lookup` that ends it. */
+  private fun callingReply() =
+    listOf(
+      modelText(LET_ME_CHECK, partial = true),
+      textAndCall(LET_ME_CHECK, "lookup", emptyMap())
+        .copy(finishReason = FinishReason.STOP, usageMetadata = UsageMetadata(totalTokenCount = 7)),
+    )
+
+  /** An after-model callback that holds the live flow's reader on [output] until [release]. */
+  private fun holdReaderOnOutput(output: String, release: CompletableDeferred<Unit>) =
+    AfterModelCallback { _, response ->
+      if (response.outputTranscription?.text == output) release.await()
+      response
+    }
+
+  /** Waits until this connection's conversation has [entry], as [replayed] renders it. */
+  private suspend fun CascadeLiveConnection.awaitConversationEntry(entry: String) {
+    withTimeout(5.seconds) {
+      while (entry !in LlmRequest(contents = conversation()).replayed()) delay(10)
+    }
+  }
+
+  private fun Event.isTransfer() = actions.transferToAgent == "child"
+
+  /**
+   * Runs a root on [reasoner] and [tts] whose `route` tool transfers to `child`. After the
+   * follow-up, it completes [releaseRoute] once [releaseWhen] returns and calls [onEvent] for each
+   * event until the child's turn completes.
+   */
+  private suspend fun transferWhileTheRootSpeaks(
+    route: BaseTool,
+    releaseRoute: CompletableDeferred<Unit>,
+    tts: TextToSpeech?,
+    releaseWhen: suspend (CascadeLiveConnection) -> Unit,
+    onEvent: (Event, LiveRequestQueue) -> Unit,
+    reply: List<LlmResponse> = listOf(modelText(SECOND_ANSWER)),
+    reasoner: Model = ScriptedReasoner(listOf(listOf(call("route", emptyMap())), reply)),
+    stt: SpeechToText = FakeStt(),
+    tools: List<BaseTool> = emptyList(),
+    afterModelCallbacks: List<AfterModelCallback> = emptyList(),
+    now: (() -> Duration)? = null,
+    childIncludeContents: LlmAgent.IncludeContents = LlmAgent.IncludeContents.DEFAULT,
+  ): SpokenReplyRun {
+    val queue = LiveRequestQueue()
+    val cascade =
+      if (now == null) CascadeLive(reasoner, stt, tts)
+      else ClockedCascadeLive(reasoner, stt, tts, now)
+    val model = ConnectionCapturingModel(cascade)
+    val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+    val sessionService = InMemorySessionService()
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = model,
+        tools = listOf(route) + tools,
+        subAgents = listOf(childAgent(childReasoner, childIncludeContents)),
+        afterModelCallbacks = afterModelCallbacks,
+      )
+    val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+    queue.sendRealtime(audio(UTTERANCE))
+    var sentFollowUp = false
+    val events = coroutineScope {
+      withTimeout(TIMEOUT) {
+        runner
+          .runLive(USER, SESSION, queue, audioConfig())
+          .transformWhile { event ->
+            emit(event)
+            if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+              sentFollowUp = true
+              queue.sendRealtime(audio(FOLLOW_UP))
+              launch {
+                releaseWhen(model.connection)
+                releaseRoute.complete(Unit)
+              }
+            }
+            onEvent(event, queue)
+            !(event.author == "child" && event.turnComplete)
+          }
+          .toList()
+      }
+    }
+    return SpokenReplyRun(
+      events,
+      sessionService.getSession(SessionKey(APP, USER, SESSION))!!,
+      childReasoner.requests,
+    )
+  }
 
   @Test
   fun noTts_speechFinishedWhileABackgroundTransferIsEmitted_reachesTheSubAgent() =
@@ -6684,6 +7510,9 @@ class CascadeLiveConnectionTest {
     private const val WHAT_IS_IT = "what is it"
     private const val TRANSFERRING = "Transferring."
     private const val HOLD_ON = "Hold on."
+    private const val LET_ME_CHECK = "Let me check. "
+    /** Audio that the barge-in test's speech-to-text reads as speech onset, then a final. */
+    private const val BARGE_IN = "<barge in>"
     private const val TRANSFER_ME = "transfer me"
     private const val SCREENING_FAILED = "screening failed"
     /** Audio that the test speech-to-text reads as speech onset and two partial transcripts. */

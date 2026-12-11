@@ -26,6 +26,7 @@ import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.CascadeLive
 import com.google.adk.kt.models.CascadeLiveConnection
+import com.google.adk.kt.models.ClockedCascadeLive
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.FakeTts
 import com.google.adk.kt.models.HeldTts
@@ -34,7 +35,9 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
+import com.google.adk.kt.models.SPOKEN_REPLY_WAIT_TIMEOUT
 import com.google.adk.kt.models.ScriptedReasoner
+import com.google.adk.kt.models.SingleWordGatedTts
 import com.google.adk.kt.models.SpeechToText
 import com.google.adk.kt.models.SttEvent
 import com.google.adk.kt.models.TextToSpeech
@@ -68,6 +71,8 @@ import com.google.adk.kt.types.Transcription
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.test.Test
+import kotlin.test.assertNotNull
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -950,6 +955,124 @@ class LlmAgentLiveTransferTest {
     }
   }
 
+  @Test
+  fun runLive_cascadeBackgroundTransferWhileTheReplyOutlastsTheBound_cutsTheReplyFirst() {
+    runTest {
+      val run = transferWhileTheReplyOutlastsTheBound()
+
+      // 5 of the reply's 15 seconds had played, which covers "Rain" but not "Rain on".
+      val replyAt =
+        run.events.indexOfFirst {
+          it.author == "router" &&
+            it.outputTranscription?.finished == true &&
+            it.outputTranscription?.text == "Rain"
+        }
+      val interruptedAt = run.events.indexOfFirst { it.author == "router" && it.interrupted }
+      val childAt = run.events.indexOfFirst { it.author == "weather_agent" }
+      assertThat(replyAt).isAtLeast(0)
+      assertThat(interruptedAt).isGreaterThan(replyAt)
+      assertThat(childAt).isGreaterThan(interruptedAt)
+      assertThat(run.childAt - run.transferredAt)
+        .isAtLeast(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
+      val stored = run.runner.storedEvents()
+      val storedReplyAt = stored.indexOfFirst { it.outputTranscription?.text == "Rain" }
+      assertThat(storedReplyAt)
+        .isGreaterThan(stored.indexOfFirst { it.functionResponses().isNotEmpty() })
+      assertThat(storedReplyAt).isLessThan(stored.indexOfFirst { it.author == "weather_agent" })
+    }
+  }
+
+  @Test
+  fun runLive_cascadeSpeechStartedLateInTheReplyWait_sharesTheReplyBound() {
+    runTest {
+      val run = transferWhileTheReplyOutlastsTheBound { queue ->
+        // A barge-in shortly before the bound cuts the reply; its utterance never ends.
+        delay(SPOKEN_REPLY_WAIT_TIMEOUT - 1.seconds)
+        queue.sendActivityStart()
+        queue.sendRealtime(audio("what..."))
+      }
+
+      assertThat(run.childAt - run.transferredAt)
+        .isAtLeast(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(run.childAt - run.transferredAt)
+        .isLessThan((SPOKEN_REPLY_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+    }
+  }
+
+  /** What [transferWhileTheReplyOutlastsTheBound] observed, with virtual times in milliseconds. */
+  private class OutlastingReplyRun(
+    val runner: InMemoryRunner,
+    val events: List<Event>,
+    val transferredAt: Long,
+    val childAt: Long,
+  )
+
+  /**
+   * Runs a CascadeLive `router` whose `route` tool transfers to `weather_agent` and returns while
+   * the router speaks a reply with 15 seconds of audio that never finishes. Runs [afterTransfer]
+   * once the transfer arrives.
+   */
+  private suspend fun TestScope.transferWhileTheReplyOutlastsTheBound(
+    afterTransfer: suspend (LiveRequestQueue) -> Unit = {}
+  ): OutlastingReplyRun {
+    val (child, _) = talkingChild("weather_agent")
+    val tts = SingleWordGatedTts(audio = SPOKEN_REPLY_WAIT_TIMEOUT * 3)
+    val releaseRoute = CompletableDeferred<Unit>()
+    val route =
+      nonBlockingTool("route", transferTo = "weather_agent") {
+        releaseRoute.await()
+        "routed"
+      }
+    val parentModel =
+      speechCascade(
+        listOf(listOf(call("route", emptyMap(), id = "r1")), listOf(modelText("Rain on both."))),
+        tts = tts,
+        gated = false,
+        // Playback time is virtual too, so the cut finds exactly the bound's worth played.
+        now = { testScheduler.currentTime.milliseconds },
+      )
+    val parent =
+      LlmAgent(
+        name = "router",
+        model = parentModel,
+        subAgents = listOf(child),
+        tools = listOf(route),
+      )
+    val runner = InMemoryRunner(agent = parent)
+    val queue = LiveRequestQueue()
+    queue.sendRealtime(audio("hello"))
+    var sentFollowUp = false
+    var transferredAt: Long? = null
+    var childAt: Long? = null
+
+    val events =
+      runner
+        .runLive("u", "s", queue, RunConfig())
+        .onEach { event ->
+          if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+            sentFollowUp = true
+            queue.sendRealtime(audio("and tomorrow"))
+            // The route returns while the reply, which never finishes, is being spoken.
+            launch {
+              tts.speaking.await()
+              releaseRoute.complete(Unit)
+            }
+          }
+          if (event.actions.transferToAgent != null && transferredAt == null) {
+            transferredAt = testScheduler.currentTime
+            launch { afterTransfer(queue) }
+          }
+          if (event.author == "weather_agent" && childAt == null) {
+            childAt = testScheduler.currentTime
+          }
+        }
+        .toList()
+
+    val transferred = assertNotNull(transferredAt)
+    val childStarted = assertNotNull(childAt)
+    return OutlastingReplyRun(runner, events, transferred, childStarted)
+  }
+
   /** Scenario in which [assertBackgroundTransferSkipsTheBlockingCall] runs the parent agent. */
   private enum class BlockingCallCase {
     /** Runs on Gemini Live. */
@@ -1149,6 +1272,7 @@ class LlmAgentLiveTransferTest {
     turns: List<List<LlmResponse>>,
     tts: TextToSpeech = FakeTts(),
     gated: Boolean = true,
+    now: (() -> Duration)? = null,
     onConnect: (connections: Int) -> Unit = {},
   ): CascadeCapture {
     val partialSent = CompletableDeferred<Unit>()
@@ -1170,7 +1294,10 @@ class LlmAgentLiveTransferTest {
         }
       }
     }
-    return CascadeCapture(CascadeLive(gatedReasoner, stt, tts), onConnect)
+    val cascade =
+      if (now == null) CascadeLive(gatedReasoner, stt, tts)
+      else ClockedCascadeLive(gatedReasoner, stt, tts, now)
+    return CascadeCapture(cascade, onConnect)
   }
 
   /** A queue where the user says "hello" and then starts saying [words] without finishing. */

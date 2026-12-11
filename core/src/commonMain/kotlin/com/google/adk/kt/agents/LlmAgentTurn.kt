@@ -35,6 +35,7 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
+import com.google.adk.kt.models.SPOKEN_REPLY_WAIT_TIMEOUT
 import com.google.adk.kt.models.liveSocketLossCause
 import com.google.adk.kt.models.toTracePayload
 import com.google.adk.kt.models.withInlineDataSummarized
@@ -1275,11 +1276,18 @@ internal class LlmAgentTurn(
                 // A background answer's handover ends the reading; the handover follows below.
                 val handover = pendingHandover.load()
                 if (handover?.event === next.event) {
-                  if (handover.speechEnd.isCompleted) {
+                  if (handover.isDue) {
                     receiver.cancel()
                   } else {
-                    // A blocking call can keep the reader from reading speech end; bound the wait.
-                    withTimeoutOrNull(SPEECH_WAIT_TIMEOUT) { receiver.join() }
+                    // A blocking call can keep the reader from reading either end; bound the wait.
+                    withTimeoutOrNull(maxOf(SPEECH_WAIT_TIMEOUT, SPOKEN_REPLY_WAIT_TIMEOUT)) {
+                      select {
+                        receiver.onJoin {}
+                        handover.replyEndQueued.onAwait {}
+                      }
+                      // With only the reply end left, a reader running calls is cut below.
+                      if (!handover.speechEnd.isCompleted || !runningTurnCalls) receiver.join()
+                    }
                     if (runningTurnCalls) receiver.cancel()
                   }
                   break
@@ -1518,14 +1526,19 @@ internal class LlmAgentTurn(
     drain: GoAwayDrain,
     emitEvent: suspend (Event) -> Unit,
   ): LiveTurnsEnd? {
-    // A background answer's handover stops reading once the user's speech ends.
     val pending = pendingHandover.load()
-    if (pending?.inBackground == true && pending.speechEnd.isCompleted) return pending.end
     val cascade = cascadeConnection
-    // CascadeLive: a speech signal stores nothing, and a pending handover drops agent output.
+    val endsReply = cascade?.endsSpokenReply(received) == true
+    if (endsReply) pending?.replyEnd?.complete(Unit)
+    // A background answer's handover stops reading once the user's speech and the reply end.
+    if (pending?.inBackground == true && pending.isDue) return pending.end
+    // CascadeLive: speech signals store nothing; a handover drops output once its reply ends.
     val response =
       when {
-        cascade?.isSpeechSignal(received) == true -> LlmResponse()
+        cascade?.isSpeechSignal(received) == true || endsReply -> LlmResponse()
+        // The reply a background handover lets finish keeps its words but runs no more tools.
+        cascade != null && pending != null && !pending.replyEnd.isCompleted ->
+          received.withoutFunctionCalls()
         cascade != null && pending != null -> received.withoutModelOutput()
         else -> received
       }
@@ -1635,10 +1648,7 @@ internal class LlmAgentTurn(
       if (released != null) emitEvent(released.event)
     }
     // A handover while the user is speaking waits for the speech, unless a block ends the turn.
-    val handover =
-      pendingHandover.load()?.takeIf {
-        it.speechEnd.isCompleted || (blocked && !releasedHeldSpeech)
-      }
+    val handover = pendingHandover.load()?.takeIf { it.isDue || (blocked && !releasedHeldSpeech) }
     if (handover != null) {
       // Drop a callback transfer that waited for blocked speech; the turn starts over.
       if (blocked && handover.dropsOnBlock) {
@@ -1749,14 +1759,20 @@ internal class LlmAgentTurn(
 
   /**
    * Records [handover] if none is already pending, waiting for any unfinished user speech reported
-   * by the connection.
+   * by the connection and, for a background handover, for the reply the agent is speaking.
    */
   private fun recordHandover(handover: PendingHandover): Boolean {
     val cascade = cascadeConnection
     // Ready at once unless the user is speaking; the receiver may read it before the gate is set.
     if (cascade == null || !cascade.speechPending) handover.speechEnd.complete(Unit)
+    // A model-made handover comes after its own turn's reply; without a TTS no reply is spoken.
+    val awaitsReply = cascade?.speaks == true && handover.inBackground
+    if (!awaitsReply) {
+      handover.replyEndQueued.complete(Unit)
+      handover.replyEnd.complete(Unit)
+    }
     if (!pendingHandover.compareAndSet(null, handover)) return false
-    cascade?.awaitSpeechEnd(handover.speechEnd)
+    cascade?.startHandover(handover.speechEnd, if (awaitsReply) handover.replyEndQueued else null)
     return true
   }
 
@@ -3452,6 +3468,19 @@ private class PendingHandover(
    */
   val speechEnd = CompletableDeferred<Unit>()
 
+  /**
+   * Completes once the connection has queued the end of a CascadeLive agent's reply at a background
+   * handover, or has closed, and immediately for any other handover; see `recordHandover`.
+   */
+  val replyEndQueued = CompletableDeferred<Unit>()
+
+  /** Completes once the live flow has read the end that [replyEndQueued] reports queued. */
+  val replyEnd = CompletableDeferred<Unit>()
+
+  /** Whether the handover no longer waits for the user's speech or the agent's reply. */
+  val isDue: Boolean
+    get() = speechEnd.isCompleted && replyEnd.isCompleted
+
   /** Whether `stoppingCallsAround` left this transfer's calls running for the speech drain. */
   @Volatile var callsDeferred = false
 
@@ -3492,6 +3521,10 @@ private class PendingHandover(
  * or transport drop, is dropped.
  */
 private val TRANSFER_ANSWER_TIMEOUT = 5.seconds
+
+/** This response, or none of it if it carries calls, which CascadeLive sends separately. */
+private fun LlmResponse.withoutFunctionCalls(): LlmResponse =
+  if (content?.parts?.any { it.functionCall != null } == true) withoutModelOutput() else this
 
 /** This event without its `transferToAgent`. */
 private fun Event.withoutTransfer(): Event =
