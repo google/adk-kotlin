@@ -18,6 +18,7 @@ package com.google.adk.kt.memory
 
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.types.Content
 import kotlin.time.Instant
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,7 +28,8 @@ private const val UNKNOWN_SESSION_ID = "__unknown_session_id__"
 /**
  * An in-memory memory service for prototyping purposes only.
  *
- * Uses keyword matching instead of semantic search.
+ * Returns up to ten memories sharing the most distinct words with the query. Thought parts are
+ * excluded from matching and from the returned content.
  */
 class InMemoryMemoryService : MemoryService {
 
@@ -95,63 +97,46 @@ class InMemoryMemoryService : MemoryService {
     val userSessions = sessionEvents[key] ?: emptyMap()
     val explicitMemoriesList = this.memories[key] ?: emptyList()
 
-    val wordsInQuery = WORD_PATTERN.findAll(query).map { it.value.lowercase() }.toSet()
+    val wordsInQuery = words(query).toSet()
+    if (wordsInQuery.isEmpty()) return@withLock SearchMemoryResponse(memories = emptyList())
 
-    val matchingMemories = mutableListOf<MemoryEntry>()
+    val matches = mutableListOf<Pair<Int, MemoryEntry>>()
+
+    fun addMatch(content: Content, entry: (Content) -> MemoryEntry) {
+      val visibleWords =
+        content.parts
+          .asSequence()
+          .filterNot { it.thought == true }
+          .mapNotNull { it.text }
+          .flatMap(::words)
+          .toSet()
+      val score = wordsInQuery.count { it in visibleWords }
+      if (score > 0) {
+        val visibleParts = content.parts.filterNot { it.thought == true }
+        matches.add(score to entry(content.copy(parts = visibleParts)))
+      }
+    }
 
     for (event in userSessions.values.asSequence().flatten()) {
-      val parts = event.content?.parts
-      if (parts.isNullOrEmpty()) {
-        continue
-      }
-
-      val wordsInEvent =
-        parts
-          .asSequence()
-          .mapNotNull { it.text }
-          .filter { it.isNotEmpty() }
-          .flatMap { WORD_PATTERN.findAll(it) }
-          .map { it.value.lowercase() }
-          .toSet()
-
-      if (wordsInQuery.none { it in wordsInEvent }) {
-        continue
-      }
-
-      val memory =
+      addMatch(event.content ?: continue) { visible ->
         MemoryEntry(
-          content = event.content,
+          content = visible,
           author = event.author,
           timestamp = formatTimestamp(event.timestamp),
         )
-
-      matchingMemories.add(memory)
+      }
     }
 
     for (memory in explicitMemoriesList) {
-      val parts = memory.content.parts
-      if (parts.isEmpty()) {
-        continue
-      }
-
-      val wordsInMemory =
-        parts
-          .asSequence()
-          .mapNotNull { it.text }
-          .filter { it.isNotEmpty() }
-          .flatMap { WORD_PATTERN.findAll(it) }
-          .map { it.value.lowercase() }
-          .toSet()
-
-      if (wordsInQuery.none { it in wordsInMemory }) {
-        continue
-      }
-
-      matchingMemories.add(memory)
+      addMatch(memory.content) { visible -> memory.copy(content = visible) }
     }
 
-    SearchMemoryResponse(memories = matchingMemories)
+    matches.sortByDescending { it.first }
+    SearchMemoryResponse(memories = matches.take(MAX_SEARCH_RESULTS).map { it.second })
   }
+
+  private fun words(text: String): Sequence<String> =
+    WORD_PATTERN.findAll(text).map { it.value.lowercase() }
 
   private fun formatTimestamp(timestamp: Long): String =
     Instant.fromEpochMilliseconds(timestamp).toString()
@@ -159,7 +144,7 @@ class InMemoryMemoryService : MemoryService {
   private data class UserKey(val appName: String, val userId: String)
 
   companion object {
-    // Pattern to extract words, matching the Python version.
+    private const val MAX_SEARCH_RESULTS = 10
     private val WORD_PATTERN = Regex("[A-Za-z]+")
   }
 }
