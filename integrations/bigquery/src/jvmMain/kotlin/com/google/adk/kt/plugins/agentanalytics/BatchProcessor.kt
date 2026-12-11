@@ -54,6 +54,15 @@ internal sealed interface WriteResult {
 
   /** A failure that drops the batch, counted under [reason]. */
   data class Dropped(val reason: String) : WriteResult
+
+  /**
+   * An attempt whose rows ended differently: [dropped] counts the rows dropped for each reason and
+   * [retryRows] are the rows worth another attempt, while the rest are written.
+   */
+  data class Partial(
+    val dropped: Map<String, Int> = emptyMap(),
+    val retryRows: List<Map<String, Any?>> = emptyList(),
+  ) : WriteResult
 }
 
 /** Writes batches of rows to the events table. */
@@ -87,10 +96,11 @@ internal class DropCounter {
 
 /**
  * Queues rows and writes them in batches, retrying failed ones, from one background coroutine in
- * [context], which must allow the blocking calls [writer] makes.
+ * [context], which must allow the blocking calls that [prepare] and [writer] make.
  *
  * Appending never blocks: a row that finds the queue full, or the processor shut down, is dropped
- * and counted in [drops]. The writer is released after [idleTimeout] without rows, since an open
+ * and counted in [drops], and so is a batch for which [prepare], run before each batch is written,
+ * fails or returns false. The writer is released after [idleTimeout] without rows, since an open
  * connection keeps the JVM running, and the caller closes [writer] after [shutdown].
  */
 internal class BatchProcessor(
@@ -102,6 +112,7 @@ internal class BatchProcessor(
   context: CoroutineContext,
   private val drops: DropCounter,
   private val idleTimeout: Duration = IDLE_TIMEOUT,
+  private val prepare: suspend () -> Boolean = { true },
 ) {
   private val reservedSlots = reservedTerminalSlots(queueMaxSize)
 
@@ -113,6 +124,8 @@ internal class BatchProcessor(
   private var refusal: String? = null
   // Set once the rows left are given up on, so that the worker does not count them again.
   private var abandoned = false
+  // Rows of the batch being written that an attempt already wrote or dropped.
+  private var settled = 0
 
   // Rows written or dropped; it never decreases, so a flush cannot miss the count it waits for.
   private val finished = MutableStateFlow(0L)
@@ -219,9 +232,32 @@ internal class BatchProcessor(
   private suspend fun writeBatches() {
     while (true) {
       val batch = nextBatch() ?: return
-      finish(batch.size, writeWithRetry(batch))
+      val isReady = isPrepared()
+      // A shutdown that gave up on the batch meanwhile has counted it, so it is not written.
+      if (synchronized(lock) { abandoned }) return
+      if (isReady) {
+        writeWithRetry(batch)
+      } else {
+        logger.debug { "Dropped ${batch.size} BigQuery analytics row(s): setup is unavailable." }
+        settle(batch.size, mapOf(SETUP_UNAVAILABLE to batch.size))
+        finish(batch.size)
+      }
     }
   }
+
+  // Runs [prepare], whose failure leaves the batch that waits for it unwritten.
+  private suspend fun isPrepared(): Boolean =
+    try {
+      prepare()
+    } catch (e: CancellationException) {
+      // Only this worker's own cancellation ends it; any other fails just this preparation.
+      currentCoroutineContext().ensureActive()
+      logger.error { "Preparing a BigQuery write was cancelled." }
+      false
+    } catch (e: Exception) {
+      logger.error { "Preparing a BigQuery write failed: ${e::class.simpleName}" }
+      false
+    }
 
   // Waits for a full batch, a flush, shutdown, or the flush interval after the first row.
   private suspend fun nextBatch(): List<Map<String, Any?>>? {
@@ -242,51 +278,73 @@ internal class BatchProcessor(
   private fun isBatchReady(): Boolean =
     flushWaiters.get() > 0 || synchronized(lock) { queue.size >= batchSize || refusal != null }
 
-  // Returns why the batch was dropped, or null once it is written.
-  private suspend fun writeWithRetry(batch: List<Map<String, Any?>>): String? {
+  // Writes [batch], trying again the rows that a transient failure leaves, and counts its drops.
+  private suspend fun writeWithRetry(batch: List<Map<String, Any?>>) {
+    var pending = batch
     var backoff = retryConfig.initialDelay.toKotlinDuration()
     var attempt = 1
     while (true) {
+      val rows = pending
       val result =
         try {
-          writer.write(batch)
+          writer.write(rows)
         } catch (e: CancellationException) {
-          // Only this worker's own cancellation ends it; a cancelled write drops just its batch.
+          // Only this worker's own cancellation ends it; a cancelled write drops just its rows.
           currentCoroutineContext().ensureActive()
-          logger.error { "A BigQuery write was cancelled; dropped ${batch.size} row(s)." }
+          logger.error { "A BigQuery write was cancelled; dropped ${rows.size} row(s)." }
           WriteResult.Dropped(UNEXPECTED_ERROR)
         } catch (e: Exception) {
           logger.error {
-            "Failed to write ${batch.size} BigQuery analytics row(s): ${e::class.simpleName}"
+            "Failed to write ${rows.size} BigQuery analytics row(s): ${e::class.simpleName}"
           }
           WriteResult.Dropped(UNEXPECTED_ERROR)
         }
       when (result) {
-        WriteResult.Written -> return null
-        is WriteResult.Dropped -> return result.reason
-        WriteResult.Retryable -> {
-          if (attempt > retryConfig.maxRetries) {
-            logger.error {
-              "Dropped ${batch.size} BigQuery analytics row(s) after $attempt failed attempt(s)."
-            }
-            return RETRY_EXHAUSTED
-          }
-          val wait = retryWait(backoff, retryConfig.maxDelay.toKotlinDuration())
-          logger.warn { "BigQuery write attempt $attempt failed; retrying in $wait." }
-          delay(wait)
-          backoff *= retryConfig.multiplier
-          attempt++
+        WriteResult.Written -> break
+        is WriteResult.Dropped -> {
+          settle(rows.size, mapOf(result.reason to rows.size))
+          break
         }
+        is WriteResult.Partial -> {
+          settle(rows.size - result.retryRows.size, result.dropped)
+          pending = result.retryRows
+          if (pending.isEmpty()) break
+        }
+        WriteResult.Retryable -> {}
       }
+      val unwritten = pending.size
+      if (attempt > retryConfig.maxRetries) {
+        logger.error {
+          "Dropped $unwritten BigQuery analytics row(s) after $attempt failed attempt(s)."
+        }
+        settle(unwritten, mapOf(RETRY_EXHAUSTED to unwritten))
+        break
+      }
+      val wait = retryWait(backoff, retryConfig.maxDelay.toKotlinDuration())
+      logger.warn { "BigQuery write attempt $attempt failed; retrying in $wait." }
+      delay(wait)
+      backoff *= retryConfig.multiplier
+      attempt++
+    }
+    finish(batch.size)
+  }
+
+  // Counts the rows an attempt [dropped] among the [count] it settled of the batch being written.
+  private fun settle(count: Int, dropped: Map<String, Int>) {
+    synchronized(lock) {
+      if (abandoned) return
+      for ((reason, rows) in dropped) drops.add(reason, rows)
+      settled += count
     }
   }
 
   // Skips a batch that a timed-out shutdown or a failed worker already counted.
-  private fun finish(count: Int, dropReason: String?) {
+  private fun finish(count: Int) {
     synchronized(lock) {
       if (abandoned) return
-      if (dropReason != null) drops.add(dropReason, count)
+      // A flush waits for whole batches, so the rows settled earlier count only now.
       finished.value += count
+      settled = 0
     }
   }
 
@@ -312,7 +370,9 @@ internal class BatchProcessor(
     synchronized(lock) {
       abandoned = true
       queue.clear()
-      val lost = (accepted - finished.value).toInt()
+      // The rows an attempt settled are written or counted already, so they are not lost.
+      val lost = (accepted - finished.value - settled).toInt()
+      settled = 0
       drops.add(reason, lost)
       finished.value = accepted
       lost
@@ -327,8 +387,10 @@ internal class BatchProcessor(
     const val QUEUE_FULL = "queue_full"
     const val RETRY_EXHAUSTED = "retry_exhausted"
     const val NON_RETRYABLE = "non_retryable"
+    const val ROW_TOO_LARGE = "row_too_large"
     const val PERMISSION_DENIED = "permission_denied"
     const val NOT_FOUND = "not_found"
+    const val SETUP_UNAVAILABLE = "setup_unavailable"
     const val UNEXPECTED_ERROR = "unexpected_error"
     const val SHUTDOWN_TIMEOUT = "shutdown_timeout"
     const val SHUTDOWN_CANCELLED = "shutdown_cancelled"
@@ -339,8 +401,10 @@ internal class BatchProcessor(
         QUEUE_FULL,
         RETRY_EXHAUSTED,
         NON_RETRYABLE,
+        ROW_TOO_LARGE,
         PERMISSION_DENIED,
         NOT_FOUND,
+        SETUP_UNAVAILABLE,
         UNEXPECTED_ERROR,
         SHUTDOWN_TIMEOUT,
         SHUTDOWN_CANCELLED,

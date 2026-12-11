@@ -28,17 +28,24 @@ import com.google.cloud.bigquery.Table
 import com.google.cloud.bigquery.TableDefinition
 import com.google.cloud.bigquery.TableId
 import com.google.cloud.bigquery.TableInfo
+import com.google.cloud.bigquery.TableResult
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import java.util.logging.SimpleFormatter
-import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.atLeast
@@ -64,8 +71,37 @@ class BigQueryUtilsTest {
     return captor.allValues.map { it.query }
   }
 
+  // Kept out of suspend bodies, since BigQuery.query declares InterruptedException (SuspendBlocks).
+  private fun stubViewQueries(answer: () -> TableResult?) {
+    whenever(mockBigQuery.query(any<QueryJobConfiguration>())).thenAnswer { answer() }
+  }
+
+  /**
+   * Returns the most view queries that run at once while [create] creates the views on I/O threads.
+   * Each query runs until one more than [limit] have started, or else for 100 ms.
+   */
+  @Suppress("CheckReturnValue")
+  private fun mostQueriesAtOnce(limit: Int, create: suspend () -> Unit): Int {
+    val twoRunning = CountDownLatch(2)
+    val overTheLimit = CountDownLatch(limit + 1)
+    val running = AtomicInteger()
+    val mostRunning = AtomicInteger()
+    stubViewQueries {
+      mostRunning.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+      twoRunning.countDown()
+      overTheLimit.countDown()
+      // A query that runs alone waits here for a second one, which queries run in turn never get.
+      twoRunning.await(5, TimeUnit.SECONDS)
+      overTheLimit.await(100, TimeUnit.MILLISECONDS)
+      running.decrementAndGet()
+      null
+    }
+    runBlocking(Dispatchers.IO) { create() }
+    return mostRunning.get()
+  }
+
   @Test
-  fun createAnalyticsViews_createsOneFilteredViewPerEventType() {
+  fun createAnalyticsViews_createsOneFilteredViewPerEventType(): Unit = runBlocking {
     BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
 
     val queries = capturedViewQueries()
@@ -85,7 +121,7 @@ class BigQueryUtilsTest {
   }
 
   @Test
-  fun createAnalyticsViews_usesConfiguredViewPrefix() {
+  fun createAnalyticsViews_usesConfiguredViewPrefix(): Unit = runBlocking {
     BigQueryUtils.createAnalyticsViews(mockBigQuery, config.copy(viewPrefix = "adk"))
 
     val queries = capturedViewQueries()
@@ -94,7 +130,7 @@ class BigQueryUtilsTest {
 
   @Test
   fun createAnalyticsViews_unsafeIdentifier_skipsAllViews() {
-    for (unsafe in
+    val unsafeConfigs =
       listOf(
         config.copy(projectId = "p`; DROP TABLE x; --"),
         config.copy(projectId = "Example.com:proj"),
@@ -102,17 +138,18 @@ class BigQueryUtilsTest {
         config.copy(datasetId = "d.s"),
         config.copy(tableName = "t name"),
         config.copy(viewPrefix = "v`"),
-      )) {
-      BigQueryUtils.createAnalyticsViews(mockBigQuery, unsafe)
+      )
+
+    runBlocking {
+      for (unsafe in unsafeConfigs) BigQueryUtils.createAnalyticsViews(mockBigQuery, unsafe)
     }
 
     verify(mockBigQuery, never()).query(any<QueryJobConfiguration>())
   }
 
   @Test
-  fun createAnalyticsViews_queryFailure_continuesWithRemainingViews() {
-    whenever(mockBigQuery.query(any<QueryJobConfiguration>()))
-      .thenThrow(BigQueryException(500, "boom"))
+  fun createAnalyticsViews_queryFailure_continuesWithRemainingViews(): Unit = runBlocking {
+    stubViewQueries { throw BigQueryException(500, "boom") }
 
     BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
 
@@ -122,32 +159,52 @@ class BigQueryUtilsTest {
   }
 
   @Test
-  fun createAnalyticsViews_interrupted_stopsAndPropagatesWithoutReinterrupting() {
-    whenever(mockBigQuery.query(any<QueryJobConfiguration>())).thenThrow(InterruptedException())
+  fun createAnalyticsViews_interrupted_stopsAndPropagatesWithoutReinterrupting(): Unit =
+    runBlocking {
+      stubViewQueries { throw InterruptedException() }
 
-    assertFailsWith<InterruptedException> {
-      BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
+      assertFailsWith<InterruptedException> {
+        BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
+      }
+
+      assertFalse(Thread.interrupted())
+      assertEquals(1, capturedViewQueries().size)
     }
 
-    assertFalse(Thread.interrupted())
+  @Test
+  fun createAnalyticsViews_cancelled_stopsBeforeTheNextView(): Unit = runBlocking {
+    val creating =
+      launch(start = CoroutineStart.LAZY) {
+        BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
+      }
+    stubViewQueries {
+      creating.cancel()
+      null
+    }
+
+    creating.join()
+
+    assertTrue(creating.isCancelled)
     assertEquals(1, capturedViewQueries().size)
   }
 
   @Test
-  fun createAnalyticsViews_cancelled_stopsBeforeTheNextView() {
-    var cancelled = false
-    whenever(mockBigQuery.query(any<QueryJobConfiguration>())).thenAnswer {
-      cancelled = true
-      null
-    }
-
-    assertFailsWith<CancellationException> {
-      BigQueryUtils.createAnalyticsViews(mockBigQuery, config) {
-        if (cancelled) throw CancellationException()
+  fun createAnalyticsViews_runsAsManyQueriesAtOnceAsTheLimitAllows() {
+    val mostAtOnce =
+      mostQueriesAtOnce(limit = 2) {
+        BigQueryUtils.createAnalyticsViews(mockBigQuery, config, maxConcurrency = 2)
       }
-    }
 
-    assertEquals(1, capturedViewQueries().size)
+    assertEquals(2, mostAtOnce)
+    assertEquals(19, capturedViewQueries().size)
+  }
+
+  @Test
+  fun createAnalyticsViews_byDefault_runsAtMostFourQueriesAtOnce() {
+    val mostAtOnce =
+      mostQueriesAtOnce(limit = 4) { BigQueryUtils.createAnalyticsViews(mockBigQuery, config) }
+
+    assertTrue(mostAtOnce in 2..4, "ran $mostAtOnce queries at once")
   }
 
   @Test
@@ -287,7 +344,7 @@ class BigQueryUtilsTest {
   }
 
   @Test
-  fun createAnalyticsViews_readTheKeysThePluginWrites() {
+  fun createAnalyticsViews_readTheKeysThePluginWrites(): Unit = runBlocking {
     BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
 
     val queries = capturedViewQueries()
@@ -306,7 +363,7 @@ class BigQueryUtilsTest {
   }
 
   @Test
-  fun createAnalyticsViews_domainScopedProjectId_createsViews() {
+  fun createAnalyticsViews_domainScopedProjectId_createsViews(): Unit = runBlocking {
     BigQueryUtils.createAnalyticsViews(
       mockBigQuery,
       config.copy(projectId = "example.com:my-project"),
