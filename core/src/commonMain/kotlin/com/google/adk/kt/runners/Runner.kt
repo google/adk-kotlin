@@ -108,9 +108,7 @@ interface Runner : AutoCloseable {
    * [com.google.adk.kt.agents.LiveRunConfig.toolFinishTimeout] for running background tool calls,
    * 10 seconds by default or zero to skip, plus up to 1 second to stop the rest), with no
    * [RunConfig.maxLlmCalls] limit; a node starts with no input and runs until it ends. The returned
-   * flow fails with [UnsupportedOperationException] for a task agent inside a node root that
-   * delegates to task sub-agents (before anything connects when the root's graph holds it,
-   * otherwise when it starts), and for a [Runner] that does not override this.
+   * flow fails with [UnsupportedOperationException] for a [Runner] that does not override this.
    *
    * @param userId The user ID of the session.
    * @param sessionId The session ID, fetched (or created, if the runner creates missing sessions)

@@ -259,6 +259,22 @@ internal fun taskDelegationsIn(event: Event, tools: Map<String, BaseTool>): List
 }
 
 /**
+ * Returns this event with any `finish_task` response replaced by an error: a round that delegated
+ * has not finished its task yet, so the model calls `finish_task` again later.
+ */
+internal fun Event.withFinishTaskRejected(): Event {
+  val content = content ?: return this
+  if (content.parts.none { it.functionResponse?.name == FinishTaskTool.NAME }) return this
+  val parts =
+    content.parts.map { part ->
+      val response = part.functionResponse
+      if (response?.name != FinishTaskTool.NAME) part
+      else part.copy(functionResponse = response.copy(response = FinishTaskTool.REJECTED_RESPONSE))
+    }
+  return copy(content = content.copy(parts = parts))
+}
+
+/**
  * Returns the ids of [event]'s calls that its model step waits for: every call but a
  * [TaskAgentTool] delegation, whether it answers in the step, from the background or through the
  * caller, including toolset tools and `transfer_to_agent`, which [tools] does not hold.

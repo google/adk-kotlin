@@ -123,13 +123,12 @@ Other tool calls run in the background, so a slow tool usually doesn't stop the
 run from hearing the user, and each answer goes out when its call finishes.
 Turn-steering calls (`transfer_to_agent`, `task_completed`, `finish_task`), and
 ordinary calls beside a handover or `finish_task`, still answer in their turn.
-In a live workflow chat node with tasks, background answers (not streamed
-values) wait until the model's turn ends, for at most a second. When the model
-sends a delegating turn's calls in several messages, the step keeps them from
-the model until only calls the caller answers are left; if none are, the model
-gets them with the next round's history. A handover, or a run
-ending normally, waits up to `LiveRunConfig.toolFinishTimeout` (ten seconds by
-default) for running calls.
+In a live workflow node with tasks, background answers (not streamed values)
+wait until the model's turn ends, for at most a second. When the model sends a
+delegating turn's calls in several messages, the step keeps them from the model
+until only calls the caller answers are left; if none are, the model gets them
+with the next round's history. A handover, or a run ending normally, waits up to
+`LiveRunConfig.toolFinishTimeout` (ten seconds by default) for running calls.
 `@Tool(responseScheduling = ...)`, or overriding `responseScheduling` on a
 hand-written tool, sets when the model reacts to its answers, and with no
 `behavior` set makes the tool non-blocking too.

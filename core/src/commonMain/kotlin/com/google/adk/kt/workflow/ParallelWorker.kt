@@ -86,8 +86,6 @@ internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: I
     get() = node.requiresAllPredecessors
 
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
-    // A parallel node that runNode starts escapes the check runLive makes before anything connects.
-    if (context.invocationContext.liveRun != null) requireRunnableLive(this@ParallelWorkerNode)
     emit(fanOut.mapOverItems(context, nodeInput))
   }
 }

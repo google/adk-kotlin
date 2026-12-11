@@ -280,6 +280,9 @@ internal class LlmAgentTurn(
   /** Whether the live turn ended, so the model's next output starts a new [turnCallIds] set. */
   private val modelTurnEnded = AtomicBoolean(false)
 
+  /** Whether this live round delegated a task, so it cannot finish its own yet. */
+  private val delegated = AtomicBoolean(false)
+
   /**
    * The model's words held, in order, until it is clear whether a tool call follows: during a
    * drain, or while the user is still speaking.
@@ -1969,6 +1972,8 @@ internal class LlmAgentTurn(
       // A stored tool answer goes to the next connection in history, so record it as sent now.
       recordPendingCallerAnswer(storedOnly = true)
     }
+    // The restart stays in this round, which still cannot finish once it delegated.
+    next.delegated.store(delegated.load())
     return next
   }
 
@@ -3106,6 +3111,14 @@ internal class LlmAgentTurn(
     emitEvent: suspend (Event) -> Unit,
   ): Event? {
     val calls = actionEvent.functionCalls()
+    // Only a node runs a delegation; elsewhere the task can still finish.
+    if (
+      liveTools != null &&
+        agent.runsInNodeLoop(context) &&
+        calls.any { tools[it.name] is TaskAgentTool }
+    ) {
+      delegated.store(true)
+    }
     // Ordinary calls beside a handover or a finish answer in their turn.
     val hasHandover = calls.any { it.name in tools && it.name in TURN_STEERING_TOOL_NAMES }
     val (background, functionCalls) =
@@ -3158,6 +3171,8 @@ internal class LlmAgentTurn(
         }
         // A live answer names the session its call came from, as in ADK Python.
         ?.copy(liveSessionId = liveSessionId)
+        // Rejected here, so the open connection hears what the stored event says.
+        ?.let { if (delegated.load()) it.withFinishTaskRejected() else it }
 
     functionResponseEvent?.let { responseEvent ->
       // A live run can't take approvals or sign-ins yet, so it asks for neither.

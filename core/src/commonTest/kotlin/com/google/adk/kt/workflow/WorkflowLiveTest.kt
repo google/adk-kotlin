@@ -2700,6 +2700,430 @@ class WorkflowLiveTest {
     assertTrue(model.connections.all { it.closed })
   }
 
+  /** A task agent on [model] that books trips and delegates the payment to a `payer` task. */
+  private fun payingBooker(
+    model: LiveNodeModel,
+    payerModel: LiveNodeModel,
+    tools: List<BaseTool> = emptyList(),
+  ) =
+    LlmAgent(
+      name = "booker",
+      model = model,
+      description = "Books trips.",
+      subAgents =
+        listOf(
+          LlmAgent(name = "payer", model = payerModel, description = "Pays.", mode = AgentMode.TASK)
+        ),
+      tools = tools,
+      mode = AgentMode.TASK,
+    )
+
+  /** A booker script that delegates the payment, then finishes with [result] on its answer. */
+  private fun delegateThenFinish(result: String) =
+    listOf(
+      listOf(modelFunctionCall("payer", mapOf("request" to "pay"))),
+      listOf(finishTask("result" to result)),
+    )
+
+  @Test
+  fun taskNode_inTheGraph_liveDelegation_runsTheTaskThenFinishesOnItsAnswer() = runBlocking {
+    // Arrange: the booker delegates the payment; the payer asks for a card and finishes on it.
+    val log = mutableListOf<String>()
+    val payerModel =
+      LiveNodeModel(
+        "payer",
+        listOf(listOf(modelMessage("Which card?"), finishTask("result" to "paid"))),
+        log = log,
+      )
+    val bookerModel = LiveNodeModel("booker", delegateThenFinish("booked"), log = log)
+    val booker = payingBooker(bookerModel, payerModel)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, booker), Edge(booker, CaptureInput("capture")))),
+        queue,
+      ) { event ->
+        if (event.contentText() == "Which card?") queue.sendContent(userMessage("Visa"))
+      }
+
+    // Assert: the payer is the queue's only reader, and the booker finishes on a new connection.
+    assertEquals(
+      listOf(
+        "booker connect",
+        "booker close",
+        "payer connect",
+        "payer close",
+        "booker connect",
+        "booker close",
+      ),
+      log,
+    )
+    assertEquals(
+      listOf("""{"request":"pay"}""", "Visa"),
+      payerModel.connections.single().receivedTexts(),
+    )
+    assertEquals(listOf("book a trip"), bookerModel.connections[1].receivedTexts())
+    val answer = bookerModel.connections[1].receivedResponses().single()
+    assertEquals("payer", answer.name)
+    assertEquals(mapOf("result" to "paid"), answer.response)
+    // The graph goes on with the booker's output.
+    val booked = mapOf("result" to "booked")
+    assertEquals(
+      listOf(mapOf("result" to "paid"), booked, mapOf("received" to booked)),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun taskNode_startedByRunNode_liveDelegation_runsTheTaskThenFinishesOnItsAnswer() = runBlocking {
+    val log = mutableListOf<String>()
+    val payerModel =
+      LiveNodeModel("payer", listOf(listOf(finishTask("result" to "paid"))), log = log)
+    val bookerModel = LiveNodeModel("booker", delegateThenFinish("booked"), log = log)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, started(payingBooker(bookerModel, payerModel))))),
+        queue,
+      )
+
+    assertEquals(
+      listOf(
+        "booker connect",
+        "booker close",
+        "payer connect",
+        "payer close",
+        "booker connect",
+        "booker close",
+      ),
+      log,
+    )
+    assertEquals(
+      listOf(mapOf("result" to "paid"), mapOf("result" to "booked")),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun chatNode_liveDelegationToATaskThatDelegates_finishesTheInnerTaskFirst() = runBlocking {
+    // Arrange: the planner delegates the booking, and the booker delegates the payment.
+    val log = mutableListOf<String>()
+    val payerModel =
+      LiveNodeModel("payer", listOf(listOf(finishTask("result" to "paid"))), log = log)
+    val bookerModel = LiveNodeModel("booker", delegateThenFinish("booked"), log = log)
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        listOf(
+          listOf(modelFunctionCall("booker", mapOf("request" to "book"))),
+          listOf(modelMessage("All set.")),
+        ),
+        log = log,
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("plan a trip"))
+
+    val events =
+      runLiveWorkflow(
+        Workflow(
+          "wf",
+          listOf(Edge(Start, planner(chatModel, payingBooker(bookerModel, payerModel)))),
+        ),
+        queue,
+      ) { event ->
+        if (event.contentText() == "All set.") queue.close()
+      }
+
+    // Assert: each agent's connection stays closed while the task it delegated runs.
+    assertEquals(
+      listOf(
+        "planner connect",
+        "planner close",
+        "booker connect",
+        "booker close",
+        "payer connect",
+        "payer close",
+        "booker connect",
+        "booker close",
+        "planner connect",
+        "planner close",
+      ),
+      log,
+    )
+    assertEquals(
+      listOf(mapOf("result" to "paid"), mapOf("result" to "booked")),
+      events
+        .flatMap { it.functionCalls() }
+        .filter { it.name == FinishTaskTool.NAME }
+        .map { it.args },
+    )
+    assertEquals(
+      mapOf("result" to "booked"),
+      chatModel.connections[1].receivedResponses().single().response,
+    )
+  }
+
+  @Test
+  fun taskNode_liveDelegationBesideFinishTask_rejectsTheFinishUntilTheTaskAnswers() = runBlocking {
+    // Arrange: the booker finishes in the turn that delegates the payment, then again after it.
+    val payerModel = LiveNodeModel("payer", listOf(listOf(finishTask("result" to "paid"))))
+    val turn =
+      modelMessage(
+        Part(functionCall = FunctionCall("payer", mapOf("request" to "pay"))),
+        Part(functionCall = FunctionCall("finish_task", mapOf("result" to "too early"))),
+      )
+    val bookerModel =
+      LiveNodeModel("booker", listOf(listOf(turn), listOf(finishTask("result" to "booked"))))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, payingBooker(bookerModel, payerModel)))),
+        queue,
+      )
+
+    // Assert: the early finish is answered with an error, and the task ends on the later one.
+    val done = mapOf("result" to FinishTaskTool.SUCCESS_RESULT)
+    assertEquals(
+      listOf(FinishTaskTool.REJECTED_RESPONSE, done, done),
+      events
+        .flatMap { it.functionResponses() }
+        .filter { it.name == FinishTaskTool.NAME }
+        .map { it.response },
+    )
+    assertEquals(
+      listOf(FinishTaskTool.NAME, "payer"),
+      bookerModel.connections[1].receivedResponses().map { it.name },
+    )
+    assertEquals(
+      listOf(mapOf("result" to "paid"), mapOf("result" to "booked")),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  /**
+   * Checks that a booker whose live turn delegates, finishes too early and starts a slow background
+   * call that keeps the step open hears the finish rejected on its open connection; with
+   * [splitTurn] the finish comes in a later message of that turn.
+   */
+  private suspend fun assertEarlyFinishRejectedOnTheOpenConnection(splitTurn: Boolean) {
+    // Arrange: the booker delegates, finishes too early and starts a slow background call.
+    val pay = Part(functionCall = FunctionCall("payer", mapOf("request" to "pay")))
+    val finish = Part(functionCall = FunctionCall("finish_task", mapOf("result" to "too early")))
+    val notify = Part(functionCall = FunctionCall("notify", emptyMap()))
+    val turn =
+      if (splitTurn) listOf(partOfTurn(modelMessage(pay, notify)), modelMessage(finish))
+      else listOf(modelMessage(pay, finish, notify))
+    val payerModel = LiveNodeModel("payer", listOf(listOf(finishTask("result" to "paid"))))
+    val finishAnswered = CompletableDeferred<Unit>()
+    val bookerModel =
+      LiveNodeModel(
+        "booker",
+        listOf(turn, listOf(finishTask("result" to "booked"))),
+        beforeSend = { sent ->
+          if (sent.parts.any { it.functionResponse?.name == "finish_task" }) {
+            finishAnswered.complete(Unit)
+          }
+        },
+      )
+    val notifyTool =
+      nonBlockingTool("notify") {
+        withTimeoutOrNull(5.seconds) { finishAnswered.await() }
+        "notified"
+      }
+    val booker = payingBooker(bookerModel, payerModel, tools = listOf(notifyTool))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    val events = runLiveWorkflow(Workflow("wf", listOf(Edge(Start, booker))), queue)
+
+    // Assert: the open connection hears the finish rejected, as stored, so no success leaks.
+    assertEquals(
+      listOf(FinishTaskTool.REJECTED_RESPONSE),
+      bookerModel.connections[0]
+        .receivedResponses()
+        .filter { it.name == "finish_task" }
+        .map { it.response },
+    )
+    assertEquals(
+      listOf(mapOf("result" to "paid"), mapOf("result" to "booked")),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun taskNode_liveFinishBesideADelegationAndABackgroundCall_isRejectedOnTheOpenConnection() =
+    runBlocking {
+      assertEarlyFinishRejectedOnTheOpenConnection(splitTurn = false)
+    }
+
+  @Test
+  fun taskNode_liveFinishInALaterMessageOfADelegatingTurn_isRejectedOnTheOpenConnection() =
+    runBlocking {
+      assertEarlyFinishRejectedOnTheOpenConnection(splitTurn = true)
+    }
+
+  @Test
+  fun taskNode_queueClosesDuringLiveDelegation_endsWithoutAnOutput() = runBlocking {
+    // Arrange: the booker delegates the payment, and the payer asks a question.
+    val log = mutableListOf<String>()
+    val payerModel = LiveNodeModel("payer", listOf(listOf(modelMessage("Which card?"))), log = log)
+    val bookerModel = LiveNodeModel("booker", delegateThenFinish("booked"), log = log)
+    val booker = payingBooker(bookerModel, payerModel)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    // Act: the user hangs up while the payer waits for an answer.
+    val events =
+      runLiveWorkflow(
+        Workflow("wf", listOf(Edge(Start, booker), Edge(booker, CaptureInput("capture")))),
+        queue,
+      ) { event ->
+        if (event.contentText() == "Which card?") queue.close()
+      }
+
+    // Assert: neither task finished, the booker did not reconnect, and the next node never ran.
+    assertEquals(listOf("booker connect", "booker close", "payer connect", "payer close"), log)
+    assertEquals(emptyList(), events.mapNotNull { it.output })
+    assertEquals(emptyList(), events.flatMap { it.functionResponses() }.map { it.name })
+  }
+
+  @Test
+  fun taskNode_nextRunAfterAHangUpDuringItsDelegatedTask_resumesTheTask() = runBlocking {
+    // Arrange: the first run's payer asks for a card, and the user hangs up.
+    val log = mutableListOf<String>()
+    val payerModel =
+      LiveNodeModel(
+        "payer",
+        listOf(listOf(modelMessage("Which card?")), listOf(finishTask("result" to "paid"))),
+        log = log,
+      )
+    val bookerModel = LiveNodeModel("booker", delegateThenFinish("booked"), log = log)
+    val booker = payingBooker(bookerModel, payerModel)
+    val workflow =
+      Workflow("wf", listOf(Edge(Start, booker), Edge(booker, CaptureInput("capture"))))
+    val sessions = InMemorySessionService()
+    val firstQueue = LiveRequestQueue()
+    firstQueue.sendContent(userMessage("book a trip"))
+    val unused =
+      runLiveWorkflow(workflow, firstQueue, sessionService = sessions) { event ->
+        if (event.contentText() == "Which card?") firstQueue.close()
+      }
+    log.clear()
+
+    // Act: the user calls back with the card.
+    val secondQueue = LiveRequestQueue()
+    secondQueue.sendContent(userMessage("Visa"))
+    val events = runLiveWorkflow(workflow, secondQueue, sessionService = sessions)
+
+    // Assert: the payer picks up where it stopped, and the booker then finishes on its answer.
+    assertEquals(listOf("payer connect", "payer close", "booker connect", "booker close"), log)
+    assertEquals("Visa", payerModel.connections[1].receivedTexts().last())
+    assertEquals("payer", bookerModel.connections[1].receivedResponses().single().name)
+    val booked = mapOf("result" to "booked")
+    assertEquals(
+      listOf(mapOf("result" to "paid"), booked, mapOf("received" to booked)),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun taskNode_liveTurnMixingAStreamAndATask_recordsTheStreamStopped() = runBlocking {
+    // Arrange: one booker turn starts a streaming tool and delegates the payment.
+    val mixedTurn =
+      modelMessage(
+        Part(functionCall = FunctionCall("monitor", emptyMap())),
+        Part(functionCall = FunctionCall("payer", mapOf("request" to "pay"))),
+      )
+    val payerModel = LiveNodeModel("payer", listOf(listOf(finishTask("result" to "paid"))))
+    val bookerModel =
+      LiveNodeModel("booker", listOf(listOf(mixedTurn), listOf(finishTask("result" to "booked"))))
+    val booker =
+      LlmAgent(
+        name = "booker",
+        model = bookerModel,
+        subAgents = listOf(LlmAgent(name = "payer", model = payerModel, mode = AgentMode.TASK)),
+        tools = listOf(DummyTool("monitor") { _, _ -> flow<String> { awaitCancellation() } }),
+        mode = AgentMode.TASK,
+      )
+    val sessions = InMemorySessionService()
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    val events =
+      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, booker))), queue, sessionService = sessions)
+
+    // Assert: the stream stopped as the booker's connection closed, and it reconnects knowing so.
+    val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+    assertContains(lastMonitorAnswer(stored), "stopped streaming")
+    val heard = bookerModel.connections[1].receivedResponses().last { it.name == "monitor" }
+    assertContains(heard.response["status"].toString(), "stopped streaming")
+    assertEquals(mapOf("result" to "booked"), events.last { it.output != null }.output)
+  }
+
+  @Test
+  fun taskNode_liveTransferBesideADelegation_runsTheTaskThenTheTarget() = runBlocking {
+    // Arrange: one booker turn delegates the payment and hands the user to its chat sub-agent.
+    val log = mutableListOf<String>()
+    val payerModel =
+      LiveNodeModel("payer", listOf(listOf(finishTask("result" to "paid"))), log = log)
+    val helperModel = LiveNodeModel("helper", listOf(listOf(modelMessage("helped"))), log = log)
+    val turn =
+      modelMessage(
+        Part(functionCall = FunctionCall("payer", mapOf("request" to "pay"))),
+        Part(functionCall = FunctionCall("transfer_to_agent", mapOf("agent_name" to "helper"))),
+      )
+    val booker =
+      LlmAgent(
+        name = "booker",
+        model = LiveNodeModel("booker", listOf(listOf(turn)), log = log),
+        subAgents =
+          listOf(
+            LlmAgent(
+              name = "payer",
+              model = payerModel,
+              description = "Pays.",
+              mode = AgentMode.TASK,
+            ),
+            LlmAgent(name = "helper", model = helperModel, description = "Helps."),
+          ),
+        mode = AgentMode.TASK,
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book a trip"))
+
+    val events =
+      runLiveWorkflow(Workflow("wf", listOf(Edge(Start, booker))), queue) { event ->
+        if (event.contentText() == "helped") queue.close()
+      }
+
+    // Assert: the transfer waits for the payer's answer, then the helper talks on its own.
+    assertEquals(
+      listOf(
+        "booker connect",
+        "booker close",
+        "payer connect",
+        "payer close",
+        "helper connect",
+        "helper close",
+      ),
+      log,
+    )
+    assertEquals(
+      listOf("payer", "transfer_to_agent"),
+      events
+        .flatMap { it.functionResponses() }
+        .map { it.name }
+        .filter { it == "payer" || it == "transfer_to_agent" },
+    )
+    assertEquals(listOf("helped"), events.filter { it.author == "helper" }.replies())
+  }
+
   @Test
   fun taskNodes_aroundARouter_routeOnTheFirstTasksCheckedOutput() = runBlocking {
     // Arrange: confirm first finishes without its answer, hears the error, and answers again.

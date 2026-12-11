@@ -78,7 +78,6 @@ import com.google.adk.kt.workflow.ToolNode
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.findUserMessageForInvocation
 import com.google.adk.kt.workflow.isValidNodeName
-import com.google.adk.kt.workflow.requireRunnableLive
 import com.google.adk.kt.workflow.traceWorkflowEntrypoint
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.jvm.JvmOverloads
@@ -333,8 +332,6 @@ abstract class AbstractRunner : Runner {
     // Captured here, as in runAsync: the cold flow may be collected on another thread later.
     val parentContext = currentTelemetryContext()
     return flow {
-        // Fails, before anything connects, a graph with an agent node that can't run live yet.
-        if (root !is BaseAgent) requireRunnableLive(root)
         val session = getOrCreateSession(userId, sessionId)
         runThenFlush(flush = { sessionService.boundedFlush(session.key) }) {
           val context = createLiveInvocationContext(session, runConfig)

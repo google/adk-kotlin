@@ -1880,21 +1880,15 @@ class RunLiveTest {
 
   private val finished = modelFunctionCallResponse("finish_task", mapOf("result" to "done"))
 
-  /** A task agent over [taskSubAgents] on [model], which finishes at once with "done". */
+  /**
+   * A task agent over [taskSubAgents] on [model], by default one that finishes at once with "done".
+   */
   private fun taskAgent(
     name: String,
     vararg taskSubAgents: LlmAgent,
     model: Model = EitherWayModel(name, finished),
   ) =
     LlmAgent(name = name, model = model, subAgents = taskSubAgents.toList(), mode = AgentMode.TASK)
-
-  /** Asserts that running [runner] live fails, before the session exists, naming [agentName]. */
-  private suspend fun assertFailsBeforeRunningLive(runner: InMemoryRunner, agentName: String) {
-    val failure = assertFailsWith<UnsupportedOperationException> { runLiveUntilTheRootEnds(runner) }
-
-    assertThat(failure).hasMessageThat().contains("'$agentName' cannot run live yet")
-    assertThat(runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))).isNull()
-  }
 
   /** Runs [runner] turn-based on one message and returns its events. */
   @CanIgnoreReturnValue
@@ -1903,6 +1897,33 @@ class RunLiveTest {
 
   /** A live-only model that finishes a task at once with "done", so a turn-based call fails. */
   private fun liveTaskModel(name: String) = DummyLiveModel(listOf(Respond(finished)), name)
+
+  /**
+   * A live-only task agent `booker` whose first connection delegates to the live-only task agent
+   * `payer`, which finishes with "paid", and whose second one finishes with "done".
+   */
+  private inner class LiveDelegation {
+    val payerModel =
+      DummyLiveModel(
+        listOf(Respond(modelFunctionCallResponse("finish_task", mapOf("result" to "paid")))),
+        "payer",
+      )
+    val bookerModel =
+      DummyLiveModel.perConnection(
+        listOf(
+          listOf(Respond(modelFunctionCallResponse("payer", mapOf("request" to "pay")))),
+          listOf(Respond(finished)),
+        ),
+        "booker",
+      )
+    val booker = taskAgent("booker", taskAgent("payer", model = payerModel), model = bookerModel)
+
+    /** Asserts that the booker ran the payer live, then finished on a new connection. */
+    fun assertDelegated() {
+      assertThat(payerModel.connections).hasSize(1)
+      assertThat(bookerModel.connections).hasSize(2)
+    }
+  }
 
   @Test
   fun runLive_workflowTaskAgentNode_runsItLive(): Unit = runBlocking {
@@ -1913,19 +1934,6 @@ class RunLiveTest {
     assertThat(events.mapNotNull { it.output }).containsExactly(mapOf("result" to "done"))
     assertThat(model.connections).hasSize(1)
   }
-
-  @Test
-  fun runLive_workflowTaskAgentNodeThatDelegatesToTasks_failsGivingTheDelegationReason(): Unit =
-    runBlocking {
-      val failure =
-        assertFailsWith<UnsupportedOperationException> {
-          runLiveUntilTheRootEnds(workflowRunner(booker()))
-        }
-
-      assertThat(failure)
-        .hasMessageThat()
-        .isEqualTo("Task agent 'booker' cannot run live yet: it delegates to task sub-agents.")
-    }
 
   @Test
   fun runAsync_workflowTaskAgentNode_runsTurnBased(): Unit = runBlocking {
@@ -1947,12 +1955,15 @@ class RunLiveTest {
   }
 
   @Test
-  fun runLive_delegatingTaskInANestedWorkflowsParallelNode_failsBeforeRunning(): Unit =
-    runBlocking {
-      val inner = Workflow("inner", listOf(Edge(Start, parallelNode(booker()))))
+  fun runLive_delegatingTaskInANestedWorkflowsParallelNode_runsItLive(): Unit = runBlocking {
+    val delegation = LiveDelegation()
+    val inner = Workflow("inner", listOf(Edge(Start, parallelNode(delegation.booker))))
 
-      assertFailsBeforeRunningLive(workflowRunner(inner), "booker")
-    }
+    val events = runLiveUntilTheRootEnds(workflowRunner(inner))
+
+    assertThat(events.mapNotNull { it.output }).contains(listOf(mapOf("result" to "done")))
+    delegation.assertDelegated()
+  }
 
   @Test
   fun runLive_runNodeStartsAWorkflowWithATaskAgentNode_runsTheTaskLive(): Unit = runBlocking {
@@ -1966,37 +1977,14 @@ class RunLiveTest {
   }
 
   @Test
-  fun runLive_runNodeStartsAWorkflowWithADelegatingTask_failsBeforeItsNodesRun(): Unit =
-    runBlocking {
-      val prep = RecordingNode("prep", "ready")
-      val inner = Workflow("inner", listOf(Edge(Start, prep), Edge(prep, booker())))
+  fun runLive_runNodeStartsAWorkflowWithADelegatingTask_runsItLive(): Unit = runBlocking {
+    val delegation = LiveDelegation()
+    val inner = Workflow("inner", listOf(Edge(Start, delegation.booker)))
 
-      val failure =
-        assertFailsWith<UnsupportedOperationException> {
-          runLiveUntilTheRootEnds(starterRunner(inner))
-        }
+    val events = runLiveUntilTheRootEnds(starterRunner(inner))
 
-      assertThat(failure)
-        .hasMessageThat()
-        .isEqualTo("Task agent 'booker' cannot run live yet: it delegates to task sub-agents.")
-      assertThat(prep.seenContext).isNull()
-    }
-
-  @Test
-  fun runLive_chatNodeWhoseTaskDelegatesToTasks_failsBeforeRunning(): Unit = runBlocking {
-    val planner = LlmAgent(name = "planner", model = turnOnlyModel(), subAgents = listOf(booker()))
-
-    assertFailsBeforeRunningLive(workflowRunner(planner), "booker")
-  }
-
-  @Test
-  fun runAsync_chatNodeWhoseTaskDelegatesToTasks_runsTurnBased(): Unit = runBlocking {
-    val model = DummyModel("planner") { flowOf(LlmResponse(content = modelMessage("hi"))) }
-    val planner = LlmAgent(name = "planner", model = model, subAgents = listOf(booker()))
-
-    val events = runTurnBased(workflowRunner(planner))
-
-    assertThat(events.map { it.contentText() }).contains("hi")
+    assertThat(events.mapNotNull { it.output }).contains(mapOf("result" to "done"))
+    delegation.assertDelegated()
   }
 
   @Test
@@ -2020,34 +2008,6 @@ class RunLiveTest {
       }
 
     assertThat(events.map { it.contentText() }).contains("hi")
-  }
-
-  @Test
-  fun runLive_runNodeStartsATaskThatDelegatesToTasks_failsBeforeTheTaskRuns(): Unit = runBlocking {
-    var modelCalls = 0
-    val model =
-      DummyModel("booker") {
-        modelCalls++
-        flowOf(finished)
-      }
-    val booker = taskAgent("booker", taskAgent("payer"), model = model)
-
-    val failure =
-      assertFailsWith<UnsupportedOperationException> {
-        runLiveUntilTheRootEnds(starterRunner(booker))
-      }
-
-    assertThat(failure)
-      .hasMessageThat()
-      .isEqualTo("Task agent 'booker' cannot run live yet: it delegates to task sub-agents.")
-    assertThat(modelCalls).isEqualTo(0)
-  }
-
-  @Test
-  fun runAsync_runNodeStartsATaskThatDelegatesToTasks_runsTurnBased(): Unit = runBlocking {
-    val events = runTurnBased(starterRunner(booker()))
-
-    assertThat(events.mapNotNull { it.output }).contains(mapOf("result" to "done"))
   }
 
   @Test
@@ -2303,21 +2263,14 @@ class RunLiveTest {
   }
 
   @Test
-  fun runLive_runNodeStartsAParallelNodeOfAChatWithADelegatingTask_failsBeforeItConnects(): Unit =
-    runBlocking {
-      val model = DummyLiveModel(listOf(Respond(LlmResponse(content = modelMessage("hi")))))
-      val planner = LlmAgent(name = "planner", model = model, subAgents = listOf(booker()))
+  fun runLive_runNodeStartsAParallelNodeOfADelegatingTask_runsItLive(): Unit = runBlocking {
+    val delegation = LiveDelegation()
 
-      val failure =
-        assertFailsWith<UnsupportedOperationException> {
-          runLiveUntilTheRootEnds(starterRunner(parallelNode(planner)))
-        }
+    val events = runLiveUntilTheRootEnds(starterRunner(parallelNode(delegation.booker)))
 
-      assertThat(failure)
-        .hasMessageThat()
-        .isEqualTo("Task agent 'booker' cannot run live yet: it delegates to task sub-agents.")
-      assertThat(model.connections).isEmpty()
-    }
+    assertThat(events.mapNotNull { it.output }).contains(listOf(mapOf("result" to "done")))
+    delegation.assertDelegated()
+  }
 
   @Test
   fun runAsync_runNodeStartsAParallelNodeOfATask_runsTurnBased(): Unit = runBlocking {
@@ -2423,9 +2376,6 @@ class RunLiveTest {
         .toList()
     }
   }
-
-  /** A task agent that delegates to the task agent `payer`. */
-  private fun booker() = taskAgent("booker", taskAgent("payer"))
 
   /** A runner whose workflow's function node starts [node] with runNode and returns its output. */
   private fun starterRunner(node: Node) = workflowRunner(starterNode(node))

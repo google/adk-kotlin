@@ -70,7 +70,6 @@ import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.adk.kt.workflow.ResumeScan
 import com.google.adk.kt.workflow.WorkflowConfigurationException
 import com.google.adk.kt.workflow.isValidNodeName
-import com.google.adk.kt.workflow.unsupportedLiveTaskDelegation
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmStatic
 import kotlin.jvm.JvmSynthetic
@@ -189,8 +188,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *     - `runAsync`, [AgentMode.CHAT]: timeout limits each reply (including delegated tasks); retry
  *       reruns that reply.
  *     - `runLive`, [AgentMode.SINGLE_TURN]: runs turn-based, so both apply as in `runAsync`.
- *     - `runLive`, [AgentMode.TASK]: timeout limits the task's entire live connection until
- *       `finish_task`, including time waiting for the user; retry opens a new connection.
+ *     - `runLive`, [AgentMode.TASK]: timeout limits the task's entire live run until `finish_task`,
+ *       across its connections (including delegated tasks) and time waiting for the user; retry
+ *       opens a new connection.
  *     - `runLive`, [AgentMode.CHAT]: timeout limits the entire live conversation, not each reply;
  *       retry opens a new connection.
  *
@@ -264,8 +264,8 @@ class LlmAgent(
     }
   }
 
-  /** Whether this agent delegates to task sub-agents, which a live task cannot do yet. */
-  internal val delegatesToTasks: Boolean = this.tools.any { it is TaskAgentTool }
+  /** Whether this agent delegates to task sub-agents. */
+  private val delegatesToTasks: Boolean = this.tools.any { it is TaskAgentTool }
 
   /** Always true, so a resumed agent node shows its model the answers to its long-running calls. */
   override val rerunOnResume: Boolean
@@ -483,10 +483,6 @@ class LlmAgent(
    * opening user turn if no delegating call carries it.
    */
   private fun runInTaskMode(context: Context, nodeInput: Any?): Flow<Any?> {
-    // A task started by runNode escapes the check a live run makes of its graph before connecting.
-    if (delegatesToTasks && context.invocationContext.liveRun != null) {
-      return flow { throw unsupportedLiveTaskDelegation(name) }
-    }
     val agentContext = agentContext(context, AgentMode.TASK)
     val taskContext =
       agentContext.copy(
@@ -625,9 +621,9 @@ class LlmAgent(
    * Holds this agent's background tool answers from the model while [round]'s delegating step,
    * whose calls came in several model messages, still waits on calls the caller doesn't answer. A
    * live model that hears only some of them may call again, which ends the step and stops the rest;
-   * the step's end keeps their answers for the next round. A chat that can delegate also holds them
-   * while the model's turn that called tools is open, for at most a second, as it may still
-   * delegate or call more in a later message.
+   * the step's end keeps their answers for the next round. A chat or task that can delegate also
+   * holds them while the model's turn that called tools is open, for at most a second, as it may
+   * still delegate or call more in a later message.
    */
   private fun updateAnswerHold(liveRun: LiveRun, round: DelegationRound) {
     val waitsOnOwnCalls =
@@ -1400,7 +1396,7 @@ class LlmAgent(
     val handsOver = round.live && isOwnStep(event, branch) && event.actions.transferToAgent != null
     val continues = !handsOver && !answered
     if (withoutTransfer.content == null || withoutTransfer.content.parts.isNotEmpty()) {
-      val rejected = withFinishTaskRejected(withoutTransfer)
+      val rejected = withoutTransfer.withFinishTaskRejected()
       // Speech goes out now after what was held; the rest waits unless only the caller can answer.
       val goesOutNow = continues && (round.waitsOnTheCaller || carriesSpeech(rejected))
       if (round.live && rejected.functionResponses().isNotEmpty()) {
@@ -1517,23 +1513,6 @@ class LlmAgent(
       actions = actions.copy(transferToAgent = null),
       customMetadata = customMetadata.orEmpty() + (DEFERRED_HANDOFF_KEY to target),
     )
-
-  /**
-   * Returns [event] with any `finish_task` response replaced by an error, as Python does: a turn
-   * that also delegated has not finished its task, so the model calls `finish_task` again later.
-   */
-  private fun withFinishTaskRejected(event: Event): Event {
-    val content = event.content ?: return event
-    if (content.parts.none { it.functionResponse?.name == FinishTaskTool.NAME }) return event
-    val parts =
-      content.parts.map { part ->
-        val response = part.functionResponse
-        if (response?.name != FinishTaskTool.NAME) part
-        else
-          part.copy(functionResponse = response.copy(response = FinishTaskTool.REJECTED_RESPONSE))
-      }
-    return event.copy(content = content.copy(parts = parts))
-  }
 
   /** What an event of a task run means for finishing the task. */
   private sealed interface FinishStep {
