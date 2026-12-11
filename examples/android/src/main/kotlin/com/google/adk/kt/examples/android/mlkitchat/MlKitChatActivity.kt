@@ -63,7 +63,7 @@ import kotlinx.coroutines.launch
  *   model stops reasoning too. It needs a Gemini Nano that supports thinking mode.
  *
  * The model runs fully on-device, so no API key or network is required (the first run may download
- * Gemini Nano). Contrast with the Skills example, which needs cloud Gemini because it uses tools.
+ * Gemini Nano). Contrast with the Skills example, which runs on cloud Gemini.
  */
 class MlKitChatActivity : ScopedExampleActivity() {
 

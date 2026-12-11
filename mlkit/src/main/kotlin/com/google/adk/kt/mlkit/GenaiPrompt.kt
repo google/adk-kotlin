@@ -26,8 +26,6 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.StreamingResponseAggregator
-import com.google.mlkit.genai.prompt.GenerateContentRequest
-import com.google.mlkit.genai.prompt.GenerateContentResponse
 import com.google.mlkit.genai.prompt.GenerativeModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -35,13 +33,18 @@ import kotlinx.coroutines.flow.flow
 /**
  * A [Model] implementation that uses the ML Kit GenAI API to generate content.
  *
- * ML Kit has no per-turn role, so this implementation has these limitations, which stand until the
- * public ML Kit API allows per-turn roles:
- * - Multi-turn is approximated: for multi-turn requests each turn's text is prefixed with a
- *   `[role]:` marker (e.g. `[user]:`/`[model]:`), and a default system instruction requires the
- *   model not to echo a marker back and not to continue the conversation past its own reply.
- * - Tool use is unsupported: `functionCall`/`functionResponse` parts are dropped.
- * - Only the first response candidate, and its first thought, are used.
+ * Requests with function declarations or function-call history are sent with native per-turn roles,
+ * declarations as tools, and calls and responses as native parts so agents can call tools on
+ * device. This requires an on-device model that lists `Feature.FUNCTION_CALLING`; ML Kit rejects
+ * these requests on any other model. For other multi-turn requests, each turn's text is prefixed
+ * with a `[role]:` marker (such as `[user]:`), and a default system instruction tells the model not
+ * to echo a marker or continue the conversation past its own reply.
+ *
+ * Limitations:
+ * - Only function declarations are sent; built-in tools (such as Google Search) and the tool
+ *   configuration are ignored.
+ * - ML Kit has no system role for conversation history; use the system instruction instead.
+ * - Only the first response candidate and its first thought are used.
  *
  * Thinking mode is off when the request has no `thinkingConfig` or sets `thinkingBudget = 0`, and
  * on for any other config - ML Kit has no token budget or thinking level, so those fields are
@@ -68,52 +71,29 @@ private constructor(val generativeModel: GenerativeModel, override val name: Str
       GenaiPrompt(generativeModel, name)
   }
 
-  private fun convertRequest(request: LlmRequest): GenerateContentRequest {
-    return request.toGenerateContentRequest()
-  }
-
-  private fun convertResponse(
-    response: GenerateContentResponse,
-    includeThoughts: Boolean,
-  ): LlmResponse {
-    return response.toLlmResponse(includeThoughts)
-  }
-
-  private fun traceRequest(request: GenerateContentRequest): String {
-    return format(request)
-  }
-
-  private fun traceResponse(response: GenerateContentResponse): String {
-    return format(response)
-  }
-
   private suspend fun generateContentNonStreaming(request: LlmRequest): LlmResponse {
-    val genRequest = convertRequest(request)
-    logger.trace { traceRequest(genRequest) }
+    val genRequest = request.toGenerateContentRequest()
+    logger.trace { format(genRequest) }
     val genResponse = generativeModel.generateContent(genRequest)
-    logger.trace { traceResponse(genResponse) }
-    return convertResponse(genResponse, request.includeThoughts()).also {
-      logger.trace { format(it) }
-    }
+    logger.trace { format(genResponse) }
+    return genResponse.toLlmResponse(request.includeThoughts()).also { logger.trace { format(it) } }
   }
 
   /** Emits every chunk as a partial [LlmResponse], then the aggregated final one. */
   @OptIn(FrameworkInternalApi::class)
   private fun generateContentStreaming(request: LlmRequest): Flow<LlmResponse> = flow {
     val aggregator = StreamingResponseAggregator()
-    val genRequest = convertRequest(request)
+    val genRequest = request.toGenerateContentRequest()
     val includeThoughts = request.includeThoughts()
-    logger.trace { traceRequest(genRequest) }
+    logger.trace { format(genRequest) }
     generativeModel.generateContentStream(genRequest).collect { chunk ->
-      logger.trace { "partial response: ${traceResponse(chunk)}" }
+      logger.trace { "partial response: ${format(chunk)}" }
       // A stream delivers thoughts incrementally in candidate-less chunks and then repeats the
       // whole thought on the terminal chunk, the one carrying the finish reason. Taking that copy
       // too would surface the reasoning twice.
       val chunkCarriesNewThought = chunk.candidates.firstOrNull()?.finishReason == null
       emit(
-        aggregator.processResponse(
-          convertResponse(chunk, includeThoughts && chunkCarriesNewThought)
-        )
+        aggregator.processResponse(chunk.toLlmResponse(includeThoughts && chunkCarriesNewThought))
       )
     }
 
@@ -123,7 +103,7 @@ private constructor(val generativeModel: GenerativeModel, override val name: Str
     }
   }
 
-  final override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
+  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
     logger.trace { "request: ${format(request)}, stream: $stream" }
     return if (stream) {
       generateContentStreaming(request)

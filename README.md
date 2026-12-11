@@ -46,8 +46,8 @@ under [semantic versioning](https://semver.org/).
 -   **Modular Multi-Agent Systems**: Design scalable applications by composing
     multiple specialized agents into flexible hierarchies.
 
--   **On-device & Cloud Agents on Android**: Run agents fully on-device with
-    LiteRT-LM (with tool calling) or Gemini Nano via ML Kit, reach the cloud
+-   **On-device & Cloud Agents on Android**: Run agents fully on-device, tool
+    calling included, with LiteRT-LM or Gemini Nano via ML Kit, reach the cloud
     with Firebase AI, and compose on-device and cloud models into a single
     hybrid system. See
     [On-device and Cloud Agents on Android](#-on-device-and-cloud-agents-on-android).
@@ -209,9 +209,9 @@ or against the **cloud**. Every backend is a `Model` behind the same `LlmAgent`
 API, so switching between them is a one-line change.
 
 Backend     | Module                               | Inference | Tools
------------ | ------------------------------------ | --------- | ---------
+----------- | ------------------------------------ | --------- | -----
 LiteRT-LM   | `google-adk-kotlin-litertlm`         | On-device | ✅ Yes
-ML Kit      | `google-adk-kotlin-mlkit-android`    | On-device | ❌ Not yet
+ML Kit      | `google-adk-kotlin-mlkit-android`    | On-device | ✅ Yes
 Firebase AI | `google-adk-kotlin-firebase-android` | Cloud     | ✅ Yes
 
 -   **LiteRT-LM** runs open models such as Gemma on-device through
@@ -220,10 +220,14 @@ Firebase AI | `google-adk-kotlin-firebase-android` | Cloud     | ✅ Yes
     agent can drive custom tools. It runs on both Android and the JVM (desktop).
     See [litertlm/README.md](litertlm/README.md).
 -   **ML Kit (Gemini Nano)** runs the built-in Gemini Nano model through the ML
-    Kit GenAI Prompt API. It is Android-only and published as a `-beta`
-    pre-release; **tool calling is not supported yet** (`functionCall` /
-    `functionResponse` parts are dropped), so use it for plain chat/generation
-    for now.
+    Kit GenAI Prompt API, with **tool / function calling** so an on-device agent
+    can drive custom tools. Tool calling needs a Gemini Nano 4 model, whose
+    `getAvailableFeatures()` include `Feature.FUNCTION_CALLING`; some devices
+    reach it only through the `ModelReleaseStage.PREVIEW` model config. On any
+    other model, ML Kit rejects requests with tools or function-call history;
+    this affects agents with sub-agents or a parent because ADK adds the
+    `transfer_to_agent` tool to them. It is Android-only and published as a
+    `-beta` pre-release.
 -   **Firebase AI** reaches a cloud Gemini model through Firebase AI Logic — the
     recommended way to call Gemini from Android without embedding an API key —
     with full tool calling.
