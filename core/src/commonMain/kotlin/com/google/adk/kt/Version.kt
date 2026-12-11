@@ -15,4 +15,4 @@
  */
 package com.google.adk.kt
 
-const val VERSION = "2.0.0" // x-release-please-released-version
+const val VERSION = "2.1.0" // x-release-please-released-version
