@@ -1553,9 +1553,10 @@ class LlmAgent(
   }
 
   /**
-   * Answers the delegations an earlier turn left unanswered; a task resumes only its own. Pauses
-   * this run while one of those tasks waits in another invocation; a live run, which always starts
-   * a new invocation, resumes such a task itself. Returns whether any task was answered.
+   * Answers the delegations an earlier turn left unanswered, replaying a task that already finished
+   * in another invocation instead of running it again; a task resumes only its own. Pauses a
+   * turn-based run while a task waits in another invocation, whereas a live run starts a new
+   * invocation and resumes it itself. Returns whether any task was answered.
    */
   private suspend fun FlowCollector<Any?>.answerPendingDelegations(
     context: Context,
@@ -1571,7 +1572,11 @@ class LlmAgent(
       unresolvedTaskDelegations(events, name, toolsByName, scope).partition {
         !live && taskWaitsInAnotherInvocation(liveEvents, it, invocationId)
       }
-    for (call in runnable) emitTaskResponse(context, call)
+    for (call in runnable) {
+      val output = finishedTaskOutput(liveEvents, call, taskTarget(call), invocationId)
+      if (output == null) emitTaskResponse(context, call)
+      else emitAuthored(context, taskResponseEvent(call, output))
+    }
     if (waiting.isNotEmpty()) throw NodeInterruptedException()
     return runnable.isNotEmpty()
   }
@@ -1597,12 +1602,9 @@ class LlmAgent(
   /** Runs the task agent a delegation [call] names and emits the response that answers the call. */
   private suspend fun FlowCollector<Any?>.emitTaskResponse(context: Context, call: FunctionCall) {
     val callId = checkNotNull(call.id) { "A task delegation call must have an id." }
-    val target =
-      rootAgent.findAgent(call.name)
-        ?: throw WorkflowConfigurationException("Task target agent '${call.name}' not found.")
     val output =
       context.runNode(
-        target,
+        taskTarget(call),
         nodeInput = call.args,
         runId = callId,
         useSubBranch = true,
@@ -1611,6 +1613,11 @@ class LlmAgent(
       )
     emitAuthored(context, taskResponseEvent(call, output))
   }
+
+  /** The task agent a delegation [call] names. */
+  private fun taskTarget(call: FunctionCall): BaseAgent =
+    rootAgent.findAgent(call.name)
+      ?: throw WorkflowConfigurationException("Task target agent '${call.name}' not found.")
 
   /**
    * Whether [event] starts a new model round on [branch] rather than finishing the current step.
