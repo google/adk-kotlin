@@ -21,10 +21,12 @@ import com.google.adk.kt.agents.TaskAgentTool
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -67,9 +69,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * without it, the answer's text counts as spoken as it streams, and nothing interrupts a turn.
  *
  * The conversation records the model's text only once spoken, and on an interruption only the part
- * the user heard. Each turn's responses end with turn-complete, with two exceptions: a turn that
- * ends in function calls resumes once their responses arrive through [sendContent] (or does not
- * resume if a handover follows), and a turn interrupted by the user ends with `interrupted`.
+ * the user heard. Each turn's responses end with turn-complete, with two exceptions: a turn ending
+ * in calls that are not all non-blocking omits it and resumes when responses to its calls arrive
+ * through [sendContent] (unless a handover follows); and a turn cut off by the user, or cut off
+ * while speaking by a function response, ends with `interrupted` (a turn cut off before it speaks
+ * by a function response or a handover ends with neither).
  */
 @OptIn(ExperimentalAtomicApi::class)
 internal class CascadeLiveConnection(
@@ -110,6 +114,17 @@ internal class CascadeLiveConnection(
    */
   private val reasoningConfig = request.config.withoutToolBehaviors()
 
+  /**
+   * Names of functions that [request] declares as [Behavior.NON_BLOCKING], as a live run does for
+   * non-blocking and streaming tools.
+   */
+  private val nonBlockingTools: Set<String> =
+    request.config.tools
+      .orEmpty()
+      .flatMap { it.functionDeclarations.orEmpty() }
+      .filter { it.behavior == Behavior.NON_BLOCKING }
+      .mapTo(mutableSetOf()) { it.name }
+
   /** Client audio for [stt]; [AudioItem.SegmentEnd] ends the current segment. Never full. */
   private val audioIn = Channel<AudioItem>(Channel.UNLIMITED)
 
@@ -142,8 +157,9 @@ internal class CascadeLiveConnection(
 
   /**
    * Finished speech held during a listen-only turn, emitted after the turn's reply so the session
-   * stores it in the same order as [contents]. A typed turn sent in the meantime is stored on
-   * arrival, so the session can record it before this speech while [contents] has the speech first.
+   * stores it in the same order as [contents]. A typed turn sent in the meantime, or an answer to a
+   * call the model does not wait for, is stored on arrival, so the session can record it before
+   * this speech while [contents] has the speech first.
    */
   private val heldSpeech = mutableListOf<String>()
 
@@ -209,15 +225,17 @@ internal class CascadeLiveConnection(
   override suspend fun sendHistory(history: List<Content>) =
     withContext(serial) {
       contents = history.withoutMedia().toMutableList()
-      // A history ending with the user, such as a workflow node's input, is answered right away.
-      if (contents.lastOrNull()?.role == Role.USER) startReasoning()
+      // A history ending with the user, past any silent answers to non-blocking calls, is answered.
+      val last = contents.lastOrNull { it.scheduling() != FunctionResponseScheduling.SILENT }
+      if (last?.role == Role.USER) startReasoning()
     }
 
   /**
    * Appends function responses or a user turn and, unless the connection has handed over, starts a
-   * model turn; partial content is dropped. While a function response is due, other input is held
-   * until that response arrives and is then appended after it. For handover answers, use
-   * [recordHandoverAnswer] instead; it does not start a model turn.
+   * model turn as scheduled by responses to non-blocking calls; partial content is dropped. While a
+   * response the model is waiting for is due, other input is held until those responses arrive and
+   * is then appended after them. For handover answers, use [recordHandoverAnswer], which does not
+   * start a model turn.
    */
   override suspend fun sendContent(content: Content, partial: Boolean) {
     val input = ContentInput(content, partial)
@@ -347,14 +365,23 @@ internal class CascadeLiveConnection(
 
   /**
    * Appends [input] (a user turn or function responses) and starts a model turn once no function
-   * response is due, unless the connection has handed over. Anything between a function call and
-   * its responses breaks the reasoner's history, so other input is held until all due responses
-   * arrive and is then appended after them.
+   * responses are due, first cutting off the current turn for a response with
+   * [FunctionResponseScheduling.INTERRUPT]. No turn starts if the connection has handed over or if
+   * [input] only answers non-blocking calls with [FunctionResponseScheduling.SILENT]. While
+   * function responses are due, other input is held until they all arrive and then appended after
+   * them, because the reasoner waits for those responses.
    */
   private fun addInput(input: Content) {
     if (awaitedCalls.isEmpty()) {
       contents += input
-      startReasoning()
+      when (input.scheduling()) {
+        FunctionResponseScheduling.SILENT -> {}
+        FunctionResponseScheduling.INTERRUPT -> {
+          interruptForAnswer()
+          startReasoning()
+        }
+        else -> startReasoning()
+      }
       return
     }
     // Each response in the input answers its own call; any other part waits like other input.
@@ -379,6 +406,43 @@ internal class CascadeLiveConnection(
 
   // The live flow sends tool answers without a role; the reasoner reads them as the user's.
   private fun Content.withUserRole(): Content = if (role == null) copy(role = Role.USER) else this
+
+  /**
+   * Returns when the model should react to this input. Only responses to non-blocking calls have
+   * scheduling. Input containing only function responses resolves to interrupt if any of them
+   * requests it, silent if all responses are silent, and when idle otherwise, as does any other
+   * input.
+   */
+  private fun Content.scheduling(): FunctionResponseScheduling {
+    if (parts.isEmpty() || parts.any { it.functionResponse == null }) {
+      return FunctionResponseScheduling.WHEN_IDLE
+    }
+    val schedulings = parts.map { part ->
+      part.functionResponse?.takeIf { it.name in nonBlockingTools }?.scheduling
+    }
+    return when {
+      FunctionResponseScheduling.INTERRUPT in schedulings -> FunctionResponseScheduling.INTERRUPT
+      schedulings.all { it == FunctionResponseScheduling.SILENT } ->
+        FunctionResponseScheduling.SILENT
+      else -> FunctionResponseScheduling.WHEN_IDLE
+    }
+  }
+
+  /**
+   * Interrupts the current turn when a response requests it: a spoken reply keeps only what the
+   * user heard, as when the user starts speaking, and a turn still thinking ends unheard.
+   * Listen-only turns are never interrupted. A turn during a handover is not interrupted either,
+   * because no turn would follow it.
+   */
+  private fun interruptForAnswer() {
+    if (tts == null || handedOver || state == TurnState.LISTENING) return
+    turn?.cancel()
+    val spoke = state == TurnState.AGENT_SPEAKING
+    state = TurnState.LISTENING
+    if (!spoke) return
+    recordSpoken(heardOnly = true)
+    respond(LlmResponse(interrupted = true))
+  }
 
   /**
    * Removes the first call in [awaitedCalls] answered by [response] and returns whether a call
@@ -571,10 +635,12 @@ internal class CascadeLiveConnection(
 
   /**
    * Returns whether a call to [name] receives its response soon. This is true for a known tool
-   * unless it is long-running or a task delegation, since those may respond much later or never.
+   * unless it is long-running, non-blocking, or a task delegation, because the model does not wait
+   * for those.
    */
   private fun answersSoon(name: String): Boolean =
-    request.toolsDict.any { it.name == name && !it.isLongRunning && it !is TaskAgentTool }
+    name !in nonBlockingTools &&
+      request.toolsDict.any { it.name == name && !it.isLongRunning && it !is TaskAgentTool }
 
   /**
    * Moves input that came during the turn behind the due function responses, as if it had arrived
@@ -658,10 +724,14 @@ internal class CascadeLiveConnection(
             }
           holdInputFromTurn()
         }
-        // No turn-complete: the turn resumes when the function response arrives.
         respond(call.copy(content = functionCalls))
-        // Speech held for due responses is sent after them, matching its position in `contents`.
-        if (awaitedCalls.isEmpty()) releaseHeldSpeech()
+        // While responses are due, held speech follows them and the turn resumes once they arrive.
+        if (awaitedCalls.isNotEmpty()) return
+        releaseHeldSpeech()
+        // As in Gemini Live, a turn ending only in non-blocking calls is complete.
+        if (functionCalls.parts.all { it.functionCall?.name in nonBlockingTools }) {
+          respond(LlmResponse(turnComplete = true))
+        }
         return
       }
       releaseHeldSpeech()

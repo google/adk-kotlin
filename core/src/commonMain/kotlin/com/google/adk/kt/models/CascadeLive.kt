@@ -25,20 +25,25 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * A live model that wraps a text [model] with speech-to-text ([stt]) and optional text-to-speech
- * ([tts]) transforms, used as an agent's model.
+ * ([tts]) transforms, used as an agent's model; outside live runs it delegates to [model].
  *
  * In a live run, the user's audio goes to [stt], each recognized user turn and tool response is
  * sent to [model] as an ordinary request over the conversation so far, and [model]'s text is spoken
- * by [tts], if set; tools and instructions apply unchanged. Outside live runs it delegates to
- * [model].
+ * by [tts], if set; tools and instructions apply unchanged. A response to a non-blocking call
+ * follows its [scheduling][com.google.adk.kt.types.FunctionResponse.scheduling]: a silent response
+ * is only added to the conversation, and an interrupting response stops a reply in progress when
+ * [tts] is set.
  *
- * @param model The text model that does the reasoning.
+ * @param model The text model that performs reasoning. It must accept a function call followed by
+ *   other input before the call's response (which happens when the user speaks while a long-running
+ *   or non-blocking call is running); Gemini accepts this, while Claude and OpenAI models reject
+ *   it.
  * @param stt Turns the user's audio into text; when [tts] is set, the start of speech interrupts an
  *   in-progress reply.
  * @param tts Converts the model's text to audio. With `null`, the agent listens without speaking:
- *   replies reach the client and session only as output transcriptions, user speech never
- *   interrupts a reply, and an utterance finished during a reply is stored after the reply, though
- *   a turn typed in the meantime is stored before that utterance.
+ *   replies reach the client and session only as output transcriptions, nothing interrupts a reply,
+ *   and an utterance finished during a reply is stored after the reply, though a turn typed in the
+ *   meantime is stored before that utterance.
  */
 @ExperimentalCascadeLiveApi
 class CascadeLive(

@@ -101,9 +101,27 @@ internal fun nonBlockingTool(
   name: String,
   transferTo: String? = null,
   onRun: suspend () -> Any,
+): BaseTool = liveTool(name, Behavior.NON_BLOCKING, transferTo, onRun)
+
+/**
+ * A tool with no declared behavior, which a live run still executes in the background while the
+ * model waits for its response. It invokes [onRun] and, when [transferTo] is set, transfers the
+ * conversation to that agent.
+ */
+internal fun backgroundTool(
+  name: String,
+  transferTo: String? = null,
+  onRun: suspend () -> Any,
+): BaseTool = liveTool(name, behavior = null, transferTo, onRun)
+
+private fun liveTool(
+  name: String,
+  behavior: Behavior?,
+  transferTo: String?,
+  onRun: suspend () -> Any,
 ): BaseTool =
   object : BaseTool(name, "A tool.") {
-    override val behavior = Behavior.NON_BLOCKING
+    override val behavior = behavior
 
     override fun declaration() = FunctionDeclaration(name, description)
 

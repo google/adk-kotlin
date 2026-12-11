@@ -37,6 +37,7 @@ import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyTool
+import com.google.adk.kt.testing.backgroundTool
 import com.google.adk.kt.testing.nonBlockingTool
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
@@ -1872,44 +1873,357 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
-  fun userTurnWhileANonBlockingCallIsPending_followsTheResponse() =
-    runBlocking<Unit> { assertFollowUpWaitsForTheResponse(nonBlockingWeatherRequest()) }
+  fun userTurnWhileANonBlockingCallIsPending_isAnsweredRightAway() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("get_weather", emptyMap())),
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+          )
+        )
+      val connection = connect(reasoner, request = nonBlockingWeatherRequest())
+
+      connection.sendContent(user(UTTERANCE))
+      val callId = connection.drainTurn().callId()
+      val callTurnEnd = connection.drainTurn()
+      connection.sendRealtime(audio(FOLLOW_UP))
+      connection.awaitTurn()
+      val requestsBeforeTheResponse = reasoner.requests.size
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse(callId))))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(callTurnEnd.single().turnComplete).isTrue()
+      assertThat(requestsBeforeTheResponse).isEqualTo(2)
+      assertThat(reasoner.requests.last().replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:get_weather",
+          "user:$FOLLOW_UP",
+          "model:$ANSWER",
+          "response:get_weather",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun nonBlockingAnswerBeforeTheBlockingOne_joinsItsTurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(parallelCalls("get_weather", "get_time")), listOf(modelText(ANSWER)))
+        )
+      val connection = connect(reasoner, request = weatherAndTimeRequest("get_time"))
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      connection.sendContent(
+        Content(role = Role.USER, parts = listOf(timeResponse(FunctionResponseScheduling.SILENT)))
+      )
+      connection.settle()
+      val requestsBeforeTheBlockingAnswer = reasoner.requests.size
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse("fc-1"))))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(requestsBeforeTheBlockingAnswer).isEqualTo(1)
+      assertThat(reasoner.requests.last().replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:get_weather",
+          "call:get_time",
+          "response:get_time",
+          "response:get_weather",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun silentNonBlockingAnswerAfterTheBlockingOne_startsNoTurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(parallelCalls("get_weather", "get_time")), listOf(modelText(ANSWER)))
+        )
+      val connection = connect(reasoner, request = weatherAndTimeRequest("get_time"))
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse("fc-1"))))
+      connection.awaitTurn()
+      connection.sendContent(
+        Content(role = Role.USER, parts = listOf(timeResponse(FunctionResponseScheduling.SILENT)))
+      )
+      connection.settle()
+      val conversation = connection.conversation()
+      connection.closeSession()
+
+      assertThat(reasoner.requests).hasSize(2)
+      assertThat(LlmRequest(contents = conversation).replayed().last())
+        .isEqualTo("response:get_time")
+    }
+
+  @Test
+  fun parallelNonBlockingAnswersApart_joinTheConversationAsTheyArrive() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(parallelCalls("get_weather", "get_time")),
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+            listOf(modelText(HOLD_ON)),
+          )
+        )
+      val connection = connect(reasoner, request = weatherAndTimeRequest("get_weather", "get_time"))
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      // A turn ending only in non-blocking calls ends with turn-complete.
+      assertThat(connection.drainTurn().single().turnComplete).isTrue()
+      connection.sendRealtime(audio(FOLLOW_UP))
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse("fc-1"))))
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(timeResponse())))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(reasoner.requests).hasSize(4)
+      assertThat(reasoner.requests.last().replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:get_weather",
+          "call:get_time",
+          "user:$FOLLOW_UP",
+          "model:$ANSWER",
+          "response:get_weather",
+          "model:$SECOND_ANSWER",
+          "response:get_time",
+        )
+        .inOrder()
+      assertThat(reasoner.requests.flatMap { it.shortResponseTurns() }).isEmpty()
+    }
+
+  @Test
+  fun callTurnMixingNonBlockingAndLongRunningCalls_omitsTurnComplete() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(parallelCalls("start_job", "get_time")), listOf(modelText(ANSWER)))
+        )
+      val time =
+        FunctionDeclaration(name = "get_time", description = "", behavior = Behavior.NON_BLOCKING)
+      val request =
+        LlmRequest(
+          config = GenerateContentConfig(tools = listOf(Tool(functionDeclarations = listOf(time)))),
+          toolsDict =
+            listOf(
+              DummyTool(name = "start_job", isLongRunning = true),
+              DummyTool(name = "get_time"),
+            ),
+        )
+      val connection = connect(reasoner, request = request)
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      connection.sendContent(user(FOLLOW_UP))
+      val nextTurn = connection.drainTurn()
+      connection.closeSession()
+
+      // A turn-complete from the call turn would end this drain before the reply.
+      assertThat(nextTurn.first().turnComplete).isNotEqualTo(true)
+      assertThat(nextTurn.last().turnComplete).isTrue()
+      assertThat(reasoner.requests).hasSize(2)
+    }
 
   /**
-   * Checks that [FOLLOW_UP], spoken while the `get_weather` call offered by [request] awaits its
-   * response, does not start a turn and then follows the response.
+   * A request offering `get_weather` and `get_time`, declaring the [nonBlocking] ones non-blocking.
    */
-  private suspend fun assertFollowUpWaitsForTheResponse(request: LlmRequest) {
-    val reasoner = ScriptedReasoner(listOf(listOf(call("get_weather", emptyMap()))))
-    val connection = connect(reasoner, request = request)
-
-    connection.sendContent(user(UTTERANCE))
-    val callId = connection.drainTurn().callId()
-    connection.sendRealtime(audio(FOLLOW_UP))
-    connection.settle()
-    val requestsBeforeTheResponse = reasoner.requests.size
-    connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse(callId))))
-    connection.awaitTurn()
-    connection.closeSession()
-
-    assertThat(requestsBeforeTheResponse).isEqualTo(1)
-    assertThat(reasoner.requests.last().replayed())
-      .containsExactly(
-        "user:$UTTERANCE",
-        "call:get_weather",
-        "response:get_weather",
-        "user:$FOLLOW_UP",
-      )
-      .inOrder()
+  private fun weatherAndTimeRequest(vararg nonBlocking: String): LlmRequest {
+    val declarations = nonBlocking.map {
+      FunctionDeclaration(name = it, description = "", behavior = Behavior.NON_BLOCKING)
+    }
+    return LlmRequest(
+      config = GenerateContentConfig(tools = listOf(Tool(functionDeclarations = declarations))),
+      toolsDict = listOf(weatherTool(), DummyTool(name = "get_time")),
+    )
   }
+
+  /** The response to the `get_time` call that [parallelCalls] makes second, with [scheduling]. */
+  private fun timeResponse(scheduling: FunctionResponseScheduling? = null) =
+    Part(
+      functionResponse =
+        FunctionResponse(
+          name = "get_time",
+          response = mapOf("result" to "noon"),
+          id = "fc-2",
+          scheduling = scheduling,
+        )
+    )
+
+  @Test
+  fun silentAnswerToABlockingCall_stillResumesTheTurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("get_weather", emptyMap())), listOf(modelText(ANSWER))))
+      val connection = connect(reasoner, request = LlmRequest(toolsDict = listOf(weatherTool())))
+
+      connection.sendContent(user(UTTERANCE))
+      val callId = connection.drainTurn().callId()
+      val silent = weatherResponse(callId, FunctionResponseScheduling.SILENT)
+      connection.sendContent(Content(role = Role.USER, parts = listOf(silent)))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(reasoner.requests).hasSize(2)
+    }
+
+  @Test
+  fun silentAnswerToALongRunningCall_startsATurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("start_job", emptyMap())), listOf(modelText(ANSWER))))
+      val longRunning = DummyTool(name = "start_job", isLongRunning = true)
+      val connection = connect(reasoner, request = LlmRequest(toolsDict = listOf(longRunning)))
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      // Scheduling applies only to calls declared non-blocking, which this one is not.
+      val silent =
+        FunctionResponse(
+          name = "start_job",
+          response = mapOf("status" to "done"),
+          scheduling = FunctionResponseScheduling.SILENT,
+        )
+      connection.sendContent(
+        Content(role = Role.USER, parts = listOf(Part(functionResponse = silent)))
+      )
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(reasoner.requests).hasSize(2)
+    }
 
   @Test
   fun speechDuringABackgroundTool_followsTheToolsAnswer() =
-    runBlocking<Unit> { assertSpeechDuringASlowCallFollowsItsAnswer(behavior = null) }
+    runBlocking<Unit> {
+      val slow = GatedTool("slow_tool")
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("slow_tool", emptyMap())), listOf(modelText(ANSWER))))
+
+      runLiveWith(reasoner, listOf(slow)) {
+        say(UTTERANCE)
+        withTimeout(TIMEOUT) { slow.started.await() }
+        say(FOLLOW_UP)
+        val requestsBeforeTheAnswer = reasoner.requests.size
+        slow.release.complete(Unit)
+        val unused = awaitSent()
+        awaitSpoken(ANSWER)
+
+        assertThat(requestsBeforeTheAnswer).isEqualTo(1)
+        assertThat(reasoner.requests).hasSize(2)
+        assertThat(reasoner.requests.last().replayed())
+          .containsExactly(
+            "user:$UTTERANCE",
+            "call:slow_tool",
+            "response:slow_tool",
+            "user:$FOLLOW_UP",
+          )
+          .inOrder()
+      }
+    }
 
   @Test
-  fun speechDuringANonBlockingTool_followsTheToolsAnswer() =
-    runBlocking<Unit> { assertSpeechDuringASlowCallFollowsItsAnswer(Behavior.NON_BLOCKING) }
+  fun speechDuringANonBlockingTool_isAnsweredBeforeTheToolsAnswer() =
+    runBlocking<Unit> {
+      val slow = GatedTool("slow_tool", Behavior.NON_BLOCKING)
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("slow_tool", emptyMap())),
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+          )
+        )
+
+      runLiveWith(reasoner, listOf(slow)) {
+        say(UTTERANCE)
+        withTimeout(TIMEOUT) { slow.started.await() }
+        say(FOLLOW_UP)
+        awaitSpoken(ANSWER)
+        val requestsBeforeTheAnswer = reasoner.requests.size
+        slow.release.complete(Unit)
+        val unused = awaitSent()
+        awaitSpoken(SECOND_ANSWER)
+
+        assertThat(requestsBeforeTheAnswer).isEqualTo(2)
+        assertThat(reasoner.requests).hasSize(3)
+        assertThat(reasoner.requests.last().replayed())
+          .containsExactly(
+            "user:$UTTERANCE",
+            "call:slow_tool",
+            "user:$FOLLOW_UP",
+            "model:$ANSWER",
+            "response:slow_tool",
+          )
+          .inOrder()
+      }
+    }
+
+  @Test
+  fun silentAnswerToANonBlockingTool_startsNoTurnAndReachesTheNextOne() =
+    runBlocking<Unit> {
+      val slow = GatedTool("slow_tool", responseScheduling = FunctionResponseScheduling.SILENT)
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("slow_tool", emptyMap())), listOf(modelText(ANSWER))))
+
+      runLiveWith(reasoner, listOf(slow)) {
+        say(UTTERANCE)
+        withTimeout(TIMEOUT) { slow.started.await() }
+        slow.release.complete(Unit)
+        val answer = awaitSent()
+        val requestsAfterTheAnswer = reasoner.requests.size
+        say(FOLLOW_UP)
+        awaitSpoken(ANSWER)
+
+        assertThat(answer.parts.single().functionResponse?.scheduling)
+          .isEqualTo(FunctionResponseScheduling.SILENT)
+        assertThat(requestsAfterTheAnswer).isEqualTo(1)
+        assertThat(reasoner.requests.last().replayed())
+          .containsExactly(
+            "user:$UTTERANCE",
+            "call:slow_tool",
+            "response:slow_tool",
+            "user:$FOLLOW_UP",
+          )
+          .inOrder()
+      }
+    }
+
+  @Test
+  fun toolWithOnlyAResponseScheduling_letsTheCascadeAnswerSpeechWhileItRuns() =
+    runBlocking<Unit> {
+      val slow = GatedTool("slow_tool", responseScheduling = FunctionResponseScheduling.SILENT)
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("slow_tool", emptyMap())), listOf(modelText(SECOND_ANSWER)))
+        )
+
+      runLiveWith(reasoner, listOf(slow)) {
+        say(UTTERANCE)
+        withTimeout(TIMEOUT) { slow.started.await() }
+        say(FOLLOW_UP)
+        awaitSpoken(SECOND_ANSWER)
+        slow.release.complete(Unit)
+
+        assertThat(reasoner.requests.last().replayed())
+          .containsExactly("user:$UTTERANCE", "call:slow_tool", "user:$FOLLOW_UP")
+          .inOrder()
+      }
+    }
 
   @Test
   fun liveToolBehaviors_areNotSentToTheReasoner() =
@@ -1947,35 +2261,85 @@ class CascadeLiveConnectionTest {
     )
   }
 
-  /**
-   * Says [FOLLOW_UP] through `Runner.runLive` while `slow_tool`, declared with [behavior], runs in
-   * the background, and verifies that the speech starts no turn and is handled after the tool's
-   * answer.
-   */
-  private suspend fun assertSpeechDuringASlowCallFollowsItsAnswer(behavior: Behavior?) {
-    val slow = GatedTool("slow_tool", behavior)
-    val reasoner =
-      ScriptedReasoner(listOf(listOf(call("slow_tool", emptyMap())), listOf(modelText(ANSWER))))
-
-    runLiveWith(reasoner, listOf(slow)) {
-      say(UTTERANCE)
-      withTimeout(TIMEOUT) { slow.started.await() }
-      say(FOLLOW_UP)
-      val requestsBeforeTheAnswer = reasoner.requests.size
-      slow.release.complete(Unit)
-      val unused = awaitSent()
-      awaitSpoken(ANSWER)
-
-      assertThat(requestsBeforeTheAnswer).isEqualTo(1)
-      assertThat(reasoner.requests).hasSize(2)
-      assertThat(reasoner.requests.last().replayed())
-        .containsExactly(
-          "user:$UTTERANCE",
-          "call:slow_tool",
-          "response:slow_tool",
-          "user:$FOLLOW_UP",
+  @Test
+  fun streamingNonBlockingTool_answersItsPendingAnswerAndEachUpdate() =
+    runBlocking<Unit> {
+      val watch = StreamingTool()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("watch", emptyMap())),
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+          )
         )
-        .inOrder()
+
+      runLiveWith(reasoner, listOf(watch)) {
+        say(UTTERANCE)
+        val pending = awaitSent()
+        awaitSpoken(ANSWER)
+        val requestsAfterThePendingAnswer = reasoner.requests.size
+        watch.release.complete(Unit)
+        awaitSpoken(SECOND_ANSWER)
+
+        assertThat(pending.responseNames()).containsExactly("watch")
+        assertThat(requestsAfterThePendingAnswer).isEqualTo(2)
+        assertThat(reasoner.requests).hasSize(3)
+        assertThat(reasoner.requests.last().replayed())
+          .containsExactly(
+            "user:$UTTERANCE",
+            "call:watch",
+            "response:watch",
+            "model:$ANSWER",
+            "response:watch",
+          )
+          .inOrder()
+      }
+    }
+
+  @Test
+  fun silentStreamingTool_startsNoTurnForItsPendingAnswerOrUpdates() =
+    runBlocking<Unit> {
+      val watch = StreamingTool(FunctionResponseScheduling.SILENT)
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call("watch", emptyMap())), listOf(modelText(ANSWER))))
+
+      runLiveWith(reasoner, listOf(watch)) {
+        say(UTTERANCE)
+        val unused = awaitSent()
+        watch.release.complete(Unit)
+        withTimeout(TIMEOUT) { while (recordedAnswers().size < 2) delay(10) }
+        val requestsBeforeTheFollowUp = reasoner.requests.size
+        say(FOLLOW_UP)
+        awaitSpoken(ANSWER)
+
+        assertThat(requestsBeforeTheFollowUp).isEqualTo(1)
+        assertThat(reasoner.requests.last().replayed())
+          .containsExactly(
+            "user:$UTTERANCE",
+            "call:watch",
+            "response:watch",
+            "response:watch",
+            "user:$FOLLOW_UP",
+          )
+          .inOrder()
+      }
+    }
+
+  /**
+   * A non-blocking `watch` tool whose call is answered as pending and which then streams one update
+   * once [release] completes, with [responseScheduling].
+   */
+  private class StreamingTool(override val responseScheduling: FunctionResponseScheduling? = null) :
+    BaseTool("watch", "Streams updates.") {
+    override val behavior = Behavior.NON_BLOCKING
+    val release = CompletableDeferred<Unit>()
+
+    override fun declaration() = FunctionDeclaration(name = name, description = description)
+
+    override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = flow {
+      release.await()
+      emit(ANSWER)
     }
   }
 
@@ -3379,7 +3743,7 @@ class CascadeLiveConnectionTest {
           model = CascadeLive(reasoner, partialsStt(partialsQueued), tts = null),
           tools =
             listOf(
-              nonBlockingTool("route", transferTo = "child") {
+              backgroundTool("route", transferTo = "child") {
                 release.await()
                 ANSWER
               }
@@ -3584,11 +3948,11 @@ class CascadeLiveConnectionTest {
           model = CascadeLive(reasoner, stt, tts = null),
           tools =
             listOf(
-              nonBlockingTool("slow_bg") {
+              backgroundTool("slow_bg") {
                 slowStarted.complete(Unit)
                 awaitCancellation()
               },
-              nonBlockingTool("route", transferTo = "child") { releaseRoute.await() },
+              backgroundTool("route", transferTo = "child") { releaseRoute.await() },
             ),
           subAgents = listOf(childAgent(childReasoner)),
         )
@@ -3681,7 +4045,7 @@ class CascadeLiveConnectionTest {
         LlmAgent(
           name = "root_agent",
           model = model,
-          tools = listOf(nonBlockingTool("route", transferTo = "child") { releaseRoute.await() }),
+          tools = listOf(backgroundTool("route", transferTo = "child") { releaseRoute.await() }),
           subAgents = listOf(childAgent(childReasoner)),
         )
       val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
@@ -3706,6 +4070,51 @@ class CascadeLiveConnectionTest {
 
       val stored = sessionService.getSession(SessionKey(APP, USER, SESSION))!!.stored()
       assertThat(stored).contains("in:$FOLLOW_UP")
+      assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
+    }
+
+  @Test
+  fun noTts_speechDuringANonBlockingTransferTool_isAnsweredAndReachesTheSubAgent() =
+    runBlocking<Unit> {
+      val queue = LiveRequestQueue()
+      val releaseRoute = CompletableDeferred<Unit>()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("route", emptyMap())), listOf(modelText(SECOND_ANSWER)))
+        )
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      val sessionService = InMemorySessionService()
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = CascadeLive(reasoner, FakeStt(), tts = null),
+          tools = listOf(nonBlockingTool("route", transferTo = "child") { releaseRoute.await() }),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
+      queue.sendRealtime(audio(UTTERANCE))
+      var sentFollowUp = false
+      var requestsBeforeTheTransfer = 0
+      withTimeout(TIMEOUT) {
+        val unused =
+          runner.runLive(USER, SESSION, queue, audioConfig()).firstOrNull { event ->
+            if (!sentFollowUp && event.functionCalls().isNotEmpty()) {
+              sentFollowUp = true
+              queue.sendRealtime(audio(FOLLOW_UP))
+            }
+            // The root answers the speech while the tool runs; then the tool transfers.
+            if (event.author == "root_agent" && event.outputTranscription?.text == SECOND_ANSWER) {
+              requestsBeforeTheTransfer = reasoner.requests.size
+              releaseRoute.complete(Unit)
+            }
+            event.author == "child" && event.turnComplete
+          }
+      }
+
+      assertThat(requestsBeforeTheTransfer).isEqualTo(2)
+      assertThat(reasoner.requests.last().replayed())
+        .containsExactly("user:$UTTERANCE", "call:route", "user:$FOLLOW_UP")
+        .inOrder()
       assertThat(childReasoner.requests.single().replayed()).contains("user:$FOLLOW_UP")
     }
 
@@ -4246,7 +4655,7 @@ class CascadeLiveConnectionTest {
         LlmAgent(
           name = "root_agent",
           model = model,
-          tools = listOf(nonBlockingTool("route", transferTo = "child") { releaseRoute.await() }),
+          tools = listOf(backgroundTool("route", transferTo = "child") { releaseRoute.await() }),
           subAgents = listOf(childAgent(childReasoner)),
         )
       val runner = InMemoryRunner(agent = root, appName = APP, sessionService = sessionService)
@@ -6122,10 +6531,15 @@ class CascadeLiveConnectionTest {
   private fun List<LlmResponse>.callId(): String =
     checkNotNull(last().content?.parts?.firstNotNullOfOrNull { it.functionCall?.id })
 
-  private fun weatherResponse(id: String? = null) =
+  private fun weatherResponse(id: String? = null, scheduling: FunctionResponseScheduling? = null) =
     Part(
       functionResponse =
-        FunctionResponse(name = "get_weather", response = mapOf("result" to ANSWER), id = id)
+        FunctionResponse(
+          name = "get_weather",
+          response = mapOf("result" to ANSWER),
+          id = id,
+          scheduling = scheduling,
+        )
     )
 
   /** One model turn calling each of [names] in parallel, with ids `fc-1`, `fc-2`, and so on. */
