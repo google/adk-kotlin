@@ -9399,6 +9399,60 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun unwrapLiveSocketLost_marker_returnsTheCauseWithTheMarkersSuppressedExceptions() {
+    val lost = IllegalStateException("socket lost")
+    val suppressed = IllegalStateException("suppressed while the socket was lost")
+    val marker = LiveSocketLost(lost).apply { addSuppressed(suppressed) }
+
+    val failure = marker.unwrapLiveSocketLost()
+
+    assertSame(lost, failure)
+    assertEquals(listOf<Throwable>(suppressed), failure.suppressedExceptions)
+  }
+
+  @Test
+  fun unwrapLiveSocketLost_otherFailure_returnsItUnchanged() {
+    val failure = IllegalStateException("not a lost socket", IllegalStateException("cause"))
+
+    assertSame(failure, failure.unwrapLiveSocketLost())
+  }
+
+  @Test
+  fun isRecoverableDrop_lostSocketOrTransportDrop_isRecoverableWhetherOpenOrOpening() {
+    for (opening in listOf(false, true)) {
+      val lost = LiveSocketLost(IllegalStateException("lost"))
+      assertTrue(lost.isRecoverableDrop(opening), "lost socket, opening = $opening")
+      assertTrue(connectionDrop().isRecoverableDrop(opening), "transport drop, opening = $opening")
+    }
+  }
+
+  @Test
+  fun isRecoverableDrop_wrappedTransportDrop_isRecoverableOnlyWhileOpening() {
+    // A failed open wraps its cause; a live connection's wrapped drop is not a drop.
+    val wrapped = IllegalStateException("The live session failed to open.", connectionDrop())
+
+    assertTrue(wrapped.isRecoverableDrop(opening = true))
+    assertFalse(wrapped.isRecoverableDrop(opening = false))
+  }
+
+  @Test
+  fun isRecoverableDrop_cancellationRefusalOrOtherFailure_isNeverRecoverable() {
+    val refusal = GenAiApiException(1008, "ConnectionClosed", "policy violation")
+    val failures =
+      listOf(
+        CancellationException("open cancelled", connectionDrop()),
+        refusal,
+        IllegalStateException("The live session failed to open.", refusal),
+        IllegalStateException("not a drop"),
+      )
+    for (failure in failures) {
+      for (opening in listOf(false, true)) {
+        assertFalse(failure.isRecoverableDrop(opening), "$failure, opening = $opening")
+      }
+    }
+  }
+
+  @Test
   fun runLive_withSaveLiveBlob_interruption_keepsRecordingTheCaller() = runBlocking {
     val artifacts = InMemoryArtifactService()
     val connection =

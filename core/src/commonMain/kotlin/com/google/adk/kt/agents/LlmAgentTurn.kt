@@ -852,20 +852,8 @@ internal class LlmAgentTurn(
       }
     } catch (e: Throwable) {
       // The failure the connection raised, kept as it was so a run that cannot resume rethrows it.
-      val failure =
-        if (e is LiveSocketLost) {
-          e.cause.also { lost -> e.suppressedExceptions.forEach { lost.addSuppressed(it) } }
-        } else {
-          e
-        }
-      // A failed open wraps its cause, so only then is the cause checked for a drop.
-      val dropped =
-        e is LiveSocketLost ||
-          e.isLiveTransportDrop() ||
-          (connection == null &&
-            e !is CancellationException &&
-            (e.cause?.isLiveTransportDrop() == true || e.liveSocketLossCause() != null))
-      if (collectorFailed || !dropped) throw failure
+      val failure = e.unwrapLiveSocketLost()
+      if (collectorFailed || !e.isRecoverableDrop(opening = connection == null)) throw failure
       result.droppedBy = failure
     } finally {
       // The one teardown per connection, and it precedes any restart, transfer or reconnect.
@@ -3269,7 +3257,31 @@ private class LiveWriteFailure(override val cause: Throwable) : Exception(cause)
 /**
  * Marks a lost live socket that [LiveConnection.receive] raised, unwrapped before it is rethrown.
  */
-private class LiveSocketLost(override val cause: Throwable) : Exception(cause)
+internal class LiveSocketLost(override val cause: Throwable) : Exception(cause)
+
+/**
+ * Returns the failure as the connection raised it: a [LiveSocketLost]'s cause, which takes on the
+ * marker's suppressed exceptions, or this failure itself.
+ */
+@JvmSynthetic
+internal fun Throwable.unwrapLiveSocketLost(): Throwable {
+  if (this !is LiveSocketLost) return this
+  for (suppressed in suppressedExceptions) cause.addSuppressed(suppressed)
+  return cause
+}
+
+/**
+ * Whether this failure, as caught before [unwrapLiveSocketLost], is a lost socket or transport drop
+ * the run may resume. While [opening], it also counts when it wraps a transport drop or has an IO
+ * socket loss anywhere in its cause chain, unless it is a cancellation.
+ */
+@JvmSynthetic
+internal fun Throwable.isRecoverableDrop(opening: Boolean): Boolean =
+  when {
+    this is LiveSocketLost || isLiveTransportDrop() -> true
+    !opening || this is CancellationException -> false
+    else -> cause?.isLiveTransportDrop() == true || liveSocketLossCause() != null
+  }
 
 /**
  * One event on its way to the caller, with the signals that the emitter has taken it and that the
