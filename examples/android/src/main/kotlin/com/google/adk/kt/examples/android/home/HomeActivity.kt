@@ -89,7 +89,7 @@ class HomeActivity : ComponentActivity() {
         ),
         ExampleEntry(
           "ML Kit chat",
-          "On-device Gemini Nano, multi-turn, with a streaming toggle",
+          "On-device multi-turn Gemini Nano with tool calling when the model supports it",
           MlKitChatActivity::class.java,
         ),
         ExampleEntry(

@@ -19,6 +19,8 @@ package com.google.adk.kt.examples.android.litertlmchat
 import android.content.Context
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.examples.android.common.DeviceTools
+import com.google.adk.kt.examples.android.common.generatedTools
 import com.google.adk.kt.litertlm.LiteRtLmModel
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.EngineConfig

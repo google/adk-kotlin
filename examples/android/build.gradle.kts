@@ -17,7 +17,7 @@
 plugins {
   // Kotlin is compiled by AGP's built-in Kotlin support (no kotlin-android plugin).
   id("com.android.application")
-  // Generates the `@Tool` FunctionTools for the Firebase and LiteRT-LM examples.
+  // Generates the `@Tool` FunctionTools for the Firebase, LiteRT-LM, and ML Kit examples.
   alias(libs.plugins.ksp)
   // Jetpack Compose compiler. Pinned (via the version catalog) to the Kotlin version AGP's built-in
   // Kotlin support uses, which the compiler plugin must match exactly.
@@ -121,6 +121,7 @@ dependencies {
   // The LiteRT-LM example builds its own EngineConfig, and the module's own dependency on the
   // runtime is `implementation`, so it is not exposed transitively.
   implementation(libs.google.ai.edge.litertlm.android)
+  implementation(libs.google.mlkit.genai.common)
   implementation(libs.google.mlkit.genai.prompt)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.androidx.core)
@@ -133,6 +134,6 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
 
-  // Generates the `@Tool` FunctionTools for the Firebase and LiteRT-LM examples.
+  // Generates the `@Tool` FunctionTools for the Firebase, LiteRT-LM, and ML Kit examples.
   ksp(project(":google-adk-kotlin-processor"))
 }

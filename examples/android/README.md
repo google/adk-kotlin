@@ -12,11 +12,13 @@ Each menu entry opens one self-contained example `Activity`:
     Firebase AI (Gemini) model so its function calling reliably drives the
     toolset.
 -   **ML Kit chat** — a multi-turn chat with an on-device Gemini Nano agent,
-    with streaming and thinking toggles.
+    with a streaming toggle and tool calling (via
+    [`DeviceTools.kt`](src/main/kotlin/com/google/adk/kt/examples/android/common/DeviceTools.kt))
+    on a Gemini Nano that supports function calling.
 -   **LiteRT-LM chat** — a multi-turn chat with an on-device agent run by
     LiteRT-LM from the [`:google-adk-kotlin-litertlm`](../../litertlm) module,
     with a streaming toggle and tool calling (via
-    [`DeviceTools.kt`](src/main/kotlin/com/google/adk/kt/examples/android/litertlmchat/DeviceTools.kt)).
+    [`DeviceTools.kt`](src/main/kotlin/com/google/adk/kt/examples/android/common/DeviceTools.kt)).
     Downloads its model on first use — see
     [The LiteRT-LM model](#the-litert-lm-model-for-the-litert-lm-chat-example)
     below.

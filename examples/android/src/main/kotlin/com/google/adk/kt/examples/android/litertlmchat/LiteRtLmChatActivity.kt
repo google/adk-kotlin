@@ -25,8 +25,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
-import com.google.adk.kt.events.Event
 import com.google.adk.kt.examples.android.common.ScopedExampleActivity
+import com.google.adk.kt.examples.android.common.activityLines
 import com.google.adk.kt.examples.android.common.foldTextParts
 import com.google.adk.kt.examples.android.common.ui.AdkExamplesTheme
 import com.google.adk.kt.examples.android.common.ui.ChatAuthor
@@ -47,9 +47,10 @@ import kotlinx.coroutines.launch
 
 /**
  * Minimal Android example: a multi-turn chat with an on-device ADK agent backed by LiteRT-LM
- * ([LiteRtLmModel]), calling [DeviceTools] to answer from real device state. The "Stream" toggle
- * picks the [RunConfig.streamingMode]: [StreamingMode.SSE] grows the reply bubble from partial
- * chunks, [StreamingMode.NONE] appends the aggregated turn.
+ * ([LiteRtLmModel]), calling [DeviceTools][com.google.adk.kt.examples.android.common.DeviceTools]
+ * to answer from real device state. The "Stream" toggle picks the [RunConfig.streamingMode]:
+ * [StreamingMode.SSE] grows the reply bubble from partial chunks, [StreamingMode.NONE] appends the
+ * aggregated turn.
  *
  * The weights are a file the app supplies, so the first run downloads one (see [LiteRtLmModelStore]
  * and the app README.md). Nothing leaves the device and no API key is needed.
@@ -224,7 +225,7 @@ class LiteRtLmChatActivity : ScopedExampleActivity() {
               }
             }
             // After the bubble, so the tool line follows the text the model emitted alongside it.
-            reportAgentActivity(event)
+            event.activityLines().forEach(::addSystem)
           }
         }
       } catch (e: CancellationException) {
@@ -234,18 +235,6 @@ class LiteRtLmChatActivity : ScopedExampleActivity() {
       } finally {
         runOnUiThread { inputEnabled = true }
       }
-    }
-  }
-
-  /**
-   * Surfaces which tool the agent called and any error it reported instead of an answer. Partial
-   * events are skipped, because they repeat the same call.
-   */
-  private fun reportAgentActivity(event: Event) {
-    if (event.partial) return
-    event.errorMessage?.let { addSystem("Model error: $it") }
-    for (part in event.content?.parts.orEmpty()) {
-      part.functionCall?.name?.let { addSystem("Calling tool: $it") }
     }
   }
 

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.google.adk.kt.examples.android.litertlmchat
+package com.google.adk.kt.examples.android.common
 
 import android.content.Context
 import android.os.BatteryManager

@@ -32,11 +32,11 @@ fun Event.foldTextParts(): String =
   content?.parts.orEmpty().filter { it.thought != true }.mapNotNull { it.text }.joinToString("")
 
 /**
- * Concatenates this event's thought text: the text of every part marked as a thought, in order,
- * joined directly (empty when the event carries none).
- *
- * The counterpart to [foldTextParts], and joined the same way and for the same reason: the parts
- * are fragments of one continuous thought, so a separator injects breaks the model did not write.
+ * System lines showing what the agent did in this event: any error the model reported instead of an
+ * answer, then each tool call. Empty for partial events, which repeat the final event's call.
  */
-internal fun Event.foldThoughtParts(): String =
-  content?.parts.orEmpty().filter { it.thought == true }.mapNotNull { it.text }.joinToString("")
+internal fun Event.activityLines(): List<String> {
+  if (partial) return emptyList()
+  return listOfNotNull(errorMessage?.let { "Model error: $it" }) +
+    functionCalls().map { "Calling tool: ${it.name}" }
+}

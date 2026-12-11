@@ -27,9 +27,11 @@ import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
+import com.google.adk.kt.examples.android.common.DeviceTools
 import com.google.adk.kt.examples.android.common.ScopedExampleActivity
+import com.google.adk.kt.examples.android.common.activityLines
 import com.google.adk.kt.examples.android.common.foldTextParts
-import com.google.adk.kt.examples.android.common.foldThoughtParts
+import com.google.adk.kt.examples.android.common.generatedTools
 import com.google.adk.kt.examples.android.common.ui.AdkExamplesTheme
 import com.google.adk.kt.examples.android.common.ui.ChatAuthor
 import com.google.adk.kt.examples.android.common.ui.ChatMessage
@@ -39,10 +41,10 @@ import com.google.adk.kt.mlkit.GenerativeModelHelpers
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.types.Content
-import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
-import com.google.adk.kt.types.ThinkingConfig
+import com.google.mlkit.genai.common.ExperimentalGenAiApi
+import com.google.mlkit.genai.prompt.Feature
 import com.google.mlkit.genai.prompt.GenerativeModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.job
@@ -57,10 +59,11 @@ import kotlinx.coroutines.launch
  * - **Streaming vs non-streaming:** the "Stream" toggle chooses the [RunConfig.streamingMode].
  *   [StreamingMode.SSE] grows the reply bubble in place from partial chunks, then replaces it with
  *   the aggregated final text; [StreamingMode.NONE] appends just the one aggregated turn.
- * - **Thinking:** the "Show the model's thinking" toggle rebuilds the agent with a
- *   [ThinkingConfig], so the model reasons before answering and returns that reasoning as parts
- *   marked as thoughts, shown here as muted text. Switching it off drops the config again, so the
- *   model stops reasoning too. It needs a Gemini Nano that supports thinking mode.
+ * - **Tool calling:** when the model supports function calling (Gemini Nano v4), the agent can call
+ *   [DeviceTools] to answer battery and device questions from real device state, showing each call
+ *   as a "Calling tool" line. On other models, ML Kit rejects tool requests, so the agent runs
+ *   without tools; this includes devices where function calling is available only through
+ *   `ModelReleaseStage.PREVIEW`, because the example uses the default stable model.
  *
  * The model runs fully on-device, so no API key or network is required (the first run may download
  * Gemini Nano). Contrast with the Skills example, which runs on cloud Gemini.
@@ -71,20 +74,14 @@ class MlKitChatActivity : ScopedExampleActivity() {
   // to demonstrate multi-turn context. (The Room-session example shows how to persist it to disk.)
   private val sessionService = InMemorySessionService()
 
-  // Built once and reused: creating the ML Kit client is expensive, and thinking is a per-request
-  // field, so changing it does not need a new client.
+  // Created at startup once the model is ready; closed in onDestroy.
   private var generativeModel: GenerativeModel? = null
   private var runner: InMemoryRunner? = null
 
   private val messages = mutableStateListOf<ChatMessage>()
-  private var modelReady by mutableStateOf(false)
-  private var busy by mutableStateOf(false)
+  // False until the model is ready, and while a turn is running.
+  private var inputEnabled by mutableStateOf(false)
   private var streaming by mutableStateOf(true)
-  private var thinking by mutableStateOf(false)
-
-  /** Input and the thinking switch are live only once the model is ready and no turn is running. */
-  private val idle: Boolean
-    get() = modelReady && !busy
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -94,26 +91,23 @@ class MlKitChatActivity : ScopedExampleActivity() {
         ChatScreen(
           title = "ML Kit chat (Gemini Nano)",
           messages = messages,
-          inputEnabled = idle,
+          inputEnabled = inputEnabled,
           onSend = ::sendToAgent,
           onBack = ::finish,
           streaming = streaming,
           onStreamingChange = { streaming = it },
-          thinking = thinking,
-          onThinkingChange = ::rebuildRunner,
-          thinkingEnabled = idle,
         )
       }
     }
 
     addSystem("Preparing the on-device model (the first run may download Gemini Nano)…")
-    rebuildRunner(thinking)
+    startAgent()
   }
 
   override fun onDestroy() {
     // Release only once the scope has finished, because cancelling it does not wait and a turn may
     // still be inside ML Kit on another thread. The fields are read in the handler rather than
-    // captured, so a model a rebuild assigns after this point is still closed.
+    // captured, so a model assigned later during startup is still closed.
     scope.coroutineContext.job.invokeOnCompletion {
       // Failures are swallowed: an uncaught one here would take the process down, and the screen
       // this belonged to is already gone.
@@ -125,54 +119,38 @@ class MlKitChatActivity : ScopedExampleActivity() {
   }
 
   /**
-   * Replaces the runner with one whose agent asks for [includeThoughts]. Thinking is fixed on the
-   * agent's request config when the agent is built, so changing it needs a new agent. The session
-   * is kept, so the conversation survives the switch.
+   * Prepares the on-device model and builds the agent, adding device tools if the model supports
+   * them.
    */
-  private fun rebuildRunner(includeThoughts: Boolean) {
-    busy = true
+  private fun startAgent() {
     scope.launch {
       try {
-        val model =
-          generativeModel
-            ?: GenerativeModelHelpers.initGenerativeModel().also { generativeModel = it }
+        val model = GenerativeModelHelpers.initGenerativeModel().also { generativeModel = it }
+        val canCallTools = supportsFunctionCalling(model)
         val agent =
           LlmAgent(
             name = AGENT_NAME,
             model = GenaiPrompt.create(model, name = "gemini-nano"),
-            instruction = Instruction("You are a helpful assistant. Keep replies concise."),
-            generateContentConfig =
-              GenerateContentConfig(
-                // A null config leaves thinking off; asking for thoughts turns it on.
-                thinkingConfig =
-                  if (includeThoughts) ThinkingConfig(includeThoughts = true) else null
+            instruction =
+              Instruction(
+                "You are a helpful assistant. Keep replies concise." +
+                  if (canCallTools) " $TOOL_GUIDANCE" else ""
               ),
+            tools =
+              if (canCallTools) DeviceTools(applicationContext).generatedTools() else emptyList(),
           )
-        val previous = runner
         runner = InMemoryRunner(agent = agent, appName = APP_NAME, sessionService = sessionService)
-        previous?.close()
-        if (previous == null) {
-          addSystem(
-            "Model ready. This is a multi-turn chat — try a question and then a follow-up. " +
-              "Toggle \"Stream\" to compare streaming and non-streaming replies, and \"Show " +
-              "the model's thinking\" to make it reason first."
-          )
-        }
-        // Only now does the switch move: on a failed rebuild it stays on the agent still in use.
-        runOnUiThread {
-          thinking = includeThoughts
-          modelReady = true
-        }
+        addSystem(
+          "Model ready. This is a multi-turn chat — try a question and then a follow-up. " +
+            "Toggle \"Stream\" to compare streaming and non-streaming replies. " +
+            if (canCallTools) "Ask about the battery or what device this is to see a tool call."
+            else NO_TOOLS_HINT
+        )
+        runOnUiThread { inputEnabled = true }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        // Once the model exists the device is fine, so only the agent rebuild can have failed.
-        val what =
-          if (generativeModel == null) "On-device model unavailable on this device"
-          else "Could not switch thinking mode"
-        addSystem("$what: ${e.message}")
-      } finally {
-        runOnUiThread { busy = false }
+        addSystem("On-device model unavailable on this device: ${e.message}")
       }
     }
   }
@@ -182,8 +160,7 @@ class MlKitChatActivity : ScopedExampleActivity() {
     val useStreaming = streaming
     add(ChatAuthor.USER, text)
     // Lock the input for the duration of the turn so turns can't interleave in the shared session.
-    // The same flag gates the thinking switch, so a rebuild cannot land mid-turn either.
-    runOnUiThread { busy = true }
+    runOnUiThread { inputEnabled = false }
 
     scope.launch {
       try {
@@ -193,52 +170,47 @@ class MlKitChatActivity : ScopedExampleActivity() {
             sessionId = SESSION_ID,
             newMessage = Content(role = Role.USER, parts = listOf(Part(text = text))),
             runConfig =
-              RunConfig(streamingMode = if (useStreaming) StreamingMode.SSE else StreamingMode.NONE),
+              RunConfig(
+                streamingMode = if (useStreaming) StreamingMode.SSE else StreamingMode.NONE,
+                // A small model can loop on a tool, and the input stays locked for the turn.
+                maxLlmCalls = MAX_LLM_CALLS,
+              ),
           )
 
         if (useStreaming) {
-          // SSE mode: grow the thought and reply bubbles from partial deltas, then replace them
-          // with the authoritative aggregated text from the final (non-partial) event.
-          val partialThought = StringBuilder()
+          // SSE mode: grow the reply bubble from partial deltas, then replace it with the
+          // authoritative aggregated text from the final (non-partial) event.
           val partialReply = StringBuilder()
-          var thoughtIndex = -1
           var replyIndex = -1
           events.collect { event ->
             if (event.author != AGENT_NAME) return@collect
-            val thoughtChunk = event.foldThoughtParts()
             val replyChunk = event.foldTextParts()
             val isPartial = event.partial
             runOnUiThread {
               if (isPartial) {
-                if (thoughtChunk.isNotEmpty()) {
-                  partialThought.append(thoughtChunk)
-                  thoughtIndex =
-                    upsertBubble(thoughtIndex, ChatAuthor.THOUGHT, partialThought.toString())
-                }
                 if (replyChunk.isNotEmpty()) {
                   partialReply.append(replyChunk)
-                  replyIndex = upsertBubble(replyIndex, ChatAuthor.AGENT, partialReply.toString())
+                  replyIndex = upsertBubble(replyIndex, partialReply.toString())
                 }
               } else {
-                val finalThought = thoughtChunk.ifBlank { partialThought.toString() }.trim()
-                if (finalThought.isNotEmpty()) {
-                  thoughtIndex = upsertBubble(thoughtIndex, ChatAuthor.THOUGHT, finalThought)
-                }
                 val finalText = replyChunk.ifBlank { partialReply.toString() }.trim()
                 if (finalText.isNotEmpty()) {
-                  replyIndex = upsertBubble(replyIndex, ChatAuthor.AGENT, finalText)
+                  val unused = upsertBubble(replyIndex, finalText)
                 }
+                // Model call complete; reset so text after a tool call starts a new bubble.
+                partialReply.setLength(0)
+                replyIndex = -1
+                event.activityLines().forEach(::addSystem)
               }
             }
           }
         } else {
-          // Non-streaming mode: a single aggregated turn, no partial chunks.
+          // Non-streaming mode: one aggregated event per model call, no partial chunks.
           events.collect { event ->
             if (event.author == AGENT_NAME && !event.partial) {
-              val thought = event.foldThoughtParts().trim()
-              if (thought.isNotEmpty()) add(ChatAuthor.THOUGHT, thought)
               val reply = event.foldTextParts().trim()
               if (reply.isNotEmpty()) add(ChatAuthor.AGENT, reply)
+              event.activityLines().forEach(::addSystem)
             }
           }
         }
@@ -247,18 +219,32 @@ class MlKitChatActivity : ScopedExampleActivity() {
       } catch (e: Exception) {
         addSystem("Error: ${e.message ?: e::class.simpleName}")
       } finally {
-        runOnUiThread { busy = false }
+        runOnUiThread { inputEnabled = true }
       }
     }
   }
 
   /**
-   * Adds a streaming bubble on first use, or updates it in place afterwards. Returns the bubble's
-   * index. Must run on the UI thread.
+   * Returns whether [model] supports function calling; ML Kit rejects tool requests otherwise. A
+   * failed check returns false so the example still runs without tools.
    */
-  private fun upsertBubble(index: Int, author: ChatAuthor, text: String): Int {
+  @OptIn(ExperimentalGenAiApi::class)
+  private suspend fun supportsFunctionCalling(model: GenerativeModel): Boolean =
+    try {
+      Feature.FUNCTION_CALLING in model.getAvailableFeatures()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      false
+    }
+
+  /**
+   * Adds the streaming reply bubble on first use or updates it in place, returning its index. Must
+   * run on the UI thread.
+   */
+  private fun upsertBubble(index: Int, text: String): Int {
     if (index < 0) {
-      messages.add(ChatMessage(author, text, labelFor(author)))
+      messages.add(ChatMessage(ChatAuthor.AGENT, text, AGENT_NAME))
       return messages.lastIndex
     }
     messages[index] = messages[index].copy(text = text)
@@ -270,11 +256,7 @@ class MlKitChatActivity : ScopedExampleActivity() {
   }
 
   private fun labelFor(author: ChatAuthor): String =
-    when (author) {
-      ChatAuthor.AGENT -> AGENT_NAME
-      ChatAuthor.THOUGHT -> "thinking"
-      else -> ""
-    }
+    if (author == ChatAuthor.AGENT) AGENT_NAME else ""
 
   private fun addSystem(text: String) {
     runOnUiThread { messages.add(ChatMessage(ChatAuthor.SYSTEM, text)) }
@@ -285,5 +267,13 @@ class MlKitChatActivity : ScopedExampleActivity() {
     const val USER_ID = "local-user"
     const val SESSION_ID = "local-session"
     const val AGENT_NAME = "mlkit_chat_agent"
+    const val MAX_LLM_CALLS = 8
+    const val TOOL_GUIDANCE =
+      "Call get_battery_level when the user asks about the battery, and get_device_info when " +
+        "they ask what device this is, then state the exact value the tool returned."
+    const val NO_TOOLS_HINT =
+      "Function calling support could not be confirmed, so the agent is running without tools. " +
+        "Some devices offer function calling only through ML Kit's preview release stage, which " +
+        "this example does not use."
   }
 }
