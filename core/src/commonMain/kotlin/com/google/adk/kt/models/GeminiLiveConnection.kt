@@ -558,20 +558,21 @@ internal class GeminiLiveConnection(
   override suspend fun sendContent(content: Content, partial: Boolean) {
     // Enforces the LiveConnection contract: invalid content throws before anything is sent.
     val input = ContentInput(content, partial)
-    val functionResponses = input.content.parts.mapNotNull { it.functionResponse }
-    if (functionResponses.isNotEmpty()) {
-      // A content made entirely of function responses is a tool response, which has its own frame.
-      session.sendToolResponse(functionResponses.map { it.toGenaiSdk() })
-      return
+    val answers = input.content.parts.mapNotNull { it.functionResponse }
+    val rest = input.content.parts.filter { it.functionResponse == null }
+    if (answers.isNotEmpty()) {
+      // Gemini Live ignores function responses in client content and drops text sent before them.
+      session.sendToolResponse(answers.map { it.toGenaiSdk() })
+      if (rest.isEmpty()) return
     }
-    val text = input.content.parts.singleOrNull()?.text
+    val text = rest.singleOrNull()?.text
     if (capabilities.liveRealtimeText && !input.partial && !text.isNullOrEmpty()) {
       // The model takes typed text as realtime input; client content there only seeds context.
       session.sendRealtimeInput(text = text)
       return
     }
     session.sendClientContent(
-      listOf(input.content.forBackend().toGenaiSdk()),
+      listOf(input.content.copy(parts = rest).forBackend().toGenaiSdk()),
       turnComplete = !input.partial,
     )
   }

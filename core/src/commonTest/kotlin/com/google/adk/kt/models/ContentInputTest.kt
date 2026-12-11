@@ -30,7 +30,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 /**
- * Covers the four construction rules on [ContentInput].
+ * Covers the three construction rules on [ContentInput].
  *
  * Each rejecting case trips exactly one rule; the accepting cases trip none.
  */
@@ -54,21 +54,35 @@ class ContentInputTest {
   }
 
   @Test
-  fun constructor_functionResponseMixedWithText_throwsIllegalArgumentException() {
-    assertFailsWith<IllegalArgumentException> {
+  fun constructor_functionResponseMixedWithText_isAccepted() {
+    val input =
       ContentInput(
         userMessage(
           Part(functionResponse = FunctionResponse(name = "doIt")),
           Part(text = "and some prose"),
         )
       )
-    }
+
+    assertEquals(2, input.content.parts.size)
   }
 
   @Test
   fun constructor_partialFunctionResponses_throwsIllegalArgumentException() {
     assertFailsWith<IllegalArgumentException> {
       ContentInput(userFunctionResponse("doIt", id = null), partial = true)
+    }
+  }
+
+  @Test
+  fun constructor_partialFunctionResponseBesideText_throwsIllegalArgumentException() {
+    assertFailsWith<IllegalArgumentException> {
+      ContentInput(
+        userMessage(
+          Part(functionResponse = FunctionResponse(name = "doIt")),
+          Part(text = "and some prose"),
+        ),
+        partial = true,
+      )
     }
   }
 

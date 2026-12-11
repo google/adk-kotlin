@@ -268,28 +268,6 @@ class GeminiLiveConnectionTest {
   }
 
   @Test
-  fun sendContent_mixedFunctionResponseAndText_throwsAndSendsNothing() = runBlocking {
-    // The LiveConnection contract: content that breaks ContentInput's rules is rejected, not sent.
-    val handle = RecordingSessionHandle()
-    val content =
-      Content(
-        role = "user",
-        parts =
-          listOf(
-            Part(
-              functionResponse = FunctionResponse(name = "f", response = mapOf("x" to 1), id = "1")
-            ),
-            Part(text = "and also this"),
-          ),
-      )
-
-    assertFailsWith<IllegalArgumentException> { connection(handle).sendContent(content) }
-
-    assertTrue(handle.toolResponses.isEmpty())
-    assertTrue(handle.clientContents.isEmpty())
-  }
-
-  @Test
   fun sendContent_functionCall_throwsAndSendsNothing() = runBlocking {
     val handle = RecordingSessionHandle()
 
