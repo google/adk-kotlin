@@ -82,4 +82,41 @@ interface ArtifactService {
    * @return A list of integer version numbers
    */
   suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int>
+
+  /**
+   * Lists the metadata of every version of an artifact, ascending by version.
+   *
+   * The default throws [UnsupportedOperationException]; override it to support version metadata.
+   *
+   * @param sessionKey identifies the user and session the operation is scoped to.
+   * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
+   * @return the metadata of each version, or an empty list if the artifact does not exist.
+   */
+  suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> =
+    throw UnsupportedOperationException("This artifact service does not support version metadata.")
+
+  /**
+   * Gets the metadata of one version of an artifact.
+   *
+   * The default derives it from [listArtifactVersions], so a service only needs to override that.
+   *
+   * @param sessionKey identifies the user and session the operation is scoped to.
+   * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
+   * @param version the version to get; null gets the latest.
+   * @return the version's metadata, or null if the artifact or that version does not exist.
+   */
+  suspend fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int? = null,
+  ): ArtifactVersion? {
+    val versions = listArtifactVersions(sessionKey, filename)
+    return when (version) {
+      null -> versions.maxByOrNull { it.version }
+      else -> versions.firstOrNull { it.version == version }
+    }
+  }
 }

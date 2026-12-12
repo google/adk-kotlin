@@ -24,14 +24,15 @@ import com.google.adk.kt.types.Part
  * A configurable dummy implementation of [ArtifactService] for testing scenarios.
  *
  * This class provides non-functional no-ops (e.g., returning 0, empty lists, or null) unless
- * configured otherwise via its lambda properties.
+ * configured otherwise via its lambda properties. It is open so a test can override members it
+ * leaves at the interface defaults, such as [listArtifactVersions].
  *
  * @param onListArtifactKeys The lambda to execute when [listArtifactKeys] is called, allowing you
  *   to simulate the retrieval of artifact catalogs.
  * @param onLoadArtifact The lambda to execute when [loadArtifact] is called, allowing you to
  *   simulate the loading of existing artifacts into parts.
  */
-class DummyArtifactService(
+open class DummyArtifactService(
   val onListArtifactKeys: suspend (sessionKey: SessionKey) -> List<String> = { emptyList() },
   val onLoadArtifact: suspend (sessionKey: SessionKey, filename: String, version: Int?) -> Part? =
     { _, _, _ ->

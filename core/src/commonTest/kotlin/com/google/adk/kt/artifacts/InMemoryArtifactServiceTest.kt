@@ -18,13 +18,18 @@ package com.google.adk.kt.artifacts
 
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.Part
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
@@ -180,6 +185,12 @@ class InMemoryArtifactServiceTest {
     assertFailsWith<IllegalArgumentException> { service.deleteArtifact(noSession, FILENAME) }
     val unused =
       assertFailsWith<IllegalArgumentException> { service.listVersions(noSession, FILENAME) }
+    val unused1 =
+      assertFailsWith<IllegalArgumentException> {
+        service.listArtifactVersions(noSession, FILENAME)
+      }
+    val unused2 =
+      assertFailsWith<IllegalArgumentException> { service.getArtifactVersion(noSession, FILENAME) }
   }
 
   @Test
@@ -251,6 +262,101 @@ class InMemoryArtifactServiceTest {
     assertNull(service.loadArtifact(OTHER_SESSION_KEY, FILENAME))
   }
 
+  @Test
+  fun listArtifactVersions_sessionScoped_returnsSessionUris(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("first"))
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("second"))
+
+    val versions = service.listArtifactVersions(SESSION_KEY, FILENAME)
+
+    assertEquals(listOf(0, 1), versions.map { it.version })
+    assertEquals(
+      listOf("$SESSION_URI/$FILENAME/versions/0", "$SESSION_URI/$FILENAME/versions/1"),
+      versions.map { it.canonicalUri },
+    )
+    assertTrue(versions.all { it.customMetadata.isEmpty() })
+  }
+
+  @Test
+  fun listArtifactVersions_userScoped_returnsUserUrisFromAnySession(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, USER_FILENAME, part("first"))
+    val unused1 = service.saveArtifact(OTHER_SESSION_KEY, USER_FILENAME, part("second"))
+
+    assertEquals(
+      listOf("$USER_URI/$USER_FILENAME/versions/0", "$USER_URI/$USER_FILENAME/versions/1"),
+      service.listArtifactVersions(SESSION_KEY.copy(id = null), USER_FILENAME).map {
+        it.canonicalUri
+      },
+    )
+  }
+
+  @Test
+  fun listArtifactVersions_mimeType_followsThePartKind(): Unit = runBlocking {
+    val parts =
+      listOf(
+        Part(inlineData = Blob(data = byteArrayOf(1), mimeType = "image/png")),
+        Part(text = "hello"),
+        Part(fileData = FileData(mimeType = "application/pdf", fileUri = "gs://b/doc.pdf")),
+        // Inline data decides even without a type of its own.
+        Part(text = "hello", inlineData = Blob(data = byteArrayOf(1))),
+        Part(),
+      )
+    for (part in parts) {
+      val unused = service.saveArtifact(SESSION_KEY, FILENAME, part)
+    }
+
+    assertEquals(
+      listOf("image/png", "text/plain", "application/pdf", null, null),
+      service.listArtifactVersions(SESSION_KEY, FILENAME).map { it.mimeType },
+    )
+  }
+
+  @Test
+  fun getArtifactVersion_createTime_isTakenAtSave(): Unit = runBlocking {
+    val saveTime = Instant.fromEpochMilliseconds(1_700_000_000_123L)
+    val fixedClock =
+      object : Clock {
+        override fun now(): Instant = saveTime
+      }
+    val service = InMemoryArtifactService(fixedClock)
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("x"))
+
+    val createTime = assertNotNull(service.getArtifactVersion(SESSION_KEY, FILENAME)).createTime
+    assertEquals(saveTime, createTime)
+  }
+
+  @Test
+  fun getArtifactVersion_twoSavedVersions_returnsLatestRequestedOrNull(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("first"))
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("second"))
+    val all = service.listArtifactVersions(SESSION_KEY, FILENAME)
+
+    assertEquals(all[1], service.getArtifactVersion(SESSION_KEY, FILENAME))
+    assertEquals(all[0], service.getArtifactVersion(SESSION_KEY, FILENAME, 0))
+    assertNull(service.getArtifactVersion(SESSION_KEY, FILENAME, 2))
+    assertNull(service.getArtifactVersion(SESSION_KEY, FILENAME, -1))
+  }
+
+  @Test
+  fun listArtifactVersions_missingArtifact_returnsEmpty(): Unit = runBlocking {
+    assertContentEquals(emptyList(), service.listArtifactVersions(SESSION_KEY, FILENAME))
+  }
+
+  @Test
+  fun getArtifactVersion_missingArtifact_returnsNull(): Unit = runBlocking {
+    assertNull(service.getArtifactVersion(SESSION_KEY, USER_FILENAME))
+  }
+
+  @Test
+  fun deleteArtifact_removesVersionMetadata(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("x"))
+
+    service.deleteArtifact(SESSION_KEY, FILENAME)
+
+    assertContentEquals(emptyList(), service.listArtifactVersions(SESSION_KEY, FILENAME))
+    assertNull(service.getArtifactVersion(SESSION_KEY, FILENAME))
+  }
+
   private fun part(content: String): Part =
     Part(inlineData = Blob(data = content.toByteArray(), mimeType = "text/plain"))
 
@@ -263,5 +369,8 @@ class InMemoryArtifactServiceTest {
     private val SESSION_KEY = SessionKey(appName = APP_NAME, userId = USER_ID, id = SESSION_ID)
     private val OTHER_SESSION_KEY = SESSION_KEY.copy(id = "another-session")
     private val THIRD_SESSION_KEY = SESSION_KEY.copy(id = "third-session")
+    private const val USER_URI = "memory://apps/$APP_NAME/users/$USER_ID/artifacts"
+    private const val SESSION_URI =
+      "memory://apps/$APP_NAME/users/$USER_ID/sessions/$SESSION_ID/artifacts"
   }
 }

@@ -19,6 +19,7 @@ package com.google.adk.kt.artifacts
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Part
+import kotlin.time.Clock
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -31,19 +32,30 @@ import kotlinx.coroutines.sync.withLock
  * [SessionKey.id] is rejected for a session-scoped name, since there is no session to store it
  * under; user-scoped names and [listArtifactKeys] accept one and address the user scope alone.
  */
-class InMemoryArtifactService : ArtifactService {
+class InMemoryArtifactService internal constructor(private val clock: Clock) : ArtifactService {
+
+  constructor() : this(Clock.System)
 
   private val mutex = Mutex()
-  private val sessionArtifacts: MutableMap<SessionKey, MutableMap<String, MutableList<Part>>> =
+  private val sessionArtifacts:
+    MutableMap<SessionKey, MutableMap<String, MutableList<StoredVersion>>> =
     mutableMapOf()
-  private val userArtifacts: MutableMap<UserKey, MutableMap<String, MutableList<Part>>> =
+  private val userArtifacts: MutableMap<UserKey, MutableMap<String, MutableList<StoredVersion>>> =
     mutableMapOf()
 
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
     mutex.withLock {
       val versions = store(sessionKey, filename).getOrPut(filename) { mutableListOf() }
-      versions.add(artifact)
-      versions.size - 1
+      val version = versions.size
+      val metadata =
+        ArtifactVersion(
+          version = version,
+          canonicalUri = canonicalUri(sessionKey, filename, version),
+          createTime = clock.now(),
+          mimeType = mimeTypeOf(artifact),
+        )
+      versions.add(StoredVersion(artifact, metadata))
+      version
     }
 
   override suspend fun loadArtifact(
@@ -58,11 +70,11 @@ class InMemoryArtifactService : ArtifactService {
     }
 
     if (version == null) {
-      return@withLock versions.lastOrNull()
+      return@withLock versions.lastOrNull()?.part
     }
 
     if (version >= 0 && version < versions.size) {
-      versions[version]
+      versions[version].part
     } else {
       null
     }
@@ -92,6 +104,28 @@ class InMemoryArtifactService : ArtifactService {
       existingStore(sessionKey, filename)?.get(filename)?.indices?.toList() ?: emptyList()
     }
 
+  override suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> = mutex.withLock {
+    existingStore(sessionKey, filename)?.get(filename)?.map { it.metadata } ?: emptyList()
+  }
+
+  /** User-scoped names keep their `user:` prefix in the URI and have no session segment. */
+  private fun canonicalUri(sessionKey: SessionKey, filename: String, version: Int): String {
+    val user = "memory://apps/${sessionKey.appName}/users/${sessionKey.userId}"
+    val scope = if (isUserScoped(filename)) user else "$user/sessions/${sessionKey.id}"
+    return "$scope/artifacts/$filename/versions/$version"
+  }
+
+  /** Inline data decides the type even when its own type is unset; plain text is `text/plain`. */
+  private fun mimeTypeOf(part: Part): String? =
+    when {
+      part.inlineData != null -> part.inlineData.mimeType
+      part.text != null -> "text/plain"
+      else -> part.fileData?.mimeType
+    }
+
   /**
    * The one scoping decision, shared by [store] and [existingStore] so that a write and the read
    * that follows it can never disagree about which store owns [filename].
@@ -105,7 +139,7 @@ class InMemoryArtifactService : ArtifactService {
   private fun store(
     sessionKey: SessionKey,
     filename: String,
-  ): MutableMap<String, MutableList<Part>> =
+  ): MutableMap<String, MutableList<StoredVersion>> =
     if (isUserScoped(filename)) {
       userArtifacts.getOrPut(userKey(sessionKey)) { mutableMapOf() }
     } else {
@@ -116,7 +150,7 @@ class InMemoryArtifactService : ArtifactService {
   private fun existingStore(
     sessionKey: SessionKey,
     filename: String,
-  ): MutableMap<String, MutableList<Part>>? =
+  ): MutableMap<String, MutableList<StoredVersion>>? =
     if (isUserScoped(filename)) {
       userArtifacts[userKey(sessionKey)]
     } else {
@@ -131,4 +165,6 @@ class InMemoryArtifactService : ArtifactService {
 
   /** Addresses the per-user store. A distinct type, so no [SessionKey] can collide with it. */
   private data class UserKey(val appName: String, val userId: String)
+
+  private class StoredVersion(val part: Part, val metadata: ArtifactVersion)
 }
