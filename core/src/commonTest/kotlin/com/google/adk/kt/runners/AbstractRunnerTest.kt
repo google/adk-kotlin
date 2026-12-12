@@ -27,14 +27,24 @@ import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
+import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
+import com.google.adk.kt.auth.AuthConfig
+import com.google.adk.kt.auth.AuthCredential
+import com.google.adk.kt.auth.AuthScheme
+import com.google.adk.kt.auth.CredentialKey
+import com.google.adk.kt.auth.Secret
+import com.google.adk.kt.auth.toSignInResponse
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.events.EventCompaction
+import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.Model
 import com.google.adk.kt.plugins.Plugin
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -42,6 +52,7 @@ import com.google.adk.kt.sessions.SessionNotFoundException
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.summarizer.EventSummarizer
 import com.google.adk.kt.summarizer.EventsCompactionConfig
+import com.google.adk.kt.summarizer.isCompactionEvent
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
@@ -51,20 +62,29 @@ import com.google.adk.kt.testing.modelEvent
 import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
+import com.google.adk.kt.testing.modelParallelFunctionCallsResponse
 import com.google.adk.kt.testing.modelTransferToAgentResponse
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.tools.BaseTool
+import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.RequestInputTool
+import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import com.google.adk.kt.types.UsageMetadata
+import com.google.adk.kt.workflow.Edge
+import com.google.adk.kt.workflow.Node
+import com.google.adk.kt.workflow.Start
+import com.google.adk.kt.workflow.Workflow
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -81,6 +101,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -2871,6 +2892,558 @@ class AbstractRunnerTest {
     )
   }
 
+  // -- A canceled run is sealed, as in ADK Python -------------------------------------------------
+
+  @Test
+  fun runAsync_canceledAfterAToolCall_answersItWithAnAbortError() = runBlocking {
+    for (asWorkflow in listOf(false, true)) {
+      // Arrange
+      val plugin = AfterRunRecorder()
+      val agent = toolAgent(slowTool())
+      val root: Node = if (asWorkflow) Workflow("wf", listOf(Edge(Start, agent))) else agent
+      val runner = InMemoryRunner(App(appName = "app", rootNode = root, plugins = listOf(plugin)))
+
+      // Act
+      cancelRunAt(runner) { it.functionCalls().isNotEmpty() }
+
+      // Assert
+      val seal = runner.storedEvents().filter { it.errorCode == INVOCATION_ABORTED }
+      assertEquals(listOf("tool_agent"), seal.map { it.author }, "workflow=$asWorkflow")
+      val response = seal.single().functionResponses().single()
+      assertEquals("slow" to mapOf("error" to ABORTED), response.name to response.response)
+      assertEquals(0, plugin.afterRuns)
+    }
+  }
+
+  @Test
+  fun runAsync_turnAfterACanceledTool_showsTheModelTheAbortError() = runBlocking {
+    // Arrange
+    val requests = mutableListOf<LlmRequest>()
+    val responses =
+      listOf(modelFunctionCallResponse("slow"), LlmResponse(content = modelMessage("Recovered")))
+    val model =
+      DummyModel("m") { request -> flowOf(responses[requests.size]).also { requests += request } }
+    val runner = InMemoryRunner(App(appName = "app", rootAgent = toolAgent(slowTool(), model)))
+    cancelRunAt(runner) { it.functionCalls().isNotEmpty() }
+
+    // Act
+    val events = runner.runAsync("user", "s", newMessage = userMessage("Next question")).toList()
+
+    // Assert
+    assertEquals(listOf("Recovered"), events.mapNotNull { it.content?.parts?.firstOrNull()?.text })
+    val answers = requests.last().contents.flatMap { it.parts }.mapNotNull { it.functionResponse }
+    assertEquals(listOf(mapOf("error" to ABORTED)), answers.map { it.response })
+  }
+
+  @Test
+  fun runAsync_canceledWithNoOpenCall_storesOneContentLessEventFromTheRoot() = runBlocking {
+    // Arrange
+    val agent =
+      DummyAgent("text_agent") { context ->
+        emit(modelEvent("Generating", invocationId = context.invocationId, author = "text_agent"))
+        awaitCancellation()
+      }
+    val runner = InMemoryRunner(App(appName = "app", rootAgent = agent))
+
+    // Act
+    cancelRunAt(runner) { it.author == "text_agent" }
+
+    // Assert
+    val seal = runner.storedEvents().single { it.errorCode == INVOCATION_ABORTED }
+    assertEquals("text_agent" to ABORTED, seal.author to seal.errorMessage)
+    assertNull(seal.content)
+  }
+
+  @Test
+  fun runAsync_canceled_sealGoesThroughOnEventWithTheRunConfigMetadata() = runBlocking {
+    // Arrange
+    val seenByPlugin = mutableListOf<Event>()
+    val plugin =
+      object : Plugin {
+        override val name = "abort_recorder"
+
+        override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+          if (event.errorCode == INVOCATION_ABORTED) seenByPlugin += event
+          return event
+        }
+      }
+    val runner =
+      InMemoryRunner(
+        App(appName = "app", rootAgent = toolAgent(slowTool()), plugins = listOf(plugin))
+      )
+
+    // Act
+    cancelRunAt(runner, RunConfig(customMetadata = mapOf("label" to "value"))) {
+      it.functionCalls().isNotEmpty()
+    }
+
+    // Assert
+    assertEquals(mapOf<String, Any?>("label" to "value"), seenByPlugin.single().customMetadata)
+    val seal = runner.storedEvents().single { it.errorCode == INVOCATION_ABORTED }
+    assertEquals(mapOf<String, Any?>("label" to "value"), seal.customMetadata)
+  }
+
+  @Test
+  fun runAsync_canceledDuringALongRunningCall_leavesItOpen() = runBlocking {
+    // Arrange
+    val job = DummyTool("job", isLongRunning = true, onRun = { _, _ -> awaitCancellation() })
+    val runner =
+      InMemoryRunner(App(appName = "app", rootAgent = toolAgent(job, callNames = listOf("job"))))
+
+    // Act
+    cancelRunAt(runner) { it.functionCalls().isNotEmpty() }
+
+    // Assert
+    val events = runner.storedEvents()
+    assertTrue(events.none { it.errorCode == INVOCATION_ABORTED })
+    assertTrue(events.none { it.functionResponses().isNotEmpty() })
+  }
+
+  @Test
+  fun runAsync_canceledBesideALongRunningCall_sealsOnlyTheOrdinaryCall() = runBlocking {
+    // Arrange
+    val job =
+      DummyTool("job", isLongRunning = true, onRun = { _, _ -> mapOf("status" to "pending") })
+    val agent =
+      LlmAgent(
+        name = "tool_agent",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(
+              modelParallelFunctionCallsResponse(
+                FunctionCall("job", emptyMap(), "job_1"),
+                FunctionCall("slow", emptyMap(), "slow_1"),
+              )
+            ),
+          ),
+        tools = listOf(job, slowTool()),
+      )
+    val runner = InMemoryRunner(App(appName = "app", rootAgent = agent))
+
+    // Act
+    cancelRunAt(runner) { it.functionCalls().isNotEmpty() }
+
+    // Assert
+    val sealed =
+      runner
+        .storedEvents()
+        .filter { it.errorCode == INVOCATION_ABORTED }
+        .flatMap { it.functionResponses() }
+    assertEquals(listOf("slow"), sealed.map { it.name })
+  }
+
+  @Test
+  fun runAsync_canceledAtAConfirmation_sealsNothingAndTheApprovalRunsTheTool() = runBlocking {
+    // Arrange
+    var paid = 0
+    val pay =
+      object : FunctionTool(name = "pay", description = "Pays.", requiresConfirmation = true) {
+        override fun declaration(): FunctionDeclaration? = null
+
+        override suspend fun execute(context: ToolContext, args: Map<String, Any?>): Any {
+          paid++
+          return mapOf("paid" to 5L)
+        }
+      }
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "app",
+          rootAgent =
+            toolAgent(
+              pay,
+              callNames = listOf("pay"),
+              reply = LlmResponse(content = modelMessage("Paid")),
+            ),
+        )
+      )
+    // Canceled as the turn pauses: the request and the call's stand-in answer are stored.
+    cancelRunAt(runner) { event -> event.functionResponses().any { it.name == "pay" } }
+    val confirmationId =
+      runner
+        .storedEvents()
+        .flatMap { it.functionCalls() }
+        .single { it.name == FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME }
+        .id
+
+    // Act
+    val unused =
+      runner
+        .runAsync(
+          "user",
+          "s",
+          newMessage =
+            userFunctionResponse(
+              FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              id = confirmationId,
+              response = mapOf("confirmed" to true),
+            ),
+        )
+        .toList()
+
+    // Assert
+    assertEquals(1, paid)
+    assertTrue(runner.storedEvents().none { it.errorCode == INVOCATION_ABORTED })
+  }
+
+  @Test
+  fun runAsync_canceledWhileASingleTurnHelperWaits_leavesTheCallToItOpen() = runBlocking {
+    // Arrange: the helper, called as a tool, waits on a long-running call.
+    val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+    val helper =
+      LlmAgent(
+        name = "helper",
+        model = DummyModel.createSequential("h", listOf(modelFunctionCallResponse("approve"))),
+        description = "Helps.",
+        tools = listOf(approve),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model =
+          DummyModel.createSequential(
+            "r",
+            listOf(modelFunctionCallResponse("helper", mapOf("request" to "approve"))),
+          ),
+        subAgents = listOf(helper),
+      )
+    val runner = InMemoryRunner(App(appName = "app", rootNode = root))
+
+    // Act
+    cancelRunAt(runner) { event -> event.functionCalls().any { it.name == "approve" } }
+
+    // Assert
+    val events = runner.storedEvents()
+    assertEquals(listOf("helper", "approve"), events.flatMap { it.functionCalls() }.map { it.name })
+    assertTrue(events.none { it.functionResponses().isNotEmpty() })
+  }
+
+  @Test
+  fun runAsync_callerStopsEarly_sealsNothing() = runBlocking {
+    // Arrange
+    val runner = InMemoryRunner(App(appName = "app", rootAgent = toolAgent(slowTool())))
+
+    // Act: first() stops at the call event, which is no cancel of the run.
+    val unused = runner.runAsync("user", "s", newMessage = userMessage("go")).first()
+
+    // Assert
+    val events = runner.storedEvents()
+    assertTrue(events.none { it.errorCode == INVOCATION_ABORTED })
+    assertTrue(events.none { it.functionResponses().isNotEmpty() })
+  }
+
+  @Test
+  fun runAsync_resumingACanceledInvocation_goesOnWithoutRunningTheToolAgain() = runBlocking {
+    // Arrange
+    var runs = 0
+    val counted =
+      DummyTool(
+        "slow",
+        onRun = { _, _ ->
+          runs++
+          mapOf("done" to true)
+        },
+      )
+    val reply = LlmResponse(content = modelMessage("Recovered"))
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "app",
+          rootAgent = toolAgent(counted, reply = reply),
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+        )
+      )
+    cancelRunAt(runner) { it.functionCalls().isNotEmpty() }
+    val invocationId = runner.storedEvents().first().invocationId
+
+    // Act
+    val resumed = runner.runAsync("user", "s", invocationId = invocationId).toList()
+
+    // Assert: the cancel came before the tool ran, and the resume does not run it.
+    assertEquals(0, runs)
+    assertEquals(listOf("Recovered"), resumed.mapNotNull { it.content?.parts?.firstOrNull()?.text })
+  }
+
+  @Test
+  fun findAgentToRun_contentLessSealFromTheRoot_keepsTheSubAgentThatReplied() = runBlocking {
+    // Arrange
+    val sub = LlmAgent(name = "sub", model = DummyModel("model"))
+    val rootAgent = LlmAgent(name = "root", model = DummyModel("model"), subAgents = listOf(sub))
+    val runner = TestRunner(rootAgent)
+    val reply =
+      Event(author = "sub", content = modelMessage("Sub response"), invocationId = "inv-1")
+    val seal =
+      buildAbortEvents(listOf(reply), "inv-1", "root", branch = null, keepOpen = emptySet())
+
+    // Act
+    val result =
+      runner.callFindAgentToRun(
+        contextWith(runner, rootAgent, listOf(reply) + seal, "inv-2"),
+        rootAgent,
+      )
+
+    // Assert
+    assertEquals("sub", result.name)
+  }
+
+  @Test
+  fun findAgentToRun_answerToASealedCall_isNotRoutedToItsAgent() = runBlocking {
+    // Arrange
+    val specialist = DummyAgent("specialist", disallowTransferToParent = true)
+    val rootAgent = DummyAgent("root", subAgents = listOf(specialist))
+    val runner = TestRunner(rootAgent)
+    val call =
+      Event(
+        author = "specialist",
+        content = modelFunctionCall("tool", id = "c1"),
+        invocationId = "inv-1",
+      )
+    val seal = buildAbortEvents(listOf(call), "inv-1", "root", branch = null, keepOpen = emptySet())
+    val answer =
+      Event(
+        author = Role.USER,
+        content = userFunctionResponse("tool", id = "c1"),
+        invocationId = "inv-2",
+      )
+
+    // Act
+    val result =
+      runner.callFindAgentToRun(
+        contextWith(runner, rootAgent, listOf(call) + seal + answer, "inv-2"),
+        rootAgent,
+      )
+
+    // Assert
+    assertEquals("root", result.name)
+  }
+
+  @Test
+  fun runAsync_sealInALaterInvocation_leavesAnEarlierPausedTaskWaiting() = runBlocking {
+    for (sealedInvocation in listOf("inv-1", "inv-2")) {
+      // Arrange: a task paused in inv-1; a seal in the same scope closes only its own invocation.
+      val runner = TestRunner(echoAgent())
+      val question =
+        Event(
+          author = "task_agent",
+          invocationId = "inv-1",
+          isolationScope = "shared",
+          content = modelMessage("Which one?"),
+        )
+      val seal =
+        Event(
+          author = "task_agent",
+          invocationId = sealedInvocation,
+          isolationScope = "shared",
+          errorCode = INVOCATION_ABORTED,
+        )
+      val key = SessionKey("InMemoryRunner", "user", "session")
+      val session = runner.sessionService.createSession(key)
+      for (event in listOf(question, seal)) {
+        val unused = runner.sessionService.appendEvent(session, event)
+      }
+
+      // Act
+      val unused =
+        runner.runAsync("user", "session", newMessage = userMessage("the first")).toList()
+
+      // Assert
+      val userEvent =
+        checkNotNull(runner.sessionService.getSession(key)).events.single { it.author == Role.USER }
+      val expected = if (sealedInvocation == "inv-2") "shared" else null
+      assertEquals(expected, userEvent.isolationScope, "sealed=$sealedInvocation")
+    }
+  }
+
+  @Test
+  fun runAsync_taskCompactedThenCanceled_nextMessageReachesTheCoordinator() = runBlocking {
+    // Arrange: token compaction runs inside the task, under an invocation id of its own.
+    val summarizer =
+      object : EventSummarizer {
+        override suspend fun summarizeEvents(events: List<Event>): Event =
+          Event(
+            invocationId = "summary_run",
+            author = Role.USER,
+            actions =
+              EventActions(
+                compaction =
+                  EventCompaction(
+                    startTimestamp = events.first().timestamp,
+                    endTimestamp = events.last().timestamp,
+                    compactedContent = modelMessage("summary"),
+                  )
+              ),
+          )
+      }
+    val tokens = UsageMetadata(promptTokenCount = 100)
+    val worker =
+      LlmAgent(
+        name = "task_worker",
+        model =
+          DummyModel.createSequential(
+            "w",
+            listOf(
+              modelFunctionCallResponse("fast").copy(usageMetadata = tokens),
+              modelFunctionCallResponse("fast").copy(usageMetadata = tokens),
+              modelFunctionCallResponse("slow").copy(usageMetadata = tokens),
+              LlmResponse(content = modelMessage("Worker resumed")),
+            ),
+          ),
+        description = "Works.",
+        tools = listOf(DummyTool("fast", onRun = { _, _ -> mapOf("ok" to true) }), slowTool()),
+        mode = AgentMode.TASK,
+      )
+    val requests = mutableListOf<LlmRequest>()
+    val responses =
+      listOf(
+        modelFunctionCallResponse("task_worker", mapOf("request" to "go")),
+        LlmResponse(content = modelMessage("Coordinator reply")),
+      )
+    val coordinator =
+      LlmAgent(
+        name = "coordinator",
+        model =
+          DummyModel("c") { request ->
+            flowOf(responses[requests.size]).also { requests += request }
+          },
+        subAgents = listOf(worker),
+      )
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "app",
+          rootNode = coordinator,
+          eventsCompactionConfig =
+            EventsCompactionConfig(
+              tokenThreshold = 10,
+              eventRetentionSize = 0,
+              summarizer = summarizer,
+            ),
+        )
+      )
+    cancelRunAt(runner) { event ->
+      event.author == "task_worker" && event.functionCalls().any { it.name == "slow" }
+    }
+    assertTrue(
+      runner.storedEvents().any { it.isCompactionEvent() && it.isolationScope != null },
+      "the task was not compacted",
+    )
+
+    // Act
+    val events = runner.runAsync("user", "s", newMessage = userMessage("Follow up")).toList()
+
+    // Assert: the message is outside the task's scope, and the coordinator answers it.
+    val followUp =
+      runner.storedEvents().single { it.author == Role.USER && it.contentText() == "Follow up" }
+    assertNull(followUp.isolationScope)
+    assertEquals(
+      listOf("coordinator" to "Coordinator reply"),
+      events.mapNotNull { event ->
+        event.content?.parts?.firstOrNull()?.text?.let { event.author to it }
+      },
+    )
+  }
+
+  @Test
+  @OptIn(ExperimentalAuthApi::class)
+  fun runAsync_canceledAtACredentialRequest_sealsNothingAndSignInRunsTheTool() = runBlocking {
+    // Arrange
+    val ran = mutableListOf<String>()
+    val config =
+      AuthConfig(
+        authScheme =
+          AuthScheme.ApiKey(name = "X-Api-Key", location = AuthScheme.ApiKey.Location.HEADER),
+        credentialKey = CredentialKey("shared"),
+      )
+    fun fetchTool(name: String) =
+      object : FunctionTool(name = name, description = name) {
+        override fun declaration(): FunctionDeclaration? = null
+
+        override suspend fun execute(context: ToolContext, args: Map<String, Any?>): Any {
+          if (context.getAuthResponse(config) == null) {
+            context.requestCredential(config)
+            return mapOf("status" to "pending")
+          }
+          ran += name
+          return mapOf("result" to name)
+        }
+      }
+    val runner =
+      InMemoryRunner(
+        App(appName = "app", rootAgent = toolAgent(fetchTool("fetch"), callNames = listOf("fetch")))
+      )
+    cancelRunAt(runner) { event ->
+      event.functionCalls().any { it.name == FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME }
+    }
+    val request =
+      runner
+        .storedEvents()
+        .flatMap { it.functionCalls() }
+        .single { it.name == FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME }
+    val signedIn = config.copy(exchangedAuthCredential = AuthCredential.ApiKey(Secret("secret")))
+
+    // Act
+    val unused =
+      runner
+        .runAsync(
+          "user",
+          "s",
+          newMessage =
+            userFunctionResponse(
+              FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME,
+              id = request.id,
+              response = signedIn.toSignInResponse(),
+            ),
+        )
+        .toList()
+
+    // Assert
+    assertTrue(runner.storedEvents().none { it.errorCode == INVOCATION_ABORTED })
+    assertEquals(listOf("fetch"), ran)
+  }
+
+  @Test
+  fun runAsync_modelCallTimesOut_sealsNothing() = runBlocking {
+    // Arrange: the model's own call times out while nobody cancels the run.
+    val model =
+      DummyModel("m") { _ -> flow<LlmResponse> { withTimeout(1) { awaitCancellation() } } }
+    val runner = InMemoryRunner(App(appName = "app", rootAgent = toolAgent(slowTool(), model)))
+
+    // Act
+    val error =
+      runCatching { runner.runAsync("user", "s", newMessage = userMessage("go")).toList() }
+        .exceptionOrNull()
+
+    // Assert
+    assertTrue(error is TimeoutCancellationException, "error=$error")
+    assertTrue(runner.storedEvents().none { it.errorCode == INVOCATION_ABORTED })
+  }
+
+  @Test
+  fun runAsync_sealFails_theCancelStillEndsTheRun() = runBlocking {
+    // Arrange: a plugin fails on the seal.
+    val plugin =
+      object : Plugin {
+        override val name = "failing_on_seal"
+
+        override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+          check(event.errorCode != INVOCATION_ABORTED) { "seal failed" }
+          return event
+        }
+      }
+    val runner =
+      InMemoryRunner(
+        App(appName = "app", rootAgent = toolAgent(slowTool()), plugins = listOf(plugin))
+      )
+
+    // Act: cancelRunAt throws anything the canceled run ends with, other than the cancellation.
+    cancelRunAt(runner) { it.functionCalls().isNotEmpty() }
+
+    // Assert
+    assertTrue(runner.storedEvents().none { it.errorCode == INVOCATION_ABORTED })
+  }
+
   /** Counts afterRun calls, which throw [afterRunFailure] if set, and records onRunError errors. */
   private class AfterRunRecorder(private val afterRunFailure: Throwable? = null) : Plugin {
     override val name = "after_run_recorder"
@@ -3032,3 +3605,48 @@ private suspend fun contextWith(
     sessionService = runner.sessionService,
   )
 }
+
+private const val ABORTED = "Invocation was aborted by client."
+
+/** A tool named `slow` that runs until it is canceled. */
+private fun slowTool() = DummyTool("slow", onRun = { _, _ -> awaitCancellation() })
+
+/** An agent named `tool_agent` whose model calls each of [callNames] in turn, then replies. */
+private fun toolAgent(
+  tool: BaseTool,
+  model: Model? = null,
+  callNames: List<String> = listOf("slow"),
+  reply: LlmResponse = LlmResponse(content = modelMessage("done")),
+) =
+  LlmAgent(
+    name = "tool_agent",
+    model =
+      model
+        ?: DummyModel.createSequential(
+          "m",
+          callNames.map { modelFunctionCallResponse(it) } + reply,
+        ),
+    tools = listOf(tool),
+  )
+
+/** Sends "go" to session `s` of [runner] and cancels the run once an event matches [cancelAt]. */
+private suspend fun cancelRunAt(
+  runner: InMemoryRunner,
+  runConfig: RunConfig? = null,
+  cancelAt: (Event) -> Boolean,
+) = coroutineScope {
+  launch {
+      runner.runAsync("user", "s", newMessage = userMessage("go"), runConfig = runConfig).collect {
+        // yield() throws the cancellation out of emit while the caller's job is no longer active.
+        if (cancelAt(it)) {
+          cancel()
+          yield()
+        }
+      }
+    }
+    .join()
+}
+
+/** The events stored in session `s` of app `app`. */
+private suspend fun InMemoryRunner.storedEvents(): List<Event> =
+  checkNotNull(sessionService.getSession(SessionKey("app", "user", "s"))).events

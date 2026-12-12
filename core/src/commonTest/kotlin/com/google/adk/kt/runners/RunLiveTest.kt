@@ -103,6 +103,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -110,6 +112,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -1109,6 +1112,29 @@ class RunLiveTest {
     assertFailsWith<CancellationException> { runLiveWith(runner) }
 
     assertThat(seen).isEmpty()
+  }
+
+  @Test
+  fun runLive_canceledByTheCaller_storesNoSeal(): Unit = runBlocking {
+    // Arrange
+    val runner = InMemoryRunner(agent = LiveEchoAgent())
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("one"))
+
+    // Act: the caller hangs up while the queue is still open; yield() throws the cancellation.
+    coroutineScope {
+      launch {
+          runner.runLive("u", "s", queue).collect {
+            cancel()
+            yield()
+          }
+        }
+        .join()
+    }
+
+    // Assert: as in ADK Python, a live run is not sealed.
+    assertThat(runner.storedEvents().map { it.errorCode }).doesNotContain(INVOCATION_ABORTED)
+    assertThat(runner.storedEvents()).isNotEmpty()
   }
 
   @Test
