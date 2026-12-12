@@ -50,51 +50,62 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
 
+// BEGIN_GENERATED_CODE: Event
+// Do not edit, code generation overwrites it.
 /**
  * Represents an event in a session.
  *
- * @property id The event id.
- * @property invocationId Id of the invocation that this event belongs to.
+ * @property id Unique identifier of the event; defaults to a random UUID.
+ * @property invocationId The invocation ID of the event. Should be non-empty before appending to a
+ *   session.
  * @property author The author of the event, such as the name of the agent or node or "user";
  *   defaults to `""` and is stamped with the workflow or node name when emitted from a workflow
  *   node.
- * @property content The content of the event.
- * @property actions Optional actions associated with this event.
- * @property longRunningToolIds Set of ids of the long running function calls. Agent client will
- *   know from this field about which function call is long running.
- * @property partial True for incomplete chunks from the LLM streaming response. The last chunk's
- *   partial is false.
+ * @property content The generative content of the response. This should only contain content from
+ *   the user or the model, and not any framework or system-generated data.
+ * @property actions The actions taken by the agent.
+ * @property longRunningToolIds Set of IDs of the long-running function calls. Agent clients use
+ *   this field to know which function calls are long-running.
+ * @property partial Whether this response is an incomplete fragment of a streamed response. Only
+ *   used in streaming mode.
  * @property turnComplete True if this event marks the completion of a turn.
- * @property errorCode An error code if an error occurred during the event processing.
- * @property errorMessage A human-readable error message if an error occurred.
- * @property finishReason The reason the LLM generation finished.
- * @property usageMetadata Metadata about the token usage for the LLM call.
+ * @property errorCode Error code if the response is an error. Code varies by model.
+ * @property errorMessage Error message if the response is an error.
+ * @property finishReason The finish reason of the response.
+ * @property usageMetadata Metadata about token usage for the LLM call.
  * @property avgLogProbs The average log probabilities of the generated tokens.
- * @property interrupted True if the generation of this event was interrupted.
+ * @property interrupted Flag indicating that LLM was interrupted when generating the content.
+ *   Usually it's due to user interruption during a bidi streaming.
  * @property branch The branch of the event. The format is like agent_1.agent_2.agent_3, where
  *   agent_1 is the parent of agent_2, and agent_2 is the parent of agent_3. Branch is used when
  *   multiple sub-agents shouldn't see their peer agents' conversation history.
- * @property groundingMetadata The grounding metadata of the event.
- * @property modelVersion The model version used to generate the response.
- * @property cacheMetadata Context cache metadata associated with this event's LLM response, used to
- *   carry cache state across turns. `null` when context caching is disabled.
+ * @property groundingMetadata The grounding metadata of the response.
+ * @property modelVersion Output only. The model version used to generate the response.
+ * @property citationMetadata Citation metadata for the response. This field is automatically
+ *   populated when citation is enabled.
+ * @property cacheMetadata Context cache metadata if caching was used for this response. Contains
+ *   cache identification, usage tracking, and lifecycle information. This field is automatically
+ *   populated when context caching is enabled.
+ * @property customMetadata Optional key-value pairs labeling the response. The entire map must be
+ *   JSON serializable.
  * @property output For a workflow node, the value handed to successors, distinct from [content].
  *   Holds a JSON-native value (map with string keys, list, string, number, boolean, null,
  *   `JsonElement`) or a [Content]; a node that emits any other value fails. A `FunctionNode` writes
  *   its output's JSON form here.
  * @property nodeInfo Identifies the workflow-node activation that emitted this event; `null`
  *   outside a workflow.
- * @property timestamp The timestamp of the event.
- * @property turnCompleteReason Why the model ended its turn, when the live server reports a reason
- *   other than ordinary completion.
+ * @property timestamp The timestamp of the event in epoch milliseconds. Defaults to the current
+ *   time.
+ * @property turnCompleteReason Why the turn ended, when it ended for a reason other than ordinary
+ *   completion. Live only.
  * @property interactionStatus Whether the model is still working on the prompt, reported only with
- *   [turnComplete]; see [InteractionStatus]. On a completed turn, `null` means the model is done.
- * @property inputTranscription Transcription of the audio the user sent on a live connection.
- * @property outputTranscription Transcription of the audio the model returned on a live connection.
- * @property liveSessionId Identifier of the live session this event came from.
- * @property liveSessionResumptionUpdate A resumption handle issued by the live server.
- * @property voiceActivity A voice activity signal from the live server, marking where it detected
- *   speech starting or stopping.
+ *   [turnComplete]; see [InteractionStatus]. On a completed turn, `null` means the model does not
+ *   report it and is done. Live only.
+ * @property inputTranscription Transcription of the audio the user sent. Live only.
+ * @property outputTranscription Transcription of the audio the model returned. Live only.
+ * @property liveSessionId Identifier of the live session. Live only.
+ * @property liveSessionResumptionUpdate A resumption handle issued by the live server. Live only.
+ * @property voiceActivity A server-detected change in whether the user is speaking. Live only.
  * @property isolationScope Limits which agents see this event in their model history: an agent sees
  *   it only when running in the same scope, and an unscoped agent sees only unscoped events. Set by
  *   the framework; not meant to be set directly.
@@ -103,14 +114,13 @@ import kotlinx.serialization.json.JsonNames
 data class Event
 @JvmOverloads
 constructor(
-  // Always emit: an omitted default is regenerated at decode time (a fresh random), losing the id.
   @EncodeDefault(EncodeDefault.Mode.ALWAYS) val id: String = Uuid.random(),
   @JsonNames("invocation_id") val invocationId: String? = null,
   @EncodeDefault(EncodeDefault.Mode.ALWAYS) val author: String = "",
   val content: Content? = null,
   val actions: EventActions = EventActions(),
-  @JsonNames("long_running_tool_ids")
   @Serializable(with = SortedStringSetSerializer::class)
+  @JsonNames("long_running_tool_ids")
   val longRunningToolIds: Set<String> = emptySet(),
   val partial: Boolean = false,
   @JsonNames("turn_complete") val turnComplete: Boolean = false,
@@ -130,7 +140,6 @@ constructor(
   @Serializable(with = NodeInfoNullIfEmptySerializer::class)
   @JsonNames("node_info")
   val nodeInfo: NodeInfo? = null,
-  // Always emit: an omitted default is regenerated at decode time, changing timestamp on reload.
   @EncodeDefault(EncodeDefault.Mode.ALWAYS)
   @Serializable(with = LenientEpochMillisSerializer::class)
   val timestamp: Long = Clock.System.now().toEpochMilliseconds(),
@@ -146,6 +155,47 @@ constructor(
   @JsonNames("isolation_scope")
   val isolationScope: String? = null,
 ) {
+  /**
+   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
+   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
+   * changes whenever a property is added.
+   */
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder =
+    Builder()
+      .id(id)
+      .invocationId(invocationId)
+      .author(author)
+      .content(content)
+      .actions(actions)
+      .longRunningToolIds(longRunningToolIds)
+      .partial(partial)
+      .turnComplete(turnComplete)
+      .errorCode(errorCode)
+      .errorMessage(errorMessage)
+      .finishReason(finishReason)
+      .usageMetadata(usageMetadata)
+      .avgLogProbs(avgLogProbs)
+      .interrupted(interrupted)
+      .branch(branch)
+      .groundingMetadata(groundingMetadata)
+      .modelVersion(modelVersion)
+      .citationMetadata(citationMetadata)
+      .cacheMetadata(cacheMetadata)
+      .customMetadata(customMetadata)
+      .output(output)
+      .nodeInfo(nodeInfo)
+      .timestamp(timestamp)
+      .turnCompleteReason(turnCompleteReason)
+      .interactionStatus(interactionStatus)
+      .inputTranscription(inputTranscription)
+      .outputTranscription(outputTranscription)
+      .liveSessionId(liveSessionId)
+      .liveSessionResumptionUpdate(liveSessionResumptionUpdate)
+      .voiceActivity(voiceActivity)
+      .isolationScope(isolationScope)
+
+  // END_GENERATED_CODE: Event
 
   /** Returns all function calls from this event. */
   fun functionCalls(): List<FunctionCall> =
@@ -252,46 +302,8 @@ constructor(
       author = author.ifEmpty { original.author },
     )
 
-  /**
-   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
-   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
-   * changes whenever a property is added.
-   */
-  @AdkJavaInteropApi
-  fun toBuilder(): Builder =
-    Builder()
-      .id(id)
-      .invocationId(invocationId)
-      .author(author)
-      .content(content)
-      .actions(actions)
-      .longRunningToolIds(longRunningToolIds)
-      .partial(partial)
-      .turnComplete(turnComplete)
-      .errorCode(errorCode)
-      .errorMessage(errorMessage)
-      .finishReason(finishReason)
-      .usageMetadata(usageMetadata)
-      .avgLogProbs(avgLogProbs)
-      .interrupted(interrupted)
-      .branch(branch)
-      .groundingMetadata(groundingMetadata)
-      .modelVersion(modelVersion)
-      .citationMetadata(citationMetadata)
-      .cacheMetadata(cacheMetadata)
-      .customMetadata(customMetadata)
-      .output(output)
-      .nodeInfo(nodeInfo)
-      .timestamp(timestamp)
-      .turnCompleteReason(turnCompleteReason)
-      .interactionStatus(interactionStatus)
-      .inputTranscription(inputTranscription)
-      .outputTranscription(outputTranscription)
-      .liveSessionId(liveSessionId)
-      .liveSessionResumptionUpdate(liveSessionResumptionUpdate)
-      .voiceActivity(voiceActivity)
-      .isolationScope(isolationScope)
-
+  // BEGIN_GENERATED_CODE: Event_Builder
+  // Do not edit, code generation overwrites it.
   /**
    * Fluent builder for [Event], provided primarily for Java callers. Any property left unset falls
    * back to the same default as the constructor.
@@ -319,7 +331,7 @@ constructor(
     private var citationMetadata: CitationMetadata? = null
     private var cacheMetadata: CacheMetadata? = null
     private var customMetadata: Map<String, @Contextual Any?>? = null
-    private var output: @Contextual Any? = null
+    private var output: Any? = null
     private var nodeInfo: NodeInfo? = null
     private var timestamp: Long = Clock.System.now().toEpochMilliseconds()
     private var turnCompleteReason: TurnCompleteReason? = null
@@ -457,10 +469,14 @@ constructor(
         voiceActivity = voiceActivity,
         isolationScope = isolationScope,
       )
+    // END_GENERATED_CODE: Event_Builder
   }
 
+  // BEGIN_GENERATED_CODE: Event_Companion
+  // Do not edit, code generation overwrites it.
   companion object {
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+    // END_GENERATED_CODE: Event_Companion
   }
 }
 

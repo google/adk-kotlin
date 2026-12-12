@@ -17,6 +17,7 @@ package com.google.adk.kt.models
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.serialization.LenientEpochMillisSerializer
+import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 import kotlin.math.round
 import kotlin.time.Clock
@@ -24,6 +25,8 @@ import kotlin.time.Duration.Companion.minutes
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
 
+// BEGIN_GENERATED_CODE: CacheMetadata
+// Do not edit, code generation overwrites it.
 /**
  * Metadata for the context cache associated with LLM responses.
  *
@@ -39,20 +42,21 @@ import kotlinx.serialization.json.JsonNames
  *
  * @property fingerprint Hash of the cacheable contents (system instruction + tools + contents).
  *   Always present for prefix matching.
- * @property contentsCount Number of contents. When an active cache exists this is the count of
- *   cached contents; otherwise it is the count of the cacheable content prefix used for
- *   fingerprinting. Must be non-negative.
+ * @property contentsCount Number of contents (cached contents for an active cache, or cacheable
+ *   prefix count otherwise). Must be non-negative.
  * @property cacheName Full resource name of the cached content (e.g.
  *   `projects/123/locations/us-central1/cachedContents/456`). `null` when no active cache exists.
  * @property expireTime Epoch milliseconds when the cache expires. `null` when no active cache
  *   exists. Also reads ADK Python's fractional epoch seconds.
- * @property invocationsUsed Number of invocations this cache has been used for. `null` when no
+ * @property invocationsUsed Number of invocations this cache has been used for, or `null` when no
  *   active cache exists. Must be non-negative when set.
- * @property createdAt Epoch milliseconds when the cache was created. `null` when no active cache
- *   exists. Also reads ADK Python's fractional epoch seconds.
+ * @property createdAt Epoch milliseconds when the cache was created, or `null` when no active cache
+ *   exists. Also reads fractional epoch seconds.
  */
 @Serializable
-data class CacheMetadata(
+data class CacheMetadata
+@JvmOverloads
+constructor(
   val fingerprint: String,
   @JsonNames("contents_count") val contentsCount: Int,
   @JsonNames("cache_name") val cacheName: String? = null,
@@ -67,12 +71,31 @@ data class CacheMetadata(
   init {
     require(contentsCount >= 0) { "contentsCount must be >= 0, but was $contentsCount." }
     invocationsUsed?.let { require(it >= 0) { "invocationsUsed must be >= 0, but was $it." } }
-    val activeFlags = listOf(cacheName != null, expireTime != null, invocationsUsed != null)
-    require(activeFlags.all { it } || activeFlags.none { it }) {
-      "cacheName, expireTime, and invocationsUsed must all be set (active cache) or all be null " +
-        "(fingerprint-only state)."
+    require(
+      (cacheName != null) == (expireTime != null) &&
+        (cacheName != null) == (invocationsUsed != null)
+    ) {
+      "cacheName, expireTime, and invocationsUsed must all be set (active cache) or " +
+        "all be null (fingerprint-only state)."
     }
   }
+
+  /**
+   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
+   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
+   * changes whenever a property is added.
+   */
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder =
+    Builder()
+      .fingerprint(fingerprint)
+      .contentsCount(contentsCount)
+      .cacheName(cacheName)
+      .expireTime(expireTime)
+      .invocationsUsed(invocationsUsed)
+      .createdAt(createdAt)
+
+  // END_GENERATED_CODE: CacheMetadata
 
   /** Whether this metadata refers to an active cache, as opposed to a fingerprint-only state. */
   val isActive: Boolean
@@ -100,25 +123,13 @@ data class CacheMetadata(
       "expires in ${roundedMinutes}min"
   }
 
-  /**
-   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
-   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
-   * changes whenever a property is added.
-   */
-  @AdkJavaInteropApi
-  fun toBuilder(): Builder =
-    Builder()
-      .fingerprint(fingerprint)
-      .contentsCount(contentsCount)
-      .cacheName(cacheName)
-      .expireTime(expireTime)
-      .invocationsUsed(invocationsUsed)
-      .createdAt(createdAt)
-
+  // BEGIN_GENERATED_CODE: CacheMetadata_Builder
+  // Do not edit, code generation overwrites it.
   /**
    * Fluent builder for [CacheMetadata], provided primarily for Java callers. Any property left
    * unset falls back to the same default as the constructor.
    */
+  @AdkJavaInteropApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
     private var fingerprint: String? = null
@@ -153,10 +164,15 @@ data class CacheMetadata(
         invocationsUsed = invocationsUsed,
         createdAt = createdAt,
       )
+    // END_GENERATED_CODE: CacheMetadata_Builder
   }
 
+  // BEGIN_GENERATED_CODE: CacheMetadata_Companion
+  // Do not edit, code generation overwrites it.
   companion object {
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+
+    // END_GENERATED_CODE: CacheMetadata_Companion
 
     // Buffer applied when checking expiry so a cache nearing expiry is treated as expired.
     private val EXPIRY_BUFFER = 2.minutes

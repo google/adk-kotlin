@@ -17,18 +17,27 @@ package com.google.adk.kt.events
 
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 
-/** Represents a tool confirmation configuration. */
+// BEGIN_GENERATED_CODE: ToolConfirmation
+// Do not edit, code generation overwrites it.
+/**
+ * Represents a tool confirmation configuration.
+ *
+ * @property confirmed Whether the tool execution is confirmed.
+ * @property payload The custom data payload needed from the user to continue the flow. It should be
+ *   JSON serializable.
+ * @property hint The hint text for why the input is needed.
+ */
 @Serializable
-data class ToolConfirmation(
-  /** Whether the tool execution is confirmed. */
+data class ToolConfirmation
+@JvmOverloads
+constructor(
   val confirmed: Boolean,
-  /** The confirmation payload. */
-  @Contextual val payload: Any? = null,
-  /** The hint for the confirmation. */
+  val payload: @Contextual Any? = null,
   val hint: String? = null,
 ) {
   /**
@@ -39,10 +48,15 @@ data class ToolConfirmation(
   @AdkJavaInteropApi
   fun toBuilder(): Builder = Builder().confirmed(confirmed).payload(payload).hint(hint)
 
+  // END_GENERATED_CODE: ToolConfirmation
+
+  // BEGIN_GENERATED_CODE: ToolConfirmation_Builder
+  // Do not edit, code generation overwrites it.
   /**
    * Fluent builder for [ToolConfirmation], provided primarily for Java callers. Any property left
    * unset falls back to the same default as the constructor.
    */
+  @AdkJavaInteropApi
   @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
   class Builder {
     private var confirmed: Boolean? = null
@@ -62,10 +76,15 @@ data class ToolConfirmation(
         payload = payload,
         hint = hint,
       )
+    // END_GENERATED_CODE: ToolConfirmation_Builder
   }
 
+  // BEGIN_GENERATED_CODE: ToolConfirmation_Companion
+  // Do not edit, code generation overwrites it.
   companion object {
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+
+    // END_GENERATED_CODE: ToolConfirmation_Companion
 
     /** Key for the 'confirmed' field in the serialized map. */
     const val CONFIRMED_KEY = "confirmed"

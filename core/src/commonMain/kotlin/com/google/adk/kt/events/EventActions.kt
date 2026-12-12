@@ -31,6 +31,8 @@ import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
 
+// BEGIN_GENERATED_CODE: EventActions
+// Do not edit, code generation overwrites it.
 /**
  * Represents the actions attached to an event.
  *
@@ -54,11 +56,12 @@ import kotlinx.serialization.json.JsonNames
  *   [InvocationContext.isEndOfInvocation][com.google.adk.kt.agents.InvocationContext.isEndOfInvocation].
  * @property requestedToolConfirmations A map of tool confirmations requested by this event, keyed
  *   by function call ID.
- * @property rewindBeforeInvocationId If set, the agent will rewind history before the specified
- *   invocation ID.
+ * @property rewindBeforeInvocationId The invocation id to rewind to. This is only set for rewind
+ *   event.
  * @property route For a workflow node, the routes this event selects; an edge is followed when it
  *   carries one.
- * @property agentState The state of the agent for resumability.
+ * @property agentState The agent state at the current event, used for checkpoint and resume. This
+ *   should only be set by ADK workflow.
  * @property compaction If set, this event carries a context-compaction summary that replaces the
  *   compacted range of events when the next LLM prompt is built. See [EventCompaction].
  * @property requestedAuthConfigs The credentials this event's tools ask the app for, keyed by
@@ -89,6 +92,29 @@ constructor(
     MutableMap<String, @Serializable(with = AuthConfigSerializer::class) AuthConfig> =
     concurrentMutableMapOf(),
 ) {
+  /**
+   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
+   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
+   * changes whenever a property is added. The mutable maps are copied, not shared.
+   */
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder =
+    Builder()
+      .skipSummarization(skipSummarization)
+      .stateDelta(stateDelta)
+      .artifactDelta(artifactDelta)
+      .transferToAgent(transferToAgent)
+      .escalate(escalate)
+      .endOfAgent(endOfAgent)
+      .requestedToolConfirmations(requestedToolConfirmations)
+      .rewindBeforeInvocationId(rewindBeforeInvocationId)
+      .route(route)
+      .agentState(agentState)
+      .compaction(compaction)
+      .requestedAuthConfigs(requestedAuthConfigs)
+
+  // END_GENERATED_CODE: EventActions
+
   /**
    * Removes a key from the state delta.
    *
@@ -165,27 +191,8 @@ constructor(
         concurrentMutableMapOf<String, AuthConfig>().apply { putAll(requestedAuthConfigs) },
     )
 
-  /**
-   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
-   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
-   * changes whenever a property is added. The mutable maps are copied, not shared.
-   */
-  @AdkJavaInteropApi
-  fun toBuilder(): Builder =
-    Builder()
-      .skipSummarization(skipSummarization)
-      .stateDelta(stateDelta)
-      .artifactDelta(artifactDelta)
-      .transferToAgent(transferToAgent)
-      .escalate(escalate)
-      .endOfAgent(endOfAgent)
-      .requestedToolConfirmations(requestedToolConfirmations)
-      .rewindBeforeInvocationId(rewindBeforeInvocationId)
-      .route(route)
-      .agentState(agentState)
-      .compaction(compaction)
-      .requestedAuthConfigs(requestedAuthConfigs)
-
+  // BEGIN_GENERATED_CODE: EventActions_Builder
+  // Do not edit, code generation overwrites it.
   /**
    * Fluent builder for [EventActions], provided primarily for Java callers. Any property left unset
    * falls back to the same default as the constructor. The map setters and [build] copy the maps,
@@ -257,23 +264,30 @@ constructor(
 
     fun build(): EventActions =
       EventActions(
-          skipSummarization = skipSummarization,
-          stateDelta = stateDelta,
-          artifactDelta = artifactDelta,
-          transferToAgent = transferToAgent,
-          escalate = escalate,
-          endOfAgent = endOfAgent,
-          requestedToolConfirmations = requestedToolConfirmations,
-          rewindBeforeInvocationId = rewindBeforeInvocationId,
-          route = route,
-          agentState = agentState,
-          compaction = compaction,
-          requestedAuthConfigs = requestedAuthConfigs,
-        )
-        .snapshot()
+        skipSummarization = skipSummarization,
+        stateDelta = concurrentMutableMapOf<String, Any>().apply { putAll(stateDelta) },
+        artifactDelta = concurrentMutableMapOf<String, Int>().apply { putAll(artifactDelta) },
+        transferToAgent = transferToAgent,
+        escalate = escalate,
+        endOfAgent = endOfAgent,
+        requestedToolConfirmations =
+          concurrentMutableMapOf<String, ToolConfirmation>().apply {
+            putAll(requestedToolConfirmations)
+          },
+        rewindBeforeInvocationId = rewindBeforeInvocationId,
+        route = route,
+        agentState = agentState,
+        compaction = compaction,
+        requestedAuthConfigs =
+          concurrentMutableMapOf<String, AuthConfig>().apply { putAll(requestedAuthConfigs) },
+      )
+    // END_GENERATED_CODE: EventActions_Builder
   }
 
+  // BEGIN_GENERATED_CODE: EventActions_Companion
+  // Do not edit, code generation overwrites it.
   companion object {
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+    // END_GENERATED_CODE: EventActions_Companion
   }
 }

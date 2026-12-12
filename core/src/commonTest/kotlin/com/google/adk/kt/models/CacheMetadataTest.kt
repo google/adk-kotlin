@@ -51,9 +51,15 @@ class CacheMetadataTest {
 
   @Test
   fun construct_partialActiveState_throwsIllegalArgumentException() {
-    // cacheName set but expireTime/invocationsUsed null violates the active-state invariant.
+    // Only one of cacheName/expireTime/invocationsUsed set violates the active-state invariant.
     assertFailsWith<IllegalArgumentException> {
       CacheMetadata(fingerprint = "abc", contentsCount = 1, cacheName = "cache/1")
+    }
+    assertFailsWith<IllegalArgumentException> {
+      CacheMetadata(fingerprint = "abc", contentsCount = 1, expireTime = 1_000L)
+    }
+    assertFailsWith<IllegalArgumentException> {
+      CacheMetadata(fingerprint = "abc", contentsCount = 1, invocationsUsed = 1)
     }
   }
 
