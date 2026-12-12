@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.plugins.agentanalytics
 
+import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testToolContext
@@ -25,14 +26,24 @@ import io.opentelemetry.api.trace.TraceFlags
 import io.opentelemetry.api.trace.TraceState
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 class TraceManagerTest {
 
@@ -77,6 +88,20 @@ class TraceManagerTest {
   }
 
   @Test
+  fun ensureInvocationSpan_onAnotherContextOfTheOnlyRunOfItsInvocation_joinsThatRun() {
+    // A context of the run that is no copy of the one it started with.
+    val sibling = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    traceManager.openInvocation(context)
+    val traceId = traceManager.getTraceId(context)
+    val toolSpan = traceManager.pushSpanRecord(context, "tool", "call-1")
+
+    traceManager.ensureInvocationSpan(sibling)
+
+    assertEquals(traceId, traceManager.getTraceId(sibling))
+    assertSame(toolSpan, traceManager.popSpanRecord(sibling, "tool", "call-1"))
+  }
+
+  @Test
   fun popSpan_withOperationId_removesOnlyTheMatchingSpan() {
     traceManager.ensureInvocationSpan(context)
     val first = traceManager.pushSpanRecord(context, "tool", "call-1")
@@ -106,6 +131,19 @@ class TraceManagerTest {
     assertNull(traceManager.popSpan(context, "llm_request"))
     assertEquals(toolSpan.spanId, traceManager.popSpan(context, "tool", "call-1")?.spanId)
     assertEquals(llmSpan, traceManager.popSpan(context, "llm_request")?.spanId)
+  }
+
+  @Test
+  fun popSpanRecord_returnsTheRecordPushedAndLeavesTheSpanUnderIt() {
+    traceManager.ensureInvocationSpan(context)
+    val rootSpan = traceManager.getCurrentSpanId(context)
+    val toolSpan = traceManager.pushSpanRecord(context, "tool", "call-1")
+
+    val popped = traceManager.popSpanRecord(context, "tool", "call-1")
+
+    assertSame(toolSpan, popped)
+    assertEquals(rootSpan, traceManager.getCurrentSpanId(context))
+    assertNull(traceManager.popSpanRecord(context, "tool", "call-1"))
   }
 
   @Test
@@ -344,6 +382,340 @@ class TraceManagerTest {
     assertTrue(allPopped.all { it })
     assertEquals(invocationSpan, traceManager.getCurrentSpanId(context))
   }
+
+  @Test
+  fun openInvocation_runsSharingAnInvocationId_keepTheirSpansApart() {
+    val first = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    val second = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    traceManager.openInvocation(first)
+    traceManager.openInvocation(second)
+    val secondRoot = traceManager.getCurrentSpanId(second)
+    // The contexts of a run are copies of the one it started with.
+    val firstCopy = first.copy(agent = DummyAgent("child"))
+
+    val firstAgentSpan = traceManager.pushSpan(firstCopy, "agent:child")
+
+    assertEquals(firstAgentSpan, traceManager.getCurrentSpanId(first))
+    assertEquals(secondRoot, traceManager.getCurrentSpanId(second))
+    assertNotEquals(traceManager.getTraceId(first), traceManager.getTraceId(second))
+  }
+
+  @Test
+  fun endInvocation_ofARun_keepsTheSpansOfAnotherRunWithItsInvocationId() {
+    val first = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    val second = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    traceManager.openInvocation(first)
+    traceManager.openInvocation(second)
+    val secondRoot = traceManager.getCurrentSpanId(second)
+
+    traceManager.endInvocation(first)
+
+    assertNotNull(secondRoot)
+    assertEquals(secondRoot, traceManager.getCurrentSpanId(second))
+  }
+
+  @Test
+  fun endedRun_findsNoStateRatherThanThatOfAnotherRunOfItsInvocation() {
+    val first = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    val second = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    traceManager.openInvocation(first)
+    traceManager.openInvocation(second)
+    val secondRoot = traceManager.getCurrentSpanId(second)
+    traceManager.endInvocation(first)
+    // A late callback of the ended run comes with a copy of its context.
+    val lateContext = first.copy(agent = DummyAgent("child"))
+
+    val lateSpans = traceManager.getCurrentSpanAndParent(lateContext)
+    traceManager.endInvocation(lateContext)
+
+    assertEquals(TraceManager.SpanIds(spanId = null, parentSpanId = null), lateSpans)
+    assertNotNull(secondRoot)
+    assertEquals(secondRoot, traceManager.getCurrentSpanId(second))
+  }
+
+  @Test
+  fun evictedRun_findsNoStateRatherThanThatOfAnotherRunOfItsInvocation() {
+    val capped = TraceManager(maxTrackedInvocations = 1)
+    val first = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    val second = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    capped.openInvocation(first)
+
+    capped.openInvocation(second)
+
+    assertNull(capped.getCurrentSpanId(first))
+    assertNotNull(capped.getCurrentSpanId(second))
+  }
+
+  @Test
+  fun contextOfNoRun_findsNoStateWhileSeveralRunsShareItsInvocation() {
+    val first = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    val second = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+    traceManager.openInvocation(first)
+    traceManager.openInvocation(second)
+    val unrelated = testInvocationContext(agent = DummyAgent("root_agent"), invocationId = "inv-1")
+
+    assertNull(traceManager.getCurrentSpanId(unrelated))
+  }
+
+  @Test
+  fun getTraceId_withoutARun_isTheUuidOfAnInvocationIdARunnerMinted() {
+    val minted = testInvocationContext(invocationId = "e-0AF76519-16CD-43DD-8448-EB211C80319C")
+
+    assertEquals(TRACE_ID, traceManager.getTraceId(minted))
+  }
+
+  @Test
+  fun getTraceId_withoutARun_isDerivedFromAnyOtherInvocationId() {
+    // The name-based UUID of "inv-1".
+    assertEquals("a1dc238ac7743d3da41bf32dce1112ce", traceManager.getTraceId(context))
+  }
+
+  @Test
+  fun getTraceId_withoutARun_prefersTheAmbientSpan() {
+    val ambient =
+      SpanContext.create(TRACE_ID, SPAN_ID, TraceFlags.getSampled(), TraceState.getDefault())
+
+    val traceId = Span.wrap(ambient).makeCurrent().use { traceManager.getTraceId(context) }
+
+    assertEquals(TRACE_ID, traceId)
+  }
+
+  @Test
+  fun clear_dropsTheStateOfEveryRun() {
+    val other = testInvocationContext(agent = DummyAgent("other_agent"), invocationId = "inv-2")
+    traceManager.openInvocation(context)
+    traceManager.openInvocation(other)
+
+    traceManager.clear()
+
+    assertNull(traceManager.getCurrentSpanId(context))
+    assertNull(traceManager.getCurrentSpanId(other))
+  }
+
+  @Test
+  fun openInvocation_jobThatIsCancelled_dropsTheRunsState() {
+    val job = Job()
+    traceManager.openInvocation(context, job)
+
+    job.cancel()
+
+    assertNull(traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun openInvocation_jobThatCompletes_keepsTheRunsState() {
+    val job = Job()
+    traceManager.openInvocation(context, job)
+    val rootSpan = traceManager.getCurrentSpanId(context)
+
+    assertTrue(job.complete())
+
+    assertNotNull(rootSpan)
+    assertEquals(rootSpan, traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun openInvocation_jobAlreadyCancelled_dropsTheRunsStateAtOnce() {
+    val job = Job().apply { cancel() }
+
+    traceManager.openInvocation(context, job)
+
+    assertNull(traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun openInvocation_cancelledJobOfARunThatEnded_leavesTheNextRunItsState() {
+    val job = Job()
+    traceManager.openInvocation(context, job)
+    traceManager.endInvocation(context)
+    traceManager.openInvocation(context)
+    val rootSpan = traceManager.getCurrentSpanId(context)
+
+    job.cancel()
+
+    assertNotNull(rootSpan)
+    assertEquals(rootSpan, traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun cancelledRuns_dropTheirStatesWhileOthersAreCancelled(): Unit = runBlocking {
+    val contexts =
+      (1..20).map {
+        testInvocationContext(agent = DummyAgent("agent_$it"), invocationId = "inv-$it")
+      }
+    val opened = contexts.map { CompletableDeferred<Unit>() }
+    val runs = contexts.mapIndexed { index, invocation ->
+      launch(Dispatchers.Default) {
+        traceManager.openInvocation(invocation, coroutineContext[Job])
+        assertTrue(opened[index].complete(Unit))
+        awaitCancellation()
+      }
+    }
+    for (signal in opened) signal.await()
+    val openSpans = contexts.map { traceManager.getCurrentSpanId(it) }
+
+    for (run in runs) run.cancel()
+    runs.joinAll()
+
+    assertTrue(openSpans.none { it == null })
+    // A job runs its completion handlers once it is complete, which a join does not wait for.
+    eventually { contexts.all { traceManager.getCurrentSpanId(it) == null } }
+  }
+
+  @Test
+  fun toolErrorRecorded_isConsumedOnceAndOnlyByItsOwnCall() {
+    val failedCall = testToolContext(invocationContext = context, functionCallId = "call-1")
+    val callWithItsId = testToolContext(invocationContext = context, functionCallId = "call-1")
+    traceManager.markToolErrorRecorded(failedCall)
+
+    assertFalse(traceManager.consumeToolErrorRecorded(callWithItsId))
+    assertTrue(traceManager.consumeToolErrorRecorded(failedCall))
+    assertFalse(traceManager.consumeToolErrorRecorded(failedCall))
+  }
+
+  @Test
+  fun clearToolErrorRecorded_forgetsTheError() {
+    val toolContext = testToolContext(invocationContext = context)
+    traceManager.markToolErrorRecorded(toolContext)
+
+    traceManager.clearToolErrorRecorded(toolContext)
+
+    assertFalse(traceManager.consumeToolErrorRecorded(toolContext))
+  }
+
+  @Test
+  fun endInvocation_dropsTheErrorsRecorded() {
+    val toolContext = testToolContext(invocationContext = context)
+    traceManager.markToolErrorRecorded(toolContext)
+
+    traceManager.endInvocation(context)
+
+    assertFalse(traceManager.consumeToolErrorRecorded(toolContext))
+  }
+
+  @Test
+  fun stashedToolSpan_isConsumedOnceAndOnlyByItsOwnCall() {
+    val failedCall = testToolContext(invocationContext = context, functionCallId = "call-1")
+    val callWithItsId = testToolContext(invocationContext = context, functionCallId = "call-1")
+    val span = poppedSpan("tool")
+    traceManager.stashFilteredToolSpan(failedCall, span)
+
+    assertNull(traceManager.consumeStashedToolSpan(callWithItsId))
+    assertEquals(span.spanId, traceManager.consumeStashedToolSpan(failedCall)?.spanId)
+    assertNull(traceManager.consumeStashedToolSpan(failedCall))
+  }
+
+  @Test
+  fun consumeStashedToolSpan_returnsTheIdsOfTheSpanAndTheTimeSinceItStarted() {
+    traceManager.ensureInvocationSpan(context)
+    val rootSpan = traceManager.getCurrentSpanId(context)
+    val toolContext = testToolContext(invocationContext = context)
+    val span = poppedSpan("tool")
+    traceManager.stashFilteredToolSpan(toolContext, span)
+    Thread.sleep(50)
+
+    val consumed = traceManager.consumeStashedToolSpan(toolContext)
+
+    assertNotNull(consumed)
+    assertEquals(span.spanId, consumed.spanId)
+    assertNotNull(rootSpan)
+    assertEquals(rootSpan, consumed.parentSpanId)
+    // The time runs until the span is consumed, not only until it was popped.
+    assertTrue(consumed.duration.toMillis() >= 40, "duration ${consumed.duration}")
+  }
+
+  @Test
+  fun recordStashedModelResponse_keepsTheSpanForTheChunksOfItsCallUntilAFinalResponse() {
+    val failedCall = CallbackContext(invocationContext = context)
+    val otherCall = CallbackContext(invocationContext = context)
+    val span = poppedSpan("llm_request")
+    traceManager.stashModelSpan(failedCall, span)
+
+    val otherCallData = traceManager.recordStashedModelResponse(otherCall, partial = false)
+    val chunkData = List(2) { traceManager.recordStashedModelResponse(failedCall, partial = true) }
+    val finalData = traceManager.recordStashedModelResponse(failedCall, partial = false)
+    val laterData = traceManager.recordStashedModelResponse(failedCall, partial = true)
+
+    assertNull(otherCallData)
+    assertEquals(List(3) { span.spanId }, (chunkData + finalData).map { it?.spanId })
+    assertNull(laterData)
+  }
+
+  @Test
+  fun recordStashedModelResponse_returnsTheIdsOfTheSpanAndKeepsTheTimeOfTheFirstResponse() {
+    traceManager.ensureInvocationSpan(context)
+    val rootSpan = traceManager.getCurrentSpanId(context)
+    val callbackContext = CallbackContext(invocationContext = context)
+    val span = poppedSpan("llm_request")
+    traceManager.stashModelSpan(callbackContext, span)
+
+    val chunkData = traceManager.recordStashedModelResponse(callbackContext, partial = true)
+    Thread.sleep(50)
+    val finalData = traceManager.recordStashedModelResponse(callbackContext, partial = false)
+
+    assertNotNull(chunkData)
+    assertNotNull(finalData)
+    assertEquals(span.spanId, finalData.spanId)
+    assertNotNull(rootSpan)
+    assertEquals(rootSpan, finalData.parentSpanId)
+    // The first response sets the time to the first token, which the final one keeps.
+    assertEquals(chunkData.duration, chunkData.timeToFirstToken)
+    assertEquals(chunkData.timeToFirstToken, finalData.timeToFirstToken)
+    assertTrue(finalData.duration.toMillis() >= 40, "duration ${finalData.duration}")
+  }
+
+  @Test
+  fun clearToolErrorRecorded_dropsTheSpanStashed() {
+    val toolContext = testToolContext(invocationContext = context)
+    traceManager.stashFilteredToolSpan(toolContext, poppedSpan("tool"))
+
+    traceManager.clearToolErrorRecorded(toolContext)
+
+    assertNull(traceManager.consumeStashedToolSpan(toolContext))
+  }
+
+  @Test
+  fun clearStashedModelSpan_forgetsTheSpan() {
+    val callbackContext = CallbackContext(invocationContext = context)
+    traceManager.stashModelSpan(callbackContext, poppedSpan("llm_request"))
+
+    traceManager.clearStashedModelSpan(callbackContext)
+
+    assertNull(traceManager.recordStashedModelResponse(callbackContext, partial = true))
+  }
+
+  @Test
+  fun markToolErrorRecorded_dropsTheSpanStashed() {
+    val toolContext = testToolContext(invocationContext = context)
+    traceManager.stashFilteredToolSpan(toolContext, poppedSpan("tool"))
+
+    traceManager.markToolErrorRecorded(toolContext)
+
+    assertNull(traceManager.consumeStashedToolSpan(toolContext))
+    assertTrue(traceManager.consumeToolErrorRecorded(toolContext))
+  }
+
+  @Test
+  fun endInvocation_dropsTheSpansStashed() {
+    val toolContext = testToolContext(invocationContext = context)
+    val callbackContext = CallbackContext(invocationContext = context)
+    traceManager.stashFilteredToolSpan(toolContext, poppedSpan("tool"))
+    traceManager.stashModelSpan(callbackContext, poppedSpan("llm_request"))
+
+    traceManager.endInvocation(context)
+
+    assertNull(traceManager.consumeStashedToolSpan(toolContext))
+    assertNull(traceManager.recordStashedModelResponse(callbackContext, partial = false))
+  }
+
+  /** Returns the record of a span of [kind] that is pushed for [context] and popped again. */
+  private fun poppedSpan(kind: String): TraceManager.SpanRecord {
+    val unusedSpanId = traceManager.pushSpan(context, kind)
+    return assertNotNull(traceManager.popSpanRecord(context, kind))
+  }
+
+  private suspend fun eventually(condition: () -> Boolean): Unit =
+    withTimeout(5.seconds) { while (!condition()) delay(5) }
 
   private companion object {
     const val TRACE_ID = "0af7651916cd43dd8448eb211c80319c"

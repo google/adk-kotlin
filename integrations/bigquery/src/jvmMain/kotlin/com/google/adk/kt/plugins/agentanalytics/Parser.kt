@@ -46,14 +46,19 @@ import kotlinx.coroutines.CancellationException
  * truncated to [maxLength] bytes.
  *
  * A parse given an offloader uploads binary parts, and text parts over 32 KiB or [maxLength], and
- * references each upload, with [connectionId] as its authorizer, instead of logging it inline.
+ * references each upload, with [connectionId] as its authorizer, instead of logging it inline. The
+ * uploaded objects are named under [gcsPathPrefix], if it has any path segment.
  */
 internal class Parser(
   private val maxLength: Int,
   private val connectionId: String? = null,
+  gcsPathPrefix: String? = null,
   private val dateProvider: () -> LocalDate = { LocalDate.now(ZoneOffset.UTC) },
   private val uidProvider: () -> String = { UUID.randomUUID().toString().replace("-", "") },
 ) {
+  // Empty, or the normalized prefix and the slash that ends it.
+  private val folderPrefix: String =
+    normalizePathPrefix(gcsPathPrefix).let { if (it.isEmpty()) it else "$it/" }
 
   internal data class ParsedContent(
     val parts: List<JsonNode>,
@@ -407,10 +412,18 @@ internal class Parser(
     return String(utf8, 0, end, UTF_8) + OFFLOADED_SUFFIX
   }
 
-  // `<UTC date>/<trace id>/<span id>_<uid>`, where the uid keeps every parse's objects apart.
-  private fun objectPrefix(traceId: String, spanId: String): String =
-    "${dateProvider()}/${pathSegment(traceId, NO_TRACE)}/${pathSegment(spanId, NO_SPAN)}_" +
-      uidProvider()
+  // `[<prefix>/]<UTC date>/<trace id>/<span id>_<uid>`; the uid keeps every parse's objects apart.
+  private fun objectPrefix(traceId: String, spanId: String): String {
+    val dateFolder = "$folderPrefix${dateProvider()}/"
+    // The trace id closes the folder path, which a hierarchical namespace bounds.
+    val maxTraceBytes =
+      minOf(MAX_TRACE_BYTES, MAX_FOLDER_PATH_BYTES - utf8ByteLength(dateFolder) - 1)
+        .coerceAtLeast(MIN_TRACE_BYTES)
+    val trace = boundedSegment(pathSegment(traceId, NO_TRACE), maxTraceBytes)
+    val span = boundedSegment(pathSegment(spanId, NO_SPAN), MAX_SPAN_BYTES)
+    val uid = boundedSegment(uidProvider(), MAX_UID_BYTES)
+    return "$dateFolder$trace/${span}_$uid"
+  }
 
   // Drops null fields, redacts and bounds the rest.
   private fun serializePartModel(
@@ -556,6 +569,15 @@ internal class Parser(
     private const val INLINE_TEXT_LIMIT_BYTES = 32 * 1024
     private const val MAX_OFFLOADED_PREVIEW_BYTES = 200
 
+    // A hierarchical-namespace bucket caps a folder path, trailing slash included, at 512 bytes.
+    private const val MAX_FOLDER_PATH_BYTES = 512
+    // Bounds on the ids in an object name, which with the folder path keep it under 1024 bytes.
+    private const val MAX_TRACE_BYTES = 128
+    private const val MIN_TRACE_BYTES = 20
+    private const val MAX_SPAN_BYTES = 128
+    private const val MAX_UID_BYTES = 64
+    private const val SEGMENT_HASH_CHARS = 16
+
     private val logger = LoggerFactory.getLogger(Parser::class)
 
     // Object names keep only these characters of the trace and span ids.
@@ -572,6 +594,13 @@ internal class Parser(
 
     private fun pathSegment(id: String, fallback: String): String =
       id.replace(UNSAFE_PATH_CHARS, "_").ifEmpty { fallback }
+
+    // Cuts a [segment] over [maxBytes] and ends it in a hash of the whole, so that it stays unique.
+    private fun boundedSegment(segment: String, maxBytes: Int): String {
+      if (utf8ByteLength(segment) <= maxBytes) return segment
+      val hash = "_" + sha256Hex(segment).take(SEGMENT_HASH_CHARS)
+      return truncateUtf8Prefix(segment, maxBytes - hash.length) + hash
+    }
 
     // Form decoding, so `+` is a space; a malformed escape leaves the text as it was.
     private fun percentDecode(text: String): String =

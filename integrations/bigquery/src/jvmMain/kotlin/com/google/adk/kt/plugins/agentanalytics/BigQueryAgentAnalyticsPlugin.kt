@@ -67,6 +67,8 @@ import kotlin.time.TimeSource
 import kotlin.time.toKotlinDuration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -104,7 +106,7 @@ internal constructor(
   // -1 means unlimited.
   private val maxContentLength =
     if (config.maxContentLength == -1) Int.MAX_VALUE else config.maxContentLength
-  private val parser = Parser(maxContentLength, config.connectionId)
+  private val parser = Parser(maxContentLength, config.connectionId, config.gcsPathPrefix)
   // Shared by every pipeline, so counts outlive a close; seeded, so its keys never change.
   private val drops = DropCounter().apply { add(SETUP_UNAVAILABLE, count = 0) }
   private val pipelineLock = Any()
@@ -163,7 +165,8 @@ internal constructor(
   ): Content {
     if (!config.enabled) return userMessage
     guarded("onUserMessage") {
-      traceManager.ensureInvocationSpan(invocationContext)
+      val job = currentCoroutineContext()[Job]
+      traceManager.openInvocation(invocationContext, job)
       logEvent(EventType.USER_MESSAGE_RECEIVED, invocationContext, userMessage)
 
       for (part in userMessage.parts) {
@@ -195,7 +198,8 @@ internal constructor(
   ): CallbackChoice<Unit, Content> {
     if (!config.enabled) return CallbackChoice.Continue(Unit)
     guarded("beforeRun") {
-      traceManager.ensureInvocationSpan(invocationContext)
+      val job = currentCoroutineContext()[Job]
+      traceManager.openInvocation(invocationContext, job)
       logEvent(
         EventType.INVOCATION_STARTING,
         invocationContext,
@@ -340,7 +344,7 @@ internal constructor(
     } finally {
       traceManager.endInvocation(invocationContext)
     }
-    if (config.flushOnRunEnd) flush()
+    if (config.flushOnRunEnd) guarded("afterRun") { flush() }
   }
 
   override suspend fun onRunError(invocationContext: InvocationContext, error: Throwable) {
@@ -360,7 +364,7 @@ internal constructor(
     } finally {
       traceManager.endInvocation(invocationContext)
     }
-    if (config.flushOnRunEnd) flush()
+    if (config.flushOnRunEnd) guarded("onRunError") { flush() }
   }
 
   override suspend fun beforeAgent(
@@ -402,6 +406,7 @@ internal constructor(
   ): CallbackChoice<LlmRequest, LlmResponse> {
     if (!config.enabled) return CallbackChoice.Continue(request)
     guarded("beforeModel") {
+      traceManager.clearStashedModelSpan(context)
       val generationConfig = request.config
       val llmConfig =
         mapOf(
@@ -448,6 +453,17 @@ internal constructor(
     if (!config.enabled) return response
     guarded("afterModel") {
       val invocationContext = context.invocationContext
+      // The response answers a failed call, so its rows go on the span that the failure stashed.
+      val stashed = traceManager.recordStashedModelResponse(context, response.partial)
+      if (stashed != null) {
+        logEvent(
+          EventType.LLM_RESPONSE,
+          invocationContext,
+          content = response,
+          eventData = recoveredResponseData(stashed, response),
+        )
+        return@guarded
+      }
       val spanId = traceManager.getCurrentSpanId(invocationContext)
       if (spanId != null) traceManager.recordFirstToken(invocationContext, spanId)
       // Read before popSpan drops the record that holds the first-token time.
@@ -484,7 +500,10 @@ internal constructor(
     if (!config.enabled) return CallbackChoice.Continue(Unit)
     guarded("onModelError") {
       val invocationContext = context.invocationContext
-      val popped = traceManager.popSpan(invocationContext, LLM_REQUEST_KIND)
+      val span = traceManager.popSpanRecord(invocationContext, LLM_REQUEST_KIND)
+      // Stashed before the error row is logged, so that a response finds it even if that fails.
+      if (span != null) traceManager.stashModelSpan(context, span)
+      val popped = span?.toRecordData()
       val eventData =
         EventData(
           status = STATUS_ERROR,
@@ -506,6 +525,7 @@ internal constructor(
   ): CallbackChoice<Map<String, Any?>, Map<String, Any?>> {
     if (!config.enabled) return CallbackChoice.Continue(args)
     guarded("beforeTool") {
+      traceManager.clearToolErrorRecorded(context)
       val opId = toolOperationId(context)
       val truncatedArgs = smartTruncate(args, maxContentLength)
       val contentMap =
@@ -536,12 +556,16 @@ internal constructor(
   ): Map<String, Any?> {
     if (!config.enabled) return result
     guarded("afterTool") {
+      // The result answers an error whose row already closed the call, so it gets no row.
+      if (traceManager.consumeToolErrorRecorded(context)) return@guarded
       val invocationContext = context.invocationContext
       traceManager.ensureInvocationSpan(invocationContext)
+      // A filtered-out error row left the call's span stashed for this row to close.
       val popped =
-        releaseToolOperationId(context)?.let {
-          traceManager.popSpan(invocationContext, TOOL_KIND, it)
-        }
+        traceManager.consumeStashedToolSpan(context)
+          ?: releaseToolOperationId(context)?.let {
+            traceManager.popSpan(invocationContext, TOOL_KIND, it)
+          }
       val truncationResult = smartTruncate(result, maxContentLength)
       val contentMap =
         mapOf(
@@ -576,10 +600,11 @@ internal constructor(
     guarded("onToolError") {
       val invocationContext = context.invocationContext
       traceManager.ensureInvocationSpan(invocationContext)
-      val popped =
+      val span =
         releaseToolOperationId(context)?.let {
-          traceManager.popSpan(invocationContext, TOOL_KIND, it)
+          traceManager.popSpanRecord(invocationContext, TOOL_KIND, it)
         }
+      val popped = span?.toRecordData()
       val truncationResult = smartTruncate(args, maxContentLength)
       val contentMap =
         mapOf(
@@ -595,6 +620,12 @@ internal constructor(
           spanIdOverride = popped?.spanId,
           parentSpanIdOverride = popped?.parentSpanId,
         )
+      // Recorded before the error row is logged, so that a result finds it even if that fails.
+      if (isLogged(EventType.TOOL_ERROR)) {
+        traceManager.markToolErrorRecorded(context)
+      } else if (span != null) {
+        traceManager.stashFilteredToolSpan(context, span)
+      }
       logEvent(
         eventType = EventType.TOOL_ERROR,
         invocationContext = invocationContext,
@@ -699,6 +730,21 @@ internal constructor(
     return message?.ifEmpty { null } ?: error::class.simpleName ?: error.javaClass.name
   }
 
+  // Appends [note] to [error], which is already cut to the budget, and cuts the two to it again.
+  private fun withFormatterNote(
+    error: JsonFormatter.SanitizedText?,
+    note: String,
+  ): JsonFormatter.SanitizedText {
+    val combined = if (error == null || error.text.isEmpty()) note else "${error.text}; $note"
+    val text = JsonFormatter.truncate(combined, maxContentLength)
+    return JsonFormatter.SanitizedText(text, error?.isChanged == true || text != combined)
+  }
+
+  // Whether the allowlist and the denylist let rows of [eventType] be logged.
+  private fun isLogged(eventType: String): Boolean =
+    (config.eventAllowlist.isEmpty() || eventType in config.eventAllowlist) &&
+      eventType !in config.eventDenylist
+
   private suspend fun logEvent(
     eventType: String,
     invocationContext: InvocationContext,
@@ -707,8 +753,7 @@ internal constructor(
     isContentPreformatted: Boolean = false,
     eventData: EventData = EventData(),
   ) {
-    if (config.eventAllowlist.isNotEmpty() && !config.eventAllowlist.contains(eventType)) return
-    if (config.eventDenylist.contains(eventType)) return
+    if (!isLogged(eventType)) return
 
     val errorMessage =
       eventData.errorMessage?.let { JsonFormatter.sanitizeText(it, maxContentLength) }
@@ -727,13 +772,8 @@ internal constructor(
         formatterNote = "content_formatter raised $failure"
       }
     }
-    val eventError = errorMessage?.text
-    val errorText =
-      when {
-        formatterNote == null -> eventError
-        eventError.isNullOrEmpty() -> formatterNote
-        else -> "$eventError; $formatterNote"
-      }
+    val loggedError =
+      if (formatterNote == null) errorMessage else withFormatterNote(errorMessage, formatterNote)
 
     if (!ensureTableExistsOnce()) {
       drops.add(SETUP_UNAVAILABLE)
@@ -766,7 +806,7 @@ internal constructor(
         "span_id" to spanId,
         "parent_span_id" to (eventData.parentSpanIdOverride ?: currentSpans.parentSpanId),
         "status" to (eventData.status ?: STATUS_OK),
-        "error_message" to errorText,
+        "error_message" to loggedError?.text,
         "latency_ms" to if (latencyMap != null) mapper.writeValueAsString(latencyMap) else null,
         "attributes" to mapper.writeValueAsString(attributes.node),
         "content_parts" to
@@ -779,7 +819,7 @@ internal constructor(
         "is_truncated" to
           (isContentTruncated ||
             parsed.isTruncated ||
-            errorMessage?.isChanged == true ||
+            loggedError?.isChanged == true ||
             attributes.isTruncated),
       )
 
@@ -1029,6 +1069,21 @@ internal constructor(
       parentSpanIdOverride = popped.parentSpanId ?: traceManager.getCurrentSpanId(invocationContext),
     )
   }
+
+  // The data of a response row for [span], the stashed span of a failed model call.
+  private fun recoveredResponseData(
+    span: TraceManager.ModelSpanData,
+    response: LlmResponse,
+  ): EventData =
+    EventData(
+      errorMessage = if (response.partial) null else response.errorMessage,
+      latency = span.duration,
+      timeToFirstToken = span.timeToFirstToken,
+      modelVersion = response.modelVersion,
+      spanIdOverride = span.spanId,
+      parentSpanIdOverride = span.parentSpanId,
+      extraAttributes = llmResponseAttributes(response),
+    )
 
   private fun getToolOrigin(tool: BaseTool): String =
     when {
