@@ -27,6 +27,7 @@ import com.google.cloud.storage.BlobInfo
 import com.google.cloud.storage.Storage
 import com.google.cloud.storage.Storage.BlobListOption
 import com.google.cloud.storage.StorageException
+import kotlin.time.toKotlinInstant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -91,13 +92,13 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
       )
     }
 
-  private class SaveResult(val blob: GcsBlob, val version: Int)
+  private class VersionedBlob(val blob: GcsBlob, val version: Int)
 
   private fun saveArtifactAndReturnBlob(
     sessionKey: SessionKey,
     filename: String,
     artifact: Part,
-  ): SaveResult {
+  ): VersionedBlob {
     requireNotNull(artifact.inlineData) { "Saveable artifact must have inline data." }
     requireNotNull(artifact.inlineData.data) { "Saveable artifact data must be non-empty." }
 
@@ -107,7 +108,7 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     val blobInfo = BlobInfo.newBuilder(blobId).setContentType(artifact.inlineData.mimeType).build()
 
     try {
-      return SaveResult(
+      return VersionedBlob(
         storageClient.create(
           blobInfo,
           artifact.inlineData.data,
@@ -143,12 +144,8 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
         if (blob?.exists() != true) return@withContext null
         Part(inlineData = Blob(data = blob.getContent(), mimeType = blob.contentType))
       } catch (e: StorageException) {
-        // Log only the exception type, not the throwable or filename: GCS messages embed the blob
-        // path (and thus userId/sessionId/filename), which must not reach the logs.
-        logger.warn {
-          "Failed to load artifact version $versionToLoad from GCS (${e::class.simpleName})"
-        }
-        null
+        if (e.code == 404) return@withContext null
+        throw IllegalStateException("Failed to load an artifact from GCS", e)
       }
     }
 
@@ -156,19 +153,17 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     withContext(Dispatchers.IO) {
       val sessionId =
         requireNotNull(sessionKey.id) { "SessionKey.id is required for GCS artifact operations." }
-      // Extracts the filename from GCS blob names.
-      // - Regular: {appName}/{userId}/{sessionId}/{filename}/{version}
-      // - User:    {appName}/{userId}/user/{filename}/{version}
-      // Index 3 is always the filename in both formats.
+      // A blob is {prefix}{filename}/{version}, and the filename may itself contain "/".
       fun getFilenames(prefix: String, errorMessage: String): Set<String> =
         try {
           storageClient
             .list(bucketName, BlobListOption.prefix(prefix))
             .iterateAll()
             .asSequence()
-            .map { it.name.split("/") }
-            .filter { it.size >= 4 }
-            .map { it[3] }
+            .map {
+              it.name.removePrefix(prefix).substringBeforeLast('/', missingDelimiterValue = "")
+            }
+            .filter { it.isNotEmpty() }
             .toSet()
         } catch (e: StorageException) {
           throw IllegalStateException(errorMessage, e)
@@ -210,22 +205,65 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
   override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> =
     withContext(Dispatchers.IO) { listVersionsSync(sessionKey, filename) }
 
-  private fun listVersionsSync(sessionKey: SessionKey, filename: String): List<Int> {
+  override suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> =
+    withContext(Dispatchers.IO) {
+      listVersionBlobs(sessionKey, filename).map { it.blob.toArtifactVersion(it.version) }
+    }
+
+  override suspend fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int?,
+  ): ArtifactVersion? {
+    if (version == null) return listArtifactVersions(sessionKey, filename).lastOrNull()
+    requireNotNull(sessionKey.id) { "SessionKey.id is required for GCS artifact operations." }
+    if (version < 0) return null
+    return withContext(Dispatchers.IO) {
+      val blob =
+        try {
+          storageClient.get(BlobId.of(bucketName, getBlobName(sessionKey, filename, version)))
+        } catch (e: StorageException) {
+          if (e.code == 404) return@withContext null
+          throw IllegalStateException("Failed to get an artifact version from GCS", e)
+        }
+      blob?.toArtifactVersion(version)
+    }
+  }
+
+  /**
+   * Only a blob named `{prefix}{digits}` holds a version: a further "/" means it belongs to an
+   * artifact nested under this one, such as "a/b/3" when listing "a".
+   */
+  private fun parseVersion(blobName: String, prefix: String): Int? {
+    val suffix = blobName.removePrefix(prefix)
+    return if (suffix.all { it in '0'..'9' }) suffix.toIntOrNull() else null
+  }
+
+  private fun GcsBlob.toArtifactVersion(version: Int): ArtifactVersion =
+    ArtifactVersion(
+      version = version,
+      canonicalUri = "gs://$bucketName/$name",
+      createTime =
+        checkNotNull(createTimeOffsetDateTime) { "GCS returned a blob without a create time." }
+          .toInstant()
+          .toKotlinInstant(),
+      mimeType = contentType,
+    )
+
+  private fun listVersionsSync(sessionKey: SessionKey, filename: String): List<Int> =
+    listVersionBlobs(sessionKey, filename).map { it.version }
+
+  private fun listVersionBlobs(sessionKey: SessionKey, filename: String): List<VersionedBlob> {
     val prefix = getBlobPrefix(sessionKey, filename)
     return try {
       storageClient
         .list(bucketName, BlobListOption.prefix(prefix))
         .iterateAll()
-        .mapNotNull { blob ->
-          val name = blob.name
-          val versionDelimiterIndex = name.lastIndexOf('/')
-          if (versionDelimiterIndex != -1 && versionDelimiterIndex < name.length - 1) {
-            name.substring(versionDelimiterIndex + 1).toIntOrNull()
-          } else {
-            null
-          }
-        }
-        .sorted()
+        .mapNotNull { blob -> parseVersion(blob.name, prefix)?.let { VersionedBlob(blob, it) } }
+        .sortedBy { it.version }
     } catch (e: StorageException) {
       if (e.code == 404) {
         emptyList()
