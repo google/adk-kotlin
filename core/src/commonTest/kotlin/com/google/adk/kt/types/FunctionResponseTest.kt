@@ -22,6 +22,7 @@ import com.google.adk.kt.serialization.adkJson
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlinx.serialization.SerializationException
 
 class FunctionResponseTest {
@@ -35,10 +36,58 @@ class FunctionResponseTest {
         response = mapOf("temperature" to 21, "note" to null),
         id = "call_1",
         scheduling = FunctionResponseScheduling.WHEN_IDLE,
+        parts =
+          listOf(
+            FunctionResponsePart(
+              fileData = FunctionResponseFileData(fileUri = "gs://bucket/map.png")
+            )
+          ),
       )
 
     assertEquals(response.copy(), response.toBuilder().build())
     assertEquals(response.copy(id = "call_2"), response.toBuilder().id("call_2").build())
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun mediaToBuilder_matchesCopy() {
+    val blob =
+      FunctionResponseBlob(
+        mimeType = "image/png",
+        displayName = "chart.png",
+        data = byteArrayOf(1, 2, 3),
+      )
+    val fileData =
+      FunctionResponseFileData(
+        mimeType = "image/png",
+        displayName = "map.png",
+        fileUri = "gs://bucket/map.png",
+      )
+    val part = FunctionResponsePart(inlineData = blob, fileData = fileData)
+
+    assertEquals(blob.copy(), blob.toBuilder().build())
+    assertEquals(fileData.copy(), fileData.toBuilder().build())
+    assertEquals(part.copy(), part.toBuilder().build())
+  }
+
+  @Test
+  fun blobEquals_comparesEveryPropertyAndBytesByContent() {
+    val blob =
+      FunctionResponseBlob(mimeType = "image/png", displayName = "c.png", data = byteArrayOf(1, 2))
+    val same =
+      FunctionResponseBlob(mimeType = "image/png", displayName = "c.png", data = byteArrayOf(1, 2))
+    val changed =
+      listOf(
+        blob.copy(mimeType = "image/jpeg"),
+        blob.copy(displayName = "d.png"),
+        blob.copy(data = byteArrayOf(1, 3)),
+      )
+
+    assertEquals(blob, same)
+    assertEquals(blob.hashCode(), same.hashCode())
+    for (other in changed) {
+      assertNotEquals(blob, other)
+    }
   }
 
   @OptIn(FrameworkInternalApi::class)
@@ -55,6 +104,38 @@ class FunctionResponseTest {
     )
     assertEquals("""{"name":"f","response":{},"id":"c1","scheduling":"SILENT"}""", silentJson)
     assertEquals(silent, adkJson.decodeFromString(FunctionResponse.serializer(), silentJson))
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun serialization_writesPartsOnlyWhenSet() {
+    val withoutParts = FunctionResponse(name = "f")
+    val withParts =
+      withoutParts.copy(
+        parts =
+          listOf(
+            FunctionResponsePart(
+              inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+            ),
+            FunctionResponsePart(
+              fileData = FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://b/c.png")
+            ),
+          )
+      )
+
+    val withPartsJson = adkJson.encodeToString(FunctionResponse.serializer(), withParts)
+
+    assertEquals(
+      """{"name":"f","response":{}}""",
+      adkJson.encodeToString(FunctionResponse.serializer(), withoutParts),
+    )
+    assertEquals(
+      """{"name":"f","response":{},"parts":[""" +
+        """{"inlineData":{"mimeType":"image/png","data":"AQID"}},""" +
+        """{"fileData":{"mimeType":"image/png","fileUri":"gs://b/c.png"}}]}""",
+      withPartsJson,
+    )
+    assertEquals(withParts, adkJson.decodeFromString(FunctionResponse.serializer(), withPartsJson))
   }
 
   @OptIn(FrameworkInternalApi::class)

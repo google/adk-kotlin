@@ -34,9 +34,9 @@ import kotlinx.coroutines.flow.flow
  * A [Model] for OpenAI's Chat Completions API and the endpoints compatible with it, such as Gemini
  * and Vertex AI Model Garden models, xAI's Grok, Groq, Mistral, Together, or a local server.
  *
- * Supports streaming, function calling, structured output, image input, and token usage. A user
- * turn with audio or a non-image file fails with [IllegalArgumentException], and logprobs are not
- * returned.
+ * Supports streaming, function calling, structured output, image and inline WAV or MP3 audio input,
+ * and token usage. A user turn with an audio file or other media fails with
+ * [IllegalArgumentException], and logprobs are not returned.
  */
 class ChatCompletions
 internal constructor(private val client: ChatCompletionsClient, override val name: String) : Model {

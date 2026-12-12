@@ -22,6 +22,7 @@ import com.anthropic.models.messages.Message
 import com.anthropic.models.messages.MessageCreateParams
 import com.anthropic.models.messages.OutputConfig
 import com.anthropic.models.messages.ThinkingConfigAdaptive
+import com.anthropic.models.messages.ToolResultBlockParam
 import com.google.adk.kt.agents.ContextCacheConfig
 import com.google.adk.kt.annotations.ExperimentalContextCachingFeature
 import com.google.adk.kt.models.LlmRequest
@@ -31,6 +32,9 @@ import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -39,6 +43,11 @@ import com.google.adk.kt.types.ThinkingConfig
 import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.hours
 import org.junit.Test
@@ -84,6 +93,150 @@ class AnthropicConvertersTest {
     assertThat(resultText(mapOf("temp" to 21, "unit" to "C")))
       .isEqualTo("""{"temp":21,"unit":"C"}""")
     assertThat(resultText(emptyMap())).isEmpty()
+  }
+
+  @Test
+  fun toMessageCreateParams_marksAToolResultReportingIsErrorAsAnError() {
+    val result = toolResult(mapOf("isError" to true))
+
+    assertThat(result.isError().get()).isTrue()
+  }
+
+  @Test
+  fun toMessageCreateParams_marksAToolResultReportingSnakeCaseIsErrorAsAnError() {
+    val result = toolResult(mapOf("is_error" to true))
+
+    assertThat(result.isError().get()).isTrue()
+  }
+
+  @Test
+  fun toMessageCreateParams_doesNotMarkAToolResultWithIsErrorFalseAsAnError() {
+    val result = toolResult(mapOf("content" to "ok", "isError" to false, "is_error" to false))
+
+    assertThat(result.isError().get()).isFalse()
+  }
+
+  @Test
+  fun toMessageCreateParams_sendsAToolImageAfterTheResultText() {
+    val image =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png", data = DATA))
+
+    val blocks = toolResult(mapOf("title" to "Revenue"), image).blocks()
+
+    assertThat(blocks).hasSize(2)
+    assertThat(blocks[0].asText().text()).isEqualTo("""{"title":"Revenue"}""")
+    val source = blocks[1].asImage().source().asBase64()
+    assertThat(source.mediaType().asString()).isEqualTo("image/png")
+    assertThat(source.data()).isEqualTo("AQID")
+  }
+
+  @Test
+  fun toMessageCreateParams_sendsNoTextBlockBeforeMediaOfAnEmptyResult() {
+    val image =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png", data = DATA))
+
+    val block = toolResult(emptyMap(), image).blocks().single()
+
+    assertThat(block.isImage()).isTrue()
+  }
+
+  @Test
+  fun toMessageCreateParams_sendsAToolPdfAsADocument() {
+    val pdf =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "application/pdf", data = DATA)
+      )
+
+    val block = toolResult(emptyMap(), pdf).blocks().single()
+
+    assertThat(block.asDocument().source().asBase64().data()).isEqualTo("AQID")
+  }
+
+  @Test
+  fun toMessageCreateParams_dropsToolMediaClaudeCannotTake() {
+    val audio =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "audio/wav", data = DATA))
+    val image =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png", data = DATA))
+
+    val block = toolResult(emptyMap(), audio, image).blocks().single()
+
+    assertThat(block.isImage()).isTrue()
+  }
+
+  @Test
+  fun toMessageCreateParams_keepsPlainTextWhenEveryToolAttachmentIsDropped() {
+    val audio =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "audio/wav", data = DATA))
+
+    val content = toolResult(mapOf("duration" to 3), audio).content().get()
+
+    assertThat(content.asString()).isEqualTo("""{"duration":3}""")
+  }
+
+  @Test
+  fun toMessageCreateParams_dropsToolFiles() {
+    val file =
+      FunctionResponsePart(
+        fileData = FunctionResponseFileData(fileUri = "gs://b/a.png", mimeType = "image/png")
+      )
+    val image =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png", data = DATA))
+
+    val block = toolResult(emptyMap(), file, image).blocks().single()
+
+    assertThat(block.isImage()).isTrue()
+  }
+
+  @Test
+  fun toMessageCreateParams_dropsToolMediaOnIsErrorAndWarnsOnce() {
+    val image =
+      FunctionResponsePart(inlineData = FunctionResponseBlob(mimeType = "image/png", data = DATA))
+    val warnings = mutableListOf<String>()
+    val handler =
+      object : Handler() {
+        override fun publish(record: LogRecord?) {
+          if (record?.level == Level.WARNING) warnings.add(record.message)
+        }
+
+        override fun flush() {}
+
+        override fun close() {}
+      }
+    val logger = Logger.getLogger(Claude::class.java.name)
+    warnedToolResultErrorMedia.set(false)
+    logger.addHandler(handler)
+    val first: ToolResultBlockParam
+    val second: ToolResultBlockParam
+    try {
+      first = toolResult(mapOf("isError" to true, "error" to "failed"), image)
+      second = toolResult(mapOf("isError" to true, "error" to "failed again"), image)
+    } finally {
+      logger.removeHandler(handler)
+      warnedToolResultErrorMedia.set(false)
+    }
+
+    assertThat(first.isError().get()).isTrue()
+    assertThat(first.content().get().isString()).isTrue()
+    assertThat(first.content().get().asString()).isEqualTo("""{"isError":true,"error":"failed"}""")
+    assertThat(second.isError().get()).isTrue()
+    assertThat(second.content().get().isString()).isTrue()
+    assertThat(warnings).hasSize(1)
+  }
+
+  @Test
+  fun toMessageCreateParams_dropsToolPdfOnSnakeCaseIsError() {
+    val pdf =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "application/pdf", data = DATA)
+      )
+
+    val result = toolResult(mapOf("is_error" to true, "error" to "bad pdf"), pdf)
+
+    assertThat(result.isError().get()).isTrue()
+    assertThat(result.content().get().isString()).isTrue()
+    assertThat(result.content().get().asString())
+      .isEqualTo("""{"is_error":true,"error":"bad pdf"}""")
   }
 
   @Test
@@ -570,4 +723,33 @@ class AnthropicConvertersTest {
       )
 
   private fun userText(text: String): Content = Content.fromText(Role.USER, text)
+
+  private fun toolResult(
+    response: Map<String, Any?>,
+    vararg parts: FunctionResponsePart,
+  ): ToolResultBlockParam {
+    val result =
+      FunctionResponse(name = "f", response = response, id = "call-1", parts = parts.toList())
+    return LlmRequest(
+        contents =
+          listOf(Content(role = Role.USER, parts = listOf(Part(functionResponse = result))))
+      )
+      .toParams()
+      .messages()
+      .single()
+      .content()
+      .asBlockParams()
+      .single()
+      .asToolResult()
+  }
+
+  /** The blocks of this tool result, asserting it sends blocks rather than a plain string. */
+  private fun ToolResultBlockParam.blocks(): List<ToolResultBlockParam.Content.Block> {
+    assertWithMessage("tool_result content is blocks").that(content().get().isBlocks()).isTrue()
+    return content().get().asBlocks()
+  }
+
+  private companion object {
+    val DATA = byteArrayOf(1, 2, 3)
+  }
 }

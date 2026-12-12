@@ -23,6 +23,8 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.UsageMetadata
@@ -165,7 +167,7 @@ private fun Content.toUserMessages(): List<Message> {
     val fileData = part.fileData
     when {
       partText != null -> text.append(partText)
-      functionResponse != null ->
+      functionResponse != null -> {
         toolResponses.add(
           ToolResponseMessage.ToolResponse(
             functionResponse.id ?: "",
@@ -173,6 +175,12 @@ private fun Content.toUserMessages(): List<Message> {
             Json.toJsonString(functionResponse.response),
           )
         )
+        // A tool response carries only JSON, so the tool's media follows it in the user message.
+        functionResponse.parts?.forEach { attached ->
+          attached.inlineData?.toMedia()?.let(media::add)
+          attached.fileData?.toMedia()?.let(media::add)
+        }
+      }
       inlineData != null -> inlineData.toMedia()?.let { media.add(it) }
       fileData != null -> fileData.toMedia()?.let { media.add(it) }
     }
@@ -250,17 +258,27 @@ private fun Media.toPart(): Part? {
   }
 }
 
+private fun Blob.toMedia(): Media? = inlineMedia(mimeType, data)
+
+private fun FunctionResponseBlob.toMedia(): Media? = inlineMedia(mimeType, data)
+
+private fun FileData.toMedia(): Media? = fileMedia(mimeType, fileUri)
+
+private fun FunctionResponseFileData.toMedia(): Media? = fileMedia(mimeType, fileUri)
+
 // Media parsing skips a part with an unparseable MIME type or URI rather than throwing, which also
 // keeps a signed file URI or MIME string out of any exception message.
-private fun Blob.toMedia(): Media? {
+private fun inlineMedia(mimeType: String?, data: ByteArray?): Media? {
   val mime = mimeType?.toMimeTypeOrNull() ?: return null
   val bytes = data ?: return null
   return Media(mime, ByteArrayResource(bytes))
 }
 
-private fun FileData.toMedia(): Media? {
+private fun fileMedia(mimeType: String?, fileUri: String?): Media? {
   val mime = mimeType?.toMimeTypeOrNull() ?: return null
-  val uri = fileUri?.let { runCatching { URI.create(it) }.getOrNull() } ?: return null
+  val uri =
+    fileUri?.takeIf { it.isNotBlank() }?.let { runCatching { URI.create(it) }.getOrNull() }
+      ?: return null
   return Media(mime, uri)
 }
 

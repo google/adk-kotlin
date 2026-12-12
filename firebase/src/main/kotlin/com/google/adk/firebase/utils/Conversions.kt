@@ -32,6 +32,9 @@ import com.google.adk.kt.types.FunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart as AdkFunctionResponsePart
 import com.google.adk.kt.types.GoogleMaps
 import com.google.adk.kt.types.GoogleSearch
 import com.google.adk.kt.types.GroundingMetadata
@@ -530,13 +533,96 @@ internal class Conversions {
 
   fun toFirebaseFunctionResponse(functionResponse: FunctionResponse): FunctionResponsePart =
     with(functionResponse) {
-      FunctionResponsePart(name = name, response = serializeResponse(response), id = id)
+      val media = parts.orEmpty()
+      val firebaseMedia = toFirebaseMedia(media)
+      val dropped =
+        media.sumOf { listOfNotNull(it.inlineData, it.fileData).size } - firebaseMedia.size
+      if (dropped > 0) {
+        logger.warn {
+          "Function response media missing data, URI or MIME type is dropped (count: $dropped)"
+        }
+      }
+      FunctionResponsePart(
+        name = name,
+        response = serializeResponse(response),
+        id = id,
+        parts = firebaseMedia,
+      )
     }
+
+  /**
+   * Converts the media a tool attached to its response, skipping any without the data, URI or MIME
+   * type Firebase requires: history keeps the response, so a throw would fail every later request.
+   * Pure so it can be asserted directly -- the logging sink is an Android stub in unit tests.
+   */
+  internal fun toFirebaseMedia(media: List<AdkFunctionResponsePart>): List<FirebasePart> =
+    media.flatMap { part ->
+      listOfNotNull(
+        part.inlineData?.toFirebaseInlineDataOrNull(),
+        part.fileData?.toFirebaseFileDataOrNull(),
+      )
+    }
+
+  private fun FunctionResponseBlob.toFirebaseInlineDataOrNull(): InlineDataPart? {
+    val bytes = data ?: return null
+    val mime = mimeType ?: return null
+    val name = displayName
+    return if (name != null) {
+      InlineDataPart(inlineData = bytes, mimeType = mime, displayName = name)
+    } else {
+      InlineDataPart(inlineData = bytes, mimeType = mime)
+    }
+  }
+
+  private fun FunctionResponseFileData.toFirebaseFileDataOrNull(): FileDataPart? {
+    val uri = fileUri ?: return null
+    val mime = mimeType ?: return null
+    return FileDataPart(uri = uri, mimeType = mime)
+  }
 
   fun toAdkFunctionResponse(functionResponsePart: FunctionResponsePart): FunctionResponse =
     with(functionResponsePart) {
-      FunctionResponse(name = name, response = deserializeResponse(response), id = id)
+      val media = toAdkFunctionResponseMedia(parts)
+      val dropped = parts.size - media.size
+      if (dropped > 0) {
+        logger.warn {
+          "Function response parts other than inline data and files are dropped (count: $dropped)"
+        }
+      }
+      FunctionResponse(
+        name = name,
+        response = deserializeResponse(response),
+        id = id,
+        // Null when empty, as on a FunctionResponse built without media.
+        parts = media.ifEmpty { null },
+      )
     }
+
+  /**
+   * Converts the inline data and files inside a Firebase function response, skipping any other
+   * part, such as the bitmap Firebase decodes an inline image into. Pure so it can be asserted
+   * directly -- the logging sink is an Android stub in unit tests.
+   */
+  internal fun toAdkFunctionResponseMedia(
+    parts: List<FirebasePart>
+  ): List<AdkFunctionResponsePart> = parts.mapNotNull { part ->
+    when (part) {
+      is InlineDataPart ->
+        AdkFunctionResponsePart(
+          inlineData =
+            FunctionResponseBlob(
+              data = part.inlineData,
+              mimeType = part.mimeType,
+              displayName = part.displayName,
+            )
+        )
+      is FileDataPart ->
+        AdkFunctionResponsePart(
+          fileData = FunctionResponseFileData(fileUri = part.uri, mimeType = part.mimeType)
+        )
+      else -> null
+    }
+  }
 
   fun toFirebaseTool(tool: Tool): FirebaseTool? =
     with(tool) {

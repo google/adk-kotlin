@@ -54,6 +54,8 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -66,9 +68,12 @@ import kotlin.time.Duration.Companion.hours
 
 private val logger = LoggerFactory.getLogger(Claude::class)
 
-// Each warning is logged once per process, as Python's `warnings.warn` shows it once.
+// Each warning is logged once per process, since every request repeats the config and history.
 private val warnedThinkingLevel = AtomicBoolean()
 private val warnedSampling = AtomicBoolean()
+private val warnedToolResultMedia = AtomicBoolean()
+private val warnedToolResultFile = AtomicBoolean()
+internal val warnedToolResultErrorMedia = AtomicBoolean()
 
 /**
  * A Vertex AI resource name, read as the Python ADK reads it; groups 1 to 3 are the project,
@@ -364,7 +369,10 @@ private fun Content.toMessageParam(toolUseIds: ToolUseIds): MessageParam? {
 }
 
 /** The MIME type without parameters, in lower case. */
-private fun Blob.mediaType(): String? = mimeType?.substringBefore(';')?.trim()?.lowercase()
+private fun String.normalizedMediaType(): String? =
+  substringBefore(';').trim().lowercase().ifEmpty { null }
+
+private fun Blob.mediaType(): String? = mimeType?.normalizedMediaType()
 
 private fun String.isImageOrPdf(): Boolean = startsWith("image/") || this == PDF_MEDIA_TYPE
 
@@ -393,14 +401,7 @@ private fun Part.toContentBlockParam(toolUseIds: ToolUseIds): ContentBlockParam?
           .input(JsonValue.from(call.args))
           .build()
       )
-    response != null ->
-      ContentBlockParam.ofToolResult(
-        ToolResultBlockParam.builder()
-          .toolUseId(toolUseIds.forResult(response.id, response.name))
-          .content(response.response.toToolResultText())
-          .isError(false)
-          .build()
-      )
+    response != null -> ContentBlockParam.ofToolResult(response.toToolResultBlock(toolUseIds))
     blob != null -> blob.toMediaBlock()
     // Code execution from another model is sent as text, as the Python ADK does.
     code != null -> ContentBlockParam.ofText("Code:```python\n${code.code.orEmpty()}\n```")
@@ -437,24 +438,102 @@ private fun Part.toThinkingBlock(): ContentBlockParam? {
  */
 private fun Blob.toMediaBlock(): ContentBlockParam {
   val bytes = requireNotNull(data) { "An image or PDF part for Claude needs its data inline." }
-  val mediaType = mediaType()
-  return when {
-    mediaType == PDF_MEDIA_TYPE ->
-      ContentBlockParam.ofDocument(DocumentBlockParam.Source.ofBase64(bytes.toBase64()))
+  return bytes.toBase64MediaBlock(
+    mediaType(),
+    image = { ContentBlockParam.ofImage(it) },
+    document = { ContentBlockParam.ofDocument(it) },
+  )
+    ?: throw IllegalArgumentException(
+      "Unsupported media for Claude; it takes JPEG, PNG, GIF, and WebP images and PDF documents."
+    )
+}
+
+/**
+ * Wraps these bytes in the block [image] or [document] builds, or returns null for a [mediaType]
+ * Claude does not take. Message content and tool results take the same media in different types.
+ */
+private fun <T> ByteArray.toBase64MediaBlock(
+  mediaType: String?,
+  image: (ImageBlockParam.Source) -> T,
+  document: (DocumentBlockParam.Source) -> T,
+): T? =
+  when {
+    mediaType == PDF_MEDIA_TYPE -> document(DocumentBlockParam.Source.ofBase64(toBase64()))
     mediaType != null && mediaType in IMAGE_MEDIA_TYPES ->
-      ContentBlockParam.ofImage(
+      image(
         ImageBlockParam.Source.ofBase64(
           Base64ImageSource.builder()
-            .data(bytes.toBase64())
+            .data(toBase64())
             .mediaType(Base64ImageSource.MediaType.of(mediaType))
             .build()
         )
       )
-    else ->
-      throw IllegalArgumentException(
-        "Unsupported media for Claude; it takes JPEG, PNG, GIF, and WebP images and PDF documents."
-      )
+    else -> null
   }
+
+/**
+ * Converts a function response to a `tool_result`: its text alone, or the text followed by the
+ * images and PDFs the tool attached. Media on an error result and other unsupported attachments are
+ * dropped rather than failing every later request, since the response stays in the history.
+ */
+private fun FunctionResponse.toToolResultBlock(toolUseIds: ToolUseIds): ToolResultBlockParam {
+  val text = response.toToolResultText()
+  // An MCP tool result reports a failed call with `isError`, or `is_error` in snake_case dumps.
+  val isError = response["isError"] == true || response["is_error"] == true
+  val media =
+    if (isError) {
+      if (
+        parts.orEmpty().any { it.inlineData != null || it.fileData != null } &&
+          warnedToolResultErrorMedia.compareAndSet(false, true)
+      ) {
+        logger.warn {
+          "Claude drops media attached to error function responses; error tool results take text" +
+            " only."
+        }
+      }
+      emptyList()
+    } else {
+      parts.orEmpty().mapNotNull { it.toToolResultMedia() }
+    }
+  val builder =
+    ToolResultBlockParam.builder().toolUseId(toolUseIds.forResult(id, name)).isError(isError)
+  if (media.isEmpty()) {
+    builder.content(text)
+  } else {
+    val leadingText =
+      listOfNotNull(text.ifEmpty { null }?.let { ToolResultBlockParam.Content.Block.ofText(it) })
+    builder.contentOfBlocks(leadingText + media)
+  }
+  return builder.build()
+}
+
+/**
+ * This attachment as a tool result block, or null to drop it: with a warning for media Claude
+ * cannot take or a file, and silently for one without inline data and a MIME type.
+ */
+private fun FunctionResponsePart.toToolResultMedia(): ToolResultBlockParam.Content.Block? {
+  val blob = inlineData
+  val bytes = blob?.data
+  val mediaType = blob?.mimeType?.normalizedMediaType()
+  if (bytes == null || mediaType == null) {
+    if (fileData?.fileUri != null && warnedToolResultFile.compareAndSet(false, true)) {
+      logger.warn { "Claude drops files attached to function responses; send the data inline." }
+    }
+    return null
+  }
+  val block =
+    bytes.toBase64MediaBlock(
+      mediaType,
+      image = { ToolResultBlockParam.Content.Block.ofImage(it) },
+      document = { ToolResultBlockParam.Content.Block.ofDocument(it) },
+    )
+  if (block == null && warnedToolResultMedia.compareAndSet(false, true)) {
+    logger.warn {
+      "Claude drops function-response media of type $mediaType; a tool result takes only JPEG," +
+        " PNG, GIF, and WebP images and PDFs."
+    }
+  }
+  return block
 }
 
 private fun ByteArray.toBase64(): String = Base64.getEncoder().encodeToString(this)

@@ -33,6 +33,9 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.LiveServerSessionResumptionUpdate
@@ -670,6 +673,41 @@ class EventSerializationTest {
     assertEquals(TurnCompleteReason.NEED_MORE_INPUT, event.turnCompleteReason)
     assertEquals(InteractionStatus.IN_PROGRESS, event.interactionStatus)
     assertEquals("live-1", event.liveSessionId)
+  }
+
+  @Test
+  fun event_functionResponsePartsInSnakeCase_decodeLikeCamelCase() {
+    // The snake_case shape other ADK SDKs store a function response's media in, bytes as base64.
+    val json =
+      """{"id":"e1","author":"user","timestamp":1730874845000,"content":{"role":"user",""" +
+        """"parts":[{"function_response":{"id":"call-1","name":"render_chart","response":{},""" +
+        """"parts":[{"inline_data":{"mime_type":"image/png","display_name":"c.png",""" +
+        """"data":"AQID"}},{"file_data":{"mime_type":"application/pdf","display_name":"r.pdf",""" +
+        """"file_uri":"gs://b/report.pdf"}}]}}]}}"""
+
+    val event = adkJson.decodeFromString(Event.serializer(), json)
+
+    assertEquals(
+      listOf(
+        FunctionResponsePart(
+          inlineData =
+            FunctionResponseBlob(
+              mimeType = "image/png",
+              displayName = "c.png",
+              data = byteArrayOf(1, 2, 3),
+            )
+        ),
+        FunctionResponsePart(
+          fileData =
+            FunctionResponseFileData(
+              mimeType = "application/pdf",
+              displayName = "r.pdf",
+              fileUri = "gs://b/report.pdf",
+            )
+        ),
+      ),
+      event.content?.parts?.single()?.functionResponse?.parts,
+    )
   }
 
   @Test

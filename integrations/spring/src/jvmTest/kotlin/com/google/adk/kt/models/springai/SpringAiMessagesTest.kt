@@ -23,6 +23,9 @@ import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -446,6 +449,79 @@ class SpringAiMessagesTest {
   }
 
   @Test
+  fun request_functionResponseWithMedia_sendsItInAUserMessageAfterTheToolResponse() {
+    val chart = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+
+    val messages =
+      toolTurn(functionResponse("call-1", FunctionResponsePart(inlineData = chart)))
+        .toSpringAiPrompt(null)
+        .instructions
+
+    assertThat(messages).hasSize(2)
+    assertThat(messages[0]).isInstanceOf(ToolResponseMessage::class.java)
+    val media = (messages[1] as UserMessage).media.single()
+    assertThat(media.mimeType.toString()).isEqualTo("image/png")
+    assertThat(media.dataAsByteArray).isEqualTo(chart.data)
+  }
+
+  @Test
+  fun request_functionResponsesWithMediaBesideText_sendTheMediaInPartOrder() {
+    val chart =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1))
+      )
+    val photo =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/jpeg", data = byteArrayOf(2))
+      )
+    val request =
+      LlmRequest(
+        contents =
+          listOf(
+            Content(
+              role = Role.USER,
+              parts =
+                listOf(
+                  Part(functionResponse = functionResponse("call-1", chart)),
+                  Part(text = "Compare them."),
+                  Part(functionResponse = functionResponse("call-2", photo)),
+                ),
+            )
+          )
+      )
+
+    val messages = request.toSpringAiPrompt(null).instructions
+
+    assertThat(messages).hasSize(2)
+    assertThat((messages[0] as ToolResponseMessage).responses.map { it.id() })
+      .containsExactly("call-1", "call-2")
+      .inOrder()
+    val user = messages[1] as UserMessage
+    assertThat(user.text).isEqualTo("Compare them.")
+    assertThat(user.media.map { it.mimeType.toString() })
+      .containsExactly("image/png", "image/jpeg")
+      .inOrder()
+  }
+
+  @Test
+  fun request_functionResponseWithAFileAndUnreadableMedia_sendsOnlyTheFile() {
+    val file = FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://b/chart.png")
+    val unreadable = FunctionResponseBlob(mimeType = "not a mime", data = byteArrayOf(1))
+    val response =
+      functionResponse(
+        "call-1",
+        FunctionResponsePart(fileData = file),
+        FunctionResponsePart(inlineData = unreadable),
+      )
+
+    val messages = toolTurn(response).toSpringAiPrompt(null).instructions
+
+    // Spring stores a URI-constructed medium's data as its String form.
+    assertThat(messages.filterIsInstance<UserMessage>().flatMap { it.media }.map { it.data })
+      .containsExactly("gs://b/chart.png")
+  }
+
+  @Test
   fun toolCall_malformedArgumentsJson_throwsWithoutLeakingArguments() {
     val toolCall = AssistantMessage.ToolCall("call-1", "function", "getWeather", "{\"city\"")
     val assistant = AssistantMessage.builder().content("").toolCalls(listOf(toolCall)).build()
@@ -592,6 +668,17 @@ class SpringAiMessagesTest {
     assertThat(assistant.media).hasSize(1)
     assertThat(assistant.media.single().mimeType.toString()).isEqualTo("image/png")
   }
+
+  /** The answer to call [id] with an empty JSON response and [parts] attached. */
+  private fun functionResponse(id: String, vararg parts: FunctionResponsePart) =
+    FunctionResponse(id = id, name = "render", parts = parts.toList())
+
+  /** A request whose only turn is the user turn answering a call with [response]. */
+  private fun toolTurn(response: FunctionResponse) =
+    LlmRequest(
+      contents =
+        listOf(Content(role = Role.USER, parts = listOf(Part(functionResponse = response))))
+    )
 
   /** The Anthropic SDK usage object that Spring AI's Anthropic provider reports as native usage. */
   private fun anthropicUsage(
