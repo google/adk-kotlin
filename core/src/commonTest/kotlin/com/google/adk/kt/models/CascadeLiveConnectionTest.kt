@@ -235,6 +235,179 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
+  fun identicalBlockingCallsInOneResponse_bothRun() =
+    runBlocking<Unit> {
+      val calledWith = mutableListOf<Map<String, Any?>>()
+      val tokyo = mapOf("city" to "Tokyo")
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(
+              callsResponse(
+                Part(functionCall = weatherCall("fc-1", tokyo)),
+                Part(functionCall = weatherCall("fc-2", tokyo)),
+              )
+            ),
+            listOf(modelText(ANSWER)),
+          )
+        )
+
+      val run = runCascade(reasoner, FakeStt(), FakeTts(), tools = listOf(weatherTool(calledWith)))
+
+      assertThat(calledWith).containsExactly(tokyo, tokyo)
+      assertThat(run.session.events.flatMap { it.functionResponses() }.map { it.id })
+        .containsExactly("fc-1", "fc-2")
+      assertThat(reasoner.requests.last().replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:get_weather",
+          "call:get_weather",
+          "response:get_weather",
+          "response:get_weather",
+        )
+        .inOrder()
+    }
+
+  @Test
+  fun identicalNonBlockingCallsInOneResponse_runOnceAndReplayOnce() =
+    runBlocking<Unit> {
+      val calledWith = mutableListOf<Map<String, Any?>>()
+      val research =
+        object : BaseTool("research_topic", "Researches a topic.") {
+          override val behavior = Behavior.NON_BLOCKING
+
+          override fun declaration() = FunctionDeclaration(name = name, description = description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            calledWith += args
+            return ANSWER
+          }
+        }
+      // Equal by value, not by identity, as two calls parsed from one response are.
+      fun args() = mapOf("topic" to "", "days" to listOf(1, 2), "scope" to mapOf("depth" to 1))
+      val first =
+        Part(
+          functionCall = FunctionCall(id = "fc-1", name = "research_topic", args = args()),
+          thoughtSignature = byteArrayOf(1, 2),
+        )
+      val repeat =
+        Part(functionCall = FunctionCall(id = "fc-2", name = "research_topic", args = args()))
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(callsResponse(first, repeat)), listOf(modelText(ANSWER))))
+
+      runLiveWith(reasoner, listOf(research)) {
+        say(UTTERANCE)
+        val answer = awaitSent()
+        awaitSpoken(ANSWER)
+
+        assertThat(answer.parts.mapNotNull { it.functionResponse?.id }).containsExactly("fc-1")
+      }
+
+      // Checked after the run, which waits for its background tools.
+      assertThat(calledWith).containsExactly(args())
+      assertThat(reasoner.requests).hasSize(2)
+      val afterTheAnswer = reasoner.requests[1]
+      assertThat(afterTheAnswer.replayed())
+        .containsExactly("user:$UTTERANCE", "call:research_topic", "response:research_topic")
+        .inOrder()
+      // The kept call is the first, which carries the response's thought signature.
+      assertThat(afterTheAnswer.contents[1].parts).containsExactly(first)
+    }
+
+  @Test
+  fun identicalNonBlockingCallsInOneResponse_emitOneCallThenTurnComplete() =
+    runBlocking<Unit> {
+      val tokyo = mapOf("city" to "Tokyo")
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(
+              callsResponse(
+                Part(functionCall = weatherCall("fc-1", tokyo)),
+                Part(functionCall = weatherCall("fc-2", tokyo)),
+              )
+            )
+          )
+        )
+      val connection = connect(reasoner, request = nonBlockingWeatherRequest())
+
+      connection.sendContent(user(UTTERANCE))
+      val callTurn = connection.drainTurn()
+      val callTurnEnd = connection.drainTurn()
+      val conversation = connection.conversation()
+      connection.closeSession()
+
+      assertThat(callTurn.last().content?.parts?.mapNotNull { it.functionCall?.id })
+        .containsExactly("fc-1")
+      assertThat(callTurnEnd.single().turnComplete).isTrue()
+      assertThat(conversation.flatMap { it.parts }.mapNotNull { it.functionCall?.id })
+        .containsExactly("fc-1")
+    }
+
+  @Test
+  fun nonBlockingCallsWithDifferentArgumentsInOneResponse_allRun() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(
+              callsResponse(
+                Part(functionCall = weatherCall("fc-1", mapOf("city" to "Tokyo"))),
+                Part(functionCall = weatherCall("fc-2", mapOf("city" to "Paris"))),
+              )
+            )
+          )
+        )
+      val connection = connect(reasoner, request = nonBlockingWeatherRequest())
+
+      connection.sendContent(user(UTTERANCE))
+      val callTurn = connection.drainTurn()
+      val conversation = connection.conversation()
+      connection.closeSession()
+
+      assertThat(callTurn.last().content?.parts?.mapNotNull { it.functionCall?.id })
+        .containsExactly("fc-1", "fc-2")
+        .inOrder()
+      assertThat(conversation.flatMap { it.parts }.mapNotNull { it.functionCall?.id })
+        .containsExactly("fc-1", "fc-2")
+        .inOrder()
+    }
+
+  @Test
+  fun identicalNonBlockingCallsInTwoResponses_bothRun() =
+    runBlocking<Unit> {
+      val tokyo = mapOf("city" to "Tokyo")
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("get_weather", tokyo, id = "fc-1")),
+            listOf(call("get_weather", tokyo, id = "fc-2")),
+          )
+        )
+      val connection = connect(reasoner, request = nonBlockingWeatherRequest())
+
+      connection.sendContent(user(UTTERANCE))
+      val firstCallId = connection.drainTurn().callId()
+      connection.awaitTurn()
+      connection.sendRealtime(audio(FOLLOW_UP))
+      val secondCallId = connection.drainTurn().callId()
+      val conversation = connection.conversation()
+      connection.closeSession()
+
+      assertThat(listOf(firstCallId, secondCallId)).containsExactly("fc-1", "fc-2").inOrder()
+      assertThat(conversation.flatMap { it.parts }.mapNotNull { it.functionCall?.id })
+        .containsExactly("fc-1", "fc-2")
+        .inOrder()
+    }
+
+  private fun weatherCall(id: String, args: Map<String, Any?>) =
+    FunctionCall(id = id, name = "get_weather", args = args)
+
+  /** A reasoner response holding [parts], such as several calls. */
+  private fun callsResponse(vararg parts: Part) =
+    LlmResponse(content = Content(role = Role.MODEL, parts = parts.toList()))
+
+  @Test
   fun thoughts_areNotSpoken() =
     runBlocking<Unit> {
       val tts = FakeTts()

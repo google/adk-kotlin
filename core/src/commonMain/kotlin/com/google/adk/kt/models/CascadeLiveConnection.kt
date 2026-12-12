@@ -664,6 +664,30 @@ internal class CascadeLiveConnection(
     return copy(functionCall = call.copy(id = FunctionCall.generateId()))
   }
 
+  /**
+   * Returns these calls without a call to a non-blocking tool whose name and arguments equal an
+   * earlier call's, since each copy would start its own background run. The first copy is kept
+   * because a Gemini 3 model signs only the first call of a response.
+   */
+  private fun List<Part>.withoutRepeats(): List<Part> {
+    val distinct =
+      withIndex()
+        .distinctBy { (i, part) ->
+          val call = part.functionCall
+          // Key blocking calls by index to keep every copy; maps and lists compare by value.
+          if (call != null && call.name in nonBlockingTools) call.name to call.args else i
+        }
+        .map { it.value }
+    val dropped = size - distinct.size
+    if (dropped > 0) {
+      logger.info {
+        "Dropped $dropped repeated non-blocking ${if (dropped == 1) "call" else "calls"} from a " +
+          "model response."
+      }
+    }
+    return distinct
+  }
+
   override suspend fun sendRealtime(input: RealtimeInput) =
     withContext(serial) {
       if (closed) return@withContext
@@ -964,7 +988,7 @@ internal class CascadeLiveConnection(
         val functionCalls =
           Content(
             role = Role.MODEL,
-            parts = call.content?.parts.orEmpty().mapNotNull { it.withCallId() },
+            parts = call.content?.parts.orEmpty().mapNotNull { it.withCallId() }.withoutRepeats(),
           )
         contents.add(turnOutputAt++, functionCalls)
         awaitedCalls +=

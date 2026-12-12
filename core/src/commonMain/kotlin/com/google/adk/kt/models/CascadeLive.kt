@@ -29,10 +29,11 @@ import kotlinx.coroutines.flow.Flow
  *
  * In a live run, the user's audio goes to [stt], each recognized user turn and tool response is
  * sent to [model] as an ordinary request over the conversation so far, and [model]'s text is spoken
- * by [tts], if set; tools and instructions apply unchanged. A response to a non-blocking call
- * follows its [scheduling][com.google.adk.kt.types.FunctionResponse.scheduling]: a silent response
- * is only added to the conversation, and an interrupting response stops a reply in progress when
- * [tts] is set.
+ * by [tts], if set; tools and instructions apply unchanged. Identical calls to a non-blocking tool
+ * in one [model] response run once, and a response to a non-blocking call follows its
+ * [scheduling][com.google.adk.kt.types.FunctionResponse.scheduling]: a silent response is only
+ * added to the conversation, and an interrupting response stops a reply in progress when [tts] is
+ * set.
  *
  * @param model The text model that performs reasoning. It must accept a function call followed by
  *   other input before the call's response (which happens when the user speaks while a long-running
