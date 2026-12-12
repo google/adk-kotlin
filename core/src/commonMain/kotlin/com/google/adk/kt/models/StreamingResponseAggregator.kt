@@ -17,6 +17,8 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.logging.Logger
+import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.types.CitationMetadata
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
@@ -26,6 +28,7 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.PartialArg
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.UsageMetadata
+import kotlin.jvm.JvmOverloads
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -40,7 +43,17 @@ import kotlinx.coroutines.sync.withLock
  * aggregated [LlmResponse] containing all parts in the order they were received by the aggregator.
  */
 @FrameworkInternalApi
-class StreamingResponseAggregator {
+class StreamingResponseAggregator
+internal constructor(private val dedupByModelId: Boolean, private val logger: Logger) {
+
+  /**
+   * @param dedupByModelId whether the final response keeps only the first function call per
+   *   model-provided ID and logs a warning when a dropped call differs from the kept one. Pass
+   *   false for a provider that identifies a call by its position, so two calls with one ID are two
+   *   calls. Calls without a model-provided ID are always kept.
+   */
+  @JvmOverloads constructor(dedupByModelId: Boolean = true) : this(dedupByModelId, defaultLogger)
+
   private val mutex = Mutex()
   private var lastResponse: LlmResponse? = null
   private var usageMetadata: UsageMetadata? = null
@@ -132,7 +145,9 @@ class StreamingResponseAggregator {
       if (partsSequence.isEmpty()) {
         null
       } else {
-        Content(role = Role.MODEL, parts = partsSequence.toList())
+        val parts =
+          if (dedupByModelId) partsSequence.withoutRepeatedModelIds() else partsSequence.toList()
+        Content(role = Role.MODEL, parts = parts)
       }
 
     LlmResponse(
@@ -370,7 +385,33 @@ class StreamingResponseAggregator {
   private fun Part.isStreamTerminator(): Boolean =
     text?.isEmpty() == true && this == Part(text = "", thought = thought)
 
+  private fun List<Part>.withoutRepeatedModelIds(): List<Part> {
+    val firstById = mutableMapOf<String, FunctionCall>()
+    var differing = 0
+    val kept = filter { part ->
+      val call = part.functionCall
+      val id = call?.id
+      if (id == null || id.startsWith(FunctionCall.ADK_FUNCTION_CALL_ID_PREFIX)) return@filter true
+      val first = firstById[id]
+      if (first == null) {
+        firstById[id] = call
+        return@filter true
+      }
+      if (first.name != call.name || first.args != call.args) differing++
+      false
+    }
+    // An identical repeat loses nothing; a different call under a kept ID won't run.
+    if (differing > 0) {
+      logger.warn {
+        "Dropped $differing function call(s) that share a model-provided ID with a different call."
+      }
+    }
+    return kept
+  }
+
   private companion object {
+    val defaultLogger = LoggerFactory.getLogger(StreamingResponseAggregator::class)
+
     // Possessive: java.util.regex would recurse once per character and overflow on a long key.
     val JSON_PATH_TOKEN =
       Regex(

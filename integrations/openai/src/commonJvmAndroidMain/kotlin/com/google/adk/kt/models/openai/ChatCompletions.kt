@@ -98,7 +98,8 @@ internal constructor(private val client: ChatCompletionsClient, override val nam
     val chatRequest = request.toChatCompletionRequest(name)
     logger.debug { "Chat Completions request: ${request.contents.size} contents, stream=$stream" }
     if (stream) {
-      val aggregator = StreamingResponseAggregator()
+      // A Chat Completions call is identified by its index, so two calls with one ID are two calls.
+      val aggregator = StreamingResponseAggregator(dedupByModelId = false)
       val state = ChatCompletionsStreamState()
       // Only content goes out as a partial; the finish reason and usage arrive on the aggregate.
       suspend fun forward(partials: List<LlmResponse>) {

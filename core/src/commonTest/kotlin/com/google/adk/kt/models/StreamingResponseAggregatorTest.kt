@@ -19,6 +19,8 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.logging.Level
+import com.google.adk.kt.logging.SafeLogger
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
@@ -939,6 +941,160 @@ class StreamingResponseAggregatorTest {
   }
 
   @Test
+  fun callRepeatingAModelId_keepsTheFirst() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+    val first = FunctionCall(name = "send_email", args = mapOf("to" to "ann"), id = "call-1")
+    val other = FunctionCall(name = "send_sms", args = mapOf("to" to "cid"), id = "call-2")
+    val repeat = FunctionCall(name = "notify", args = mapOf("to" to "bob"), id = "call-1")
+
+    val unused1 = aggregator.processResponse(createFcResp(first))
+    val unused2 = aggregator.processResponse(createFcResp(other))
+    val unused3 = aggregator.processResponse(createFcResp(repeat))
+    val unused4 = aggregator.processResponse(createResp("Sent."))
+    val finalResp = aggregator.aggregate()
+
+    val parts = finalResp?.content?.parts
+    assertEquals(listOf("send_email()", "send_sms()", "Sent."), partsIn(finalResp))
+    assertEquals(first, parts?.get(0)?.functionCall)
+    assertEquals(other, parts?.get(1)?.functionCall)
+  }
+
+  @Test
+  fun streamedCallRepeatingAModelId_keepsTheFirst() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(
+          createPartialFc("get_weather", "$.city", "Paris", willContinue = true).copy(id = "call-1")
+        )
+      )
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val unused3 =
+      aggregator.processResponse(
+        createFcResp(
+          createPartialFc("get_weather", "$.city", "Rome", willContinue = true).copy(id = "call-1")
+        )
+      )
+    val unused4 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    val call = finalResp?.content?.parts?.single()?.functionCall
+    assertEquals("call-1", call?.id)
+    assertEquals(mapOf("city" to "Paris"), call?.args)
+  }
+
+  @Test
+  fun completeCallRepeatingTheOpenCallsModelId_keepsTheStreamedCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(
+          createPartialFc("get_weather", "$.city", "Paris", willContinue = true).copy(id = "call-1")
+        )
+      )
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(
+          FunctionCall(name = "get_weather", args = mapOf("city" to "Rome"), id = "call-1")
+        )
+      )
+    val finalResp = aggregator.aggregate()
+
+    val call = finalResp?.content?.parts?.single()?.functionCall
+    assertEquals("call-1", call?.id)
+    assertEquals(mapOf("city" to "Paris"), call?.args)
+  }
+
+  @Test
+  fun identicalCallsWithoutModelIds_areKept() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 = aggregator.processResponse(createFcResp(FunctionCall(name = "roll_dice")))
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall(name = "roll_dice")))
+    val finalResp = aggregator.aggregate()
+
+    val ids = finalResp?.content?.parts?.map { it.functionCall?.id }
+    assertEquals(2, ids?.size)
+    assertEquals(2, ids?.toSet()?.size)
+  }
+
+  @Test
+  fun identicalCallsWithTheSameClientId_areKept() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+    val call = FunctionCall(name = "roll_dice", id = FunctionCall.generateId())
+
+    val unused1 = aggregator.processResponse(createFcResp(call))
+    val unused2 = aggregator.processResponse(createFcResp(call))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("roll_dice()", "roll_dice()"), partsIn(finalResp))
+  }
+
+  @Test
+  fun withoutDedup_keepsCallsRepeatingAModelId() = runBlocking {
+    val logger = RecordingLogger()
+    val aggregator = StreamingResponseAggregator(dedupByModelId = false, logger)
+    val call = FunctionCall(name = "send_email", args = mapOf("to" to "ann"), id = "call-1")
+
+    val unused1 = aggregator.processResponse(createFcResp(call))
+    val unused2 = aggregator.processResponse(createFcResp(call.copy(args = mapOf("to" to "bob"))))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("send_email()", "send_email()"), partsIn(finalResp))
+    assertEquals(emptyList(), logger.warnings)
+  }
+
+  @Test
+  fun differentCallsRepeatingAModelId_logOneWarningWithTheirCount() = runBlocking {
+    val logger = RecordingLogger()
+    val aggregator = StreamingResponseAggregator(dedupByModelId = true, logger)
+    val call = FunctionCall(name = "send_email", args = mapOf("to" to "ann"), id = "call-1")
+
+    val unused1 = aggregator.processResponse(createFcResp(call))
+    val unused2 = aggregator.processResponse(createFcResp(call.copy(args = mapOf("to" to "bob"))))
+    val unused3 = aggregator.processResponse(createFcResp(call.copy(name = "notify")))
+    val unused4 = aggregator.processResponse(createFcResp(call))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("send_email()"), partsIn(finalResp))
+    assertEquals(
+      listOf("Dropped 2 function call(s) that share a model-provided ID with a different call."),
+      logger.warnings,
+    )
+  }
+
+  @Test
+  fun identicalCallsRepeatingAModelId_logNoWarning() = runBlocking {
+    val logger = RecordingLogger()
+    val aggregator = StreamingResponseAggregator(dedupByModelId = true, logger)
+    val call = FunctionCall(name = "send_email", args = mapOf("to" to "ann"), id = "call-1")
+
+    repeat(3) {
+      val unused = aggregator.processResponse(createFcResp(call))
+    }
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("send_email()"), partsIn(finalResp))
+    assertEquals(emptyList(), logger.warnings)
+  }
+
+  @Test
+  fun callsWithoutRepeatedModelIds_logNoWarning() = runBlocking {
+    val logger = RecordingLogger()
+    val aggregator = StreamingResponseAggregator(dedupByModelId = true, logger)
+
+    val unused1 =
+      aggregator.processResponse(createFcResp(FunctionCall(name = "get_weather", id = "call-1")))
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall(name = "roll_dice")))
+    val unused3 = aggregator.processResponse(createFcResp(FunctionCall(name = "roll_dice")))
+    val unused4 = aggregator.aggregate()
+
+    assertEquals(emptyList(), logger.warnings)
+  }
+
+  @Test
   fun streamedFunctionCall_capturesThoughtSignature() = runBlocking {
     val aggregator = StreamingResponseAggregator()
     val signature = byteArrayOf(9, 8, 7)
@@ -1674,5 +1830,15 @@ class StreamingResponseAggregatorTest {
         listOf(PartialArg(jsonPath = jsonPath, value = PartialArgValue.StringValue(stringValue))),
       willContinue = willContinue,
     )
+  }
+}
+
+/** Keeps the warnings logged, so a test can check what the aggregator reports. */
+private class RecordingLogger : SafeLogger() {
+  override val name = "RecordingLogger"
+  val warnings = mutableListOf<String>()
+
+  override fun doLog(level: Level, cause: Throwable?, msg: () -> String) {
+    if (level == Level.WARN) warnings += msg()
   }
 }
