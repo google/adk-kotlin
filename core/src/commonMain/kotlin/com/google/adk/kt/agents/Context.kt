@@ -75,8 +75,10 @@ import kotlin.reflect.KType
 import kotlin.reflect.typeOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -1323,6 +1325,59 @@ open class Context(
   /** The job of the node attempt this context belongs to, or null outside a node activation. */
   internal val activationJob: Job?
     get() = nodeState?.activationJob
+
+  /**
+   * Parent job for work this context's tool starts outside its own coroutine, such as calls through
+   * `InteropContextView`, once [runToolCall] runs the tool; null before.
+   */
+  @Volatile
+  internal var toolCallJob: Job? = null
+    private set
+
+  /**
+   * Runs [block], a call of this context's tool. Work under [toolCallJob], such as the tool's calls
+   * through `InteropContextView`, is canceled as soon as the call is canceled, even while the tool
+   * blocks its thread, and keeps running if the call ends otherwise, so a tool need not await it.
+   */
+  internal suspend fun <T> runToolCall(block: suspend () -> T): T {
+    val callJob = currentCoroutineContext()[Job]
+    // Not callJob's child: that would make the call wait for calls the tool didn't await.
+    val job = SupervisorJob()
+    toolCallJob = job
+    val link = Job(callJob)
+    link.invokeOnCompletion { cause ->
+      if (cause != null) job.cancel(cause as? CancellationException)
+    }
+    val result =
+      try {
+        block()
+      } catch (e: NodeInterruptedException) {
+        // Keep a pause on a cancelled call so LiveStreamingTools records it once the node paused.
+        finishToolCall(link, callJob, job, rethrowCancel = false)
+        throw e
+      } catch (t: Throwable) {
+        finishToolCall(link, callJob, job)
+        throw t
+      }
+    finishToolCall(link, callJob, job)
+    return result
+  }
+
+  /** Detaches [link] and cancels [job] if [callJob] became inactive before [link] was notified. */
+  private fun finishToolCall(
+    link: CompletableJob,
+    callJob: Job?,
+    job: Job,
+    rethrowCancel: Boolean = true,
+  ) {
+    link.complete()
+    try {
+      callJob?.ensureActive()
+    } catch (e: CancellationException) {
+      job.cancel(e)
+      if (rethrowCancel) throw e
+    }
+  }
 
   companion object {
     internal fun buildNodePath(parentPath: String?, name: String, runId: String): String =
