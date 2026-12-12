@@ -19,12 +19,14 @@ package com.google.adk.kt.runners;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.adk.kt.agents.CallbackContext;
 import com.google.adk.kt.agents.InvocationContext;
 import com.google.adk.kt.agents.ResumabilityConfig;
 import com.google.adk.kt.apps.App;
 import com.google.adk.kt.artifacts.InMemoryArtifactService;
 import com.google.adk.kt.events.Event;
 import com.google.adk.kt.interop.AsyncJavaHelpers;
+import com.google.adk.kt.interop.BaseFuturePlugin;
 import com.google.adk.kt.interop.BasePublisherAgent;
 import com.google.adk.kt.memory.InMemoryMemoryService;
 import com.google.adk.kt.plugins.PluginManager;
@@ -34,14 +36,18 @@ import com.google.adk.kt.sessions.SessionKey;
 import com.google.adk.kt.sessions.SessionNotFoundException;
 import com.google.adk.kt.types.Content;
 import com.google.common.collect.ImmutableList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.reactivestreams.Publisher;
+import org.reactivestreams.Subscription;
 
 /**
  * Calls the runner constructors from Java: the overloads from before {@code autoCreateSession}
- * still compile and still create missing sessions, and the new parameter can be passed.
+ * still compile and still create missing sessions, the new parameter can be passed, and a Java
+ * plugin built on {@link BaseFuturePlugin} is notified when an agent fails.
  */
 @RunWith(JUnit4.class)
 public final class RunnerJavaInteropTest {
@@ -60,6 +66,55 @@ public final class RunnerJavaInteropTest {
     protected Publisher<Event> runAsyncImplJava(InvocationContext context) {
       return AsyncJavaHelpers.publisherOf(ImmutableList.of());
     }
+  }
+
+  /** An agent whose first requested event is an error. */
+  private static final class FailingAgent extends BasePublisherAgent {
+    FailingAgent() {
+      super("failing");
+    }
+
+    @Override
+    protected Publisher<Event> runAsyncImplJava(InvocationContext context) {
+      return subscriber ->
+          subscriber.onSubscribe(
+              new Subscription() {
+                @Override
+                public void request(long n) {
+                  subscriber.onError(new IllegalStateException("agent boom"));
+                }
+
+                @Override
+                public void cancel() {}
+              });
+    }
+  }
+
+  @Test
+  public void baseFuturePlugin_onAgentErrorAsync_observesAFailingAgentsError() {
+    AtomicReference<Throwable> seen = new AtomicReference<>();
+    BaseFuturePlugin plugin =
+        new BaseFuturePlugin("recorder") {
+          @Override
+          protected CompletableFuture<Void> onAgentErrorAsync(
+              CallbackContext context, Throwable error) {
+            seen.set(error);
+            return CompletableFuture.completedFuture(null);
+          }
+        };
+    InMemoryRunner runner =
+        new InMemoryRunner(
+            new FailingAgent(),
+            APP_NAME,
+            new InMemorySessionService(),
+            new InMemoryArtifactService(),
+            new InMemoryMemoryService(),
+            ImmutableList.of(plugin));
+
+    IllegalStateException error = assertThrows(IllegalStateException.class, () -> run(runner));
+
+    assertThat(error).hasMessageThat().isEqualTo("agent boom");
+    assertThat(seen.get()).isSameInstanceAs(error);
   }
 
   @Test

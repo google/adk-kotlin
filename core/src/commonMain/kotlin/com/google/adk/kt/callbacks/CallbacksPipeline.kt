@@ -241,27 +241,39 @@ internal suspend fun runAfterRunCallbacksPipeline(
   }
 
 /**
- * Executes the [OnRunErrorCallback] pipeline over the provided callbacks.
- *
- * Notification-only and best-effort: every callback is invoked in order regardless of return value,
- * and a callback that throws is logged and skipped so the remaining callbacks still run. The error
- * being reported is never suppressed here; the caller decides whether to re-raise it.
+ * Runs [notify] for each callback, best-effort: a callback that throws is logged under [hook] and
+ * skipped so the remaining callbacks still run, and a [CancellationException] is re-raised. The
+ * error being reported is never suppressed here; the caller decides whether to re-raise it.
  */
+private suspend fun <T : Callback> runErrorNotificationCallbacks(
+  callbacks: Iterable<T>,
+  hook: String,
+  notify: suspend (T) -> Unit,
+): Unit = withCoroutineSpanCurrent {
+  for (callback in callbacks) {
+    try {
+      notify(callback)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      logger.error(e) { "[${callback.name}] Error during '$hook' callback" }
+    }
+  }
+}
+
+/** Notifies the [OnRunErrorCallback]s best-effort; see [runErrorNotificationCallbacks]. */
 internal suspend fun runOnRunErrorCallbacksPipeline(
   callbacks: Iterable<OnRunErrorCallback>,
   context: InvocationContext,
   error: Throwable,
-): Unit = withCoroutineSpanCurrent {
-  for (callback in callbacks) {
-    try {
-      callback.call(context, error)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      logger.error(e) { "[${callback.name}] Error during 'onRunError' callback" }
-    }
-  }
-}
+): Unit = runErrorNotificationCallbacks(callbacks, "onRunError") { it.call(context, error) }
+
+/** Notifies the [OnAgentErrorCallback]s best-effort; see [runErrorNotificationCallbacks]. */
+internal suspend fun runOnAgentErrorCallbacksPipeline(
+  callbacks: Iterable<OnAgentErrorCallback>,
+  context: CallbackContext,
+  error: Throwable,
+): Unit = runErrorNotificationCallbacks(callbacks, "onAgentError") { it.call(context, error) }
 
 /**
  * Executes the [OnUserMessageCallback] pipeline over the provided callbacks.

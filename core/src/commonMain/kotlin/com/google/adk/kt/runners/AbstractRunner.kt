@@ -1513,6 +1513,6 @@ abstract class AbstractRunner : Runner {
  * the original's cause for a copy of a copy. Builds without that recovery keep the same object, and
  * first() or take(n) are never copied.
  */
-private fun Throwable.isCopyOf(stop: Throwable): Boolean =
+internal fun Throwable.isCopyOf(stop: Throwable): Boolean =
   this === stop ||
     (this::class == stop::class && (cause === stop || (stop.cause != null && cause === stop.cause)))

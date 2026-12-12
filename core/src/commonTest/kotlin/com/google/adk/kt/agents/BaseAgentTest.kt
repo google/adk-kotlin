@@ -21,6 +21,8 @@ import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.plugins.Plugin
+import com.google.adk.kt.plugins.PluginManager
 import com.google.adk.kt.telemetry.Telemetry
 import com.google.adk.kt.telemetry.TelemetryAttributes
 import com.google.adk.kt.testing.DummyTracer
@@ -28,12 +30,18 @@ import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.testHttpBearerConfig
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.workflow.NodeInterruptedException
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -207,6 +215,269 @@ class BaseAgentTest {
     } finally {
       Telemetry.resetTracer()
     }
+  }
+
+  @Test
+  fun runAsync_whenAgentFails_notifiesOnAgentErrorThenReRaises() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val failure = RuntimeException("agent crashed")
+    val agent = CrashingAgent(crashError = failure)
+
+    val thrown =
+      assertFailsWith<RuntimeException> { agent.runAsync(contextWith(agent, plugin)).toList() }
+
+    assertSame(failure, thrown)
+    assertEquals(1, plugin.agentErrors.size)
+    assertEquals("crash_agent", plugin.agentErrors[0].first)
+    assertSame(failure, plugin.agentErrors[0].second)
+  }
+
+  @Test
+  fun runAsync_whenAgentFails_skipsAfterAgent() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent = CrashingAgent(crashError = RuntimeException("agent crashed"))
+
+    assertFailsWith<RuntimeException> { agent.runAsync(contextWith(agent, plugin)).toList() }
+
+    assertFalse(plugin.afterAgentCalled)
+  }
+
+  @Test
+  fun runAsync_whenBeforeAgentCallbackFails_notifiesOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent =
+      object :
+        BaseAgent(
+          name = "good_agent",
+          beforeAgentCallbacks =
+            listOf(BeforeAgentCallback { throw RuntimeException("before boom") }),
+        ) {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = emptyFlow()
+      }
+
+    val thrown =
+      assertFailsWith<RuntimeException> { agent.runAsync(contextWith(agent, plugin)).toList() }
+
+    assertEquals("before boom", thrown.message)
+    assertEquals(1, plugin.agentErrors.size)
+    assertEquals("good_agent", plugin.agentErrors[0].first)
+    assertFalse(plugin.afterAgentCalled)
+  }
+
+  @Test
+  fun runAsync_whenAfterAgentCallbackFails_notifiesOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent =
+      object :
+        BaseAgent(
+          name = "good_agent",
+          afterAgentCallbacks = listOf(AfterAgentCallback { throw RuntimeException("after boom") }),
+        ) {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = emptyFlow()
+      }
+
+    val thrown =
+      assertFailsWith<RuntimeException> { agent.runAsync(contextWith(agent, plugin)).toList() }
+
+    assertEquals("after boom", thrown.message)
+    assertEquals(1, plugin.agentErrors.size)
+    assertEquals("good_agent", plugin.agentErrors[0].first)
+  }
+
+  @Test
+  fun runAsync_whenAgentSucceeds_doesNotNotifyOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent = SuccessEmittingAgent()
+
+    val events = agent.runAsync(contextWith(agent, plugin)).toList()
+
+    assertTrue(events.isNotEmpty())
+    assertTrue(plugin.agentErrors.isEmpty())
+    assertTrue(plugin.afterAgentCalled)
+  }
+
+  @Test
+  fun runAsync_whenAgentCancels_doesNotNotifyOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent = CrashingAgent(crashError = CancellationException("cancelled"))
+
+    assertFailsWith<CancellationException> { agent.runAsync(contextWith(agent, plugin)).toList() }
+
+    assertTrue(plugin.agentErrors.isEmpty())
+  }
+
+  @Test
+  fun runLive_whenAgentFails_notifiesOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent = CrashingAgent(crashError = RuntimeException("agent crashed"))
+
+    assertFailsWith<RuntimeException> { agent.runLive(contextWith(agent, plugin)).toList() }
+
+    assertEquals(1, plugin.agentErrors.size)
+    assertEquals("crash_agent", plugin.agentErrors[0].first)
+  }
+
+  @Test
+  fun runAsync_whenOnAgentErrorPluginThrows_notifiesLaterPluginsAndRethrowsAgentError() =
+    runBlocking {
+      val failure = IllegalStateException("boom")
+      val agent = CrashingAgent(crashError = failure)
+      val calls = mutableListOf<String>()
+      val throwingPlugin =
+        object : Plugin {
+          override val name = "throwing_on_agent_error"
+
+          override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+            calls.add("throwing")
+            throw RuntimeException("plugin failed")
+          }
+        }
+      var secondPluginSaw: Throwable? = null
+      val recordingPlugin =
+        object : Plugin {
+          override val name = "recording_on_agent_error"
+
+          override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+            calls.add("recording")
+            secondPluginSaw = error
+          }
+        }
+      val thrown =
+        assertFailsWith<IllegalStateException> {
+          agent.runAsync(contextWith(agent, throwingPlugin, recordingPlugin)).toList()
+        }
+
+      assertEquals("boom", thrown.message)
+      assertEquals(listOf("throwing", "recording"), calls)
+      assertSame(failure, secondPluginSaw)
+    }
+
+  @Test
+  fun runAsync_whenDownstreamCollectorThrows_doesNotNotifyOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent = SuccessEmittingAgent()
+    val collectorFailure = IllegalStateException("collector boom")
+
+    val thrown =
+      assertFailsWith<IllegalStateException> {
+        agent.runAsync(contextWith(agent, plugin)).collect { throw collectorFailure }
+      }
+
+    assertSame(collectorFailure, thrown)
+    assertTrue(plugin.agentErrors.isEmpty())
+  }
+
+  @Test
+  fun runAsync_whenAgentPausesForInput_doesNotNotifyOnAgentError() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val agent = CrashingAgent(crashError = NodeInterruptedException())
+
+    assertFailsWith<NodeInterruptedException> {
+      agent.runAsync(contextWith(agent, plugin)).toList()
+    }
+
+    assertTrue(plugin.agentErrors.isEmpty())
+  }
+
+  @Test
+  fun runAsync_whenCleanupThrowsAfterAnEarlyStop_notifiesOnAgentErrorOnce() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val cleanupFailure = IllegalStateException("cleanup")
+    val agent =
+      object : BaseAgent(name = "cleanup_agent") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
+          try {
+            emit(Event(author = name, invocationId = context.invocationId))
+            emit(Event(author = name, invocationId = context.invocationId))
+          } finally {
+            throw cleanupFailure
+          }
+        }
+      }
+
+    val thrown =
+      assertFailsWith<IllegalStateException> { agent.runAsync(contextWith(agent, plugin)).first() }
+
+    assertSame(cleanupFailure, thrown)
+    assertEquals(1, plugin.agentErrors.size)
+    assertSame(cleanupFailure, plugin.agentErrors[0].second)
+  }
+
+  @Test
+  fun runAsync_whenASubAgentFails_notifiesOnAgentErrorForEachEnclosingAgent() = runBlocking {
+    val plugin = AgentErrorTrackingPlugin()
+    val failure = RuntimeException("agent crashed")
+    val sequential =
+      SequentialAgent(name = "seq", subAgents = listOf(CrashingAgent(crashError = failure)))
+
+    val thrown =
+      assertFailsWith<RuntimeException> {
+        sequential.runAsync(contextWith(sequential, plugin)).toList()
+      }
+
+    assertSame(failure, thrown)
+    assertEquals(listOf("crash_agent", "seq"), plugin.agentErrors.map { it.first })
+    assertSame(failure, plugin.agentErrors[0].second)
+    assertSame(failure, plugin.agentErrors[1].second)
+  }
+
+  @Test
+  fun runAsync_whenAgentRethrowsACopyOfTheCollectorsException_doesNotNotifyOnAgentError() =
+    runBlocking {
+      val plugin = AgentErrorTrackingPlugin()
+      val agent =
+        object : BaseAgent(name = "copier") {
+          override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
+            try {
+              emit(Event(author = name, invocationId = context.invocationId))
+            } catch (e: IllegalStateException) {
+              // A same-class copy caused by the original, as kotlinx's stack-trace recovery makes.
+              throw IllegalStateException(e.message, e)
+            }
+          }
+        }
+
+      assertFailsWith<IllegalStateException> {
+        agent.runAsync(contextWith(agent, plugin)).collect {
+          throw IllegalStateException("collector boom")
+        }
+      }
+
+      assertTrue(plugin.agentErrors.isEmpty())
+    }
+}
+
+/** Builds a [testInvocationContext] whose plugin manager holds [plugins]. */
+private fun contextWith(agent: BaseAgent, vararg plugins: Plugin): InvocationContext =
+  testInvocationContext(agent = agent).copy(pluginManager = PluginManager(plugins.toList()))
+
+/** An agent whose async and live work both raise [crashError]. */
+private class CrashingAgent(private val crashError: Throwable) : BaseAgent(name = "crash_agent") {
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow { throw crashError }
+
+  override fun runLiveImpl(context: InvocationContext): Flow<Event> = flow { throw crashError }
+}
+
+/** An agent that emits one event and completes successfully. */
+private class SuccessEmittingAgent : BaseAgent(name = "good_agent") {
+  override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
+    emit(Event(author = name, invocationId = context.invocationId))
+  }
+}
+
+/** Records the agents reported to [onAgentError] and whether [afterAgent] ran. */
+private class AgentErrorTrackingPlugin : Plugin {
+  override val name = "agent_error_tracker"
+  val agentErrors = mutableListOf<Pair<String, Throwable>>()
+  var afterAgentCalled = false
+
+  override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+    agentErrors.add(context.agent.name to error)
+  }
+
+  override suspend fun afterAgent(context: CallbackContext): CallbackChoice<Unit, Content> {
+    afterAgentCalled = true
+    return CallbackChoice.Continue(Unit)
   }
 }
 

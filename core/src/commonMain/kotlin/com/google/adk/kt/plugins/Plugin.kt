@@ -136,6 +136,17 @@ interface Plugin : AutoCloseable {
   suspend fun afterAgent(context: CallbackContext): CallbackChoice<Unit, Content> =
     CallbackChoice.Continue(Unit)
 
+  /**
+   * Called when an agent, or a before- or after-agent callback for it, throws; not on cancellation,
+   * a pause for input, or a failure downstream of the agent such as in [onEvent]. Each enclosing
+   * agent the error escapes reports it too, and the error is rethrown once every plugin has been
+   * notified. A failure thrown from this hook is logged and the remaining plugins still run.
+   *
+   * @param context The context of the agent call that failed.
+   * @param error The exception that escaped the agent's execution.
+   */
+  suspend fun onAgentError(context: CallbackContext, error: Throwable) {}
+
   // Model-level callbacks
 
   /**
