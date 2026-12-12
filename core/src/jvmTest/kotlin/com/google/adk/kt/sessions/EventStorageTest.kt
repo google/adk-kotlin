@@ -38,8 +38,11 @@ import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.testApiKeyConfig
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.Part
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -189,6 +192,29 @@ class EventStorageTest {
       RequestCredentialArgs("call-1", config),
       listOf(reloaded).findCredentialRequest("req-1", mapOf("call-1" to listOf(config))),
     )
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class, SecretAccess::class)
+  fun forStorage_functionResponseMedia_survivesAReload() {
+    val response =
+      FunctionResponse(
+        name = "render_chart",
+        id = "call-1",
+        parts =
+          listOf(
+            FunctionResponsePart(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))),
+            FunctionResponsePart(
+              fileData = FileData(mimeType = "image/png", fileUri = "gs://b/c.png")
+            ),
+          ),
+      )
+    val event = Event(author = "user", content = userMessage(Part(functionResponse = response)))
+
+    // Written and read back as a session store does.
+    val json = adkSecretRevealingJson.encodeToString(Event.serializer(), event.forStorage())
+
+    assertEquals(event, adkJson.decodeFromString(Event.serializer(), json))
   }
 
   @Test

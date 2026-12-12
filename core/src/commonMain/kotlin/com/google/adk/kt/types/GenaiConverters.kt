@@ -36,6 +36,9 @@ import com.google.genai.kotlin.types.FunctionCall as GenAiFunctionCall
 import com.google.genai.kotlin.types.FunctionCallingConfig as GenAiFunctionCallingConfig
 import com.google.genai.kotlin.types.FunctionDeclaration as GenAiFunctionDeclaration
 import com.google.genai.kotlin.types.FunctionResponse as GenAiFunctionResponse
+import com.google.genai.kotlin.types.FunctionResponseBlob as GenAiFunctionResponseBlob
+import com.google.genai.kotlin.types.FunctionResponseFileData as GenAiFunctionResponseFileData
+import com.google.genai.kotlin.types.FunctionResponsePart as GenAiFunctionResponsePart
 import com.google.genai.kotlin.types.GenerateContentConfig as GenAiGenerateContentConfig
 import com.google.genai.kotlin.types.GenerateContentResponse as GenAiGenerateContentResponse
 import com.google.genai.kotlin.types.GenerateContentResponsePromptFeedback as GenAiGenerateContentResponsePromptFeedback
@@ -309,6 +312,7 @@ internal fun GenAiFunctionResponse.fromGenaiSdk(): FunctionResponse =
     response = response?.mapValues { it.value.toAny() } ?: emptyMap(),
     id = id,
     scheduling = scheduling?.toKt(),
+    parts = parts?.map { it.fromGenaiSdk() },
   )
 
 /** Converts an ADK [FunctionResponse] to a [GenAiFunctionResponse] for the GenAI SDK. */
@@ -318,6 +322,45 @@ internal fun FunctionResponse.toGenaiSdk(): GenAiFunctionResponse =
     response = response.mapValues { it.value.toJsonElement() },
     id = id,
     scheduling = scheduling?.toGenaiSdk(),
+    parts = parts?.map { it.toGenaiSdk() },
+  )
+
+// --- FunctionResponsePart ---
+/**
+ * Converts a [GenAiFunctionResponsePart] from the GenAI SDK to an ADK [FunctionResponsePart]. The
+ * SDK orders the media fields differently from [Blob] and [FileData], so every argument is named.
+ */
+private fun GenAiFunctionResponsePart.fromGenaiSdk(): FunctionResponsePart =
+  FunctionResponsePart(
+    inlineData =
+      inlineData?.let {
+        Blob(mimeType = it.mimeType, displayName = it.displayName, data = it.data)
+      },
+    fileData =
+      fileData?.let {
+        FileData(mimeType = it.mimeType, displayName = it.displayName, fileUri = it.fileUri)
+      },
+  )
+
+/** Converts an ADK [FunctionResponsePart] to a [GenAiFunctionResponsePart] for the GenAI SDK. */
+private fun FunctionResponsePart.toGenaiSdk(): GenAiFunctionResponsePart =
+  GenAiFunctionResponsePart(
+    inlineData =
+      inlineData?.let {
+        GenAiFunctionResponseBlob(
+          mimeType = it.mimeType,
+          displayName = it.displayName,
+          data = it.data,
+        )
+      },
+    fileData =
+      fileData?.let {
+        GenAiFunctionResponseFileData(
+          mimeType = it.mimeType,
+          displayName = it.displayName,
+          fileUri = it.fileUri,
+        )
+      },
   )
 
 // --- GenerateContentConfig ---

@@ -35,10 +35,23 @@ class FunctionResponseTest {
         response = mapOf("temperature" to 21, "note" to null),
         id = "call_1",
         scheduling = FunctionResponseScheduling.WHEN_IDLE,
+        parts = listOf(FunctionResponsePart(fileData = FileData(fileUri = "gs://bucket/map.png"))),
       )
 
     assertEquals(response.copy(), response.toBuilder().build())
     assertEquals(response.copy(id = "call_2"), response.toBuilder().id("call_2").build())
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun partToBuilder_withBothFieldsSet_matchesCopy() {
+    val part =
+      FunctionResponsePart(
+        inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1, 2, 3)),
+        fileData = FileData(mimeType = "image/png", fileUri = "gs://bucket/map.png"),
+      )
+
+    assertEquals(part.copy(), part.toBuilder().build())
   }
 
   @OptIn(FrameworkInternalApi::class)
@@ -55,6 +68,38 @@ class FunctionResponseTest {
     )
     assertEquals("""{"name":"f","response":{},"id":"c1","scheduling":"SILENT"}""", silentJson)
     assertEquals(silent, adkJson.decodeFromString(FunctionResponse.serializer(), silentJson))
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun serialization_writesPartsOnlyWhenSet() {
+    val withoutParts = FunctionResponse(name = "f")
+    val withParts =
+      withoutParts.copy(
+        parts =
+          listOf(
+            FunctionResponsePart(
+              inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+            ),
+            FunctionResponsePart(
+              fileData = FileData(mimeType = "image/png", fileUri = "gs://b/c.png")
+            ),
+          )
+      )
+
+    val withPartsJson = adkJson.encodeToString(FunctionResponse.serializer(), withParts)
+
+    assertEquals(
+      """{"name":"f","response":{}}""",
+      adkJson.encodeToString(FunctionResponse.serializer(), withoutParts),
+    )
+    assertEquals(
+      """{"name":"f","response":{},"parts":[""" +
+        """{"inlineData":{"mimeType":"image/png","data":"AQID"}},""" +
+        """{"fileData":{"mimeType":"image/png","fileUri":"gs://b/c.png"}}]}""",
+      withPartsJson,
+    )
+    assertEquals(withParts, adkJson.decodeFromString(FunctionResponse.serializer(), withPartsJson))
   }
 
   @OptIn(FrameworkInternalApi::class)
