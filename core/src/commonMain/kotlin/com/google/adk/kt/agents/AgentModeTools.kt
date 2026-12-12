@@ -123,6 +123,17 @@ internal class FinishTaskTool(taskAgent: LlmAgent) :
             " finish_task by itself once the delegated result is available."
       )
 
+    /**
+     * The response to a live `finish_task` call made in the same message as a call whose result
+     * arrives later, such as a streaming or non-blocking tool's.
+     */
+    val RUNNING_CALL_REJECTED_RESPONSE: Map<String, Any?> =
+      mapOf(
+        "error" to
+          "finish_task was ignored because another call from the same message is still running." +
+            " Call finish_task again by itself once you no longer need its result."
+      )
+
     private const val DESCRIPTION =
       "Signal that this agent has completed its delegated task. Call this when you have finished" +
         " your delegated task."
@@ -259,17 +270,20 @@ internal fun taskDelegationsIn(event: Event, tools: Map<String, BaseTool>): List
 }
 
 /**
- * Returns this event with any `finish_task` response replaced by an error: a round that delegated
- * has not finished its task yet, so the model calls `finish_task` again later.
+ * Returns this event with any `finish_task` response replaced by [rejection]: a round that
+ * delegated, or whose message left a call running, has not finished its task yet, so the model
+ * calls `finish_task` again later.
  */
-internal fun Event.withFinishTaskRejected(): Event {
+internal fun Event.withFinishTaskRejected(
+  rejection: Map<String, Any?> = FinishTaskTool.REJECTED_RESPONSE
+): Event {
   val content = content ?: return this
   if (content.parts.none { it.functionResponse?.name == FinishTaskTool.NAME }) return this
   val parts =
     content.parts.map { part ->
       val response = part.functionResponse
       if (response?.name != FinishTaskTool.NAME) part
-      else part.copy(functionResponse = response.copy(response = FinishTaskTool.REJECTED_RESPONSE))
+      else part.copy(functionResponse = response.copy(response = rejection))
     }
   return copy(content = content.copy(parts = parts))
 }

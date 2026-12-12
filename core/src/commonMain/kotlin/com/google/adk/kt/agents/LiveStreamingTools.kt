@@ -447,6 +447,16 @@ internal class LiveStreamingTools(
   }
 
   /**
+   * Whether call [callId] started a stream that has not begun yet, as one started by the message
+   * being answered. A repeat answered "already running" started none.
+   */
+  fun streamsFor(callId: String): Boolean =
+    active.load().any { call ->
+      // An earlier stream that reused the id is already running, so it does not count.
+      !call.inBackground && call.callId == callId && !call.job.isActive && !call.job.isCompleted
+    }
+
+  /**
    * The ids of the background calls still running or whose queued answers are not yet sent, which a
    * history keeps until they are answered.
    */

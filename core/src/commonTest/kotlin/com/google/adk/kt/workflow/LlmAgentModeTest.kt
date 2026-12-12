@@ -2463,6 +2463,30 @@ class LlmAgentModeTest {
   }
 
   @Test
+  fun taskMode_node_finishBesideANonBlockingCall_finishesTheTask() = runBlocking {
+    // Arrange: only a live run waits for a non-blocking call, so a turn-based finish still counts.
+    val notify = nonBlockingTool("notify") { "sent" }
+    val writer =
+      LlmAgent(
+        name = "writer",
+        model =
+          ModeScriptedModel(
+            calls("notify" to emptyMap(), "finish_task" to mapOf("result" to "written"))
+          ),
+        description = "Does writer.",
+        tools = listOf(notify),
+        mode = AgentMode.TASK,
+      )
+    val capture = ModeCaptureNode()
+
+    // Act
+    val unused = runWorkflow("write", Edge(Start, writer), Edge(writer, capture))
+
+    // Assert
+    assertEquals(mapOf("result" to "written"), capture.received)
+  }
+
+  @Test
   fun taskMode_finishWithoutADefaultedField_fillsOnlyTheNodeOutput() = runBlocking {
     // Arrange
     val schema =

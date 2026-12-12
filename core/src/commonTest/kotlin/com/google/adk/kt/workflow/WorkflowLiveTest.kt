@@ -69,6 +69,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.LiveServerGoAway
 import com.google.adk.kt.types.Part
@@ -865,7 +866,8 @@ class WorkflowLiveTest {
   @Test
   fun taskNode_startedByRunNode_finishingWithABackgroundCallRunning_stopsTheCallAndFinishes() =
     runBlocking {
-      // Arrange: the task calls a tool that never answers, beside its finish_task.
+      // Arrange: the task calls a tool that never answers beside an early finish_task, then
+      // finishes by itself.
       val stopped = CompletableDeferred<Unit>()
       val lookup =
         nonBlockingTool("lookup") {
@@ -878,12 +880,12 @@ class WorkflowLiveTest {
       val turn =
         modelMessage(
           Part(functionCall = FunctionCall("lookup", emptyMap())),
-          Part(functionCall = FunctionCall("finish_task", mapOf("result" to "memo"))),
+          Part(functionCall = FunctionCall("finish_task", mapOf("result" to "too early"))),
         )
       val writer =
         LlmAgent(
           name = "writer",
-          model = LiveNodeModel("writer", listOf(listOf(turn))),
+          model = LiveNodeModel("writer", listOf(listOf(turn, finishTask("result" to "memo")))),
           tools = listOf(lookup),
           mode = AgentMode.TASK,
         )
@@ -946,12 +948,11 @@ class WorkflowLiveTest {
 
   @Test
   fun taskNode_startedByRunNode_callerStopsAtTheFirstStoppedStream_storesTheOthers() = runBlocking {
-    // Arrange: one response starts two streams and finishes the task, which stops both.
+    // Arrange: one response starts two streams, and the task's finish then stops both.
     val turn =
       modelMessage(
         Part(functionCall = FunctionCall("first_monitor", emptyMap())),
         Part(functionCall = FunctionCall("second_monitor", emptyMap())),
-        Part(functionCall = FunctionCall("finish_task", mapOf("result" to "memo"))),
       )
     val monitors =
       listOf("first_monitor", "second_monitor").map { name ->
@@ -960,7 +961,7 @@ class WorkflowLiveTest {
     val writer =
       LlmAgent(
         name = "writer",
-        model = LiveNodeModel("writer", listOf(listOf(turn))),
+        model = LiveNodeModel("writer", listOf(listOf(turn, finishTask("result" to "memo")))),
         tools = monitors,
         mode = AgentMode.TASK,
       )
@@ -1094,7 +1095,12 @@ class WorkflowLiveTest {
 
   @Test
   fun taskNode_startedByRunNode_streamCalledWithFinishTask_isRecordedAsStopped() = runBlocking {
-    val stored = runStreamWithClosingCall(FunctionCall("finish_task", mapOf("result" to "memo")))
+    // The finish beside the stream is rejected, so the task ends on the next one.
+    val stored =
+      runStreamWithClosingCall(
+        FunctionCall("finish_task", mapOf("result" to "too early")),
+        then = listOf(finishTask("result" to "memo")),
+      )
 
     assertContains(lastMonitorAnswer(stored), "stopped streaming")
     // The record follows the finish_task answer, and a later reader still finds the task finished.
@@ -1114,9 +1120,13 @@ class WorkflowLiveTest {
 
   /**
    * Runs a live task that starts the streaming tool `monitor` in the same response as
-   * [closingCall], which ends its run, and returns the stored session events.
+   * [closingCall], followed by the turns [then], one of which ends its run, and returns the stored
+   * session events.
    */
-  private suspend fun runStreamWithClosingCall(closingCall: FunctionCall): List<Event> {
+  private suspend fun runStreamWithClosingCall(
+    closingCall: FunctionCall,
+    then: List<Content> = emptyList(),
+  ): List<Event> {
     val turn =
       modelMessage(
         Part(functionCall = FunctionCall("monitor", emptyMap())),
@@ -1126,7 +1136,7 @@ class WorkflowLiveTest {
     val writer =
       LlmAgent(
         name = "writer",
-        model = LiveNodeModel("writer", listOf(listOf(turn))),
+        model = LiveNodeModel("writer", listOf(listOf(turn) + then)),
         tools = listOf(streamingTool("monitor") { flow<String> { awaitCancellation() } }),
         subAgents = listOf(LlmAgent(name = "helper", model = helperModel, description = "Helps.")),
         mode = AgentMode.TASK,
@@ -2967,6 +2977,210 @@ class WorkflowLiveTest {
     runBlocking {
       assertEarlyFinishRejectedOnTheOpenConnection(splitTurn = true)
     }
+
+  /** Runs a live `booker` task on [bookerModel] that can call [tool], and returns its events. */
+  private suspend fun runFinishBesideACall(
+    bookerModel: LiveNodeModel,
+    tool: BaseTool,
+  ): List<Event> {
+    val booker =
+      LlmAgent(name = "booker", model = bookerModel, tools = listOf(tool), mode = AgentMode.TASK)
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("cancel my appointment"))
+    return runLiveWorkflow(Workflow("wf", listOf(Edge(Start, booker))), queue)
+  }
+
+  /** A turn that calls [toolName] and, in the same message, `finish_task` with "too early". */
+  private fun callBesideEarlyFinish(toolName: String) =
+    modelMessage(
+      Part(functionCall = FunctionCall(toolName, mapOf("day" to "Tuesday"))),
+      Part(functionCall = FunctionCall("finish_task", mapOf("result" to "too early"))),
+    )
+
+  /** The responses [events] give `finish_task` calls, in order, once per call. */
+  private fun finishResponses(events: List<Event>): List<Map<String, Any?>> =
+    events
+      .flatMap { it.functionResponses() }
+      .filter { it.name == FinishTaskTool.NAME }
+      .distinctBy { it.id }
+      .map { it.response }
+
+  @Test
+  fun taskNode_liveFinishBesideAStream_isRejectedUntilTheModelFinishesAgain() = runBlocking {
+    // Arrange: the booker starts a fee lookup stream and finishes in the same message.
+    val bookerModel =
+      LiveNodeModel(
+        "booker",
+        listOf(listOf(callBesideEarlyFinish("look_up_fee"), finishTask("result" to "cancelled"))),
+      )
+    val lookUpFee =
+      streamingTool("look_up_fee") {
+        flow {
+          emit("The fee is 25 dollars.")
+          awaitCancellation()
+        }
+      }
+
+    val events = runFinishBesideACall(bookerModel, lookUpFee)
+
+    // Assert: the open connection hears the rejection as stored, and the later finish ends the
+    // task.
+    val done = mapOf("result" to FinishTaskTool.SUCCESS_RESULT)
+    assertEquals(
+      listOf(FinishTaskTool.RUNNING_CALL_REJECTED_RESPONSE, done),
+      finishResponses(events),
+    )
+    assertEquals(
+      listOf(FinishTaskTool.RUNNING_CALL_REJECTED_RESPONSE),
+      bookerModel.connections
+        .single()
+        .receivedResponses()
+        .filter { it.name == FinishTaskTool.NAME }
+        .map { it.response },
+    )
+    assertEquals(listOf(mapOf("result" to "cancelled")), events.mapNotNull { it.output })
+  }
+
+  @Test
+  fun taskNode_liveFinishBesideANonBlockingCall_isRejectedUntilTheModelFinishesAgain() =
+    runBlocking {
+      // Arrange: the booker starts a background fee lookup and finishes in the same message.
+      val finishAnswered = CompletableDeferred<Unit>()
+      val bookerModel =
+        LiveNodeModel(
+          "booker",
+          listOf(listOf(callBesideEarlyFinish("look_up_fee"), finishTask("result" to "cancelled"))),
+          beforeSend = { sent ->
+            if (sent.parts.any { it.functionResponse?.name == FinishTaskTool.NAME }) {
+              finishAnswered.complete(Unit)
+            }
+          },
+        )
+      // Answers after the finish, so the script's next turn follows the finish's answer.
+      val lookUpFee =
+        nonBlockingTool("look_up_fee") {
+          withTimeoutOrNull(5.seconds) { finishAnswered.await() }
+          "25 dollars"
+        }
+
+      val events = runFinishBesideACall(bookerModel, lookUpFee)
+
+      // Assert: the early finish is answered with an error, and the task ends on the later one.
+      val done = mapOf("result" to FinishTaskTool.SUCCESS_RESULT)
+      assertEquals(
+        listOf(FinishTaskTool.RUNNING_CALL_REJECTED_RESPONSE, done),
+        finishResponses(events),
+      )
+      assertEquals(
+        listOf(FinishTaskTool.RUNNING_CALL_REJECTED_RESPONSE),
+        bookerModel.connections
+          .single()
+          .receivedResponses()
+          .filter { it.name == FinishTaskTool.NAME }
+          .map { it.response },
+      )
+      assertEquals(listOf(mapOf("result" to "cancelled")), events.mapNotNull { it.output })
+    }
+
+  @Test
+  fun taskNode_liveFinishBesideASilentNonBlockingCall_finishesTheTask() = runBlocking {
+    // Arrange: a silent answer never starts a model turn, so the finish beside it must count.
+    val bookerModel = LiveNodeModel("booker", listOf(listOf(callBesideEarlyFinish("log_call"))))
+    val logCall =
+      object : BaseTool("log_call", "Logs the call.") {
+        override val behavior = Behavior.NON_BLOCKING
+        override val responseScheduling = FunctionResponseScheduling.SILENT
+
+        override fun declaration() = FunctionDeclaration(name, description)
+
+        override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = "logged"
+      }
+
+    val events = runFinishBesideACall(bookerModel, logCall)
+
+    assertEquals(listOf(mapOf("result" to FinishTaskTool.SUCCESS_RESULT)), finishResponses(events))
+    assertEquals(listOf(mapOf("result" to "too early")), events.mapNotNull { it.output })
+  }
+
+  @Test
+  fun taskNode_liveFinishBesideASilentStream_finishesTheTask() = runBlocking {
+    // Arrange: a silent stream's updates never start a model turn either.
+    val bookerModel = LiveNodeModel("booker", listOf(listOf(callBesideEarlyFinish("watch_call"))))
+    val watchCall =
+      object : BaseTool("watch_call", "Watches the call.") {
+        @OptIn(FrameworkInternalApi::class) override val isStreaming = true
+        override val responseScheduling = FunctionResponseScheduling.SILENT
+
+        override fun declaration() = FunctionDeclaration(name, description)
+
+        override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = flow {
+          emit("watching")
+          awaitCancellation()
+        }
+      }
+
+    val events = runFinishBesideACall(bookerModel, watchCall)
+
+    assertEquals(listOf(mapOf("result" to FinishTaskTool.SUCCESS_RESULT)), finishResponses(events))
+    assertEquals(listOf(mapOf("result" to "too early")), events.mapNotNull { it.output })
+  }
+
+  @Test
+  fun taskNode_liveFinishBesideARepeatOfAnEarlierStream_finishesTheTask() = runBlocking {
+    // Arrange: the stream started in an earlier message, so the repeat beside the finish starts
+    // nothing new and an endless stream cannot hold the task open.
+    val bookerModel =
+      LiveNodeModel(
+        "booker",
+        listOf(
+          listOf(
+            modelFunctionCall("look_up_fee", mapOf("day" to "Tuesday")),
+            callBesideEarlyFinish("look_up_fee"),
+          )
+        ),
+      )
+    val lookUpFee = streamingTool("look_up_fee") { flow<String> { awaitCancellation() } }
+
+    val events = runFinishBesideACall(bookerModel, lookUpFee)
+
+    assertEquals(listOf(mapOf("result" to FinishTaskTool.SUCCESS_RESULT)), finishResponses(events))
+    assertEquals(listOf(mapOf("result" to "too early")), events.mapNotNull { it.output })
+    val feeAnswers =
+      events
+        .flatMap { it.functionResponses() }
+        .filter { it.name == "look_up_fee" }
+        .map { it.response["status"].toString() }
+    assertTrue(feeAnswers.any { "already running" in it }, "fee answers: $feeAnswers")
+  }
+
+  @Test
+  fun chatNode_liveUserToolNamedFinishTaskBesideAStream_keepsItsResult() = runBlocking {
+    // Arrange: only a task agent's own finish_task can be rejected.
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        listOf(listOf(callBesideEarlyFinish("look_up_fee"), modelMessage("Noted."))),
+      )
+    val lookUpFee = streamingTool("look_up_fee") { flow<String> { awaitCancellation() } }
+    val ownFinish = DummyTool(FinishTaskTool.NAME) { _, _ -> "closed the ticket" }
+    val planner = chatPlanner(chatModel, lookUpFee, ownFinish)
+
+    val session = runSingleNodeLive(planner, "cancel my appointment", closeOnReply = "Noted.")
+
+    assertEquals(listOf(mapOf("result" to "closed the ticket")), finishResponses(session.events))
+  }
+
+  @Test
+  fun taskNode_liveFinishBesideABlockingCall_finishesTheTask() = runBlocking {
+    // Arrange: the fee lookup answers in its turn, so nothing is left running beside the finish.
+    val bookerModel = LiveNodeModel("booker", listOf(listOf(callBesideEarlyFinish("look_up_fee"))))
+    val lookUpFee = DummyTool("look_up_fee") { _, _ -> "25 dollars" }
+
+    val events = runFinishBesideACall(bookerModel, lookUpFee)
+
+    assertEquals(listOf(mapOf("result" to FinishTaskTool.SUCCESS_RESULT)), finishResponses(events))
+    assertEquals(listOf(mapOf("result" to "too early")), events.mapNotNull { it.output })
+  }
 
   @Test
   fun taskNode_queueClosesDuringLiveDelegation_endsWithoutAnOutput() = runBlocking {
@@ -6320,12 +6534,17 @@ class WorkflowLiveTest {
   fun taskNode_startedByRunNode_backgroundToolPausingOnCloseBesideFinishTask_stillWritesOutputKey() {
     runBlocking {
       // Arrange: finish_task closes a task round while a background helper pauses on close.
-      val turn =
-        modelMessage(
-          Part(functionCall = FunctionCall("helper", mapOf("request" to "check"))),
-          Part(functionCall = FunctionCall("finish_task", mapOf("result" to "memo"))),
+      // The finish comes in a later message of the helper call's turn, so it is not rejected.
+      val model =
+        LiveNodeModel(
+          "writer",
+          listOf(
+            listOf(
+              partOfTurn(modelFunctionCall("helper", mapOf("request" to "check"))),
+              finishTask("result" to "memo"),
+            )
+          ),
         )
-      val model = LiveNodeModel("writer", listOf(listOf(turn)))
       val helper = pausingOnClose(model)
       val writer =
         LlmAgent(

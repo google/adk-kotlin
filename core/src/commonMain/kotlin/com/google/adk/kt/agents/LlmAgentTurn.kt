@@ -71,6 +71,8 @@ import com.google.adk.kt.tools.createGoogleSearchAgent
 import com.google.adk.kt.tools.createVertexAiSearchAgent
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -3176,7 +3178,14 @@ internal class LlmAgentTurn(
         // A live answer names the session its call came from, as in ADK Python.
         ?.copy(liveSessionId = liveSessionId)
         // Rejected here, so the open connection hears what the stored event says.
-        ?.let { if (delegated.load()) it.withFinishTaskRejected() else it }
+        ?.let {
+          when {
+            delegated.load() -> it.withFinishTaskRejected()
+            leavesACallRunning(calls, background, tools) ->
+              it.withFinishTaskRejected(FinishTaskTool.RUNNING_CALL_REJECTED_RESPONSE)
+            else -> it
+          }
+        }
 
     functionResponseEvent?.let { responseEvent ->
       // A live run can't take approvals or sign-ins yet, so it asks for neither.
@@ -3198,6 +3207,27 @@ internal class LlmAgentTurn(
       }
     }
     return functionResponseEvent
+  }
+
+  /**
+   * Whether one live message of a task agent pairs its `finish_task` with a call it started whose
+   * result reaches the model later: a [background] call or a new stream, unless its tool's answers
+   * are silent. Otherwise the task would end before the model hears that result.
+   */
+  private fun leavesACallRunning(
+    calls: List<FunctionCall>,
+    background: List<FunctionCall>,
+    tools: Map<String, BaseTool>,
+  ): Boolean {
+    val streams = liveTools ?: return false
+    if (context.frameworkData.modeOverrideFor(agent) != AgentMode.TASK) return false
+    if (calls.none { it.name == FinishTaskTool.NAME && tools[it.name] is FinishTaskTool }) {
+      return false
+    }
+    fun isHeard(call: FunctionCall) =
+      tools[call.name]?.responseScheduling != FunctionResponseScheduling.SILENT
+    return background.any(::isHeard) ||
+      calls.any { call -> isHeard(call) && call.id?.let(streams::streamsFor) == true }
   }
 
   // Pauses while any long-running call remains unanswered, mirroring Python decide_resume.
