@@ -190,6 +190,59 @@ class InvocationContextTest {
   }
 
   @Test
+  fun liveRequestQueue_onAPlainContext_isNull() {
+    assertThat(testInvocationContext().liveRequestQueue).isNull()
+  }
+
+  @Test
+  fun withLiveRequestQueue_returnsACopyReadingTheQueueAndLeavesTheOriginalWithout() {
+    val context = testInvocationContext()
+    val queue = LiveRequestQueue()
+
+    val live = context.withLiveRequestQueue(queue)
+
+    assertThat(live.liveRequestQueue).isSameInstanceAs(queue)
+    assertThat(context.liveRequestQueue).isNull()
+    assertThat(live.session).isSameInstanceAs(context.session)
+    assertThat(live.invocationId).isEqualTo(context.invocationId)
+  }
+
+  @Test
+  fun withLiveRequestQueue_contextsDerivedFromTheCopy_shareTheQueue() {
+    val queue = LiveRequestQueue()
+    val live = testInvocationContext().withLiveRequestQueue(queue)
+    val child = DummyAgent("child-agent")
+
+    assertThat(live.copy(branch = "other").liveRequestQueue).isSameInstanceAs(queue)
+    assertThat(live.branch(child).liveRequestQueue).isSameInstanceAs(queue)
+    assertThat(live.forAgent(child).liveRequestQueue).isSameInstanceAs(queue)
+  }
+
+  @Test
+  fun withLiveRequestQueue_onALiveContext_readsTheNewQueueWhileTheOriginalKeepsItsOwn() {
+    val first = LiveRequestQueue()
+    val second = LiveRequestQueue()
+    val live = testInvocationContext().withLiveRequestQueue(first)
+    val earlierCopy = live.copy(branch = "other")
+
+    val requeued = live.withLiveRequestQueue(second)
+
+    assertThat(requeued.liveRequestQueue).isSameInstanceAs(second)
+    assertThat(live.liveRequestQueue).isSameInstanceAs(first)
+    assertThat(earlierCopy.liveRequestQueue).isSameInstanceAs(first)
+  }
+
+  @Test
+  fun withLiveRequestQueue_copy_sharesTheInvocationsLlmCallCount() {
+    val context = testInvocationContext(runConfig = RunConfig(maxLlmCalls = 1))
+    val live = context.withLiveRequestQueue(LiveRequestQueue())
+
+    context.incrementLlmCallsCount()
+
+    assertFailsWith<LlmCallsLimitExceededException> { live.incrementLlmCallsCount() }
+  }
+
+  @Test
   fun branch_withChildAgent_returnsNewContextWithUpdatedBranchAndAgent() {
     val context =
       testInvocationContext(
