@@ -20,13 +20,19 @@ import com.google.adk.kt.types.AvatarConfig
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.GenerateContentConfig
+import com.google.adk.kt.types.GoogleMaps
+import com.google.adk.kt.types.GoogleSearch
 import com.google.adk.kt.types.LiveConnectConfig
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Retrieval
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.SpeechConfig
 import com.google.adk.kt.types.Tool
+import com.google.adk.kt.types.ToolCodeExecution
 import com.google.adk.kt.types.Transcription
+import com.google.adk.kt.types.UrlContext
+import com.google.adk.kt.types.VertexAISearch
 import com.google.auth.oauth2.AccessToken
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.genai.kotlin.types.Content as SdkContent
@@ -38,6 +44,7 @@ import com.google.genai.kotlin.types.LiveServerContent as SdkLiveServerContent
 import com.google.genai.kotlin.types.LiveServerMessage as SdkLiveServerMessage
 import com.google.genai.kotlin.types.LiveServerSetupComplete as SdkLiveServerSetupComplete
 import com.google.genai.kotlin.types.Part as SdkPart
+import com.google.genai.kotlin.types.Tool as SdkTool
 import com.google.genai.kotlin.types.Transcription as SdkTranscription
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -801,6 +808,50 @@ class GeminiLiveConnectTest {
       "the instruction reached the connect but without its text: $instruction",
     )
   }
+
+  @Test
+  fun connect_builtInToolsBesideAFunctionTool_allReachTheSession() = runBlocking {
+    val recorder = RecordingLive()
+    val gemini = gemini().apply { live = recorder }
+    val datastore = "projects/p/locations/global/collections/default_collection/dataStores/d"
+    val builtIns =
+      listOf(
+        Tool(googleSearch = GoogleSearch()),
+        Tool(googleMaps = GoogleMaps(enableWidget = true)),
+        Tool(codeExecution = ToolCodeExecution()),
+        Tool(retrieval = Retrieval(vertexAiSearch = VertexAISearch(datastore = datastore))),
+        Tool(urlContext = UrlContext()),
+      )
+    val agentConfig = requestWithAgentConfig().config
+    val request =
+      LlmRequest(config = agentConfig.copy(tools = agentConfig.tools.orEmpty() + builtIns))
+
+    gemini.connect(request).closeSession()
+
+    val tools = assertNotNull(recorder.connectedWith?.tools, "connect sent no tools")
+    assertEquals(
+      listOf(
+        listOf("get_weather"),
+        listOf("googleSearch"),
+        listOf("googleMaps enableWidget=true"),
+        listOf("codeExecution"),
+        listOf("vertexAiSearch $datastore"),
+        listOf("urlContext"),
+      ),
+      tools.map { it.setFields() },
+    )
+  }
+
+  /** Names the fields set on this tool, so a dropped or merged entry shows in a failure. */
+  private fun SdkTool.setFields(): List<String> =
+    listOfNotNull(
+      functionDeclarations?.joinToString { it.name.orEmpty() },
+      googleSearch?.let { "googleSearch" },
+      googleMaps?.let { "googleMaps enableWidget=${it.enableWidget}" },
+      codeExecution?.let { "codeExecution" },
+      retrieval?.vertexAiSearch?.let { "vertexAiSearch ${it.datastore}" },
+      urlContext?.let { "urlContext" },
+    )
 
   @Test
   fun connect_thenContextUpdate_sendsTheUpdateOnTheOpenSession() = runBlocking {

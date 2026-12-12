@@ -465,6 +465,14 @@ class GenaiConvertersTest {
           ),
         searchEntryPoint = SearchEntryPoint(renderedContent = "<div>suggestions</div>"),
         retrievalMetadata = RetrievalMetadata(googleSearchDynamicRetrievalScore = 0.5f),
+        googleMapsWidgetContextToken = "widget-token",
+        sourceFlaggingUris =
+          listOf(
+            GroundingMetadataSourceFlaggingUri(
+              flagContentUri = "https://maps.google.com/flag?id=1",
+              sourceId = "places/ABC",
+            )
+          ),
       )
 
     val genaiGroundingMetadata = adkGroundingMetadata.toGenaiSdk()
@@ -475,6 +483,10 @@ class GenaiConvertersTest {
       "Open now, closes at 6 PM.",
       genaiGroundingMetadata.groundingChunks?.get(1)?.maps?.text,
     )
+    assertEquals("widget-token", genaiGroundingMetadata.googleMapsWidgetContextToken)
+    val flaggingUri = genaiGroundingMetadata.sourceFlaggingUris?.single()
+    assertEquals("https://maps.google.com/flag?id=1", flaggingUri?.flagContentUri)
+    assertEquals("places/ABC", flaggingUri?.sourceId)
 
     val convertedBack = genaiGroundingMetadata.fromGenaiSdk()
     assertEquals(adkGroundingMetadata, convertedBack)

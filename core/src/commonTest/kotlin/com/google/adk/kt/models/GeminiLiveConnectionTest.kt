@@ -34,6 +34,7 @@ import com.google.genai.kotlin.types.FunctionResponse as SdkFunctionResponse
 import com.google.genai.kotlin.types.GroundingChunk as SdkGroundingChunk
 import com.google.genai.kotlin.types.GroundingChunkWeb as SdkGroundingChunkWeb
 import com.google.genai.kotlin.types.GroundingMetadata as SdkGroundingMetadata
+import com.google.genai.kotlin.types.GroundingMetadataSourceFlaggingUri as SdkGroundingMetadataSourceFlaggingUri
 import com.google.genai.kotlin.types.GroundingSupport as SdkGroundingSupport
 import com.google.genai.kotlin.types.LiveServerContent as SdkLiveServerContent
 import com.google.genai.kotlin.types.LiveServerGoAway as SdkLiveServerGoAway
@@ -1721,6 +1722,65 @@ class GeminiLiveConnectionTest {
     // Turn-complete carries no grounding once the full text has taken it.
     assertNull(seen.single { it.turnComplete == true }.groundingMetadata)
   }
+
+  @Test
+  fun receive_mapsFieldsOnTheFirstFrame_landOnTheFullText() = runBlocking {
+    val fullText =
+      receiveFullText(
+        mapsFrame("Cafe", token = "widget-token", sourceId = "places/1"),
+        groundedFrame(" is open.", "atlas"),
+      )
+
+    val grounding = assertNotNull(fullText.groundingMetadata)
+    assertEquals("widget-token", grounding.googleMapsWidgetContextToken)
+    assertEquals(listOf("places/1"), grounding.sourceFlaggingUris?.map { it.sourceId })
+    assertEquals(listOf("atlas"), grounding.groundingChunks?.map { it.web?.title })
+  }
+
+  @Test
+  fun receive_mapsFieldsOnSeveralFrames_theLatestLandOnTheFullText() = runBlocking {
+    val fullText =
+      receiveFullText(
+        mapsFrame("Cafe", token = "first-token", sourceId = "places/1"),
+        groundedFrame(" or", "atlas"),
+        mapsFrame(" bakery.", token = "second-token", sourceId = "places/2"),
+      )
+
+    val grounding = assertNotNull(fullText.groundingMetadata)
+    assertEquals("second-token", grounding.googleMapsWidgetContextToken)
+    assertEquals(listOf("places/2"), grounding.sourceFlaggingUris?.map { it.sourceId })
+  }
+
+  /** Receives one turn of [frames] then turn-complete, returning its aggregated full text. */
+  private suspend fun receiveFullText(vararg frames: SdkLiveServerMessage): LlmResponse {
+    val handle =
+      ParkingSessionHandle(
+        frames.toList() +
+          SdkLiveServerMessage(serverContent = SdkLiveServerContent(turnComplete = true))
+      )
+    val seen = mutableListOf<LlmResponse>()
+    val liveConnection = connection(handle)
+    try {
+      withTimeoutOrNull(5.seconds) { liveConnection.receive().collect { seen.add(it) } }
+    } finally {
+      withContext(NonCancellable) { liveConnection.closeSession() }
+    }
+    return seen.single { !it.partial && it.content?.parts?.any { p -> p.text != null } == true }
+  }
+
+  private fun mapsFrame(text: String, token: String, sourceId: String) =
+    SdkLiveServerMessage(
+      serverContent =
+        SdkLiveServerContent(
+          modelTurn = SdkContent(role = "model", parts = listOf(SdkPart(text = text))),
+          groundingMetadata =
+            SdkGroundingMetadata(
+              googleMapsWidgetContextToken = token,
+              sourceFlaggingUris =
+                listOf(SdkGroundingMetadataSourceFlaggingUri(sourceId = sourceId)),
+            ),
+        )
+    )
 
   private fun groundedFrame(text: String, title: String) =
     SdkLiveServerMessage(
