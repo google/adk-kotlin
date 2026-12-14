@@ -17,6 +17,7 @@
 package com.google.adk.kt.types
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.serialization.NullToEmptyFunctionResponsePartListSerializer
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 import kotlinx.serialization.Contextual
@@ -30,6 +31,7 @@ import kotlinx.serialization.Serializable
  * @property response The response from the function.
  * @property id The unique identifier for this function response.
  * @property scheduling When a live model reacts to this response to a non-blocking call.
+ * @property parts Media the function returned beside [response], such as an image it rendered.
  */
 @Serializable
 data class FunctionResponse
@@ -41,6 +43,8 @@ constructor(
   val response: Map<String, @Contextual Any?> = emptyMap(),
   val id: String? = null,
   val scheduling: FunctionResponseScheduling? = null,
+  @Serializable(with = NullToEmptyFunctionResponsePartListSerializer::class)
+  val parts: List<FunctionResponsePart> = emptyList(),
 ) {
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -48,7 +52,8 @@ constructor(
    * changes whenever a property is added.
    */
   @AdkJavaInteropApi
-  fun toBuilder(): Builder = Builder().name(name).response(response).id(id).scheduling(scheduling)
+  fun toBuilder(): Builder =
+    Builder().name(name).response(response).id(id).scheduling(scheduling).parts(parts)
 
   /**
    * Fluent builder for [FunctionResponse], provided primarily for Java callers. Any property left
@@ -61,6 +66,7 @@ constructor(
     private var response: Map<String, Any?> = emptyMap()
     private var id: String? = null
     private var scheduling: FunctionResponseScheduling? = null
+    private var parts: List<FunctionResponsePart> = emptyList()
 
     fun name(name: String): Builder = apply { this.name = name }
 
@@ -72,12 +78,15 @@ constructor(
       this.scheduling = scheduling
     }
 
+    fun parts(parts: List<FunctionResponsePart>): Builder = apply { this.parts = parts }
+
     fun build(): FunctionResponse =
       FunctionResponse(
         name = checkNotNull(name) { "FunctionResponse.Builder requires name to be set." },
         response = response,
         id = id,
         scheduling = scheduling,
+        parts = parts,
       )
   }
 

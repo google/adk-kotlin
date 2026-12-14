@@ -30,6 +30,9 @@ import com.google.adk.kt.types.ExecutableCode
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.Language
 import com.google.adk.kt.types.Outcome
@@ -437,6 +440,53 @@ class A2aConvertersTest {
     assertThat(data["name"]).isEqualTo("func")
     assertThat(data["id"]).isEqualTo("1")
     assertThat(dataPart.metadata?.get(MetadataKeys.TYPE)).isEqualTo(TYPE_FUNCTION_RESPONSE)
+  }
+
+  @Test
+  fun functionResponseWithMedia_roundTripsThroughDataPart() {
+    val part =
+      Part(
+        functionResponse =
+          FunctionResponse(
+            name = "render_chart",
+            id = "1",
+            parts =
+              listOf(
+                FunctionResponsePart(
+                  inlineData =
+                    FunctionResponseBlob(
+                      mimeType = "image/png",
+                      displayName = "chart.png",
+                      data = byteArrayOf(1, 2, 3),
+                    )
+                ),
+                FunctionResponsePart(
+                  fileData =
+                    FunctionResponseFileData(
+                      mimeType = "application/pdf",
+                      fileUri = "gs://bucket/report.pdf",
+                    )
+                ),
+              ),
+          )
+      )
+
+    val dataPart = part.toA2A() as DataPart
+
+    assertThat((dataPart.data as Map<*, *>)["parts"])
+      .isEqualTo(
+        listOf(
+          mapOf(
+            "inlineData" to
+              mapOf("mimeType" to "image/png", "displayName" to "chart.png", "data" to "AQID")
+          ),
+          mapOf(
+            "fileData" to
+              mapOf("mimeType" to "application/pdf", "fileUri" to "gs://bucket/report.pdf")
+          ),
+        )
+      )
+    assertThat(dataPart.toAdk()).isEqualTo(part)
   }
 
   @Test

@@ -24,6 +24,7 @@ import com.google.adk.kt.auth.encodeCredentialOrNull
 import com.google.adk.kt.auth.revealsSecrets
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.Schema
 import com.google.genai.kotlin.types.ByteArrayAsBase64Serializer
 import com.google.genai.kotlin.types.DurationStringSerializer
@@ -189,6 +190,28 @@ internal object SortedStringSetSerializer : KSerializer<Set<String>> {
 
   override fun deserialize(decoder: Decoder): Set<String> =
     decoder.decodeSerializableValue(delegate).toSet()
+}
+
+/**
+ * Serializes [FunctionResponse.parts][com.google.adk.kt.types.FunctionResponse.parts], reading an
+ * explicit JSON `null` as an empty list, as an omitted field already is.
+ */
+internal object NullToEmptyFunctionResponsePartListSerializer :
+  KSerializer<List<FunctionResponsePart>> {
+  private val delegate = ListSerializer(FunctionResponsePart.serializer())
+
+  override val descriptor: SerialDescriptor = delegate.descriptor
+
+  override fun serialize(encoder: Encoder, value: List<FunctionResponsePart>) {
+    encoder.encodeSerializableValue(delegate, value)
+  }
+
+  override fun deserialize(decoder: Decoder): List<FunctionResponsePart> {
+    val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeSerializableValue(delegate)
+    val element = jsonDecoder.decodeJsonElement()
+    return if (element is JsonNull) emptyList()
+    else jsonDecoder.json.decodeFromJsonElement(delegate, element)
+  }
 }
 
 /**

@@ -25,6 +25,9 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -34,7 +37,7 @@ import com.google.mlkit.genai.common.FunctionArgValue
 import com.google.mlkit.genai.common.FunctionCall as MlKitFunctionCall
 import com.google.mlkit.genai.prompt.Content as MlKitContent
 import com.google.mlkit.genai.prompt.FunctionCallPart
-import com.google.mlkit.genai.prompt.FunctionResponsePart
+import com.google.mlkit.genai.prompt.FunctionResponsePart as MlKitFunctionResponsePart
 import com.google.mlkit.genai.prompt.GenerateContentRequest
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.schema.tools.FunctionDeclaration as MlKitFunctionDeclaration
@@ -150,6 +153,48 @@ class GenaiPromptTracingTest {
   }
 
   @Test
+  fun formatLlmRequest_redactsFunctionResponseMediaButKeepsMimeTypes() {
+    val response =
+      FunctionResponse(
+        name = "render_chart",
+        parts =
+          listOf(
+            FunctionResponsePart(
+              inlineData =
+                FunctionResponseBlob(
+                  mimeType = "image/png",
+                  displayName = "secret.png",
+                  data = byteArrayOf(7, 7, 7),
+                )
+            ),
+            FunctionResponsePart(
+              fileData =
+                FunctionResponseFileData(
+                  mimeType = "application/pdf",
+                  displayName = "secret-report.pdf",
+                  fileUri = "gs://secret/report.pdf",
+                )
+            ),
+          ),
+      )
+    val request =
+      LlmRequest(
+        model = fakeModel,
+        contents =
+          listOf(Content(role = Role.USER, parts = listOf(Part(functionResponse = response)))),
+      )
+
+    val trace = GenaiPromptTracing.format(request)
+
+    assertThat(trace).doesNotContain("secret")
+    assertThat(trace)
+      .contains("FunctionResponseBlob(mimeType=image/png, displayName=null, data=null)")
+    assertThat(trace).contains("mimeType=image/png")
+    assertThat(trace).contains("mimeType=application/pdf")
+    assertThat(trace).contains("fileUri=[REDACTED - length 22 chars]")
+  }
+
+  @Test
   fun formatLlmRequest_keepsModelName() {
     val request = LlmRequest(model = fakeModel)
 
@@ -217,7 +262,7 @@ class GenaiPromptTracingTest {
             MlKitContent.builder()
               .setRole(MlKitContent.Role.USER)
               .addPart(
-                FunctionResponsePart(
+                MlKitFunctionResponsePart(
                   id = "call-1",
                   name = "get_weather",
                   response = mapOf("temperature" to "20C"),

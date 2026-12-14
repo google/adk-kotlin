@@ -294,18 +294,11 @@ data class LlmRequest(
 }
 
 /**
- * Builds the filtered view of this request recorded on the `call_llm` span's
- * `gcp.vertex.agent.llm_request` attribute (parity with Python `_build_llm_request_for_trace`).
- *
- * Mirrors Python's deliberate exclusions, so the traced request carries the same fields Python
- * traces -- no more, no less:
- * - content parts carrying binary [Part.inlineData] are dropped (raw image/audio/video/file bytes
- *   are never sent to traces);
- * - thought signatures, which the history repeats on every request, are dropped;
- * - the request [GenerateContentConfig.responseSchema] is excluded.
- *
- * Everything else is preserved. The result is built with the shared [adkJson] serializer, which
- * omits null/empty fields (`exclude_none`) and produces byte-identical JSON on every platform.
+ * Builds the view of this request recorded on the `call_llm` span's `gcp.vertex.agent.llm_request`
+ * attribute, with the shared [adkJson] serializer so every platform writes the same JSON. Parts
+ * carrying inline bytes are left out; inside a function response, inline media lose only their
+ * bytes. Thought signatures, which the history repeats on every request, and the
+ * [GenerateContentConfig.responseSchema] are left out too.
  */
 @OptIn(FrameworkInternalApi::class)
 internal fun LlmRequest.toTracePayload(): JsonObject {
@@ -317,7 +310,9 @@ internal fun LlmRequest.toTracePayload(): JsonObject {
       contents.map { content ->
         content.copy(
           parts =
-            content.parts.filter { it.inlineData == null }.map { it.withoutThoughtSignature() }
+            content.parts
+              .filter { it.inlineData == null }
+              .map { it.withoutThoughtSignature().withoutFunctionResponseBytes() }
         )
       }
     )

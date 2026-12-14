@@ -16,16 +16,54 @@
 
 package com.google.adk.kt.types
 
+import com.google.adk.kt.annotations.AdkJavaInteropApi
+import kotlin.jvm.JvmOverloads
+import kotlin.jvm.JvmStatic
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
 
 /** Represents file data. */
 @Serializable
-data class FileData(
+data class FileData
+@JvmOverloads
+constructor(
   /** The MIME type of the file. */
   @JsonNames("mime_type") val mimeType: String? = null,
   /** The display name of the file. */
   @JsonNames("display_name") val displayName: String? = null,
   /** The URI of the file. */
   @JsonNames("file_uri") val fileUri: String? = null,
-)
+) {
+  /**
+   * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
+   * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
+   * changes whenever a property is added.
+   */
+  @AdkJavaInteropApi
+  fun toBuilder(): Builder = Builder().mimeType(mimeType).displayName(displayName).fileUri(fileUri)
+
+  /**
+   * Fluent builder for [FileData], provided primarily for Java callers. Any property left unset
+   * falls back to the same default as the constructor.
+   */
+  @AdkJavaInteropApi
+  @Suppress("ScopeReceiverThis") // Java-style builder for Java interop.
+  class Builder {
+    private var mimeType: String? = null
+    private var displayName: String? = null
+    private var fileUri: String? = null
+
+    fun mimeType(mimeType: String?): Builder = apply { this.mimeType = mimeType }
+
+    fun displayName(displayName: String?): Builder = apply { this.displayName = displayName }
+
+    fun fileUri(fileUri: String?): Builder = apply { this.fileUri = fileUri }
+
+    fun build(): FileData =
+      FileData(mimeType = mimeType, displayName = displayName, fileUri = fileUri)
+  }
+
+  companion object {
+    @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
+  }
+}
