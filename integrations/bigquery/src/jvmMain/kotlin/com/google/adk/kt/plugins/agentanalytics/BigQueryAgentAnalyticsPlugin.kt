@@ -104,7 +104,7 @@ internal constructor(
   // -1 means unlimited.
   private val maxContentLength =
     if (config.maxContentLength == -1) Int.MAX_VALUE else config.maxContentLength
-  private val parser = Parser(maxContentLength, config.connectionId)
+  private val parser = Parser(maxContentLength, config.connectionId, config.gcsPathPrefix)
   // Shared by every pipeline, so counts outlive a close; seeded, so its keys never change.
   private val drops = DropCounter().apply { add(SETUP_UNAVAILABLE, count = 0) }
   private val pipelineLock = Any()

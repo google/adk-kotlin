@@ -51,6 +51,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 class BatchProcessorTest {
 
@@ -224,6 +225,134 @@ class BatchProcessorTest {
     assertSame(writer.batches[0].single(), writer.batches[1].single())
     assertEquals(emptyMap(), drops.snapshot().nonZero())
   }
+
+  @Test
+  fun partialResult_retriesOnlyTheRowsLeftAndCountsItsDropsOnce(): Unit = runBlocking {
+    val rows = (0..2).map(::row)
+    val tooLarge = mapOf(BatchProcessor.ROW_TOO_LARGE to 1)
+    val writer =
+      FakeRowWriter(WriteResult.Partial(tooLarge, retryRows = listOf(rows[2])), WriteResult.Written)
+    val processor = processor(writer, batchSize = 3, retryConfig = noDelayRetries(maxRetries = 3))
+    for (row in rows) processor.append(row, isTerminal = false)
+
+    processor.flush()
+
+    assertEquals(listOf(rows, listOf(rows[2])), writer.batches)
+    assertSame(rows[2], writer.batches[1].single())
+    assertEquals(mapOf(BatchProcessor.ROW_TOO_LARGE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun partialResult_withNoRowsLeft_finishesTheBatchWithoutAnotherWrite(): Unit = runBlocking {
+    val rejected = mapOf(BatchProcessor.NON_RETRYABLE to 1)
+    val writer = FakeRowWriter(WriteResult.Partial(rejected))
+    val processor = processor(writer, batchSize = 2, retryConfig = noDelayRetries(maxRetries = 3))
+    repeat(2) { processor.append(row(it), isTerminal = false) }
+
+    processor.flush()
+
+    assertEquals(1, writer.batches.size)
+    assertEquals(mapOf(BatchProcessor.NON_RETRYABLE to 1L), drops.snapshot().nonZero())
+  }
+
+  @Test
+  fun partialResult_whoseRetriesRunOut_dropsOnlyTheRowsStillLeft(): Unit = runBlocking {
+    val rows = (0..2).map(::row)
+    val tooLarge = mapOf(BatchProcessor.ROW_TOO_LARGE to 1)
+    val writer =
+      FakeRowWriter(
+        WriteResult.Partial(tooLarge, retryRows = rows.drop(1)),
+        WriteResult.Partial(retryRows = listOf(rows[2])),
+        WriteResult.Retryable,
+      )
+    val processor = processor(writer, batchSize = 3, retryConfig = noDelayRetries(maxRetries = 2))
+    for (row in rows) processor.append(row, isTerminal = false)
+
+    processor.flush()
+
+    assertEquals(listOf(3, 2, 1), writer.batches.map { it.size })
+    assertEquals(
+      mapOf(BatchProcessor.ROW_TOO_LARGE to 1L, BatchProcessor.RETRY_EXHAUSTED to 1L),
+      drops.snapshot().nonZero(),
+    )
+  }
+
+  @Test
+  fun flush_whileARowOfAPartialResultIsRetried_waitsForIt(): Unit = runBlocking {
+    val scheduler = TestCoroutineScheduler()
+    val retry = CompletableDeferred<Unit>()
+    val writer =
+      object : RowWriter {
+        var writes = 0
+
+        override suspend fun write(rows: List<Map<String, Any?>>): WriteResult {
+          // Drops the row appended after the flush and leaves the row before it to retry.
+          if (writes++ == 0) {
+            return WriteResult.Partial(mapOf(BatchProcessor.ROW_TOO_LARGE to 1), rows.take(1))
+          }
+          retry.await()
+          return WriteResult.Written
+        }
+
+        override fun release() {}
+
+        override fun close() {}
+      }
+    val processor =
+      processor(
+        writer,
+        batchSize = 2,
+        retryConfig = noDelayRetries(maxRetries = 3),
+        context = StandardTestDispatcher(scheduler),
+      )
+    processor.append(row(0), isTerminal = false)
+    // Undispatched, so the flush takes its target before row 1 is appended.
+    val flush = launch(start = CoroutineStart.UNDISPATCHED) { processor.flush() }
+    processor.append(row(1), isTerminal = false)
+
+    scheduler.runCurrent()
+    yield()
+    val completedBeforeTheRetry = flush.isCompleted
+    assertTrue(retry.complete(Unit))
+    scheduler.runCurrent()
+
+    withTimeout(5.seconds) { flush.join() }
+    assertFalse(completedBeforeTheRetry)
+    assertEquals(2, writer.writes)
+  }
+
+  @Test
+  fun shutdown_afterTheTimeoutWhileARowOfAPartialResultIsRetried_countsEachRowOnce(): Unit =
+    runBlocking {
+      val retrying = CompletableDeferred<Unit>()
+      val writer =
+        object : RowWriter {
+          var writes = 0
+
+          override suspend fun write(rows: List<Map<String, Any?>>): WriteResult {
+            if (writes++ == 0) {
+              return WriteResult.Partial(mapOf(BatchProcessor.ROW_TOO_LARGE to 1), rows.drop(1))
+            }
+            val unused = retrying.complete(Unit)
+            awaitCancellation()
+          }
+
+          override fun release() {}
+
+          override fun close() {}
+        }
+      val processor = processor(writer, batchSize = 2, retryConfig = noDelayRetries(maxRetries = 3))
+      repeat(2) { processor.append(row(it), isTerminal = false) }
+      withTimeout(5.seconds) { retrying.await() }
+
+      processor.shutdown(100.milliseconds)
+
+      // The row being retried times out; the row dropped before it is not counted again.
+      assertEquals(
+        mapOf(BatchProcessor.ROW_TOO_LARGE to 1L, BatchProcessor.SHUTDOWN_TIMEOUT to 1L),
+        drops.snapshot().nonZero(),
+      )
+    }
 
   @Test
   fun droppedResult_isCountedWithoutRetrying(): Unit = runBlocking {
@@ -469,6 +598,7 @@ class BatchProcessorTest {
         BatchProcessor.QUEUE_FULL,
         BatchProcessor.RETRY_EXHAUSTED,
         BatchProcessor.NON_RETRYABLE,
+        BatchProcessor.ROW_TOO_LARGE,
         BatchProcessor.PERMISSION_DENIED,
         BatchProcessor.NOT_FOUND,
         BatchProcessor.UNEXPECTED_ERROR,

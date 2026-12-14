@@ -2179,6 +2179,27 @@ class BigQueryAgentAnalyticsPluginTest {
     )
   }
 
+  @Test
+  @Suppress("CheckReturnValue")
+  fun gcsOffload_withAPathPrefix_namesTheUploadedObjectsUnderIt(): Unit = runBlocking {
+    val offloader = TestOffloader()
+    val prefixedConfig =
+      config.copy(gcsBucketName = "my-bucket", gcsPathPrefix = "/exports//agents/")
+    val prefixedPlugin = newPlugin(prefixedConfig, createOffloader = { offloader })
+    val imageMessage =
+      Content(
+        role = "user",
+        parts = listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))),
+      )
+
+    prefixedPlugin.onUserMessage(invocationContext, imageMessage)
+
+    val row = capturedRows(prefixedPlugin).single()
+    val objectName =
+      Regex("exports/agents/\\d{4}-\\d{2}-\\d{2}/${row["trace_id"]}/${row["span_id"]}_.+")
+    assertTrue(objectName.matches(offloader.paths.single()))
+  }
+
   /** Returns a plugin whose writers come from [createRowWriter], by default [writer]. */
   private fun newPlugin(
     config: BigQueryLoggerConfig = this.config,
