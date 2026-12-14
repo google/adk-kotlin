@@ -50,6 +50,7 @@ import com.google.genai.kotlin.types.GroundingChunkMaps as GenAiGroundingChunkMa
 import com.google.genai.kotlin.types.GroundingChunkRetrievedContext as GenAiGroundingChunkRetrievedContext
 import com.google.genai.kotlin.types.GroundingChunkWeb as GenAiGroundingChunkWeb
 import com.google.genai.kotlin.types.GroundingMetadata as GenAiGroundingMetadata
+import com.google.genai.kotlin.types.GroundingMetadataSourceFlaggingUri as GenAiGroundingMetadataSourceFlaggingUri
 import com.google.genai.kotlin.types.GroundingSupport as GenAiGroundingSupport
 import com.google.genai.kotlin.types.HttpOptions as GenAiHttpOptions
 import com.google.genai.kotlin.types.LogprobsResult as GenAiLogprobsResult
@@ -511,6 +512,8 @@ internal fun GenAiGroundingMetadata.fromGenaiSdk(): GroundingMetadata =
     retrievalQueries = retrievalQueries,
     searchEntryPoint = searchEntryPoint?.fromGenaiSdk(),
     retrievalMetadata = retrievalMetadata?.fromGenaiSdk(),
+    googleMapsWidgetContextToken = googleMapsWidgetContextToken,
+    sourceFlaggingUris = sourceFlaggingUris?.map { it.fromGenaiSdk() },
   )
 
 /** Converts an ADK [GroundingMetadata] to a [GenAiGroundingMetadata] for the GenAI SDK. */
@@ -523,7 +526,26 @@ internal fun GroundingMetadata.toGenaiSdk(): GenAiGroundingMetadata =
     retrievalQueries = retrievalQueries,
     searchEntryPoint = searchEntryPoint?.toGenaiSdk(),
     retrievalMetadata = retrievalMetadata?.toGenaiSdk(),
+    googleMapsWidgetContextToken = googleMapsWidgetContextToken,
+    sourceFlaggingUris = sourceFlaggingUris?.map { it.toGenaiSdk() },
   )
+
+// --- GroundingMetadataSourceFlaggingUri ---
+/**
+ * Converts a [GenAiGroundingMetadataSourceFlaggingUri] from the GenAI SDK to an ADK
+ * [GroundingMetadataSourceFlaggingUri].
+ */
+internal fun GenAiGroundingMetadataSourceFlaggingUri.fromGenaiSdk():
+  GroundingMetadataSourceFlaggingUri =
+  GroundingMetadataSourceFlaggingUri(flagContentUri = flagContentUri, sourceId = sourceId)
+
+/**
+ * Converts an ADK [GroundingMetadataSourceFlaggingUri] to a
+ * [GenAiGroundingMetadataSourceFlaggingUri] for the GenAI SDK.
+ */
+internal fun GroundingMetadataSourceFlaggingUri.toGenaiSdk():
+  GenAiGroundingMetadataSourceFlaggingUri =
+  GenAiGroundingMetadataSourceFlaggingUri(flagContentUri = flagContentUri, sourceId = sourceId)
 
 // --- GroundingChunk ---
 /** Converts a [GenAiGroundingChunk] from the GenAI SDK to an ADK [GroundingChunk]. */

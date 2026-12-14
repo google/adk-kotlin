@@ -65,8 +65,10 @@ import com.google.adk.kt.types.ProactivityConfig
 import com.google.adk.kt.types.RealtimeInputConfig
 import com.google.adk.kt.types.ReplicatedVoiceConfig
 import com.google.adk.kt.types.Retrieval
+import com.google.adk.kt.types.RetrievalMetadata
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SafetySetting
+import com.google.adk.kt.types.SearchEntryPoint
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.SpeechConfig
 import com.google.adk.kt.types.ThinkingConfig
@@ -816,6 +818,68 @@ class ReleasedConstructorsTest {
     // Assert
     assertNotNull(tool.urlContext)
     assertNull(tool.codeExecution)
+  }
+
+  @Test
+  fun groundingMetadata_releasedFullConstructor_stillLinks() {
+    // Arrange
+    val retrievalMetadata = RetrievalMetadata(googleSearchDynamicRetrievalScore = 0.5f)
+
+    // Act
+    val metadata =
+      GroundingMetadata::class
+        .java
+        .getConstructor(
+          List::class.java,
+          List::class.java,
+          List::class.java,
+          List::class.java,
+          List::class.java,
+          SearchEntryPoint::class.java,
+          RetrievalMetadata::class.java,
+        )
+        .newInstance(null, null, null, listOf("q"), null, null, retrievalMetadata)
+
+    // Assert
+    assertEquals(listOf("q"), metadata.webSearchQueries)
+    assertSame(retrievalMetadata, metadata.retrievalMetadata)
+    assertNull(metadata.googleMapsWidgetContextToken)
+    assertNull(metadata.sourceFlaggingUris)
+  }
+
+  @Test
+  fun groundingMetadata_releasedNoArgConstructor_stillLinks() {
+    // Arrange / Act: the released class had a no-arg constructor; all its params had defaults.
+    val metadata = GroundingMetadata::class.java.getConstructor().newInstance()
+
+    // Assert
+    assertEquals(GroundingMetadata(), metadata)
+  }
+
+  @Test
+  fun groundingMetadata_javaSourceWrittenAgainstTheReleasedApi_compiles() {
+    // Arrange
+    val caller =
+      compileJava(
+        "ReleasedGroundingMetadataCaller",
+        """
+        import com.google.adk.kt.types.GroundingMetadata;
+        import java.util.List;
+
+        public final class ReleasedGroundingMetadataCaller {
+          public static GroundingMetadata create() {
+            return new GroundingMetadata(null, null, null, List.of("q"), null, null, null);
+          }
+        }
+        """,
+      )
+
+    // Act
+    val metadata = caller.getMethod("create").invoke(null) as GroundingMetadata
+
+    // Assert
+    assertEquals(listOf("q"), metadata.webSearchQueries)
+    assertNull(metadata.sourceFlaggingUris)
   }
 
   /** Compiles [source] with javac against the test classpath and loads [className]. */
