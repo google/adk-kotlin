@@ -343,6 +343,20 @@ class LlmAgentModeTest {
   }
 
   @Test
+  fun taskMode_instruction_saysFinishTaskCancelsBackgroundCalls() = runBlocking {
+    val model = ModeScriptedModel(call("finish_task", mapOf("result" to "done")))
+    val writer = taskAgent("writer", model)
+
+    val unused = runWorkflow("write", Edge(Start, writer))
+
+    val instruction =
+      model.requests.first().config.systemInstruction?.text().orEmpty().replace('\n', ' ')
+    assertContains(instruction, "Never call `finish_task` in the same reply as another tool call")
+    assertContains(instruction, "cancels any earlier tool call still running in the background")
+    assertContains(instruction, "if you no longer need it, finishing stops it")
+  }
+
+  @Test
   fun taskMode_gemini2Request_offersNoSetModelResponseTool() = runBlocking {
     // Arrange: Gemini 2.x takes no response schema beside tools, which adds `set_model_response`.
     val model =

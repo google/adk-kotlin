@@ -134,7 +134,13 @@ internal class FinishTaskTool(taskAgent: LlmAgent) :
         "fully complete every aspect of the delegated task first. If the\n" +
         "task is unclear, ask the user for clarification before proceeding.\n" +
         "Once the task is fully complete, call `finish_task` by itself with\n" +
-        "no accompanying text output."
+        "no accompanying text output.\n" +
+        "Never call `finish_task` in the same reply as another tool call: it\n" +
+        "would end the task before that call answers, and cancel the call at once\n" +
+        "if it runs in the background. `finish_task` also cancels any earlier tool\n" +
+        "call still running in the background, even one whose answer is silent.\n" +
+        "If you still need such a call's result or its work, wait for its answer\n" +
+        "first; if you no longer need it, finishing stops it."
     private val DEFAULT_OUTPUT_SCHEMA =
       Schema(
         type = Type.OBJECT,

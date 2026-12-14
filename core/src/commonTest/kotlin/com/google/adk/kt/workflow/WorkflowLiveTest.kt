@@ -69,6 +69,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.LiveServerGoAway
 import com.google.adk.kt.types.Part
@@ -893,6 +894,48 @@ class WorkflowLiveTest {
       val events = runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(writer)))), queue)
 
       // Assert: the round's end stopped the call, and the task still finished.
+      assertEquals(mapOf("result" to "memo"), events.mapNotNull { it.output }.single())
+      assertTrue(stopped.isCompleted)
+    }
+
+  @Test
+  fun taskNode_startedByRunNode_finishingWithASilentCallRunning_stopsTheCallAndFinishes() =
+    runBlocking {
+      // Arrange: pins what finish_task's instruction promises; SILENT alone runs the call in the
+      // background.
+      val stopped = CompletableDeferred<Unit>()
+      val log =
+        object : BaseTool("log_call", "Logs the call.") {
+          override val responseScheduling = FunctionResponseScheduling.SILENT
+
+          override fun declaration() = FunctionDeclaration(name, description)
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            try {
+              awaitCancellation()
+            } finally {
+              stopped.complete(Unit)
+            }
+          }
+        }
+      val turn =
+        modelMessage(
+          Part(functionCall = FunctionCall("log_call", emptyMap())),
+          Part(functionCall = FunctionCall("finish_task", mapOf("result" to "memo"))),
+        )
+      val writer =
+        LlmAgent(
+          name = "writer",
+          model = LiveNodeModel("writer", listOf(listOf(turn))),
+          tools = listOf(log),
+          mode = AgentMode.TASK,
+        )
+      val queue = LiveRequestQueue()
+      queue.sendContent(userMessage("write"))
+
+      val events = runLiveWorkflow(Workflow("wf", listOf(Edge(Start, started(writer)))), queue)
+
+      // Assert: the silent call was stopped, and the task still finished.
       assertEquals(mapOf("result" to "memo"), events.mapNotNull { it.output }.single())
       assertTrue(stopped.isCompleted)
     }
