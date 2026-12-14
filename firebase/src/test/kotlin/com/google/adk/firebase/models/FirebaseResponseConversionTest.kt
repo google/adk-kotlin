@@ -20,6 +20,9 @@ import com.google.adk.firebase.utils.Conversions
 import com.google.adk.kt.types.FinishReason
 import com.google.common.truth.Truth.assertThat
 import com.google.firebase.ai.type.BlockReason
+import com.google.firebase.ai.type.Candidate
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.FunctionCallPart
 import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.PromptFeedback
 import kotlinx.coroutines.flow.flowOf
@@ -32,8 +35,7 @@ import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
 
 /**
- * Tests how Firebase responses with no candidate are converted to ADK responses, both individually
- * and when streamed.
+ * Tests how Firebase responses are converted to ADK responses, both individually and when streamed.
  *
  * firebase-ai keeps the response constructors internal, so these tests mock the final response
  * classes, which requires Mockito's inline mock maker.
@@ -103,9 +105,35 @@ class FirebaseResponseConversionTest {
     assertThat(terminal.errorMessage).isNull()
   }
 
+  /** Calls that repeat a model-provided ID run once: the final keeps the first. */
+  @Test
+  fun repeatedModelIdChunks_finalKeepsTheFirstCall() {
+    val responses = runBlocking {
+      streamToLlmResponses(
+          flowOf(
+            callResponse("get_weather", id = "call-1"),
+            callResponse("get_time", id = "call-1"),
+          )
+        )
+        .toList()
+    }
+
+    assertThat(responses.last().content?.parts?.map { it.functionCall?.name })
+      .containsExactly("get_weather")
+  }
+
   /** A response with no candidate and no prompt feedback. */
   private fun emptyResponse(): GenerateContentResponse = mock {
     on { candidates } doReturn emptyList()
+  }
+
+  /** A response whose only candidate holds one function call. */
+  private fun callResponse(name: String, id: String): GenerateContentResponse {
+    val candidate =
+      mock<Candidate> {
+        on { content } doReturn Content("model", listOf(FunctionCallPart(name, emptyMap(), id)))
+      }
+    return mock { on { candidates } doReturn listOf(candidate) }
   }
 
   /**

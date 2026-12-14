@@ -92,6 +92,32 @@ class SpringAiModelTest {
     }
 
   @Test
+  fun generateContent_streaming_callsSharingAnId_finalKeepsTheFirst() =
+    runBlocking<Unit> {
+      // As in ADK Java, calls that repeat a provider-given ID run once.
+      fun toolCallChunk(name: String) =
+        ChatResponse(
+          listOf(
+            Generation(
+              AssistantMessage.builder()
+                .toolCalls(listOf(AssistantMessage.ToolCall("call_1", "function", name, "{}")))
+                .build()
+            )
+          )
+        )
+      val chatModel = mock<ChatModel>()
+      whenever(chatModel.stream(any<Prompt>()))
+        .thenReturn(Flux.just(toolCallChunk("get_weather"), toolCallChunk("get_time")))
+      val llm = SpringAiModel("test-model", chatModel)
+      val request =
+        LlmRequest(contents = listOf(Content(role = Role.USER, parts = listOf(Part(text = "Hi")))))
+
+      val final = llm.generateContent(request, stream = true).toList().last()
+
+      assertThat(final.content?.parts?.map { it.functionCall?.name }).containsExactly("get_weather")
+    }
+
+  @Test
   fun name_isReportedAsProvided() {
     val llm = SpringAiModel("my-model", mock<ChatModel>())
 
