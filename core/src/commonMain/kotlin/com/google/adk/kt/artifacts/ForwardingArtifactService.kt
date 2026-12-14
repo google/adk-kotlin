@@ -54,21 +54,31 @@ internal class ForwardingArtifactService(private val toolContext: ToolContext) :
     toolContext.listArtifacts()
 
   override suspend fun deleteArtifact(sessionKey: SessionKey, filename: String) {
-    val service =
-      toolContext.invocationContext.artifactService
-        ?: throw IllegalStateException(
-          "artifactService not configured on parent invocation; cannot delete an artifact."
-        )
-    service.deleteArtifact(toolContext.invocationContext.session.key, filename)
+    parentService("delete an artifact")
+      .deleteArtifact(toolContext.invocationContext.session.key, filename)
   }
 
-  override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> {
-    val service =
-      toolContext.invocationContext.artifactService
-        ?: throw IllegalStateException(
-          "artifactService not configured on parent invocation; cannot list versions of " +
-            "an artifact."
-        )
-    return service.listVersions(toolContext.invocationContext.session.key, filename)
-  }
+  override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> =
+    parentService("list versions of an artifact")
+      .listVersions(toolContext.invocationContext.session.key, filename)
+
+  override suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> =
+    parentService("list artifact versions")
+      .listArtifactVersions(toolContext.invocationContext.session.key, filename)
+
+  override suspend fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int?,
+  ): ArtifactVersion? =
+    parentService("get an artifact version")
+      .getArtifactVersion(toolContext.invocationContext.session.key, filename, version)
+
+  private fun parentService(action: String): ArtifactService =
+    checkNotNull(toolContext.invocationContext.artifactService) {
+      "artifactService not configured on parent invocation; cannot $action."
+    }
 }
