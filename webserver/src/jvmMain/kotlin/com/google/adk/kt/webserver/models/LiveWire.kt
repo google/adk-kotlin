@@ -29,7 +29,11 @@ import java.lang.invoke.MethodHandles
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.StructureKind
+import kotlinx.serialization.descriptors.nonNullOriginal
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -90,12 +94,60 @@ private fun decodeFrame(text: String): LiveRequestFrame {
   if (element !is JsonObject) throw SerializationException("Malformed live request")
   // Core reads the number arrays old sessions stored; blob and inline data take base64 only.
   if (element.carriesNumberArrayBytes()) throw SerializationException("Malformed live request")
-  // adkJson won't coerce a null delta to the empty default, so drop both spellings if it's null.
-  val deltaKey = if ("stateDelta" in element) "stateDelta" else "state_delta"
+  val canonical = element.dropClassAliases(LiveRequestFrame.serializer().descriptor)
+  // adkJson won't coerce a null delta to the empty default, so drop the winning spelling if null.
+  val deltaKey = if ("stateDelta" in canonical) "stateDelta" else "state_delta"
   val decodable =
-    if (element[deltaKey] is JsonNull) JsonObject(element - "stateDelta" - "state_delta")
-    else element
+    if (canonical[deltaKey] is JsonNull) JsonObject(canonical - deltaKey) else canonical
   return adkJson.decodeFromJsonElement(LiveRequestFrame.serializer(), decodable)
+}
+
+/**
+ * Drops `@JsonNames` aliases shadowed by their canonical key so camelCase wins regardless of order.
+ */
+private fun JsonElement.dropShadowedAliases(descriptor: SerialDescriptor): JsonElement {
+  val type = descriptor.nonNullOriginal
+  if (type.isInline) return dropShadowedAliases(type.getElementDescriptor(0))
+  return when {
+    type.kind == StructureKind.CLASS && this is JsonObject -> dropClassAliases(type)
+    type.kind == StructureKind.LIST && this is JsonArray -> {
+      val itemDescriptor = type.getElementDescriptor(0)
+      JsonArray(map { it.dropShadowedAliases(itemDescriptor) })
+    }
+    type.kind == StructureKind.MAP && this is JsonObject -> {
+      val valueDescriptor = type.getElementDescriptor(1)
+      JsonObject(mapValues { (_, value) -> value.dropShadowedAliases(valueDescriptor) })
+    }
+    else -> this
+  }
+}
+
+private fun JsonObject.dropClassAliases(type: SerialDescriptor): JsonObject {
+  val shadowed = mutableSetOf<String>()
+  val childDescriptors = mutableMapOf<String, SerialDescriptor>()
+  for (index in 0 until type.elementsCount) {
+    val canonical = type.getElementName(index)
+    val childDescriptor = type.getElementDescriptor(index)
+    val hasCanonical = canonical in this
+    if (hasCanonical) childDescriptors[canonical] = childDescriptor
+    for (annotation in type.getElementAnnotations(index)) {
+      if (annotation !is JsonNames) continue
+      for (alias in annotation.names) {
+        if (alias !in this) continue
+        if (hasCanonical) shadowed += alias else childDescriptors[alias] = childDescriptor
+      }
+    }
+  }
+  if (shadowed.isEmpty() && childDescriptors.isEmpty()) return this
+  return JsonObject(
+    buildMap(size - shadowed.size) {
+      for ((key, value) in this@dropClassAliases) {
+        if (key in shadowed) continue
+        val childDescriptor = childDescriptors[key]
+        put(key, if (childDescriptor != null) value.dropShadowedAliases(childDescriptor) else value)
+      }
+    }
+  )
 }
 
 /** Whether the frame's blob, or the inline data of a content part, holds bytes as a JSON array. */

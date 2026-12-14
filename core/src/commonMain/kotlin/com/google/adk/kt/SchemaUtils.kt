@@ -508,10 +508,10 @@ object SchemaUtils {
   }
 
   /**
-   * The deepest nesting [readJson] reads, the cap ADK Python's BigQuery plugin uses. Parsing and
-   * converting recurse once per level, so deeper text could overflow the stack.
+   * The deepest nesting [readJson] reads, matching `kotlinx.serialization` 1.13's default nesting
+   * cap. Parsing and converting recurse once per level, so deeper text could overflow the stack.
    */
-  internal const val MAX_JSON_DEPTH = 1_000
+  internal const val MAX_JSON_DEPTH = 400
 
   /**
    * Whether [text] opens more than [MAX_JSON_DEPTH] arrays or objects at once, ignoring strings.

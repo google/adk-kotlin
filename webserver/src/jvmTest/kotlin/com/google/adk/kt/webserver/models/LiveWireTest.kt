@@ -389,6 +389,22 @@ class LiveWireTest {
   }
 
   @Test
+  fun decodeLiveRequests_bothSpellingsOfActivitySignal_camelCaseWins() {
+    assertThat(decodeLiveRequest("""{"activityStart":null,"activity_start":{}}""").input).isNull()
+    assertThat(decodeLiveRequest("""{"activity_start":{},"activityStart":null}""").input).isNull()
+    assertThat(decodeLiveRequest("""{"activityStart":{},"activity_start":null}""").input)
+      .isEqualTo(RealtimeInput.ActivityStart)
+    assertThat(decodeLiveRequest("""{"activity_start":null,"activityStart":{}}""").input)
+      .isEqualTo(RealtimeInput.ActivityStart)
+    assertThat(decodeLiveRequest("""{"activityEnd":null,"activity_end":{}}""").input).isNull()
+    assertThat(decodeLiveRequest("""{"activity_end":{},"activityEnd":null}""").input).isNull()
+    assertThat(decodeLiveRequest("""{"activityEnd":{},"activity_end":null}""").input)
+      .isEqualTo(RealtimeInput.ActivityEnd)
+    assertThat(decodeLiveRequest("""{"activity_end":null,"activityEnd":{}}""").input)
+      .isEqualTo(RealtimeInput.ActivityEnd)
+  }
+
+  @Test
   fun decodeLiveRequests_bothSpellingsOfStateDelta_camelCaseWins() {
     assertThat(decodeLiveRequest("""{"stateDelta":{"b":"y"},"state_delta":{"a":"x"}}""").stateDelta)
       .containsExactly("b", "y")
@@ -422,6 +438,40 @@ class LiveWireTest {
       .containsExactly("k", "v")
     assertThat(decodeLiveRequest("""{"state_delta":null,"stateDelta":{"k":"v"}}""").stateDelta)
       .containsExactly("k", "v")
+  }
+
+  @Test
+  fun decodeLiveRequests_bothSpellingsOfBlobMimeType_camelCaseWins() {
+    val camelFirst =
+      decodeLiveRequest(
+        """{"blob":{"mimeType":"audio/pcm","mime_type":"application/pdf","data":"AQID"}}"""
+      )
+    val snakeFirst =
+      decodeLiveRequest(
+        """{"blob":{"mime_type":"application/pdf","mimeType":"audio/pcm","data":"AQID"}}"""
+      )
+
+    assertThat((camelFirst.input as RealtimeInput.Audio).blob.mimeType).isEqualTo("audio/pcm")
+    assertThat((snakeFirst.input as RealtimeInput.Audio).blob.mimeType).isEqualTo("audio/pcm")
+  }
+
+  @Test
+  fun decodeLiveRequests_bothSpellingsInNestedContentPart_camelCaseWins() {
+    val bothPartAliases =
+      decodeLiveRequest(
+        """{"content":{"role":"user","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"AQID"},"inline_data":{"mimeType":"image/png","data":"BAUG"}}]}}"""
+      )
+    val nestedUnderSnakePart =
+      decodeLiveRequest(
+        """{"content":{"role":"user","parts":[{"inline_data":{"mimeType":"audio/pcm","mime_type":"application/pdf","data":"AQID"}}]}}"""
+      )
+
+    assertThat((bothPartAliases.input as ContentInput).content.parts.single().inlineData?.mimeType)
+      .isEqualTo("audio/pcm")
+    assertThat(
+        (nestedUnderSnakePart.input as ContentInput).content.parts.single().inlineData?.mimeType
+      )
+      .isEqualTo("audio/pcm")
   }
 
   @Test
