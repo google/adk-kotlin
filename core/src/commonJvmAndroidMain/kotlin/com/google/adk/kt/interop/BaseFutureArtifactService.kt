@@ -18,15 +18,17 @@ package com.google.adk.kt.interop
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Part
 import java.util.concurrent.CompletableFuture
 import kotlinx.coroutines.future.await
 
 /**
- * Java-friendly base for implementing an [ArtifactService]. The engine's methods are `suspend`; a
- * Java subclass returns [CompletableFuture]s instead. Return each future promptly and do any
- * blocking work inside it, not before returning it.
+ * Java-friendly base for implementing an [ArtifactService]: the engine's methods are `suspend`, and
+ * a Java subclass returns [CompletableFuture]s instead. [listArtifactVersionsAsync] returns a
+ * failed future unless overridden; [getArtifactVersionAsync] defaults to deriving from it. Return
+ * each future promptly and do any blocking work inside it, not before returning it.
  */
 @AdkJavaInteropApi
 abstract class BaseFutureArtifactService : ArtifactService {
@@ -58,6 +60,17 @@ abstract class BaseFutureArtifactService : ArtifactService {
 
   final override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> =
     listVersionsAsync(sessionKey, filename).await()
+
+  final override suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> = listArtifactVersionsAsync(sessionKey, filename).await()
+
+  final override suspend fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int?,
+  ): ArtifactVersion? = getArtifactVersionAsync(sessionKey, filename, version).await()
 
   protected abstract fun saveArtifactAsync(
     sessionKey: SessionKey,
@@ -91,4 +104,41 @@ abstract class BaseFutureArtifactService : ArtifactService {
     filename: String,
     artifact: Part,
   ): CompletableFuture<Part>
+
+  /**
+   * Override to support version metadata; the default returns a failed future with
+   * [UnsupportedOperationException]. The future completes with every version in ascending order, or
+   * an empty list if the artifact does not exist.
+   */
+  protected open fun listArtifactVersionsAsync(
+    sessionKey: SessionKey,
+    filename: String,
+  ): CompletableFuture<List<ArtifactVersion>> =
+    CompletableFuture<List<ArtifactVersion>>().apply {
+      completeExceptionally(
+        UnsupportedOperationException("This artifact service does not support version metadata.")
+      )
+    }
+
+  /**
+   * Override to look up one version directly; the default picks it from
+   * [listArtifactVersionsAsync]. The future completes with null if the version does not exist; a
+   * null [version] means the latest.
+   */
+  protected open fun getArtifactVersionAsync(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int?,
+  ): CompletableFuture<ArtifactVersion?> {
+    val versionsFuture = listArtifactVersionsAsync(sessionKey, filename)
+    val result = versionsFuture.thenApply { versions ->
+      when (version) {
+        null -> versions.maxByOrNull { it.version }
+        else -> versions.firstOrNull { it.version == version }
+      }
+    }
+    // A derived future does not cancel its source, so forward cancellation to the listing.
+    result.whenComplete { _, _ -> if (result.isCancelled) versionsFuture.cancel(false) }
+    return result
+  }
 }

@@ -18,12 +18,15 @@ package com.google.adk.kt.interop
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.testing.DummyArtifactService
 import com.google.adk.kt.types.Part
 import com.google.common.truth.Truth.assertThat
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertFailsWith
@@ -96,6 +99,68 @@ class CompletableFutureArtifactServiceTest {
   }
 
   @Test
+  fun listArtifactVersions_completesWithEveryVersionInOrder() {
+    artifacts.saveArtifact(key, "report.txt", Part(text = "draft")).get(5, SECONDS)
+    artifacts.saveArtifact(key, "report.txt", Part(text = "final")).get(5, SECONDS)
+
+    val versions = artifacts.listArtifactVersions(key, "report.txt").get(5, SECONDS)
+
+    assertThat(versions.map { it.version }).containsExactly(0, 1).inOrder()
+    assertThat(versions)
+      .isEqualTo(
+        runBlocking { artifacts.asKotlinArtifactService().listArtifactVersions(key, "report.txt") }
+      )
+  }
+
+  @Test
+  fun listArtifactVersions_missingArtifact_completesWithEmptyList() {
+    assertThat(artifacts.listArtifactVersions(key, "missing.txt").get(5, SECONDS)).isEmpty()
+  }
+
+  @Test
+  fun listArtifactVersions_serviceWithoutVersionMetadata_failsTheFuture() {
+    CompletableFutureArtifactService.of(DummyArtifactService()).use { wrapper ->
+      val failure =
+        assertFailsWith<ExecutionException> {
+          wrapper.listArtifactVersions(key, "report.txt").get(5, SECONDS)
+        }
+
+      assertThat(failure).hasCauseThat().isInstanceOf(UnsupportedOperationException::class.java)
+    }
+  }
+
+  @Test
+  fun getArtifactVersion_withoutVersion_getsTheLatestVersion() {
+    artifacts.saveArtifact(key, "report.txt", Part(text = "draft")).get(5, SECONDS)
+    artifacts.saveArtifact(key, "report.txt", Part(text = "final")).get(5, SECONDS)
+
+    assertThat(artifacts.getArtifactVersion(key, "report.txt").get(5, SECONDS)?.version)
+      .isEqualTo(1)
+    assertThat(artifacts.getArtifactVersion(key, "report.txt", 0).get(5, SECONDS)?.version)
+      .isEqualTo(0)
+  }
+
+  @Test
+  fun getArtifactVersion_missingVersion_completesWithNull() {
+    artifacts.saveArtifact(key, "report.txt", Part(text = "draft")).get(5, SECONDS)
+
+    assertThat(artifacts.getArtifactVersion(key, "report.txt", 1).get(5, SECONDS)).isNull()
+    assertThat(artifacts.getArtifactVersion(key, "missing.txt").get(5, SECONDS)).isNull()
+  }
+
+  @Test
+  fun getArtifactVersion_serviceWithoutVersionMetadata_failsTheFuture() {
+    CompletableFutureArtifactService.of(DummyArtifactService()).use { wrapper ->
+      val failure =
+        assertFailsWith<ExecutionException> {
+          wrapper.getArtifactVersion(key, "report.txt").get(5, SECONDS)
+        }
+
+      assertThat(failure).hasCauseThat().isInstanceOf(UnsupportedOperationException::class.java)
+    }
+  }
+
+  @Test
   fun close_cancelsCallsInFlightAndLaterCalls() {
     val hanging = HangingArtifactService()
     CompletableFutureArtifactService.of(hanging).use { wrapper ->
@@ -160,11 +225,13 @@ class CompletableFutureArtifactServiceTest {
         recorded.loadArtifact(key, "report.txt", null, name).get(5, SECONDS)
         recorded.listArtifactKeys(key, name).get(5, SECONDS)
         recorded.listVersions(key, "report.txt", name).get(5, SECONDS)
+        recorded.listArtifactVersions(key, "report.txt", name).get(5, SECONDS)
+        recorded.getArtifactVersion(key, "report.txt", null, name).get(5, SECONDS)
         recorded.deleteArtifact(key, "report.txt", name).get(5, SECONDS)
       }
     }
 
-    assertThat(recorder.seen).containsExactlyElementsIn(List(6) { "caller/call" })
+    assertThat(recorder.seen).containsExactlyElementsIn(List(8) { "caller/call" })
   }
 
   /** Records the trace value and coroutine name of each call as `trace/name`. */
@@ -217,6 +284,23 @@ class CompletableFutureArtifactServiceTest {
     override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> {
       record()
       return delegate.listVersions(sessionKey, filename)
+    }
+
+    override suspend fun listArtifactVersions(
+      sessionKey: SessionKey,
+      filename: String,
+    ): List<ArtifactVersion> {
+      record()
+      return delegate.listArtifactVersions(sessionKey, filename)
+    }
+
+    override suspend fun getArtifactVersion(
+      sessionKey: SessionKey,
+      filename: String,
+      version: Int?,
+    ): ArtifactVersion? {
+      record()
+      return delegate.getArtifactVersion(sessionKey, filename, version)
     }
   }
 

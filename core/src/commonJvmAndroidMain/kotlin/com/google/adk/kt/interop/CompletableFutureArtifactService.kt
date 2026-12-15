@@ -18,6 +18,7 @@ package com.google.adk.kt.interop
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Part
 import java.util.concurrent.CompletableFuture
@@ -115,6 +116,37 @@ class CompletableFutureArtifactService private constructor(private val delegate:
     coroutineContext: CoroutineContext = EmptyCoroutineContext,
   ): CompletableFuture<List<Int>> =
     scope.future(callerContext(coroutineContext)) { delegate.listVersions(sessionKey, filename) }
+
+  /**
+   * Calls [ArtifactService.listArtifactVersions]. The future fails with
+   * [UnsupportedOperationException] if the service does not support version metadata.
+   */
+  @JvmOverloads
+  fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+    coroutineContext: CoroutineContext = EmptyCoroutineContext,
+  ): CompletableFuture<List<ArtifactVersion>> =
+    scope.future(callerContext(coroutineContext)) {
+      delegate.listArtifactVersions(sessionKey, filename)
+    }
+
+  /**
+   * Calls [ArtifactService.getArtifactVersion], which gets the latest version when [version] is
+   * `null`. The future completes with `null` if there is no such artifact or version. Like
+   * [listArtifactVersions], it fails with [UnsupportedOperationException] if the service does not
+   * support version metadata.
+   */
+  @JvmOverloads
+  fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int? = null,
+    coroutineContext: CoroutineContext = EmptyCoroutineContext,
+  ): CompletableFuture<ArtifactVersion?> =
+    scope.future(callerContext(coroutineContext)) {
+      delegate.getArtifactVersion(sessionKey, filename, version)
+    }
 
   /**
    * Cancels calls in flight, then closes the service if it is [AutoCloseable]. Every later call
