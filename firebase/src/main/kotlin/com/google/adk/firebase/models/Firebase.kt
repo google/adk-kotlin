@@ -18,6 +18,7 @@ package com.google.adk.firebase.models
 
 import com.google.adk.firebase.utils.Conversions
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.models.LlmCapabilities
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
@@ -37,6 +38,13 @@ import kotlinx.coroutines.flow.onEach
 class Firebase private constructor(override val name: String, val firebaseAI: FirebaseAI) : Model {
 
   private val conversions = Conversions()
+
+  /**
+   * Derives the capabilities from [name] and always reports
+   * [LlmCapabilities.deferredFunctionResponses], because Firebase AI serves Gemini models.
+   */
+  override val capabilities: LlmCapabilities
+    get() = super.capabilities.copy(deferredFunctionResponses = true)
 
   companion object {
     /**

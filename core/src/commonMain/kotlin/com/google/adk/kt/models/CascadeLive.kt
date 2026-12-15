@@ -31,13 +31,14 @@ import kotlinx.coroutines.flow.Flow
  * sent to [model] as an ordinary request over the conversation so far, and [model]'s text is spoken
  * by [tts], if set; tools and instructions apply unchanged. A response to a non-blocking call
  * follows its [scheduling][com.google.adk.kt.types.FunctionResponse.scheduling]: a silent response
- * is only added to the conversation, and an interrupting response stops a reply in progress when
- * [tts] is set.
+ * is only added to the conversation. With [tts] set, an interrupting response stops a reply in
+ * progress, and the reply to any other response waits until the user's utterance ends, for at most
+ * 15 seconds after it is deferred unless it shares a turn with input the user interrupted.
  *
- * @param model The text model that performs reasoning. It must accept a function call followed by
- *   other input before the call's response (which happens when the user speaks while a long-running
- *   or non-blocking call is running); Gemini accepts this, while Claude and OpenAI models reject
- *   it.
+ * @param model The text model that performs reasoning. Other input can follow a function call
+ *   before its response, as when the user speaks while a long-running or non-blocking call runs.
+ *   Unless the model reports [LlmCapabilities.deferredFunctionResponses], each request answers such
+ *   a call with a pending response and sends the real one later as user text, without its media.
  * @param stt Turns the user's audio into text; when [tts] is set, the start of speech interrupts an
  *   in-progress reply.
  * @param tts Converts the model's text to audio. With `null`, the agent listens without speaking:

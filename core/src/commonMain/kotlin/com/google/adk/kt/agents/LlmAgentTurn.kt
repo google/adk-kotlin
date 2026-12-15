@@ -3596,7 +3596,7 @@ private val TRANSFER_ANSWER_TIMEOUT = 5.seconds
 
 /** This response, or none of it if it carries calls, which CascadeLive sends separately. */
 private fun LlmResponse.withoutFunctionCalls(): LlmResponse =
-  if (content?.parts?.any { it.functionCall != null } == true) withoutModelOutput() else this
+  if (content?.hasFunctionCall() == true) withoutModelOutput() else this
 
 /** This event without its `transferToAgent`. */
 private fun Event.withoutTransfer(): Event =

@@ -21,6 +21,7 @@ import com.google.adk.kt.agents.TaskAgentTool
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
@@ -49,6 +50,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -115,6 +117,12 @@ internal class CascadeLiveConnection(
    * support.
    */
   private val reasoningConfig = request.config.withoutToolBehaviors()
+
+  /**
+   * Whether [model] takes a call followed by other turns before its response; if not, each request
+   * answers every call in the turn right after it.
+   */
+  private val takesDeferredResponses = model.resolvedCapabilities.deferredFunctionResponses
 
   /**
    * Names of functions that [request] declares as [Behavior.NON_BLOCKING], as a live run does for
@@ -215,11 +223,11 @@ internal class CascadeLiveConnection(
 
   // Speech signals set the tracker; utterance ends, typed turns and the bound clear it.
 
-  /** Whether the user is mid-utterance, as read from [stt]'s events and client activity signals. */
-  private var userSpeaking = false
-
-  /** When [stt] or the client last signaled the user's speech, by [now]. */
-  private var lastSpeechAt = Duration.ZERO
+  /**
+   * When [stt] or the client last signaled the user's speech, by [now]; null unless the user is
+   * mid-utterance, as read from [stt]'s events and client activity signals.
+   */
+  private var lastSpeechAt: Duration? = null
 
   /** Whether the client signaled activity start and has not yet ended that activity. */
   private var clientActivityOpen = false
@@ -227,19 +235,25 @@ internal class CascadeLiveConnection(
   /** Client activities started whose segment [stt] has not finished, including an open one. */
   private var clientActivities = 0
 
-  /** Completed by [onUtteranceEnd] for a handover waiting out the user's utterance. */
-  private var utteranceWaiter: CompletableDeferred<Unit>? = null
+  /** The timer of a handover waiting out the user's utterance, which [endUserSpeech] cancels. */
+  private var utteranceWaiter: Job? = null
 
-  // Turns for answers that wait while the user is mid-utterance.
+  // Turns that wait while the user is mid-utterance.
 
   /**
-   * Starts the turn that function responses deferred while the user was mid-utterance once
-   * [SPEECH_WAIT_TIMEOUT] passes without speech, unless the utterance ends or another turn starts.
+   * Starts the turn deferred while the user was mid-utterance once [SPEECH_WAIT_TIMEOUT] passes
+   * without speech, unless the utterance ends or another turn starts.
    */
   private var deferredTurn: Job? = null
 
   /** When the pending [deferredTurn] was first deferred, by [now]. */
   private var deferredSince = Duration.ZERO
+
+  /**
+   * What the pending [deferredTurn] is for. [TurnKind.OTHER] input, such as a user turn cut by a
+   * barge-in, has no [MAX_SPEECH_DEFERRAL] cap: the utterance's own end answers it.
+   */
+  private var deferredKind = TurnKind.WAITABLE
 
   /** What the turns queued since [inputReady] was last read are for, merged by precedence. */
   private var queuedTurn = TurnKind.WAITABLE
@@ -344,26 +358,22 @@ internal class CascadeLiveConnection(
    * only until [SPEECH_WAIT_TIMEOUT] after the last speech, while an open client activity lasts
    * until the client ends it.
    */
-  // The linter cannot detect that `scope` runs the launched block on `serial`.
+  // The linter cannot detect that the timer runs on `serial`, like its caller.
   @Suppress("UnsafeCoroutineCrossing")
   private suspend fun awaitUtteranceEnd() {
-    while (userSpeaking) {
-      val lastSpeech = if (clientActivityOpen) now() else lastSpeechAt
-      val quietFor = lastSpeech + SPEECH_WAIT_TIMEOUT - now()
+    while (true) {
+      val quietFor = (lastSpeech() ?: return) + SPEECH_WAIT_TIMEOUT - now()
       if (!quietFor.isPositive()) return
-      val ended = CompletableDeferred<Unit>().also { utteranceWaiter = it }
-      val timer = scope.launch {
-        sleep(quietFor)
-        ended.complete(Unit)
-      }
-      try {
-        ended.await()
-      } finally {
-        timer.cancel()
-        utteranceWaiter = null
-      }
+      // Returns once the timer sleeps out or the utterance's end cancels it.
+      coroutineScope { utteranceWaiter = launch { sleep(quietFor) } }
     }
   }
+
+  /**
+   * When the user last spoke, by [now], with an open client activity counting as speech now; null
+   * unless the user is mid-utterance.
+   */
+  private fun lastSpeech(): Duration? = lastSpeechAt?.let { if (clientActivityOpen) now() else it }
 
   /** Whether this connection speaks its turns; without a TTS no reply outlasts a handover. */
   internal val speaks: Boolean
@@ -522,26 +532,34 @@ internal class CascadeLiveConnection(
    * onset never cuts off its turns either.
    */
   private fun startReasoningAfterUtterance() {
-    if (!userSpeaking || tts == null) {
-      startReasoning(TurnKind.WAITABLE)
-      return
-    }
-    deferTurn()
+    if (waitsForSpeech(TurnKind.WAITABLE)) deferTurn() else startReasoning(TurnKind.WAITABLE)
   }
 
+  /** Whether a turn for [kind] of input waits because the user is mid-utterance. */
+  private fun waitsForSpeech(kind: TurnKind): Boolean =
+    kind == TurnKind.WAITABLE && lastSpeechAt != null && tts != null
+
   /**
-   * Defers a turn until the user's utterance ends, unless one is already deferred, the connection
-   * has handed over, or a queued turn will answer the input anyway.
+   * Defers a turn for [kind] of input until the user's utterance ends, unless one is already
+   * deferred ([TurnKind.OTHER] input joining it lifts its cap), the connection has handed over, or
+   * a queued turn will answer the input anyway.
    */
-  private fun deferTurn() {
-    if (deferredTurn != null || handedOver || queuedTurn != TurnKind.WAITABLE) return
+  private fun deferTurn(kind: TurnKind = TurnKind.WAITABLE) {
+    if (handedOver || queuedTurn != TurnKind.WAITABLE) return
+    if (deferredTurn != null) {
+      if (kind == TurnKind.OTHER && deferredKind != TurnKind.OTHER) {
+        deferredKind = TurnKind.OTHER
+        armDeferredTurn()
+      }
+      return
+    }
     deferredSince = now()
+    deferredKind = if (kind == TurnKind.OTHER) TurnKind.OTHER else TurnKind.WAITABLE
     armDeferredTurn()
   }
 
   /** Records speech activity, which restarts the wait of any deferred turn. */
   private fun onUserSpeech() {
-    userSpeaking = true
     lastSpeechAt = now()
     if (deferredTurn != null) armDeferredTurn()
   }
@@ -549,27 +567,28 @@ internal class CascadeLiveConnection(
   /**
    * (Re)starts the deferred turn's timer. Once [SPEECH_WAIT_TIMEOUT] passes without speech, the
    * utterance counts as ended, since an onset that was only noise may never get a final; an open
-   * client activity counts as speech throughout. After [MAX_DEFERRAL_BOUNDS] times that since the
-   * turn was deferred, the turn starts even if the user is still speaking.
+   * client activity counts as speech throughout. Unless [deferredKind] is [TurnKind.OTHER], the
+   * turn starts [MAX_SPEECH_DEFERRAL] after it was deferred even if the user is still speaking.
    */
   // The linter cannot detect that `scope` runs the launched block on `serial`.
   @Suppress("UnsafeCoroutineCrossing")
   private fun armDeferredTurn() {
     deferredTurn?.cancel()
-    // An open client activity counts as ongoing speech.
-    val lastSpeech = if (clientActivityOpen) now() else lastSpeechAt
-    val cap = deferredSince + SPEECH_WAIT_TIMEOUT * MAX_DEFERRAL_BOUNDS
-    val capped = cap <= lastSpeech + SPEECH_WAIT_TIMEOUT
-    val wait = (if (capped) cap else lastSpeech + SPEECH_WAIT_TIMEOUT) - now()
+    // With no speech recorded, as after a typed turn ends the utterance, wait from now.
+    val spokeAt = lastSpeech() ?: now()
+    val cap = deferredSince + MAX_SPEECH_DEFERRAL
+    val capped = deferredKind != TurnKind.OTHER && cap <= spokeAt + SPEECH_WAIT_TIMEOUT
+    val wait = (if (capped) cap else spokeAt + SPEECH_WAIT_TIMEOUT) - now()
     deferredTurn = scope.launch {
       sleep(wait)
+      // Cleared first, so re-arming below does not cancel this coroutine.
+      deferredTurn = null
       // An open client activity ends with its own signal, not with silence.
       if (clientActivityOpen && !capped) return@launch armDeferredTurn()
-      deferredTurn = null
       endUserSpeech()
       // A handover issued by the deferred turn then does not wait for this utterance again.
       speech.expire()
-      startReasoning(if (capped) TurnKind.CAPPED else TurnKind.WAITABLE)
+      startReasoning(if (capped) TurnKind.CAPPED else deferredKind)
     }
   }
 
@@ -585,13 +604,13 @@ internal class CascadeLiveConnection(
   private fun onUtteranceEnd() {
     if (clientActivities > 0) return
     endUserSpeech()
-    if (deferredTurn != null) startReasoning(TurnKind.WAITABLE)
+    if (deferredTurn != null) startReasoning(deferredKind)
   }
 
   /** Records that the user is no longer mid-utterance, waking a handover waiting for that. */
   private fun endUserSpeech() {
-    userSpeaking = false
-    utteranceWaiter?.complete(Unit)
+    lastSpeechAt = null
+    utteranceWaiter?.cancel()
   }
 
   // The live flow sends tool answers without a role; the reasoner reads them as the user's.
@@ -646,9 +665,7 @@ internal class CascadeLiveConnection(
    * call does not answer a newer one.
    */
   private fun takeAwaitedCall(response: FunctionResponse): Boolean {
-    val index = awaitedCalls.indexOfFirst {
-      it.name == response.name && (response.id.isNullOrEmpty() || it.id == response.id)
-    }
+    val index = awaitedCalls.indexOfFirst { response.answers(it.name, it.id) }
     if (index < 0) return false
     awaitedCalls.removeAt(index)
     return true
@@ -749,12 +766,15 @@ internal class CascadeLiveConnection(
   private suspend fun pumpSpeechToText() {
     try {
       while (true) {
-        // A segment end with no audio before it opens no session.
-        val first = audioIn.receive()
-        if (first !is AudioItem.Frame) {
-          onSegmentEnd(first as AudioItem.SegmentEnd)
-          continue
-        }
+        val first =
+          when (val item = audioIn.receive()) {
+            is AudioItem.Frame -> item
+            // A segment end with no audio before it opens no session.
+            is AudioItem.SegmentEnd -> {
+              onSegmentEnd(item)
+              continue
+            }
+          }
         // Set by the audio flow, which a custom STT may collect on another thread.
         val end = AtomicReference<AudioItem.SegmentEnd?>(null)
         var unfinished = false
@@ -847,8 +867,10 @@ internal class CascadeLiveConnection(
     turn?.cancel()
     // Record what the user heard before reporting the interrupt, which flushes the client's audio.
     val heard = recordSpoken(heardOnly = true)
-    // Waitable answers whose turn was queued or cut unheard wait out this utterance instead.
-    if (dropQueuedTurn() || (runningTurn != TurnKind.OTHER && !heard)) deferTurn()
+    // Queued or unheard-cut input waits out this utterance; drop first, as deferTurn skips a queue.
+    val dropped = dropQueuedTurn()
+    val cut = if (heard) null else runningTurn
+    listOfNotNull(dropped, cut).maxOrNull()?.let { deferTurn(it) }
     state = TurnState.LISTENING
     respond(LlmResponse(interrupted = true))
   }
@@ -869,11 +891,11 @@ internal class CascadeLiveConnection(
     val unused = inputReady.trySend(Unit)
   }
 
-  /** Drops a queued turn; returns whether one was queued only for answers that can wait. */
-  private fun dropQueuedTurn(): Boolean {
-    val answers = inputReady.tryReceive().isSuccess && queuedTurn != TurnKind.OTHER
+  /** Drops a queued turn; returns what it was for, or null if none was queued. */
+  private fun dropQueuedTurn(): TurnKind? {
+    val dropped = if (inputReady.tryReceive().isSuccess) queuedTurn else null
     queuedTurn = TurnKind.WAITABLE
-    return answers
+    return dropped
   }
 
   /**
@@ -907,7 +929,7 @@ internal class CascadeLiveConnection(
       val kind = queuedTurn
       queuedTurn = TurnKind.WAITABLE
       // The user may have started speaking after the answers queued this turn.
-      if (kind == TurnKind.WAITABLE && userSpeaking && tts != null) {
+      if (waitsForSpeech(kind)) {
         deferTurn()
         continue
       }
@@ -924,6 +946,12 @@ internal class CascadeLiveConnection(
    * audio.
    */
   private suspend fun runTurn() {
+    // Speech since runTurns checked, such as a partial without an onset, defers the turn too.
+    if (waitsForSpeech(runningTurn)) {
+      state = TurnState.LISTENING
+      deferTurn()
+      return
+    }
     // Per turn, so a call from a failed or interrupted turn can never run in a later one.
     val pendingCall = PendingCall()
     spokenMarks.clear()
@@ -933,8 +961,8 @@ internal class CascadeLiveConnection(
     // Input appended from here on came during the turn, which did not answer it.
     turnOutputAt = contents.size
     holdsSpeech = tts == null
-    // Input appended before now is in this turn's request, so it starts no other turn.
-    val unused = dropQueuedTurn()
+    // Input already in this request queues no turn; a cut defers this turn as that input's.
+    dropQueuedTurn()?.let { runningTurn = maxOf(runningTurn, it) }
     cancelDeferredTurn()
     try {
       val text =
@@ -942,7 +970,12 @@ internal class CascadeLiveConnection(
           request.copy(
             model = model,
             config = reasoningConfig,
-            contents = contents.withCallTurnsSplit(),
+            contents =
+              if (takesDeferredResponses) {
+                contents.withCallTurnsSplit()
+              } else {
+                contents.withDeferredResponsesPaired()
+              },
           ),
           pendingCall,
         )
@@ -1216,7 +1249,10 @@ internal class CascadeLiveConnection(
   private sealed interface AudioItem {
     data class Frame(val blob: Blob) : AudioItem
 
-    /** Ends a segment; [closesActivity] when the client's activity end sent it. */
+    /**
+     * Ends a segment, at the client's activity end or audio stream end; [closesActivity] when it
+     * ended an open client activity.
+     */
     data class SegmentEnd(val closesActivity: Boolean) : AudioItem
   }
 
@@ -1227,8 +1263,8 @@ internal class CascadeLiveConnection(
     /** How long [closeSession] waits for the cancelled coroutines to finish. */
     private val TEARDOWN_TIMEOUT = 5.seconds
 
-    /** How many times its speech-wait bound a deferred turn waits at most in total. */
-    private const val MAX_DEFERRAL_BOUNDS = 3
+    /** How long a deferred turn for answers waits for the user's utterance to end at most. */
+    private val MAX_SPEECH_DEFERRAL = 15.seconds
 
     private val logger = LoggerFactory.getLogger(CascadeLiveConnection::class)
   }
@@ -1247,7 +1283,7 @@ private class FinishedInputSpeech(
 ) {
   private val state = AtomicReference(State())
 
-  /** Marker queued by [onSent] for a typed turn, or by [expire], matched by identity. */
+  /** Marker queued by [expire], matched by identity. */
   private val typedTurnEnd = LlmResponse()
 
   /** Marker queued by [endHeld] for an utterance whose text [release] queues later. */
@@ -1390,11 +1426,11 @@ private class FinishedInputSpeech(
    */
   fun onSent(content: Content) {
     if (content.parts.isNotEmpty() && content.parts.all { it.functionResponse != null }) return
-    if (openSpeechQueued) inject(typedTurnEnd)
+    expire()
   }
 
   /**
-   * Ends the user's speech as a typed turn does, for an utterance a deferred turn stopped waiting
+   * Ends the user's speech for a typed turn, or for an utterance a deferred turn stopped waiting
    * for, so a handover does not wait for it again. Does nothing when no partial transcript is open.
    */
   fun expire() {
@@ -1455,9 +1491,9 @@ internal class DrainedSpeech(val text: String, val awaited: Boolean, val screenO
 
 /**
  * Maximum duration a handover waits for unfinished user speech to end on a [CascadeLiveConnection],
- * and a turn for function responses waits for more speech. Speech-to-text ends an utterance within
- * a second or two of silence, so this bound only covers cases where no end arrives; on a handover,
- * speech after the timeout reaches the next agent.
+ * and a deferred turn waits for more speech. Speech-to-text ends an utterance within a second or
+ * two of silence, so this bound only covers cases where no end arrives; on a handover, speech after
+ * the timeout reaches the next agent.
  */
 internal val SPEECH_WAIT_TIMEOUT = 5.seconds
 
@@ -1525,6 +1561,80 @@ private fun List<Content>.withCallTurnsSplit(): List<Content> =
       others + callParts.map { content.copy(parts = listOf(it)) }
     }
   }
+
+/**
+ * Returns [this] with every call answered once in the turn right after it, for a model that
+ * requires that: a call not answered there gets a pending response, and every other response goes
+ * as user text. Response-only turns with nothing between them count as one.
+ */
+private fun List<Content>.withDeferredResponsesPaired(): List<Content> {
+  val turns = withResponseTurnsJoined()
+  return turns.withIndex().flatMap { (i, content) ->
+    val unanswered =
+      turns.getOrNull(i - 1)?.parts.orEmpty().mapNotNull { it.functionCall }.toMutableList()
+    val answers = mutableListOf<Part>()
+    val others = mutableListOf<Part>()
+    for (part in content.parts) {
+      val response = part.functionResponse
+      if (response == null) {
+        others += part
+        continue
+      }
+      val index = unanswered.indexOfFirst { response.answers(it.name, it.id) }
+      if (index < 0) {
+        others += response.asLateResult()
+        continue
+      }
+      // An ID-less response takes its call's ID, by which backends pair the two.
+      answers += part.copy(functionResponse = response.copy(id = unanswered.removeAt(index).id))
+    }
+    val pending = unanswered.map { call ->
+      Part(
+        functionResponse =
+          FunctionResponse(name = call.name, response = PENDING_RESPONSE, id = call.id)
+      )
+    }
+    when {
+      answers.isNotEmpty() -> listOf(content.copy(parts = answers + pending + others))
+      pending.isEmpty() -> listOf(content.copy(parts = others))
+      else -> listOf(Content(role = Role.USER, parts = pending), content.copy(parts = others))
+    }
+  }
+}
+
+/**
+ * Returns [this] with each run of turns holding only function responses joined into one, so
+ * responses that arrive apart with no other turn between them still answer the calls before them.
+ */
+private fun List<Content>.withResponseTurnsJoined(): List<Content> = buildList {
+  for (content in this@withResponseTurnsJoined) {
+    val last = lastOrNull()
+    if (last != null && last.holdsOnlyResponses() && content.holdsOnlyResponses()) {
+      set(lastIndex, last.copy(parts = last.parts + content.parts))
+    } else {
+      add(content)
+    }
+  }
+}
+
+private fun Content.holdsOnlyResponses(): Boolean =
+  parts.isNotEmpty() && parts.all { it.functionResponse != null }
+
+/** Whether this response answers the call to [name] with [id]: by name, and by ID if it has one. */
+private fun FunctionResponse.answers(name: String, id: String?): Boolean =
+  this.name == name && (this.id.isNullOrEmpty() || this.id == id)
+
+/** What stands in for the response to a call still running. */
+private val PENDING_RESPONSE = mapOf("status" to "pending")
+
+/**
+ * This response as user text naming its tool and call, for one with no call to answer. Media in its
+ * parts is left out, because backends reject some media in user turns that they take in responses.
+ */
+private fun FunctionResponse.asLateResult(): Part {
+  val call = id?.ifEmpty { null }?.let { " (call $it)" }.orEmpty()
+  return Part(text = "`$name` tool$call returned result: ${Json.toJsonString(response)}")
+}
 
 /**
  * Returns [this] without function declaration behaviors, which only live connections support. The

@@ -17,6 +17,7 @@
 
 package com.google.adk.kt.models
 
+import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LiveRunConfig
@@ -24,6 +25,7 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
+import com.google.adk.kt.agents.TaskAgentTool
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
@@ -2555,6 +2557,212 @@ class CascadeLiveConnectionTest {
           scheduling = scheduling,
         )
     )
+
+  @Test
+  fun strictModel_speechWhileANonBlockingCallRuns_getsAPendingResponseThenTheResultAsText() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("get_weather", emptyMap())),
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+          ),
+          deferredFunctionResponses = false,
+        )
+      val connection = connect(reasoner, request = nonBlockingWeatherRequest())
+
+      connection.sendContent(user(UTTERANCE))
+      val callId = connection.drainTurn().callId()
+      connection.awaitTurn()
+      connection.sendRealtime(audio(FOLLOW_UP))
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse(callId))))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      val (_, beforeTheResult, afterTheResult) = reasoner.requests
+      assertThat(beforeTheResult.replayed())
+        .containsExactly(
+          "user:$UTTERANCE",
+          "call:get_weather",
+          "response:get_weather",
+          "user:$FOLLOW_UP",
+        )
+        .inOrder()
+      assertThat(beforeTheResult.contents[2].parts.single().functionResponse)
+        .isEqualTo(FunctionResponse(name = "get_weather", response = PENDING_RESULT, id = callId))
+      // The earlier turns are sent unchanged, so a cached prompt prefix still applies.
+      assertThat(afterTheResult.contents.take(4)).isEqualTo(beforeTheResult.contents)
+      assertThat(afterTheResult.replayed().drop(4))
+        .containsExactly(
+          "model:$ANSWER",
+          "user:`get_weather` tool (call $callId) returned result: {\"result\":\"$ANSWER\"}",
+        )
+        .inOrder()
+      assertThat(reasoner.requests.filterNot { it.pairsEveryCall() }).isEmpty()
+    }
+
+  @Test
+  fun strictModel_userTurnWhileBackgroundCallsRun_answersEachWithAPendingResponse() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(parallelCalls("get_weather", "start_job", "delegate")),
+            listOf(modelText(ANSWER)),
+          ),
+          deferredFunctionResponses = false,
+        )
+      val task = LlmAgent("delegate", ScriptedReasoner(), mode = AgentMode.TASK)
+      val longRunning = DummyTool(name = "start_job", isLongRunning = true)
+      val request =
+        nonBlockingWeatherRequest()
+          .copy(toolsDict = listOf(weatherTool(), longRunning, TaskAgentTool(task)))
+      val connection = connect(reasoner, request = request)
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      connection.sendContent(user(FOLLOW_UP))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      val replayed = reasoner.requests.last()
+      assertThat(replayed.contents[2].parts.map { it.functionResponse?.id })
+        .containsExactly("fc-1", "fc-2", "fc-3")
+        .inOrder()
+      assertThat(replayed.contents[2].parts.map { it.functionResponse?.response })
+        .containsExactly(PENDING_RESULT, PENDING_RESULT, PENDING_RESULT)
+      assertThat(replayed.replayed().last()).isEqualTo("user:$FOLLOW_UP")
+      assertThat(replayed.pairsEveryCall()).isTrue()
+    }
+
+  @Test
+  fun strictModel_resultRightAfterItsCall_isSentWithoutAPendingResponse() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(listOf(call("get_weather", emptyMap())), listOf(modelText(ANSWER))),
+          deferredFunctionResponses = false,
+        )
+      val connection = connect(reasoner, request = nonBlockingWeatherRequest())
+
+      connection.sendContent(user(UTTERANCE))
+      val callId = connection.drainTurn().callId()
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse(callId))))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(reasoner.requests.last().contents.drop(2))
+        .containsExactly(Content(role = Role.USER, parts = listOf(weatherResponse(callId))))
+    }
+
+  @Test
+  fun strictModel_blockingAndNonBlockingCalls_pairTheUnansweredOneWithTheBlockingAnswer() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(parallelCalls("get_weather", "get_time")),
+            listOf(modelText(ANSWER)),
+            listOf(modelText(SECOND_ANSWER)),
+          ),
+          deferredFunctionResponses = false,
+        )
+      val connection = connect(reasoner, request = weatherAndTimeRequest("get_time"))
+
+      connection.sendContent(user(UTTERANCE))
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(weatherResponse("fc-1"))))
+      connection.awaitTurn()
+      connection.sendContent(Content(role = Role.USER, parts = listOf(timeResponse())))
+      connection.awaitTurn()
+      connection.closeSession()
+
+      assertThat(reasoner.requests[1].contents[2].parts.map { it.functionResponse?.response })
+        .containsExactly(mapOf("result" to ANSWER), PENDING_RESULT)
+        .inOrder()
+      assertThat(reasoner.requests.last().replayed().drop(5))
+        .containsExactly(
+          "model:$ANSWER",
+          "user:`get_time` tool (call fc-2) returned result: {\"result\":\"noon\"}",
+        )
+        .inOrder()
+      assertThat(reasoner.requests.filterNot { it.pairsEveryCall() }).isEmpty()
+    }
+
+  @Test
+  fun strictModel_history_answersEachCallOnceInTheNextTurn() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(modelText(ANSWER))), deferredFunctionResponses = false)
+      val connection = connect(reasoner)
+      val calls = parallelCalls("get_weather", "get_weather", "get_time").content!!
+      val idLess = Part(functionResponse = FunctionResponse("get_weather", mapOf("result" to 1)))
+      val time = Part(functionResponse = FunctionResponse("get_time", mapOf("result" to 3), "fc-3"))
+      val wrongId = Part(functionResponse = FunctionResponse("get_weather", emptyMap(), "fc-9"))
+      val late = Part(functionResponse = FunctionResponse("get_time", mapOf("result" to 2)))
+
+      connection.sendHistory(
+        listOf(
+          user(UTTERANCE),
+          calls,
+          // Response turns with nothing between them answer the calls together.
+          Content(role = Role.USER, parts = listOf(idLess)),
+          Content(role = Role.USER, parts = listOf(time, wrongId)),
+          call("start_job", emptyMap(), id = "fc-4").content!!,
+          Content(role = Role.MODEL, parts = listOf(Part(text = HOLD_ON))),
+          Content(role = Role.USER, parts = listOf(late)),
+          user(FOLLOW_UP),
+        )
+      )
+      connection.awaitTurn()
+      connection.closeSession()
+
+      val sent = reasoner.requests.single()
+      assertThat(sent.contents[2].parts)
+        .containsExactly(
+          Part(functionResponse = idLess.functionResponse!!.copy(id = "fc-1")),
+          time,
+          Part(functionResponse = FunctionResponse("get_weather", PENDING_RESULT, "fc-2")),
+          Part(text = "`get_weather` tool (call fc-9) returned result: {}"),
+        )
+        .inOrder()
+      // The pending response gets a user turn of its own, ahead of the model turn after the call.
+      assertThat(sent.contents[4])
+        .isEqualTo(
+          Content(
+            role = Role.USER,
+            parts =
+              listOf(Part(functionResponse = FunctionResponse("start_job", PENDING_RESULT, "fc-4"))),
+          )
+        )
+      assertThat(sent.replayed().drop(10))
+        .containsExactly(
+          "model:$HOLD_ON",
+          "user:`get_time` tool returned result: {\"result\":2}",
+          "user:$FOLLOW_UP",
+        )
+        .inOrder()
+      assertThat(sent.pairsEveryCall()).isTrue()
+    }
+
+  /**
+   * Whether each call is answered once in the next turn, and each response answers the turn before.
+   */
+  private fun LlmRequest.pairsEveryCall(): Boolean {
+    val calls = contents.map { content ->
+      content.parts.mapNotNull { it.functionCall }.map { it.id.orEmpty() }.sorted()
+    }
+    val responses = contents.map { content ->
+      content.parts.mapNotNull { it.functionResponse }.map { it.id.orEmpty() }.sorted()
+    }
+    return contents.indices.all { i ->
+      val answered = calls[i].isEmpty() || responses.getOrNull(i + 1) == calls[i]
+      answered && (responses[i].isEmpty() || calls.getOrNull(i - 1) == responses[i])
+    }
+  }
 
   @Test
   fun silentAnswerToABlockingCall_stillResumesTheTurn() =
@@ -7524,6 +7732,8 @@ class CascadeLiveConnectionTest {
      */
     private const val PARTIAL_THEN_FINAL = "<partial then final>"
     private const val SECOND_ANSWER = "Rain on both."
+    /** What a model that requires every call answered at once gets for a call still running. */
+    private val PENDING_RESULT = mapOf("status" to "pending")
     private const val CALL_THE_TOOL = "call the tool"
     private const val WHAT_IS_IT = "what is it"
     private const val TRANSFERRING = "Transferring."

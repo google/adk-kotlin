@@ -933,6 +933,17 @@ class GeminiJvmTest {
   }
 
   @Test
+  fun capabilities_eitherBackend_reportDeferredFunctionResponses() {
+    val clients = listOf(vertexAiClient(), Client(apiKey = "fake", enterprise = false))
+
+    val reported = clients.map { client ->
+      client.use { Gemini(it, "gemini-3.8-flash").capabilities.deferredFunctionResponses }
+    }
+
+    assertThat(reported).containsExactly(true, true)
+  }
+
+  @Test
   fun runAsync_geminiApi_requestsSetModelResponseUnderAnyName(): Unit = runBlocking {
     // Arrange
     val names =
