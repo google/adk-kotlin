@@ -15,6 +15,7 @@
  */
 package com.google.adk.kt.models.springai
 
+import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.serialization.Json
@@ -23,11 +24,13 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponseBlob
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.UsageMetadata
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
 import org.springframework.ai.chat.messages.AssistantMessage
 import org.springframework.ai.chat.messages.Message
 import org.springframework.ai.chat.messages.SystemMessage
@@ -51,6 +54,11 @@ private const val THOUGHT_SIGNATURES_KEY = "thoughtSignatures"
 
 /** Metadata key the Spring AI Google GenAI provider uses to flag a generation as thought text. */
 private const val IS_THOUGHT_KEY = "isThought"
+
+private val logger = LoggerFactory.getLogger(SpringAiModel::class)
+
+// History is converted again on every request, so a dropped tool file is reported once per process.
+internal val warnedToolResponseFile = AtomicBoolean()
 
 /** Package of the Anthropic SDK, whose usage object Spring AI's Anthropic provider passes along. */
 private const val ANTHROPIC_PACKAGE_PREFIX = "com.anthropic."
@@ -165,7 +173,7 @@ private fun Content.toUserMessages(): List<Message> {
     val fileData = part.fileData
     when {
       partText != null -> text.append(partText)
-      functionResponse != null ->
+      functionResponse != null -> {
         toolResponses.add(
           ToolResponseMessage.ToolResponse(
             functionResponse.id ?: "",
@@ -173,6 +181,17 @@ private fun Content.toUserMessages(): List<Message> {
             Json.toJsonString(functionResponse.response),
           )
         )
+        // A tool response carries only JSON, so the tool's inline media follows it in the user
+        // message. Files are dropped: the wrapped model may not read the URI, and history keeps it.
+        functionResponse.parts.forEach { attached ->
+          attached.inlineData?.toMedia()?.let(media::add)
+          if (attached.fileData != null && warnedToolResponseFile.compareAndSet(false, true)) {
+            logger.warn {
+              "Spring AI drops files attached to function responses; send data inline."
+            }
+          }
+        }
+      }
       inlineData != null -> inlineData.toMedia()?.let { media.add(it) }
       fileData != null -> fileData.toMedia()?.let { media.add(it) }
     }
@@ -263,6 +282,9 @@ private fun FileData.toMedia(): Media? {
   val uri = fileUri?.let { runCatching { URI.create(it) }.getOrNull() } ?: return null
   return Media(mime, uri)
 }
+
+private fun FunctionResponseBlob.toMedia(): Media? =
+  Blob(mimeType = mimeType, data = data).toMedia()
 
 private fun String.toMimeTypeOrNull(): MimeType? =
   runCatching { MimeType.valueOf(this) }.getOrNull()

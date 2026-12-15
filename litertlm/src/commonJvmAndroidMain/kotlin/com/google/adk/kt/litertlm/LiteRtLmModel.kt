@@ -62,6 +62,12 @@ private constructor(
 
   private val conversationMutex = Mutex()
 
+  /** The media kinds the engine takes, known only for a [DefaultLiteRtLmEngine]; others get all. */
+  internal val media: MediaSupport =
+    (engine as? DefaultLiteRtLmEngine)?.engineConfig?.let {
+      MediaSupport(images = it.visionBackend != null, audio = it.audioBackend != null)
+    } ?: MediaSupport()
+
   companion object {
     private val logger = LoggerFactory.getLogger(LiteRtLmModel::class)
 
@@ -130,7 +136,7 @@ private constructor(
       if (modelResponseContent != null) {
         // Commit the aggregated turn as the next turn's cache key. Built outside the monitor, since
         // translating tools to their description JSON should not happen under the lock.
-        val committedDto = request.toConversationDto(request.contents + modelResponseContent)
+        val committedDto = request.toConversationDto(request.contents + modelResponseContent, media)
         synchronized(activeConversation) { activeConversation.update(conversation, committedDto) }
       } else {
         // A content-free turn leaves the native conversation ambiguous, so discard it.
@@ -160,7 +166,8 @@ private constructor(
         // the monitor, since translating tools to their description JSON should not happen under
         // it.
         modelResponse.content?.let { modelResponseContent ->
-          val committedDto = request.toConversationDto(request.contents + modelResponseContent)
+          val committedDto =
+            request.toConversationDto(request.contents + modelResponseContent, media)
           synchronized(activeConversation) { activeConversation.update(conversation, committedDto) }
         }
         modelResponse
@@ -224,13 +231,7 @@ private constructor(
       }
     }
 
-    val history = request.contents.dropLast(1)
-    val lastMessage =
-      request.contents.lastOrNull() ?: throw IllegalArgumentException("Empty request contents")
-
-    val liteRtLmLastMessage = lastMessage.toLiteRtLmMessage()
-
-    val dto = request.toConversationDto(history)
+    val (dto, liteRtLmLastMessage) = request.toConversationTurn(media)
 
     // Released before building the replacement, and outside the lock, since closing blocks.
     discardActiveConversation(keepMatching = dto)

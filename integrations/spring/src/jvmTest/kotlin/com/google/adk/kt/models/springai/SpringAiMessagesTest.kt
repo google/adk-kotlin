@@ -23,12 +23,19 @@ import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.common.truth.Truth.assertThat
 import java.net.URI
 import java.util.Optional
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import kotlin.test.Test
 import org.springframework.ai.chat.messages.AssistantMessage
 import org.springframework.ai.chat.messages.SystemMessage
@@ -446,6 +453,119 @@ class SpringAiMessagesTest {
   }
 
   @Test
+  fun request_functionResponseWithMedia_sendsItInAUserMessageAfterTheToolResponse() {
+    val chart = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+
+    val messages =
+      toolTurn(functionResponse("call-1", FunctionResponsePart(inlineData = chart)))
+        .toSpringAiPrompt(null)
+        .instructions
+
+    assertThat(messages).hasSize(2)
+    assertThat(messages[0]).isInstanceOf(ToolResponseMessage::class.java)
+    val media = (messages[1] as UserMessage).media.single()
+    assertThat(media.mimeType.toString()).isEqualTo("image/png")
+    assertThat(media.dataAsByteArray).isEqualTo(chart.data)
+  }
+
+  @Test
+  fun request_functionResponsesWithMediaBesideText_sendTheMediaInPartOrder() {
+    val chart =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1))
+      )
+    val photo =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/jpeg", data = byteArrayOf(2))
+      )
+    val request =
+      LlmRequest(
+        contents =
+          listOf(
+            Content(
+              role = Role.USER,
+              parts =
+                listOf(
+                  Part(functionResponse = functionResponse("call-1", chart)),
+                  Part(text = "Compare them."),
+                  Part(functionResponse = functionResponse("call-2", photo)),
+                ),
+            )
+          )
+      )
+
+    val messages = request.toSpringAiPrompt(null).instructions
+
+    assertThat(messages).hasSize(2)
+    assertThat((messages[0] as ToolResponseMessage).responses.map { it.id() })
+      .containsExactly("call-1", "call-2")
+      .inOrder()
+    val user = messages[1] as UserMessage
+    assertThat(user.text).isEqualTo("Compare them.")
+    assertThat(user.media.map { it.mimeType.toString() })
+      .containsExactly("image/png", "image/jpeg")
+      .inOrder()
+  }
+
+  @Test
+  fun request_functionResponseWithFilesAndInlineMedia_sendsOnlyTheInlineMediaAndWarnsOnce() {
+    val chart = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+    val response =
+      functionResponse(
+        "call-1",
+        FunctionResponsePart(
+          fileData = FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://bucket/a.png")
+        ),
+        FunctionResponsePart(inlineData = chart),
+        FunctionResponsePart(
+          fileData =
+            FunctionResponseFileData(mimeType = "audio/wav", fileUri = "https://example.com/a.wav")
+        ),
+      )
+    val warnings = mutableListOf<String>()
+    val handler =
+      object : Handler() {
+        override fun publish(record: LogRecord?) {
+          if (record?.level == Level.WARNING) record.message?.let(warnings::add)
+        }
+
+        override fun flush() {}
+
+        override fun close() {}
+      }
+    val logger = Logger.getLogger(SpringAiModel::class.java.name)
+    warnedToolResponseFile.set(false)
+    logger.addHandler(handler)
+    val media =
+      try {
+        // History is converted again on every request, so the second conversion must stay quiet.
+        val unused = toolTurn(response).toSpringAiPrompt(null)
+        toolTurn(response)
+          .toSpringAiPrompt(null)
+          .instructions
+          .filterIsInstance<UserMessage>()
+          .flatMap { it.media }
+      } finally {
+        logger.removeHandler(handler)
+        warnedToolResponseFile.set(false)
+      }
+
+    assertThat(media.map { it.mimeType.toString() }).containsExactly("image/png")
+    assertThat(media.single().dataAsByteArray).isEqualTo(chart.data)
+    assertThat(warnings).hasSize(1)
+  }
+
+  @Test
+  fun request_functionResponseWithUnreadableInlineMedia_sendsOnlyTheToolResponse() {
+    val unreadable = FunctionResponseBlob(mimeType = "not a mime", data = byteArrayOf(1))
+    val response = functionResponse("call-1", FunctionResponsePart(inlineData = unreadable))
+
+    val messages = toolTurn(response).toSpringAiPrompt(null).instructions
+
+    assertThat(messages.single()).isInstanceOf(ToolResponseMessage::class.java)
+  }
+
+  @Test
   fun toolCall_malformedArgumentsJson_throwsWithoutLeakingArguments() {
     val toolCall = AssistantMessage.ToolCall("call-1", "function", "getWeather", "{\"city\"")
     val assistant = AssistantMessage.builder().content("").toolCalls(listOf(toolCall)).build()
@@ -592,6 +712,17 @@ class SpringAiMessagesTest {
     assertThat(assistant.media).hasSize(1)
     assertThat(assistant.media.single().mimeType.toString()).isEqualTo("image/png")
   }
+
+  /** The answer to call [id] with an empty JSON response and [parts] attached. */
+  private fun functionResponse(id: String, vararg parts: FunctionResponsePart) =
+    FunctionResponse(id = id, name = "render", parts = parts.toList())
+
+  /** A request whose only turn is the user turn answering a call with [response]. */
+  private fun toolTurn(response: FunctionResponse) =
+    LlmRequest(
+      contents =
+        listOf(Content(role = Role.USER, parts = listOf(Part(functionResponse = response))))
+    )
 
   /** The Anthropic SDK usage object that Spring AI's Anthropic provider reports as native usage. */
   private fun anthropicUsage(
