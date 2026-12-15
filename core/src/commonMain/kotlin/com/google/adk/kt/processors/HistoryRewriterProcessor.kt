@@ -603,9 +603,10 @@ internal class HistoryRewriterProcessor {
   }
 
   /**
-   * Whether the event at [index] is speech its author gave after their own transfer, with no other
-   * agent [visible] in between. A live agent may finish speaking after a background transfer, and a
-   * turn started on those words would drop the user input that led to the transfer.
+   * Whether the event at [index] is speech its author gave after their own completed transfer. A
+   * transfer back to them, another agent's [visible] event, or their own content in between rules
+   * it out. A live agent may finish speaking after a background transfer, and a turn started on
+   * those words would drop the user input that led to the transfer.
    */
   private fun isSpeechAfterOwnTransfer(
     events: List<Event>,
@@ -617,7 +618,15 @@ internal class HistoryRewriterProcessor {
     for (i in index - 1 downTo 0) {
       val earlier = events[i]
       if (earlier.author == Role.USER) continue
-      if (isOwnTransfer(earlier, event)) return true
+      // Checked before visibility, since a transfer, such as a callback's, can carry no content.
+      if (
+        earlier.actions.transferToAgent != null &&
+          earlier.branch == event.branch &&
+          earlier.isolationScope == event.isolationScope
+      ) {
+        if (earlier.author == event.author) return true
+        if (earlier.actions.transferToAgent == event.author) return false
+      }
       // An event this agent's context leaves out, such as another branch's, is not in between.
       if (!visible(earlier)) continue
       if (earlier.author != event.author) return false
@@ -625,13 +634,6 @@ internal class HistoryRewriterProcessor {
     }
     return false
   }
-
-  /** Whether [transfer] is one [speech]'s author made on the same branch and in its scope. */
-  private fun isOwnTransfer(transfer: Event, speech: Event): Boolean =
-    transfer.author == speech.author &&
-      transfer.branch == speech.branch &&
-      transfer.isolationScope == speech.isolationScope &&
-      isDirectTransfer(transfer)
 
   /**
    * Returns where the transcription run that ends at [end] starts, so the current turn keeps all of
