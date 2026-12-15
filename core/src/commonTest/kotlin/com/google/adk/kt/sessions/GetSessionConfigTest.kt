@@ -19,6 +19,7 @@ package com.google.adk.kt.sessions
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.time.Instant
 
 class GetSessionConfigTest {
@@ -34,5 +35,65 @@ class GetSessionConfigTest {
       config.copy(numRecentEvents = null),
       config.toBuilder().numRecentEvents(null).build(),
     )
+  }
+
+  @Test
+  fun init_negativeNumRecentEvents_throwsIllegalArgumentException() {
+    assertFailsWith<IllegalArgumentException> { GetSessionConfig(numRecentEvents = -1) }
+    assertFailsWith<IllegalArgumentException> { GetSessionConfig(numRecentEvents = Int.MIN_VALUE) }
+  }
+
+  @Test
+  fun copy_negativeNumRecentEvents_throwsIllegalArgumentException() {
+    val config = GetSessionConfig(numRecentEvents = 1)
+
+    assertFailsWith<IllegalArgumentException> { config.copy(numRecentEvents = -1) }
+    assertFailsWith<IllegalArgumentException> { config.copy(numRecentEvents = Int.MIN_VALUE) }
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun builderBuild_negativeNumRecentEvents_throwsIllegalArgumentException() {
+    assertFailsWith<IllegalArgumentException> {
+      GetSessionConfig.builder().numRecentEvents(-1).build()
+    }
+    assertFailsWith<IllegalArgumentException> {
+      GetSessionConfig.builder().numRecentEvents(Int.MIN_VALUE).build()
+    }
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun toBuilderBuild_negativeNumRecentEvents_throwsIllegalArgumentException() {
+    val config = GetSessionConfig(numRecentEvents = 1)
+
+    assertFailsWith<IllegalArgumentException> { config.toBuilder().numRecentEvents(-1).build() }
+    assertFailsWith<IllegalArgumentException> {
+      config.toBuilder().numRecentEvents(Int.MIN_VALUE).build()
+    }
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun initAndBuilder_validNumRecentEvents_succeeds() {
+    for (value in listOf(null, 0, 1, Int.MAX_VALUE)) {
+      val fromConstructor = GetSessionConfig(numRecentEvents = value)
+      val fromBuilder = GetSessionConfig.builder().numRecentEvents(value).build()
+
+      assertEquals(value, fromConstructor.numRecentEvents)
+      assertEquals(fromConstructor, fromBuilder)
+    }
+  }
+
+  @OptIn(AdkJavaInteropApi::class)
+  @Test
+  fun initAndBuilder_preEpochAfterTimestamp_succeeds() {
+    val preEpoch = Instant.fromEpochMilliseconds(-1_000)
+
+    val fromConstructor = GetSessionConfig(afterTimestamp = preEpoch)
+    val fromBuilder = GetSessionConfig.builder().afterTimestamp(preEpoch).build()
+
+    assertEquals(preEpoch, fromConstructor.afterTimestamp)
+    assertEquals(fromConstructor, fromBuilder)
   }
 }

@@ -20,8 +20,22 @@ import com.google.adk.kt.annotations.AdkJavaInteropApi
 import kotlin.jvm.JvmStatic
 import kotlin.time.Instant
 
-/** Configuration for getting a session. */
+/**
+ * Configuration for getting a session.
+ *
+ * @property numRecentEvents Maximum number of most recent events to return, or `null` to return all
+ *   events.
+ * @property afterTimestamp Only return events at or after this timestamp, or `null` to return
+ *   events from any time.
+ * @throws IllegalArgumentException if [numRecentEvents] is negative.
+ */
 data class GetSessionConfig(val numRecentEvents: Int? = null, val afterTimestamp: Instant? = null) {
+  init {
+    require(numRecentEvents == null || numRecentEvents >= 0) {
+      "numRecentEvents must be greater than or equal to 0."
+    }
+  }
+
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
    * Prefer it over `copy` from Java: `copy` takes every property positionally, so its signature
