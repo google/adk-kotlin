@@ -25,26 +25,19 @@ import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
-import com.google.adk.kt.types.FunctionCall
-import com.google.adk.kt.types.FunctionCallingConfigMode
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
-import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Tool
-import com.google.adk.kt.types.ToolConfig
-import com.google.adk.kt.types.Type
 import com.google.adk.kt.types.UsageMetadata
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 
 private val logger = LoggerFactory.getLogger(ChatCompletions::class)
 
@@ -59,24 +52,6 @@ private val warnedToolResponseFile = AtomicBoolean()
  * Matches OpenAI reasoning ("o-series") model names, which take a `developer` role, not `system`.
  */
 private val O_SERIES_MODEL = Regex("(?:^|/)o\\d", RegexOption.IGNORE_CASE)
-
-/**
- * Matches OpenAI reasoning models: the o-series and gpt-5 or any later major version, unlike the
- * Python ADK, which lists only gpt-5 and gpt-6. It skips the `-chat` variants and Azure's `gpt-35`
- * names for GPT-3.5. These models need `max_completion_tokens` and accept only default sampling.
- */
-private val REASONING_MODEL =
-  Regex(
-    "(?:^|/)(?:o\\d+|gpt-(?!35(?:-|$))(?:[5-9]|[1-9]\\d+)(?!.*-chat))(?:\\..*|-.*|$)",
-    RegexOption.IGNORE_CASE,
-  )
-
-/** The name pattern the API requires of a `json_schema` response format. */
-private val SCHEMA_NAME = Regex("[a-zA-Z0-9_-]{1,64}")
-
-/** The keys a tool's parameter schema always has, which a declared schema extends. */
-private val EMPTY_OBJECT_SCHEMA =
-  JsonObject(mapOf("type" to JsonPrimitive("object"), "properties" to JsonObject(emptyMap())))
 
 /**
  * Builds the Chat Completions request from an ADK [LlmRequest]. The client owns the stream flags.
@@ -97,57 +72,38 @@ internal fun LlmRequest.toChatCompletionRequest(modelName: String): ChatCompleti
       .map { it.toChatTool() }
       .ifEmpty { null }
   if (config.tools.orEmpty().any { it.copy(functionDeclarations = null) != Tool() }) {
-    warnOnce(warnedTools) { "Chat Completions sends only function tools; dropping the others." }
+    logger.warnOnce(warnedTools) {
+      "Chat Completions sends only function tools; dropping the others."
+    }
   }
   // As in Python, only a thinking level or budget asks for something this backend cannot send.
   val thinking = config.thinkingConfig
   if (thinking?.thinkingLevel != null || thinking?.thinkingBudget != null) {
-    warnOnce(warnedThinking) { "Chat Completions does not send a thinking level or budget." }
+    logger.warnOnce(warnedThinking) { "Chat Completions does not send a thinking level or budget." }
   }
   val reasoning = REASONING_MODEL.containsMatchIn(modelName)
+  fun Float?.dropIfRejected(default: Float = 1f): Float? =
+    unlessRejected(reasoning, warned = warnedSampling, logger = logger, default = default)
   return ChatCompletionRequest(
     model = modelName,
     messages = messages,
     tools = tools,
-    toolChoice = if (tools != null) config.toolConfig.toToolChoice() else null,
+    toolChoice = if (tools != null) config.toolConfig.toToolChoiceOrNull() ?: "auto" else null,
     responseFormat = config.toResponseFormat(),
-    temperature = config.temperature.unlessRejected(reasoning),
-    topP = config.topP.unlessRejected(reasoning),
+    temperature = config.temperature.dropIfRejected(),
+    topP = config.topP.dropIfRejected(),
     // As in Python: reasoning models reject `max_tokens`, which other servers expect.
     maxTokens = config.maxOutputTokens.takeUnless { reasoning },
     maxCompletionTokens = config.maxOutputTokens.takeIf { reasoning },
     stop = config.stopSequences?.ifEmpty { null },
-    presencePenalty = config.presencePenalty.unlessRejected(reasoning, default = 0f),
-    frequencyPenalty = config.frequencyPenalty.unlessRejected(reasoning, default = 0f),
+    presencePenalty = config.presencePenalty.dropIfRejected(default = 0f),
+    frequencyPenalty = config.frequencyPenalty.dropIfRejected(default = 0f),
     seed = config.seed,
   )
 }
 
-private fun warnOnce(warned: AtomicBoolean, message: () -> String) {
-  if (warned.compareAndSet(false, true)) logger.warn { message() }
-}
-
 private fun systemRoleFor(model: String): String =
   if (O_SERIES_MODEL.containsMatchIn(model)) "developer" else "system"
-
-/** Drops a sampling value other than its [default], which a reasoning model rejects. */
-private fun Float?.unlessRejected(reasoning: Boolean, default: Float = 1f): Float? {
-  if (this == null || !reasoning || this == default) return this
-  warnOnce(warnedSampling) {
-    "Reasoning models accept only default sampling values; dropping others."
-  }
-  return null
-}
-
-/**
- * Maps the function-calling mode as the Python ADK does; allowed function names are not applied.
- */
-private fun ToolConfig?.toToolChoice(): String =
-  when (this?.functionCallingConfig?.mode) {
-    FunctionCallingConfigMode.ANY -> "required"
-    FunctionCallingConfigMode.NONE -> "none"
-    else -> "auto"
-  }
 
 /**
  * Maps an output schema to a strict `json_schema` format, or a JSON mime type without one to
@@ -162,7 +118,7 @@ private fun GenerateContentConfig.toResponseFormat(): ChatResponseFormat? {
         type = "json_schema",
         jsonSchema =
           ChatJsonSchema(
-            name = schema.title?.takeIf { SCHEMA_NAME.matches(it) } ?: "response",
+            name = schema.strictSchemaName(),
             schema = schema.toJsonSchema().toStrictSchema(),
             strict = true,
           ),
@@ -171,38 +127,6 @@ private fun GenerateContentConfig.toResponseFormat(): ChatResponseFormat? {
     else -> null
   }
 }
-
-/**
- * Adapts a JSON Schema for strict structured output as the Python ADK does: each object requires
- * all its properties and forbids others. OpenAPI `nullable` becomes a `null` type, the only way a
- * strict schema can leave a value out.
- */
-private fun JsonObject.toStrictSchema(): JsonObject {
-  val schema = toMutableMap()
-  (schema["properties"] as? JsonObject)?.let { properties ->
-    schema["properties"] = JsonObject(properties.mapValues { it.value.toStrictSchema() })
-    schema["required"] = JsonArray(properties.keys.map { JsonPrimitive(it) })
-    schema["additionalProperties"] = JsonPrimitive(false)
-  }
-  schema["items"]?.let { schema["items"] = it.toStrictSchema() }
-  (schema["anyOf"] as? JsonArray)?.let { members ->
-    schema["anyOf"] = JsonArray(members.map { it.toStrictSchema() })
-  }
-  if ((schema.remove("nullable") as? JsonPrimitive)?.booleanOrNull == true) {
-    val type = schema["type"]
-    val anyOf = schema["anyOf"] as? JsonArray
-    when {
-      type != null -> schema["type"] = JsonArray(listOf(type, JsonPrimitive("null")))
-      anyOf != null ->
-        schema["anyOf"] = JsonArray(anyOf + JsonObject(mapOf("type" to JsonPrimitive("null"))))
-    }
-    (schema["enum"] as? JsonArray)?.let { schema["enum"] = JsonArray(it + JsonNull) }
-  }
-  return JsonObject(schema)
-}
-
-private fun JsonElement.toStrictSchema(): JsonElement =
-  (this as? JsonObject)?.toStrictSchema() ?: this
 
 /**
  * Converts an ADK [Content] to Chat Completions messages. A turn's function responses each become a
@@ -269,20 +193,6 @@ private fun Part.isUnsupportedMedia(): Boolean =
     !isImage() &&
     !isAudio()
 
-/** A part's text, or code execution from another model as text, as the Claude backend sends it. */
-private fun Part.chatText(): String? =
-  text?.ifEmpty { null }
-    ?: executableCode?.let { "Code:```python\n${it.code.orEmpty()}\n```" }
-    ?: codeExecutionResult?.let { "Execution Result:```code_output\n${it.output.orEmpty()}\n```" }
-
-/** The non-thought parts' text, code execution included, joined by newlines, or null if none. */
-private fun Content.textContent(): JsonPrimitive? =
-  parts
-    .filter { it.thought != true }
-    .mapNotNull { it.chatText() }
-    .ifEmpty { null }
-    ?.let { JsonPrimitive(it.joinToString("\n")) }
-
 /**
  * A user turn's content: a string when it is only text, otherwise a list of text, image and audio
  * parts, with the media its tools attached in place of their function responses.
@@ -320,14 +230,14 @@ private fun FunctionResponse.mediaParts(): List<Part> = parts.mapNotNull { attac
   when {
     part != null && (part.isImage() || part.isAudio()) -> part
     mediaType != null -> {
-      warnOnce(warnedToolResponseMedia) {
+      logger.warnOnce(warnedToolResponseMedia) {
         "Chat Completions drops function-response media of type $mediaType; it sends only" +
           " images and WAV or MP3 audio."
       }
       null
     }
     attached.fileData?.fileUri != null -> {
-      warnOnce(warnedToolResponseFile) {
+      logger.warnOnce(warnedToolResponseFile) {
         "Chat Completions drops files attached to function responses; send the data inline."
       }
       null
@@ -365,9 +275,7 @@ private fun Part.inputAudio(): JsonObject? {
   )
 }
 
-/** The MIME type without parameters, in lower case. */
-private fun Blob.mediaType(): String? =
-  mimeType?.substringBefore(';')?.trim()?.lowercase()?.ifEmpty { null }
+private fun Blob.mediaType(): String? = mimeType.normalizedMediaType()
 
 private fun Blob.imageMimeType(): String? = mediaType()?.takeIf { it.startsWith("image/") }
 
@@ -403,25 +311,6 @@ private fun FileData.isRemoteImage(): Boolean {
 }
 
 /**
- * Pairs tool calls with their results when history ids are missing, such as a call made by another
- * model, so each `tool` message still names its call. One instance covers one request's history.
- */
-private class ToolCallIds {
-  private val pendingByName = mutableMapOf<String, ArrayDeque<String>>()
-  private var nextFallback = 0
-
-  fun forCall(id: String?, name: String): String {
-    if (!id.isNullOrEmpty()) return id
-    val fallback = "call_fallback_${nextFallback++}"
-    pendingByName.getOrPut(name) { ArrayDeque() }.addLast(fallback)
-    return fallback
-  }
-
-  fun forResult(id: String?, name: String): String =
-    id?.ifEmpty { null } ?: pendingByName[name]?.removeFirstOrNull() ?: name
-}
-
-/**
  * Renders a tool result map as a string. ADK wraps a non-map tool return under a single `result`
  * key (see BaseTool), so that wrapper is unwrapped to send the bare value; anything else is JSON.
  */
@@ -431,24 +320,11 @@ private fun Map<String, Any?>.toToolResultText(): String {
   return if (result is String) result else Json.toJsonString(result)
 }
 
-@OptIn(FrameworkInternalApi::class)
 private fun FunctionDeclaration.toChatTool(): ChatTool =
   ChatTool(
     function =
-      ChatFunctionDef(
-        name = name,
-        description = description,
-        parameters =
-          JsonObject(EMPTY_OBJECT_SCHEMA + parameters?.withObjectType()?.toJsonSchema().orEmpty()),
-      )
+      ChatFunctionDef(name = name, description = description, parameters = parametersJsonSchema())
   )
-
-/**
- * This parameter schema typed as an object, as Python always sends it; `toJsonSchema` keeps
- * `properties` only for an object and types an untyped schema as a string.
- */
-private fun Schema.withObjectType(): Schema =
-  if (type == Type.OBJECT) this else copy(type = Type.OBJECT)
 
 /** Converts a non-streaming Chat Completions response to an ADK [LlmResponse]. */
 internal fun ChatCompletionResponse.toLlmResponse(): LlmResponse {
@@ -482,41 +358,12 @@ internal fun ChatCompletionResponse.toLlmResponse(): LlmResponse {
 private fun ChatToolCall.toFunctionCallPart(): Part? =
   functionCallPart(function?.name, function?.arguments, id, extraContent.thoughtSignature())
 
-/**
- * A tool call as a part, or null when it has no name or malformed or truncated arguments, so the
- * caller reports it as malformed instead of running it.
- */
-internal fun functionCallPart(
-  name: String?,
-  arguments: String?,
-  id: String?,
-  thoughtSignature: ByteArray?,
-): Part? {
-  if (name.isNullOrEmpty()) return null
-  val args = parseToolArguments(arguments) ?: return null
-  return Part(
-    functionCall = FunctionCall(name = name, args = args, id = id?.ifEmpty { null }),
-    thoughtSignature = thoughtSignature,
-  )
-}
-
 private fun ByteArray.toExtraContent(): ChatExtraContent =
   ChatExtraContent(GoogleExtraContent(Base64.getEncoder().encodeToString(this)))
 
 /** The decoded Gemini thought signature, or null when absent or not base64. */
 internal fun ChatExtraContent?.thoughtSignature(): ByteArray? =
   this?.google?.thoughtSignature?.let { runCatching { Base64.getDecoder().decode(it) }.getOrNull() }
-
-/**
- * Parses a tool call's JSON-string arguments, or returns null when they are malformed or truncated.
- * Empty or literal `null` arguments mean the call takes none.
- */
-private fun parseToolArguments(arguments: String?): Map<String, Any?>? =
-  if (arguments.isNullOrBlank() || arguments.trim() == "null") {
-    emptyMap()
-  } else {
-    runCatching { Json.fromJsonToMap(arguments) }.getOrNull()
-  }
 
 /**
  * Maps Chat Completions token counts to the genai-shaped [UsageMetadata], as the Python ADK does.

@@ -18,23 +18,11 @@ package com.google.adk.kt.models.openai
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-
-/**
- * Lenient serializer for the Chat Completions wire format: unknown fields are ignored so new server
- * fields do not break decoding, and null/default fields are omitted from request bodies.
- */
-internal val chatCompletionsJson = Json {
-  ignoreUnknownKeys = true
-  encodeDefaults = false
-  explicitNulls = false
-  isLenient = true
-}
 
 /** A request to the Chat Completions API (`POST /chat/completions`). */
 @Serializable
@@ -147,7 +135,7 @@ internal data class ChatCompletionResponse(
   val choices: List<ChatChoice> = emptyList(),
   val usage: ChatUsage? = null,
   // OpenAI-compatible endpoints may report a failure mid-stream as a `data: {"error": ...}` event.
-  val error: ChatError? = null,
+  val error: OpenAiError? = null,
 )
 
 /** One choice: `message` on a non-streaming response, `delta` on a streaming chunk. */
@@ -157,9 +145,6 @@ internal data class ChatChoice(
   val delta: ChatMessage? = null,
   @SerialName("finish_reason") val finishReason: String? = null,
 )
-
-/** An error payload, which may arrive as a standalone SSE event on a stream. */
-@Serializable internal data class ChatError(val type: String? = null, val code: String? = null)
 
 /** Token accounting. */
 @Serializable

@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -52,6 +53,7 @@ import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.SerializationException
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
@@ -84,6 +86,71 @@ class KtorChatCompletionsClientTest {
   @After
   fun tearDown() {
     server.close()
+  }
+
+  @Test
+  fun openAiHttpClient_normalizesPathAndUsesCustomLabelAndException() {
+    class CustomApiException(message: String, val statusCode: Int?) : RuntimeException(message)
+
+    val httpClient =
+      OpenAiHttpClient(
+        path = "/responses",
+        apiLabel = "Responses",
+        headersProvider = { emptyMap() },
+        httpOptions = HttpOptions(baseUrl = server.url("/v1/").toString()),
+        retryDelay = { _, _ -> Duration.ZERO },
+        newException = ::CustomApiException,
+      )
+
+    server.enqueue(jsonResponse("""{"id":"resp_1"}"""))
+    val body = runBlocking { httpClient.post("{}") }
+    assertThat(body).isEqualTo("""{"id":"resp_1"}""")
+    assertThat(server.takeRequest().target).isEqualTo("/v1/responses")
+
+    server.enqueue(MockResponse(code = 400, body = ERROR_BODY))
+    val statusError = assertFailsWith<CustomApiException> { runBlocking { httpClient.post("{}") } }
+    assertThat(statusError.statusCode).isEqualTo(400)
+    assertThat(statusError)
+      .hasMessageThat()
+      .isEqualTo("Responses API error: HTTP 400 (invalid_request_error)")
+
+    val decodeError =
+      assertFailsWith<CustomApiException> {
+        httpClient.decode<String>("not json", "item") {
+          throw SerializationException("secret body")
+        }
+      }
+    assertThat(decodeError.statusCode).isNull()
+    assertThat(decodeError).hasMessageThat().isEqualTo("Responses API error: malformed item")
+
+    val apiVersionError =
+      assertFailsWith<IllegalArgumentException> {
+        OpenAiHttpClient(
+          path = "responses",
+          apiLabel = "Responses",
+          headersProvider = { emptyMap() },
+          httpOptions = HttpOptions(apiVersion = "v1"),
+          newException = ::CustomApiException,
+        )
+      }
+    assertThat(apiVersionError)
+      .hasMessageThat()
+      .startsWith("Responses does not use HttpOptions.apiVersion")
+
+    assertThat(rateLimitAdvice("Responses")).contains("Responses API rate limit")
+  }
+
+  @Test
+  fun daemonThread_createsNamedDaemonThread() {
+    var created: Thread? = null
+    // Run from a non-daemon thread so `isDaemon = true` is not merely inherited.
+    val parent = Thread { created = daemonThread {} }.apply { isDaemon = false }
+    parent.start()
+    parent.join()
+
+    val thread = assertNotNull(created)
+    assertThat(thread.name).isEqualTo("ADK OpenAI")
+    assertThat(thread.isDaemon).isTrue()
   }
 
   @Test

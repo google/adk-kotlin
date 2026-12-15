@@ -15,6 +15,8 @@
  */
 package com.google.adk.kt.models.openai
 
+import com.google.adk.kt.logging.Level
+import com.google.adk.kt.logging.SafeLogger
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.CodeExecutionResult
@@ -42,6 +44,7 @@ import com.google.adk.kt.types.ToolResponse
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.seconds
@@ -64,24 +67,38 @@ class ChatCompletionsTest {
     val env = { name: String -> if (name == "OPENAI_API_KEY") "openai-key" else null }
     val otherServer = HttpOptions(baseUrl = "http://localhost:8080/v1")
 
-    assertThat(apiKeyOrDefault(null, null, env)).isEqualTo("openai-key")
-    assertThat(apiKeyOrDefault(" ", HttpOptions(timeout = 1.seconds), env)).isEqualTo("openai-key")
-    assertThat(apiKeyOrDefault(null, otherServer, env)).isNull()
-    assertThat(apiKeyOrDefault("", otherServer, env)).isNull()
-    assertThat(apiKeyOrDefault("own-key", otherServer, env)).isEqualTo("own-key")
+    assertThat(apiKeyOrDefault(null, null, caller = "ChatCompletions", env)).isEqualTo("openai-key")
+    assertThat(
+        apiKeyOrDefault(" ", HttpOptions(timeout = 1.seconds), caller = "ChatCompletions", env)
+      )
+      .isEqualTo("openai-key")
+    assertThat(apiKeyOrDefault(null, otherServer, caller = "ChatCompletions", env)).isNull()
+    assertThat(apiKeyOrDefault("", otherServer, caller = "ChatCompletions", env)).isNull()
+    assertThat(apiKeyOrDefault("own-key", otherServer, caller = "ChatCompletions", env))
+      .isEqualTo("own-key")
   }
 
   @Test
   fun apiKeyOrDefault_failsForOpenAisOwnEndpointWithoutAKey() {
     // A blank key counts as unset.
-    assertFailsWith<IllegalArgumentException> { apiKeyOrDefault(" ", null) { null } }
+    val error =
+      assertFailsWith<IllegalArgumentException> {
+        apiKeyOrDefault(" ", null, caller = "ChatCompletions") { null }
+      }
+    assertThat(error).hasMessageThat().startsWith("ChatCompletions found no OpenAI API key")
+
+    val customCallerError =
+      assertFailsWith<IllegalArgumentException> {
+        apiKeyOrDefault(null, null, caller = "Responses") { null }
+      }
+    assertThat(customCallerError).hasMessageThat().startsWith("Responses found no OpenAI API key")
   }
 
   @Test
   fun apiKeyOrDefault_failsForABlankBaseUrlWithoutAKey() {
     // `OPENAI_API_KEY` never goes to a base URL the caller sets, even a blank one.
     assertFailsWith<IllegalArgumentException> {
-      apiKeyOrDefault(null, HttpOptions(baseUrl = " ")) { "openai-key" }
+      apiKeyOrDefault(null, HttpOptions(baseUrl = " "), caller = "ChatCompletions") { "openai-key" }
     }
   }
 
@@ -89,8 +106,12 @@ class ChatCompletionsTest {
   fun apiKeyOrDefault_givesTheOpenAiBaseUrlTheOpenAiApiKeyOrNone() {
     // As in the OpenAI SDKs, a proxy named in `OPENAI_BASE_URL` gets `OPENAI_API_KEY`, if set.
     val proxy = mapOf("OPENAI_BASE_URL" to "http://proxy/v1", "OPENAI_API_KEY" to "openai-key")
-    assertThat(apiKeyOrDefault(null, null, proxy::get)).isEqualTo("openai-key")
-    assertThat(apiKeyOrDefault(null, null, (proxy - "OPENAI_API_KEY")::get)).isNull()
+    assertThat(apiKeyOrDefault(null, null, caller = "ChatCompletions", proxy::get))
+      .isEqualTo("openai-key")
+    assertThat(
+        apiKeyOrDefault(null, null, caller = "ChatCompletions", (proxy - "OPENAI_API_KEY")::get)
+      )
+      .isNull()
   }
 
   @Test
@@ -99,10 +120,24 @@ class ChatCompletionsTest {
     val own = HttpOptions(baseUrl = "http://own/v1")
 
     assertThat(withEnvBaseUrl(null, env)).isEqualTo(HttpOptions(baseUrl = "http://proxy/v1"))
-    assertThat(withEnvBaseUrl(HttpOptions(timeout = 1.seconds), env))
+    val withTimeout = HttpOptions(timeout = 1.seconds)
+    assertThat(withEnvBaseUrl(withTimeout, env))
       .isEqualTo(HttpOptions(baseUrl = "http://proxy/v1", timeout = 1.seconds))
+    assertThat(withEnvBaseUrl(withTimeout) { null }).isSameInstanceAs(withTimeout)
     assertThat(withEnvBaseUrl(own, env)).isSameInstanceAs(own)
     assertThat(withEnvBaseUrl(null) { null }).isNull()
+  }
+
+  @Test
+  fun openAiJson_omitsNullsAndDecodesLenientJson() {
+    // `explicitNulls = false` drops nulls even on nullable fields without a default.
+    assertThat(openAiJson.configuration.explicitNulls).isFalse()
+    assertThat(
+        openAiJson.encodeToString(ChatCompletionRequest(model = "m", messages = emptyList()))
+      )
+      .isEqualTo("""{"model":"m","messages":[]}""")
+    assertThat(openAiJson.decodeFromString<OpenAiError>("""{type: server_error, code: 500}"""))
+      .isEqualTo(OpenAiError(type = "server_error", code = "500"))
   }
 
   @Test
@@ -180,7 +215,7 @@ class ChatCompletionsTest {
           ),
       )
 
-    val json = chatCompletionsJson.encodeToString(request.toChatCompletionRequest("gpt-4o"))
+    val json = openAiJson.encodeToString(request.toChatCompletionRequest("gpt-4o"))
 
     // The API rejects a tool without `type`, which encodeDefaults=false would omit.
     assertThat(json).contains("\"type\":\"function\"")
@@ -521,6 +556,20 @@ class ChatCompletionsTest {
   }
 
   @Test
+  fun toToolChoiceOrNull_mapsExplicitModesAndReturnsNullOtherwise() {
+    fun mode(value: FunctionCallingConfigMode?): String? =
+      ToolConfig(functionCallingConfig = FunctionCallingConfig(mode = value)).toToolChoiceOrNull()
+
+    assertThat(mode(FunctionCallingConfigMode.ANY)).isEqualTo("required")
+    assertThat(mode(FunctionCallingConfigMode.NONE)).isEqualTo("none")
+    assertThat(mode(FunctionCallingConfigMode.AUTO)).isEqualTo("auto")
+    assertThat(mode(FunctionCallingConfigMode.MODE_UNSPECIFIED)).isNull()
+    assertThat(mode(FunctionCallingConfigMode.VALIDATED)).isNull()
+    assertThat(mode(null)).isNull()
+    assertThat((null as ToolConfig?).toToolChoiceOrNull()).isNull()
+  }
+
+  @Test
   fun toChatCompletionRequest_reasoningModelsTakeMaxCompletionTokensAndDefaultSampling() {
     val config =
       GenerateContentConfig(
@@ -560,6 +609,26 @@ class ChatCompletionsTest {
       assertThat(chat.temperature).isEqualTo(0.5f)
       assertThat(chat.presencePenalty).isEqualTo(0.5f)
     }
+  }
+
+  @Test
+  fun unlessRejected_warnsOnceWhenDroppingReasoningSamplingValues() {
+    val logger = RecordingLogger()
+    val warned = AtomicBoolean(false)
+
+    // Null, non-reasoning, and default values pass through without warning.
+    assertThat((null as Float?).unlessRejected(reasoning = true, warned, logger)).isNull()
+    assertThat(0.5f.unlessRejected(reasoning = false, warned, logger)).isEqualTo(0.5f)
+    assertThat(1f.unlessRejected(reasoning = true, warned, logger)).isEqualTo(1f)
+    assertThat(logger.warnings).isEmpty()
+
+    // First rejected value warns; subsequent ones stay silent.
+    assertThat(0.5f.unlessRejected(reasoning = true, warned, logger)).isNull()
+    assertThat(logger.warnings).hasSize(1)
+    assertThat(logger.warnings.single()).contains("default sampling values")
+
+    assertThat(0.2f.unlessRejected(reasoning = true, warned, logger)).isNull()
+    assertThat(logger.warnings).hasSize(1)
   }
 
   @Test
@@ -1165,7 +1234,7 @@ class ChatCompletionsTest {
 
   @Test
   fun generateContent_streaming_throwsOnInStreamError() {
-    val chunks = listOf(ChatCompletionResponse(error = ChatError(type = "server_error")))
+    val chunks = listOf(ChatCompletionResponse(error = OpenAiError(type = "server_error")))
     val chatCompletions = ChatCompletions(FakeChatCompletionsClient(chunks = chunks), "gpt-4o")
 
     val exception =
@@ -1359,5 +1428,15 @@ private class FakeChatCompletionsClient(
   override fun createStream(request: ChatCompletionRequest): Flow<ChatCompletionResponse> = flow {
     error?.let { throw it }
     for (chunk in chunks) emit(chunk)
+  }
+}
+
+/** Records logged warnings so tests can verify one-shot warnings. */
+private class RecordingLogger : SafeLogger() {
+  override val name = "RecordingLogger"
+  val warnings = mutableListOf<String>()
+
+  override fun doLog(level: Level, cause: Throwable?, msg: () -> String) {
+    if (level == Level.WARN) warnings += msg()
   }
 }
