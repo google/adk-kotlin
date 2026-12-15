@@ -43,6 +43,7 @@ import com.google.adk.kt.telemetry.TelemetryAttributes
 import com.google.adk.kt.telemetry.capturedJson
 import com.google.adk.kt.telemetry.errorType
 import com.google.adk.kt.telemetry.withSpan
+import com.google.adk.kt.tools.AgentTool
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.NodeTool
@@ -950,9 +951,10 @@ data class InvocationContext(
   }
 
   /**
-   * Returns the text ADK Python adds when a [NodeTool] call skips summarization: [shown] itself if
-   * it is a string, else its JSON, so a UI that shows no function responses still shows it. Null
-   * for other calls, errors and empty outputs.
+   * Returns the text ADK Python adds when a call to an agent or node tool skips summarization:
+   * [shown] itself if it is a string, else its JSON, so a UI that shows no function responses still
+   * shows it. Null for other tools, errors, empty outputs, values with no JSON form, and live runs,
+   * where an answer to the model must hold only function responses.
    */
   @OptIn(ExperimentalNodeToolApi::class, FrameworkInternalApi::class)
   private fun skippedSummaryText(
@@ -961,14 +963,21 @@ data class InvocationContext(
     shown: Any?,
     toolContext: ToolContext,
   ): String? {
-    if (tool !is NodeTool || !toolContext.actions.skipSummarization) return null
+    if (tool !is NodeTool && tool !is AgentTool && tool !is SingleTurnAgentTool) return null
+    if (!toolContext.actions.skipSummarization || liveRequestQueue != null) return null
     if (FunctionTool.ERROR_KEY in toFinalResponseMap(result)) return null
     return when (shown) {
       null,
       "",
       mapOf(BaseTool.RESULT_KEY to null) -> null
       is String -> shown
-      else -> anyToJsonElement(shown).toString()
+      else ->
+        try {
+          anyToJsonElement(shown).toString()
+        } catch (e: IllegalArgumentException) {
+          // A value with no JSON form still answers the call; it just shows no text.
+          null
+        }
     }
   }
 

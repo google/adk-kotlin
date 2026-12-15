@@ -27,11 +27,13 @@ import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.unresolvedTaskDelegations
 import com.google.adk.kt.agents.waitedCallIds
 import com.google.adk.kt.apps.App
+import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.runners.InMemoryRunner
+import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.nonBlockingTool
@@ -51,12 +53,14 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /**
  * Answers each request with the next scripted turn, repeating the last, and records the requests.
@@ -645,6 +649,72 @@ class LlmAgentModeTest {
     val parts = rootModel.requests.last().contents.flatMap { it.parts }
     assertTrue(parts.any { it.functionResponse?.name == "helper" })
     assertTrue(parts.mapNotNull { it.text }.none { "helper says hi" in it })
+  }
+
+  @Test
+  fun chatMode_singleTurnHelperSkippingSummarization_endsTheTurnWithItsAnswerAsText(): Unit =
+    runBlocking {
+      // As in Python, whose single-turn agent tool is an AgentTool and so gets the text too.
+      val rootModel = ModeScriptedModel(call("helper", mapOf("request" to "go")), text("summary"))
+
+      val answer = runSkippingSingleTurnHelper(rootModel, text("helper says hi"))
+
+      assertTrue(answer.isFinalResponse)
+      assertEquals(listOf("helper says hi"), answer.content?.parts.orEmpty().mapNotNull { it.text })
+      assertEquals(1, rootModel.requests.size)
+    }
+
+  @Test
+  fun chatMode_singleTurnHelperWithTypedOutputSkippingSummarization_showsTheOutputAsJson(): Unit =
+    runBlocking {
+      val rootModel = ModeScriptedModel(call("helper", mapOf("request" to "go")), text("summary"))
+      val schema = Schema(type = Type.OBJECT, properties = mapOf("result" to Schema(Type.STRING)))
+
+      val answer = runSkippingSingleTurnHelper(rootModel, text("""{"result": "ok"}"""), schema)
+
+      // As in Python, a typed output shows as JSON, even when it holds only a result.
+      val text = answer.content?.parts.orEmpty().mapNotNull { it.text }.single()
+      assertEquals(mapOf<String, Any?>("result" to "ok"), Json.fromJsonToMap(text))
+    }
+
+  @Test
+  fun chatMode_singleTurnHelperWithScalarOutputSkippingSummarization_showsTheOutput(): Unit =
+    runBlocking {
+      val rootModel = ModeScriptedModel(call("helper", mapOf("request" to "go")), text("summary"))
+
+      val answer = runSkippingSingleTurnHelper(rootModel, text("42"), Schema(type = Type.INTEGER))
+
+      // As in Python, the helper's own output shows, not the response map that wraps it.
+      assertEquals(listOf("42"), answer.content?.parts.orEmpty().mapNotNull { it.text })
+    }
+
+  /** Runs a chat root whose single-turn helper answers [helperTurn] and skips summarization. */
+  private suspend fun runSkippingSingleTurnHelper(
+    rootModel: Model,
+    helperTurn: Content,
+    outputSchema: Schema? = null,
+  ): Event {
+    val helper =
+      LlmAgent(
+        "helper",
+        ModeScriptedModel(helperTurn),
+        description = "Does helper.",
+        outputSchema = outputSchema,
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val skip = AfterToolCallback { context, _, _, result ->
+      context.actions.skipSummarization = true
+      result
+    }
+    val root =
+      LlmAgent(
+        name = "root_agent",
+        model = rootModel,
+        subAgents = listOf(helper),
+        afterToolCallbacks = listOf(skip),
+      )
+    val events = withTimeout(10.seconds) { runnerFor(root).send("go") }
+    return events.last { it.functionResponses().isNotEmpty() }
   }
 
   @Test
