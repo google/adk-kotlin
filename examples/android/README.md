@@ -14,7 +14,10 @@ Each menu entry opens one self-contained example `Activity`:
 -   **ML Kit chat** — a multi-turn chat with an on-device Gemini Nano agent,
     with a streaming toggle and tool calling (via
     [`DeviceTools.kt`](src/main/kotlin/com/google/adk/kt/examples/android/common/DeviceTools.kt))
-    on a Gemini Nano that supports function calling.
+    on a Gemini Nano that supports function calling. For a standalone Gradle
+    demo consuming the published ADK Kotlin artifacts with model probing,
+    persistent note tools, a debug inspector, and streaming Markdown, see
+    [`examples/demos/android-on-device`](../demos/android-on-device/README.md).
 -   **LiteRT-LM chat** — a multi-turn chat with an on-device agent run by
     LiteRT-LM from the [`:google-adk-kotlin-litertlm`](../../litertlm) module,
     with a streaming toggle and tool calling (via
