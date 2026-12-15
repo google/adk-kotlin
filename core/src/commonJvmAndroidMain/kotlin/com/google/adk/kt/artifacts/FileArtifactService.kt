@@ -29,6 +29,9 @@ import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -112,7 +115,6 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
         val nextVersion = (listVersionsOnDisk(artifactDir).lastOrNull() ?: -1) + 1
         val basename = artifactDir.name
         val finalVersionDir = File(versionsDir, nextVersion.toString())
-        val canonicalUri = File(finalVersionDir, basename).toURI().toString()
 
         // Stage payload + metadata in a temp dir, then publish with a single atomic move so a
         // reader never sees a version missing either file.
@@ -125,7 +127,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
             FileArtifactMetadata(
               version = nextVersion,
               fileName = filename,
-              canonicalUri = canonicalUri,
+              canonicalUri = canonicalUri(artifactDir, nextVersion),
               createTime = System.currentTimeMillis() / 1000.0,
               mimeType = inlineData.mimeType,
               displayName = inlineData.displayName,
@@ -151,13 +153,9 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
     artifact: Part,
   ): Part {
     val version = saveArtifact(sessionKey, filename, artifact)
-    // File.toURI() calls isDirectory(), a blocking stat, so resolve it on the IO dispatcher.
     val uri =
       withContext(Dispatchers.IO) {
-        val artifactDir = resolveArtifactDir(sessionKey, filename)
-        File(File(versionsDir(artifactDir), version.toString()), artifactDir.name)
-          .toURI()
-          .toString()
+        canonicalUri(resolveArtifactDir(sessionKey, filename), version)
       }
     return Part(
       fileData =
@@ -182,7 +180,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
           else -> if (version in versions) version else return@withContext null
         }
 
-      val versionDir = File(versionsDir(artifactDir), versionToLoad.toString())
+      val versionDir = versionDir(artifactDir, versionToLoad)
       val payload = File(versionDir, artifactDir.name)
       val metadata = readMetadata(File(versionDir, METADATA_FILE_NAME))
       try {
@@ -251,6 +249,34 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> =
     withContext(Dispatchers.IO) { listVersionsOnDisk(resolveArtifactDir(sessionKey, filename)) }
+
+  @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
+  override suspend fun listArtifactVersions(
+    sessionKey: SessionKey,
+    filename: String,
+  ): List<ArtifactVersion> =
+    withContext(Dispatchers.IO) {
+      val artifactDir = resolveArtifactDir(sessionKey, filename)
+      listVersionsOnDisk(artifactDir).map { readArtifactVersion(artifactDir, it) }
+    }
+
+  @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
+  override suspend fun getArtifactVersion(
+    sessionKey: SessionKey,
+    filename: String,
+    version: Int?,
+  ): ArtifactVersion? =
+    withContext(Dispatchers.IO) {
+      val artifactDir = resolveArtifactDir(sessionKey, filename)
+      val versions = listVersionsOnDisk(artifactDir)
+      val versionToRead =
+        when (version) {
+          null -> versions.lastOrNull()
+          in versions -> version
+          else -> null
+        } ?: return@withContext null
+      readArtifactVersion(artifactDir, versionToRead)
+    }
 
   // ---------------------------------------------------------------------------------------------
   // Path resolution
@@ -337,6 +363,33 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 
   private fun versionsDir(artifactDir: File): File = File(artifactDir, VERSIONS_DIR_NAME)
 
+  private fun versionDir(artifactDir: File, version: Int): File =
+    File(versionsDir(artifactDir), version.toString())
+
+  /** The `file:` URI of a version's payload. [File.toURI] stats the path, so call it off-thread. */
+  private fun canonicalUri(artifactDir: File, version: Int): String =
+    File(versionDir(artifactDir, version), artifactDir.name).toURI().toString()
+
+  /**
+   * Reads the metadata of one version from its directory and `metadata.json` sidecar. The version
+   * and URI come from the layout, never the sidecar, so a tampered sidecar cannot redirect callers.
+   * Without a readable sidecar the time is now and the MIME type unknown.
+   */
+  private fun readArtifactVersion(artifactDir: File, version: Int): ArtifactVersion {
+    val metadata = readMetadata(File(versionDir(artifactDir, version), METADATA_FILE_NAME))
+    return ArtifactVersion(
+      version = version,
+      canonicalUri = canonicalUri(artifactDir, version),
+      createTime =
+        if (metadata != null) {
+          Instant.fromEpochSeconds(0) + metadata.createTime.seconds
+        } else {
+          Clock.System.now()
+        },
+      mimeType = metadata?.mimeType,
+    )
+  }
+
   /** Lists the published version numbers under an artifact, sorted ascending. */
   private fun listVersionsOnDisk(artifactDir: File): List<Int> =
     versionsDir(artifactDir)
@@ -362,7 +415,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 
   private fun latestMetadata(artifactDir: File): FileArtifactMetadata? {
     val latest = listVersionsOnDisk(artifactDir).lastOrNull() ?: return null
-    return readMetadata(File(File(versionsDir(artifactDir), latest.toString()), METADATA_FILE_NAME))
+    return readMetadata(File(versionDir(artifactDir, latest), METADATA_FILE_NAME))
   }
 
   private fun readMetadata(file: File): FileArtifactMetadata? {

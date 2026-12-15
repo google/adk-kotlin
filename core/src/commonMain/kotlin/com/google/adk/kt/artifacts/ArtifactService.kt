@@ -87,7 +87,6 @@ interface ArtifactService {
    * Lists the metadata of every version of an artifact, ascending by version.
    *
    * The default throws [UnsupportedOperationException]; override it to support version metadata.
-   * Built-in services beyond [InMemoryArtifactService] will add support in follow-up changes.
    *
    * @param sessionKey identifies the user and session the operation is scoped to.
    * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
