@@ -45,6 +45,7 @@ import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -55,6 +56,7 @@ import com.google.adk.kt.workflow.JoinNode
 import com.google.adk.kt.workflow.Node
 import com.google.adk.kt.workflow.Start
 import com.google.adk.kt.workflow.Workflow
+import com.google.adk.kt.workflow.asNode
 import com.google.adk.kt.workflow.node
 import com.google.adk.kt.workflow.parallelNode
 import kotlin.test.Test
@@ -84,6 +86,25 @@ import kotlinx.serialization.json.JsonPrimitive
 @Serializable private data class Query(val query: String)
 
 @Serializable private data class Note(val text: String, val tag: String? = null)
+
+@Serializable private data class UserInfo(val name: String, val age: Int)
+
+/** A tool that takes a `city` string and answers with it. */
+private class CityTool : BaseTool("lookup", "Looks up a city.") {
+  override fun declaration(): FunctionDeclaration =
+    FunctionDeclaration(name = name, description = description, parameters = CITY_SCHEMA)
+
+  override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any = "${args["city"]}"
+
+  companion object {
+    val CITY_SCHEMA =
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("city" to Schema(type = Type.STRING)),
+        required = listOf("city"),
+      )
+  }
+}
 
 /**
  * A tool context on the node path, as an agent run by a node runner gives its tools, whose nodes
@@ -245,7 +266,7 @@ class NodeToolTest {
   }
 
   @Test
-  fun constructor_workflowWithoutInputSchema_isRejected() {
+  fun constructor_workflowWithoutInputSchemaOrEntryNodes_isRejected() {
     val error =
       assertFailsWith<IllegalArgumentException> {
         NodeTool(testWorkflow("sub_workflow", inputSchema = null))
@@ -446,6 +467,302 @@ class NodeToolTest {
   @Test
   fun declaration_nodeHasNoOutputSchema_hasNoResponse() {
     assertNull(NodeTool(testWorkflow("sub_workflow")).declaration().response)
+  }
+
+  // -- Inferred input schema --
+
+  @Test
+  fun declaration_workflowWithInputSchema_keepsItOverItsEntryNodes() {
+    val tool = NodeTool(testWorkflow("one", listOf(Edge(Start, double))))
+
+    assertEquals(querySchema, tool.declaration().parameters)
+  }
+
+  @Test
+  fun declaration_workflowWithoutInputSchema_takesItsTypedEntryNodesSchema() {
+    val triple = node<TypedInput, Int>("triple") { _, input -> 3 * input.x }
+    val takesNothing = node<Unit, String>("zero_arg") { _, _ -> "ok" }
+    val join = JoinNode("join")
+    val edges =
+      listOf(
+        Edge(Start, double),
+        Edge(Start, triple),
+        Edge(Start, takesNothing),
+        Edge(Start, join),
+        Edge(double, join),
+        Edge(triple, join),
+        Edge(takesNothing, join),
+      )
+    val workflow = testWorkflow("fan_out", edges, inputSchema = null)
+
+    val parameters = NodeTool(workflow).declaration().parameters
+
+    assertNotNull(parameters)
+    assertEquals(double.inputSchema, parameters)
+    assertNull(workflow.inputSchema)
+  }
+
+  @Test
+  fun declaration_workflowWhoseEntryNodesTakeNoArguments_declaresNoParameters() {
+    val takesNothing = node<Unit, String>("step_one") { _, _ -> "zero_arg_ok" }
+    val noParameters = DummyTool(name = "ping", declares = true).asNode()
+    val edges = listOf(Edge(Start, takesNothing), Edge(Start, noParameters))
+
+    assertNull(
+      NodeTool(testWorkflow("zero_arg_wf", edges, inputSchema = null)).declaration().parameters
+    )
+  }
+
+  @Test
+  fun declaration_workflowStartingWithAnAgent_takesARequestString() {
+    val child = LlmAgent(name = "child", model = DummyModel("model") { flowOf() })
+    val workflow = testWorkflow("agent_wf", listOf(Edge(Start, child)), inputSchema = null)
+
+    assertEquals(
+      Schema(
+        type = Type.OBJECT,
+        properties = mapOf("request" to Schema(type = Type.STRING)),
+        required = listOf("request"),
+      ),
+      NodeTool(workflow).declaration().parameters,
+    )
+  }
+
+  @Test
+  fun declaration_workflowStartingWithAnAgentWithInputSchema_takesThatSchema() {
+    val child =
+      LlmAgent(name = "child", model = DummyModel("model") { flowOf() }, inputSchema = querySchema)
+    val workflow = testWorkflow("agent_wf", listOf(Edge(Start, child)), inputSchema = null)
+
+    assertEquals(querySchema, NodeTool(workflow).declaration().parameters)
+  }
+
+  @Test
+  fun declaration_workflowStartingWithATool_takesTheToolsParameters() {
+    val workflow =
+      testWorkflow("tool_wf", listOf(Edge(Start, CityTool().asNode())), inputSchema = null)
+
+    assertEquals(CityTool.CITY_SCHEMA, NodeTool(workflow).declaration().parameters)
+  }
+
+  @Test
+  fun declaration_workflowStartingWithAParallelNode_takesAnArrayOfItems() {
+    val increment = node<Int, Int>("increment") { _, n -> n + 1 }
+    val stringWorkflow =
+      testWorkflow(
+        "sub_wf",
+        listOf(Edge(Start, node<String, String>("echo") { _, s -> s })),
+        inputSchema = Schema(type = Type.STRING),
+      )
+    val cases =
+      mapOf(
+        parallelNode<Int, Int>("double_each") { _, n -> 2 * n } to increment.inputSchema,
+        parallelNode(increment) to increment.inputSchema,
+        parallelNode(stringWorkflow) to Schema(type = Type.STRING),
+      )
+
+    for ((parallel, itemSchema) in cases) {
+      val workflow = testWorkflow("parallel_wf", listOf(Edge(Start, parallel)), inputSchema = null)
+
+      assertEquals(
+        Schema(
+          type = Type.OBJECT,
+          properties = mapOf("request" to Schema(type = Type.ARRAY, items = itemSchema)),
+          required = listOf("request"),
+        ),
+        NodeTool(workflow).declaration().parameters,
+        parallel.name,
+      )
+    }
+  }
+
+  @Test
+  fun declaration_workflowStartingWithANestedWorkflow_takesTheInnerEntryNodesSchema() {
+    val inner = testWorkflow("inner_wf", listOf(Edge(Start, double)), inputSchema = null)
+    val outer = testWorkflow("outer_wf", listOf(Edge(Start, inner)), inputSchema = null)
+
+    assertEquals(double.inputSchema, NodeTool(outer).declaration().parameters)
+  }
+
+  @Test
+  fun constructor_workflowWhoseEntryNodesGiveNoUsableSchema_isRejected() {
+    val untyped = node<Any?, String>("untyped") { _, input -> "$input" }
+    val greet = node<UserProfileInput, String>("greet") { _, input -> input.userId }
+    val cases =
+      mapOf(
+        "untyped entry" to listOf(Edge(Start, untyped)),
+        "entry taking a message" to
+          listOf(Edge(Start, node<Content, String>("echo") { _, message -> message.text() })),
+        "tool without a declaration" to listOf(Edge(Start, DummyTool(name = "no_decl").asNode())),
+        "conflicting entries" to listOf(Edge(Start, double), Edge(Start, greet)),
+        "typed and untyped entries" to listOf(Edge(Start, double), Edge(Start, untyped)),
+        "parallel node over an untyped node" to listOf(Edge(Start, parallelNode(untyped))),
+        "parallel node over a node taking no arguments" to
+          listOf(Edge(Start, parallelNode(node<Unit, String>("none") { _, _ -> "" }))),
+        "agent that is not an LlmAgent" to listOf(Edge(Start, DummyAgent(name = "child"))),
+        "only a join node" to listOf(Edge(Start, JoinNode("join"))),
+      )
+
+    for ((case, edges) in cases) {
+      val workflow = testWorkflow("wf", edges, inputSchema = null)
+
+      val error = assertFailsWith<IllegalArgumentException>(case) { NodeTool(workflow) }
+
+      assertContains(
+        error.message.orEmpty(),
+        "does not have an inputSchema defined",
+        message = case,
+      )
+    }
+  }
+
+  @Test
+  fun constructor_toolNodeWithoutInputSchema_isRejected() {
+    // As in ADK Python, only a workflow gets its schema inferred.
+    val toolNode = CityTool().asNode()
+
+    val error = assertFailsWith<IllegalArgumentException> { NodeTool(toolNode) }
+
+    assertContains(error.message.orEmpty(), "does not have an inputSchema defined")
+  }
+
+  @Test
+  fun run_workflowWithInferredPrimitiveSchema_checksTheRequest() = runBlocking {
+    val tool =
+      NodeTool(
+        testWorkflow(
+          "double_wf",
+          listOf(Edge(Start, node<Int, Int>("double") { _, n -> 2 * n })),
+          inputSchema = null,
+        )
+      )
+
+    assertValidationError(tool.run(runnerToolContext(), emptyMap()))
+    assertValidationError(tool.run(runnerToolContext(), mapOf("request" to null)))
+    assertValidationError(tool.run(runnerToolContext(), mapOf("request" to "not_an_int")))
+    assertEquals(42L, tool.run(runnerToolContext(), mapOf("request" to 21)))
+  }
+
+  @Test
+  fun run_workflowWithInferredSchema_checksEveryEntryNode() = runBlocking {
+    val takesNothing = node<Unit, String>("zero_arg") { _, _ -> "ok" }
+    val join = JoinNode("join")
+    val edges =
+      listOf(
+        Edge(Start, double),
+        Edge(Start, takesNothing),
+        Edge(double, join),
+        Edge(takesNothing, join),
+      )
+    val tool = NodeTool(testWorkflow("fan_out", edges, inputSchema = null))
+
+    assertValidationError(tool.run(runnerToolContext(), mapOf("x" to "bad")))
+    assertEquals(
+      mapOf("double" to 6L, "zero_arg" to "ok"),
+      tool.run(runnerToolContext(), mapOf("x" to 3)),
+    )
+  }
+
+  @Test
+  fun run_workflowWithInferredArraySchema_checksEachItem() = runBlocking {
+    val tool =
+      NodeTool(testWorkflow("each", listOf(Edge(Start, parallelNode(double))), inputSchema = null))
+
+    assertValidationError(
+      tool.run(
+        runnerToolContext(),
+        mapOf("request" to listOf(mapOf("x" to 1), mapOf("x" to "bad"))),
+      )
+    )
+    assertValidationError(tool.run(runnerToolContext(), mapOf("request" to mapOf("x" to 1))))
+    assertEquals(
+      listOf(2L, 4L),
+      tool.run(runnerToolContext(), mapOf("request" to listOf(mapOf("x" to 1), mapOf("x" to 2)))),
+    )
+  }
+
+  @Test
+  fun run_workflowWithInferredSchema_coercesArgumentsAndFillsDefaults() = runBlocking {
+    val annotate = node<Note, String>("annotate") { _, note -> "${note.text}:${note.tag}" }
+    val doubleTool =
+      NodeTool(testWorkflow("double_wf", listOf(Edge(Start, double)), inputSchema = null))
+    val annotateTool =
+      NodeTool(testWorkflow("annotate_wf", listOf(Edge(Start, annotate)), inputSchema = null))
+
+    assertValidationError(doubleTool.run(runnerToolContext(), emptyMap()))
+    assertEquals(6L, doubleTool.run(runnerToolContext(), mapOf("x" to "3")))
+    assertEquals("hi:null", annotateTool.run(runnerToolContext(), mapOf("text" to "hi")))
+  }
+
+  @Test
+  fun run_workflowWhoseEntryNodeTakesNoArguments_ignoresArguments() = runBlocking {
+    val takesNothing = node<Unit, String>("step_one") { _, _ -> "zero_arg_ok" }
+    val tool =
+      NodeTool(testWorkflow("zero_arg_wf", listOf(Edge(Start, takesNothing)), inputSchema = null))
+
+    assertEquals("zero_arg_ok", tool.run(runnerToolContext(), emptyMap()))
+    assertEquals("zero_arg_ok", tool.run(runnerToolContext(), mapOf("stray" to 1)))
+  }
+
+  @Test
+  fun run_workflowWithInferredAgentSchema_checksTheRequest() = runBlocking {
+    val child = LlmAgent(name = "child", model = DummyModel("model") { flowOf() })
+    val tool = NodeTool(testWorkflow("agent_wf", listOf(Edge(Start, child)), inputSchema = null))
+
+    assertValidationError(tool.run(runnerToolContext(), mapOf("request" to null)))
+    assertValidationError(tool.run(runnerToolContext(), mapOf("request" to listOf(1))))
+  }
+
+  @Test
+  fun run_workflowStartingWithATool_leavesValidationAndStateFallbackToToolNode() = runBlocking {
+    val direct =
+      NodeTool(
+        testWorkflow("tool_wf", listOf(Edge(Start, CityTool().asNode())), inputSchema = null)
+      )
+    val inner =
+      testWorkflow("inner_wf", listOf(Edge(Start, CityTool().asNode())), inputSchema = null)
+    val nested = NodeTool(testWorkflow("outer_wf", listOf(Edge(Start, inner)), inputSchema = null))
+    val parallel =
+      NodeTool(
+        testWorkflow(
+          "parallel_wf",
+          listOf(Edge(Start, parallelNode(CityTool().asNode()))),
+          inputSchema = null,
+        )
+      )
+    val takesNothing = node<Unit, String>("zero_arg") { _, _ -> "ok" }
+    val join = JoinNode("join")
+    val cityNode = CityTool().asNode()
+    val fanOut =
+      NodeTool(
+        testWorkflow(
+          "fan_out_wf",
+          listOf(
+            Edge(Start, cityNode),
+            Edge(Start, takesNothing),
+            Edge(cityNode, join),
+            Edge(takesNothing, join),
+          ),
+          inputSchema = null,
+        )
+      )
+
+    fun contextWithCity(): ToolContext =
+      runnerToolContext().also {
+        it.invocationContext.session.state.applyDelta(mapOf("city" to "Berlin"))
+      }
+
+    assertEquals("Paris", direct.run(runnerToolContext(), mapOf("city" to "Paris")))
+    assertEquals("Berlin", direct.run(contextWithCity(), emptyMap()))
+    assertEquals("Berlin", nested.run(contextWithCity(), emptyMap()))
+    assertEquals(
+      listOf("Berlin"),
+      parallel.run(contextWithCity(), mapOf("request" to listOf(emptyMap<String, Any?>()))),
+    )
+    assertEquals(
+      mapOf("lookup" to "Berlin", "zero_arg" to "ok"),
+      fanOut.run(contextWithCity(), emptyMap()),
+    )
   }
 
   // -- Running --
@@ -976,6 +1293,34 @@ class NodeToolTest {
   }
 
   // -- Through an agent --
+
+  @Test
+  fun agentCall_workflowWithoutInputSchema_declaresAndRunsOnItsEntryNodesSchema() = runBlocking {
+    val formatUser =
+      node<UserInfo, String>("format_user") { _, input -> "${input.name}:${input.age}" }
+    val inner = testWorkflow("inner_wf", listOf(Edge(Start, formatUser)), inputSchema = null)
+    val modelRequests = mutableListOf<LlmRequest>()
+    val model =
+      recordingModel(
+        modelRequests,
+        listOf(
+          modelFunctionCallResponse("outer_wf", mapOf("name" to "Alice", "age" to 30), id = "fc_1"),
+          LlmResponse(content = modelMessage(DONE)),
+        ),
+      )
+    val tool = NodeTool(testWorkflow("outer_wf", listOf(Edge(Start, inner)), inputSchema = null))
+    val agent = LlmAgent(name = "parent_agent", model = model, tools = listOf(tool))
+
+    val events = runRoot(agent)
+
+    val declarations =
+      modelRequests.first().config.tools.orEmpty().flatMap { it.functionDeclarations.orEmpty() }
+    assertEquals(formatUser.inputSchema, declarations.single { it.name == "outer_wf" }.parameters)
+    assertEquals(
+      listOf<Map<String, Any?>>(mapOf("result" to "Alice:30")),
+      events.flatMap { it.functionResponses() }.map { it.response },
+    )
+  }
 
   @Test
   fun agentCall_nodeAnswers_agentContinues() = runBlocking {
