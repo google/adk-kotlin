@@ -98,8 +98,8 @@ interface Plugin : AutoCloseable {
    *
    * Notification-only, for logging, telemetry, or cleanup: the run's error is re-raised to the
    * caller once every plugin has been notified; an [afterRun] failure after an early stop is
-   * re-raised only if it is an [Error]. A failure thrown from this hook is logged and does not stop
-   * the remaining plugins from being notified.
+   * re-raised only if it is an [Error]. If this hook throws an [Exception] other than a
+   * cancellation, it is logged and does not stop the remaining plugins from being notified.
    *
    * @param invocationContext The context for the entire invocation.
    * @param error The run's error, or the [afterRun] failure.
@@ -135,6 +135,19 @@ interface Plugin : AutoCloseable {
    */
   suspend fun afterAgent(context: CallbackContext): CallbackChoice<Unit, Content> =
     CallbackChoice.Continue(Unit)
+
+  /**
+   * Called when an agent, or a before- or after-agent callback for it, throws, including a timeout
+   * that fires inside the agent; not on other cancellation, a failure while cancelled, a pause for
+   * input, or a failure downstream of the agent such as in [onEvent]. Each enclosing agent the
+   * error escapes reports it too, and the error is rethrown once every plugin has been notified. If
+   * this hook throws an [Exception] other than a cancellation, it is logged and the remaining
+   * plugins still run.
+   *
+   * @param context The context of the agent call that failed.
+   * @param error The exception that escaped the agent's execution.
+   */
+  suspend fun onAgentError(context: CallbackContext, error: Throwable) {}
 
   // Model-level callbacks
 

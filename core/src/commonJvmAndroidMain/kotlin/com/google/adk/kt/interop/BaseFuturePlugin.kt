@@ -32,12 +32,11 @@ import java.util.concurrent.CompletableFuture
 import kotlinx.coroutines.future.await
 
 /**
- * Java-friendly base for implementing a [Plugin] -- the cross-cutting interception point. The
- * engine's `Plugin` has 13 `suspend` callbacks plus `close()`, every one with a default body. This
- * base final-overrides all 13 and re-exposes each as a [CompletableFuture]-returning hook whose
- * *result* is the outcome; each default hook completes with the value that leaves execution
- * unchanged. Return the future promptly and do any blocking work inside it, not before returning
- * it.
+ * Java-friendly base for implementing a [Plugin] -- the cross-cutting interception point. This base
+ * final-overrides every `suspend` callback of `Plugin` and re-exposes each as a
+ * [CompletableFuture]-returning hook whose *result* is the outcome; each default hook completes
+ * with the value that leaves execution unchanged. Return the future promptly and do any blocking
+ * work inside it, not before returning it.
  *
  * Each hook mirrors its engine callback's shape: those whose callback returns a [CallbackChoice]
  * resolve to one too (build it with [Choices] -- [Choices.proceed] to continue, [Choices.breakWith]
@@ -80,6 +79,10 @@ abstract class BaseFuturePlugin(private val pluginName: String) : Plugin {
 
   final override suspend fun afterAgent(context: CallbackContext): CallbackChoice<Unit, Content> =
     afterAgentAsync(context).await()
+
+  final override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+    onAgentErrorAsync(context, error).await()
+  }
 
   // ---- Model-level -----------------------------------------------------------------------------
 
@@ -155,7 +158,8 @@ abstract class BaseFuturePlugin(private val pluginName: String) : Plugin {
 
   /**
    * Observe a run that failed with [error], or an afterRun failure after the caller stopped early;
-   * notification-only, so it cannot change whether [error] is raised.
+   * notification-only, so it cannot change whether [error] is raised unless it is cancelled or
+   * fails with an [Error].
    */
   protected open fun onRunErrorAsync(
     invocationContext: InvocationContext,
@@ -179,6 +183,16 @@ abstract class BaseFuturePlugin(private val pluginName: String) : Plugin {
     context: CallbackContext
   ): CompletableFuture<CallbackChoice<Unit, Content>> =
     CompletableFuture.completedFuture(Choices.proceed())
+
+  /**
+   * Observe an agent call that failed with [error]; notification-only, so [error] is still raised
+   * unless this hook is cancelled or fails with an [Error]. See [Plugin.onAgentError] for when it
+   * is called.
+   */
+  protected open fun onAgentErrorAsync(
+    context: CallbackContext,
+    error: Throwable,
+  ): CompletableFuture<Void?> = CompletableFuture.completedFuture(null)
 
   /**
    * Resolve to [Choices.proceed] to rewrite the request and continue (e.g. add a system instruction

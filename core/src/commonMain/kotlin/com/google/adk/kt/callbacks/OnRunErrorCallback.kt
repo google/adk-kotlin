@@ -22,8 +22,8 @@ import com.google.adk.kt.agents.InvocationContext
 interface OnRunErrorCallback : Callback {
   /**
    * Invoked when the run fails, before the error is re-raised. Also invoked when afterRun fails
-   * after an early stop; that failure is re-raised only if it is an Error. Notification-only: what
-   * this callback does never changes whether the error propagates.
+   * after an early stop; that failure is re-raised only if it is an Error. Notification-only: it
+   * cannot change whether the error propagates unless it throws a cancellation or an Error.
    *
    * @param invocationContext The context for the entire invocation.
    * @param error The run's error, or the afterRun failure.

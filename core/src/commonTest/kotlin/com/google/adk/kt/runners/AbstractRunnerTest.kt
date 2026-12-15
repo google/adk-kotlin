@@ -20,6 +20,7 @@ package com.google.adk.kt.runners
 
 import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.BaseAgent
+import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.agents.ContextCacheConfig
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
@@ -321,6 +322,80 @@ class AbstractRunnerTest {
 
     assertSame(collectorFailure, thrown)
     assertFalse(notified, "a downstream collector failure must not trigger onRunError")
+  }
+
+  @Test
+  fun runAsync_whenAgentFails_notifiesOnAgentErrorOnceBeforeOnRunError() = runBlocking {
+    val failure = IllegalStateException("boom")
+    val throwingAgent =
+      object : BaseAgent(name = "thrower") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow { throw failure }
+      }
+    val calls = mutableListOf<Pair<String, Throwable>>()
+    val recordingPlugin =
+      object : Plugin {
+        override val name = "error_order_plugin"
+
+        override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+          calls.add("onAgentError" to error)
+        }
+
+        override suspend fun onRunError(invocationContext: InvocationContext, error: Throwable) {
+          calls.add("onRunError" to error)
+        }
+      }
+    val runner =
+      InMemoryRunner(
+        App(appName = "app", rootAgent = throwingAgent, plugins = listOf(recordingPlugin))
+      )
+
+    val thrown =
+      assertFailsWith<IllegalStateException> {
+        runner.runAsync("user", "session", newMessage = userMessage("go")).toList()
+      }
+
+    assertEquals(listOf("onAgentError", "onRunError"), calls.map { it.first })
+    assertSame(failure, calls[0].second)
+    assertSame(failure, calls[1].second)
+    assertSame(failure, thrown)
+  }
+
+  @Test
+  fun runAsync_whenOnEventPluginThrows_doesNotNotifyOnAgentError() = runBlocking {
+    // onEvent runs downstream of the agent, so only onRunError sees its failure.
+    val failure = IllegalStateException("onEvent boom")
+    val emittingAgent =
+      object : BaseAgent(name = "emitter") {
+        override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
+          emit(Event(invocationId = context.invocationId, author = name))
+        }
+      }
+    var agentErrorNotified = false
+    var runErrorSaw: Throwable? = null
+    val plugin =
+      object : Plugin {
+        override val name = "on_event_thrower"
+
+        override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event =
+          throw failure
+
+        override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+          agentErrorNotified = true
+        }
+
+        override suspend fun onRunError(invocationContext: InvocationContext, error: Throwable) {
+          runErrorSaw = error
+        }
+      }
+    val runner =
+      InMemoryRunner(App(appName = "app", rootAgent = emittingAgent, plugins = listOf(plugin)))
+
+    assertFailsWith<IllegalStateException> {
+      runner.runAsync("user", "session", newMessage = userMessage("go")).toList()
+    }
+
+    assertFalse(agentErrorNotified)
+    assertSame(failure, runErrorSaw)
   }
 
   @Test

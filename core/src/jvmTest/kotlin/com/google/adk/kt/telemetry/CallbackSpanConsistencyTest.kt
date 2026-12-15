@@ -59,9 +59,8 @@ import org.junit.runners.JUnit4
 
 /**
  * Every plugin callback runs inside the span of the call it observes, mirroring Python ADK's
- * `test_llm_callback_span_consistency.py` at telemetry schema v1. Not ported: `onAgentError`, tool
- * node callbacks, CFC and live calls, and `onModelError` on cancellation, which Kotlin doesn't have
- * or run.
+ * `test_llm_callback_span_consistency.py` at telemetry schema v1. Not ported: tool node callbacks,
+ * CFC and live calls, and `onModelError` on cancellation, which Kotlin doesn't have or run.
  */
 @RunWith(JUnit4::class)
 class CallbackSpanConsistencyTest {
@@ -179,6 +178,7 @@ class CallbackSpanConsistencyTest {
     }
 
     assertThat(recorder.activeSpans["onModelError"]).containsExactly(MODEL_SPAN)
+    assertThat(recorder.activeSpans["onAgentError"]).containsExactly(AGENT_SPAN)
     assertThat(recorder.activeSpans["onRunError"]).containsExactly(INVOCATION_SPAN)
   }
 
@@ -193,6 +193,7 @@ class CallbackSpanConsistencyTest {
     }
 
     assertThat(recorder.activeSpans["onModelError"]).containsExactly(MODEL_SPAN)
+    assertThat(recorder.activeSpans["onAgentError"]).containsExactly(AGENT_SPAN)
     assertThat(recorder.activeSpans["onRunError"]).containsExactly(WORKFLOW_SPAN)
   }
 
@@ -353,6 +354,10 @@ class CallbackSpanConsistencyTest {
     override suspend fun afterAgent(context: CallbackContext): CallbackChoice<Unit, Content> {
       record("afterAgent")
       return CallbackChoice.Continue(Unit)
+    }
+
+    override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+      record("onAgentError")
     }
 
     override suspend fun beforeModel(
