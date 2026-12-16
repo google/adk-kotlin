@@ -18,6 +18,7 @@ package com.google.adk.kt.webserver.routes
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
@@ -39,8 +40,13 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlin.time.Instant
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
@@ -53,6 +59,9 @@ class ArtifactRoutesTest {
     val onListArtifactKeys: suspend (SessionKey) -> List<String> = { emptyList() },
     val onLoadArtifact: suspend (SessionKey, String, Int?) -> Part? = { _, _, _ -> null },
     val onListVersions: suspend (SessionKey, String) -> List<Int> = { _, _ -> emptyList() },
+    // Null falls back to the interface default.
+    val onListArtifactVersions: (suspend (SessionKey, String) -> List<ArtifactVersion>)? = null,
+    val onGetArtifactVersion: (suspend (SessionKey, String, Int?) -> ArtifactVersion?)? = null,
   ) : ArtifactService {
     override suspend fun saveArtifact(
       sessionKey: SessionKey,
@@ -79,6 +88,25 @@ class ArtifactRoutesTest {
 
     override suspend fun listVersions(sessionKey: SessionKey, filename: String): List<Int> =
       onListVersions(sessionKey, filename)
+
+    override suspend fun listArtifactVersions(
+      sessionKey: SessionKey,
+      filename: String,
+    ): List<ArtifactVersion> =
+      when (val handler = onListArtifactVersions) {
+        null -> super.listArtifactVersions(sessionKey, filename)
+        else -> handler(sessionKey, filename)
+      }
+
+    override suspend fun getArtifactVersion(
+      sessionKey: SessionKey,
+      filename: String,
+      version: Int?,
+    ): ArtifactVersion? =
+      when (val handler = onGetArtifactVersion) {
+        null -> super.getArtifactVersion(sessionKey, filename, version)
+        else -> handler(sessionKey, filename, version)
+      }
   }
 
   // Version routes. An unrouted path also answers 404, so these tests check the body too.
@@ -221,6 +249,225 @@ class ArtifactRoutesTest {
     assertThat(response.status).isEqualTo(HttpStatusCode.NotFound)
     assertThat(response.contentType()?.withoutParameters()).isEqualTo(ContentType.Application.Json)
     assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Artifact not found"}""")
+  }
+
+  @Test
+  fun listVersionMetadata_existing_returnsEveryVersionAsJson() = testApplication {
+    var seenKey: SessionKey? = null
+    var seenName: String? = null
+    val service =
+      FakeArtifactService(
+        onListArtifactVersions = { key, name ->
+          seenKey = key
+          seenName = name
+          listOf(TEXT_VERSION, BARE_VERSION)
+        }
+      )
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(response.bodyAsText()).isEqualTo("[$TEXT_VERSION_JSON,$BARE_VERSION_JSON]")
+    assertThat(seenKey).isEqualTo(SessionKey("testApp", "testUser", "testSession"))
+    assertThat(seenName).isEqualTo("report.txt")
+  }
+
+  @Test
+  fun listVersionMetadata_unknownArtifact_returnsEmptyList() = testApplication {
+    val service = FakeArtifactService(onListArtifactVersions = { _, _ -> emptyList() })
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/metadata")
+
+    // `{versionId}` would answer 422 here, so this also shows the literal segment wins.
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(response.bodyAsText()).isEqualTo("[]")
+  }
+
+  @Test
+  fun getVersionMetadata_numericId_returnsThatVersionAsJson() = testApplication {
+    var seenKey: SessionKey? = null
+    var seenName: String? = null
+    var seenVersion: Int? = -1
+    val service =
+      FakeArtifactService(
+        onGetArtifactVersion = { key, name, version ->
+          seenKey = key
+          seenName = name
+          seenVersion = version
+          TEXT_VERSION
+        }
+      )
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/2/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(response.bodyAsText()).isEqualTo(TEXT_VERSION_JSON)
+    assertThat(seenKey).isEqualTo(SessionKey("testApp", "testUser", "testSession"))
+    assertThat(seenName).isEqualTo("report.txt")
+    assertThat(seenVersion).isEqualTo(2)
+  }
+
+  @Test
+  fun getVersionMetadata_latest_passesNullVersion() = testApplication {
+    var seenVersion: Int? = -1
+    val service =
+      FakeArtifactService(
+        onGetArtifactVersion = { _, _, version ->
+          seenVersion = version
+          BARE_VERSION
+        }
+      )
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/latest/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(response.bodyAsText()).isEqualTo(BARE_VERSION_JSON)
+    assertThat(seenVersion).isNull()
+  }
+
+  @Test
+  fun getVersionMetadata_nonNumericId_returnsUnprocessableEntity() = testApplication {
+    var called = false
+    val service =
+      FakeArtifactService(
+        onGetArtifactVersion = { _, _, _ ->
+          called = true
+          TEXT_VERSION
+        }
+      )
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/banana/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+    assertThat(response.contentType()?.withoutParameters()).isEqualTo(ContentType.Application.Json)
+    assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Invalid version ID"}""")
+    assertThat(called).isFalse()
+  }
+
+  @Test
+  fun getVersionMetadata_missingVersion_returnsNotFoundFromHandler() = testApplication {
+    val service = FakeArtifactService(onGetArtifactVersion = { _, _, _ -> null })
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/7/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.NotFound)
+    assertThat(response.contentType()?.withoutParameters()).isEqualTo(ContentType.Application.Json)
+    assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Artifact version not found"}""")
+  }
+
+  // Without metadata handlers, FakeArtifactService keeps the interface defaults, which throw.
+
+  @Test
+  fun listVersionMetadata_serviceWithoutMetadata_returnsNotImplemented() = testApplication {
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(FakeArtifactService()) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.NotImplemented)
+    assertThat(response.contentType()?.withoutParameters()).isEqualTo(ContentType.Application.Json)
+    assertThat(response.bodyAsText())
+      .isEqualTo("""{"detail":"Artifact version metadata is not supported"}""")
+  }
+
+  @Test
+  fun getVersionMetadata_serviceWithoutMetadata_returnsNotImplemented() = testApplication {
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(FakeArtifactService()) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/2/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.NotImplemented)
+    assertThat(response.contentType()?.withoutParameters()).isEqualTo(ContentType.Application.Json)
+    assertThat(response.bodyAsText())
+      .isEqualTo("""{"detail":"Artifact version metadata is not supported"}""")
+  }
+
+  @Test
+  fun listVersionMetadata_otherServiceFailure_returnsInternalServerError() = testApplication {
+    val service =
+      FakeArtifactService(
+        onListArtifactVersions = { _, _ -> throw IllegalStateException("storage failed") }
+      )
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/metadata")
+
+    // No StatusPages is installed, so non-UOE failures answer 500 instead of 501.
+    assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+  }
+
+  @Test
+  fun getVersionMetadata_otherServiceFailure_returnsInternalServerError() = testApplication {
+    val service =
+      FakeArtifactService(
+        onGetArtifactVersion = { _, _, _ -> throw IllegalStateException("storage failed") }
+      )
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/2/metadata")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+  }
+
+  @Test
+  fun getVersionMetadata_realisticTimestamp_emitsNumericJsonAndParsesBack() = testApplication {
+    val version =
+      ArtifactVersion(
+        version = 3,
+        canonicalUri = "test://3",
+        createTime = Instant.fromEpochSeconds(1_765_987_200L, 125_000_000),
+      )
+    val service = FakeArtifactService(onGetArtifactVersion = { _, _, _ -> version })
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+
+    val response = client.get("$VERSIONS_PATH/3/metadata")
+    val body = response.bodyAsText()
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(body)
+      .isEqualTo(
+        """{"version":3,"canonicalUri":"test://3","customMetadata":{},"createTime":1.765987200125E9}"""
+      )
+    val createTime = Json.parseToJsonElement(body).jsonObject["createTime"]!!.jsonPrimitive.double
+    assertThat(createTime).isEqualTo(1_765_987_200.125)
   }
 
   @Test
@@ -435,5 +682,32 @@ class ArtifactRoutesTest {
       }
 
     assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+  }
+
+  private companion object {
+    const val VERSIONS_PATH =
+      "/apps/testApp/users/testUser/sessions/testSession/artifacts/report.txt/versions"
+
+    // A null inside customMetadata is a value, so it stays in the JSON.
+    val TEXT_VERSION =
+      ArtifactVersion(
+        version = 0,
+        canonicalUri = "test://0",
+        createTime = Instant.fromEpochMilliseconds(1_500),
+        mimeType = "text/plain",
+        customMetadata = mapOf("owner" to "ada", "note" to null),
+      )
+    const val TEXT_VERSION_JSON =
+      """{"version":0,"canonicalUri":"test://0","customMetadata":{"owner":"ada","note":null},""" +
+        """"createTime":1.5,"mimeType":"text/plain"}"""
+
+    val BARE_VERSION =
+      ArtifactVersion(
+        version = 1,
+        canonicalUri = "test://1",
+        createTime = Instant.fromEpochMilliseconds(2_250),
+      )
+    const val BARE_VERSION_JSON =
+      """{"version":1,"canonicalUri":"test://1","customMetadata":{},"createTime":2.25}"""
   }
 }

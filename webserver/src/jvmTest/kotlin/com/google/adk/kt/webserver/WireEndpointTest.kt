@@ -20,11 +20,14 @@ import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
@@ -34,6 +37,7 @@ import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.webserver.loaders.AppLoader
 import com.google.adk.kt.webserver.models.AppInfo
+import com.google.adk.kt.webserver.models.ArtifactVersionDto
 import com.google.adk.kt.webserver.models.SessionDto
 import com.google.adk.kt.webserver.models.VersionInfo
 import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
@@ -49,6 +53,7 @@ import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.testing.testApplication
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Instant
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -524,6 +529,38 @@ class WireEndpointTest {
   }
 
   @Test
+  fun artifactVersionMetadata_emitsCamelCaseWithoutNulls() = testApplication {
+    val service =
+      object : ArtifactService by FakeArtifactService() {
+        override suspend fun getArtifactVersion(
+          sessionKey: SessionKey,
+          filename: String,
+          version: Int?,
+        ) =
+          ArtifactVersion(
+            version = 0,
+            canonicalUri = "test://0",
+            createTime = Instant.fromEpochMilliseconds(1_500),
+            customMetadata = mapOf("uploaded_by" to "ada", "note" to null),
+          )
+      }
+    application { adkApiModule(testConfig(artifactService = service)) }
+
+    val response = client.get("/apps/a/users/u/sessions/s/artifacts/report.txt/versions/0/metadata")
+    val body = response.bodyAsText()
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(body).contains("\"uploaded_by\":\"ada\"")
+    assertThat(body).contains("\"note\":null")
+    assertEmissionRule(
+      body,
+      ArtifactVersionDto.serializer().descriptor,
+      "ArtifactVersionDto",
+      minKeys = 4,
+    )
+  }
+
+  @Test
   fun run_emitsCamelCaseWithoutNulls() = testApplication {
     application { adkApiModule(testConfig()) }
 
@@ -600,7 +637,10 @@ class WireEndpointTest {
       .replace(Regex("\"invocationId\":\"[^\"]*\""), "\"invocationId\":\"\"")
       .replace(Regex("\"timestamp\":[0-9]+"), "\"timestamp\":0")
 
-  private fun testConfig(appLoader: AppLoader = this.appLoader) =
+  private fun testConfig(
+    appLoader: AppLoader = this.appLoader,
+    artifactService: ArtifactService = this.artifactService,
+  ) =
     AdkServerConfig(
       appLoader = appLoader,
       sessionService = sessionService,

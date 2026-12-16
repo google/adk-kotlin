@@ -17,15 +17,22 @@
 package com.google.adk.kt.webserver.routes
 
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.webserver.models.ArtifactVersionDto
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
+import java.lang.invoke.MethodHandles
+import org.slf4j.LoggerFactory
+
+private val logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass())
 
 internal data class ArtifactRoutesError(val message: String, val code: HttpStatusCode)
 
@@ -38,10 +45,26 @@ internal object ArtifactRoutesErrors {
   val ERR_ARTIFACT_NOT_FOUND = ArtifactRoutesError("Artifact not found", HttpStatusCode.NotFound)
   val ERR_INVALID_VERSION_ID =
     ArtifactRoutesError("Invalid version ID", HttpStatusCode.UnprocessableEntity)
+  val ERR_ARTIFACT_VERSION_NOT_FOUND =
+    ArtifactRoutesError("Artifact version not found", HttpStatusCode.NotFound)
+  // A fixed body, because a third-party service's exception message could quote caller data.
+  val ERR_VERSION_METADATA_UNSUPPORTED =
+    ArtifactRoutesError("Artifact version metadata is not supported", HttpStatusCode.NotImplemented)
 }
 
 /** The version id meaning "no preference", which the artifact service spells as a null version. */
 private const val LATEST_VERSION = "latest"
+
+/**
+ * Parses a `{versionId}` segment: null for [LATEST_VERSION], otherwise the integer, and calls
+ * [onInvalid] for anything else. Callers answer that with 422, not 404, because a malformed id is
+ * the client's mistake.
+ */
+private inline fun parseVersionId(versionId: String, onInvalid: () -> Nothing): Int? =
+  when (versionId) {
+    LATEST_VERSION -> null
+    else -> versionId.toIntOrNull() ?: onInvalid()
+  }
 
 internal data class ArtifactParams(
   val appName: String,
@@ -75,6 +98,32 @@ internal fun extractArtifactParams(
   }
   return ArtifactRoutesResult.Success(ArtifactParams(appName, userId, sessionId, artifactName))
 }
+
+private fun ArtifactVersion.toDto() =
+  ArtifactVersionDto(
+    version = version,
+    canonicalUri = canonicalUri,
+    customMetadata = customMetadata,
+    createTimeEpochSeconds = createTime.epochSeconds + createTime.nanosecondsOfSecond / 1e9,
+    mimeType = mimeType,
+  )
+
+private suspend fun ApplicationCall.respondDetail(error: ArtifactRoutesError) {
+  respond(error.code, mapOf("detail" to error.message))
+}
+
+private suspend inline fun <T> ApplicationCall.withMetadataSupport(
+  onUnsupported: () -> Nothing,
+  block: () -> T,
+): T =
+  try {
+    block()
+  } catch (e: UnsupportedOperationException) {
+    // Broad catch is intentional because custom services may throw their own message.
+    logger.debug("Artifact version metadata unsupported: {}", e.typeName)
+    respondDetail(ArtifactRoutesErrors.ERR_VERSION_METADATA_UNSUPPORTED)
+    onUnsupported()
+  }
 
 internal fun Route.artifactRoutes(artifactService: ArtifactService) {
 
@@ -170,7 +219,8 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
         call.respond(HttpStatusCode.NoContent)
       }
 
-      // Lists an artifact's saved versions and serves one by number, or the newest for `latest`.
+      // Lists an artifact's saved versions and serves one by number, or the newest for `latest`,
+      // as content or as version metadata.
       route("/versions") {
         get {
           val result = extractArtifactParams(call.parameters, requireArtifactName = true)
@@ -203,17 +253,12 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
             }
           val artifactName = params.artifactName ?: return@get
           val versionId = call.parameters["versionId"] ?: return@get
-
-          // Any non-integer other than `latest` is the caller's mistake, so 422 rather than 404.
           val version =
-            if (versionId == LATEST_VERSION) {
-              null
-            } else {
-              versionId.toIntOrNull()
-                ?: return@get call.respond(
-                  ArtifactRoutesErrors.ERR_INVALID_VERSION_ID.code,
-                  mapOf("detail" to ArtifactRoutesErrors.ERR_INVALID_VERSION_ID.message),
-                )
+            parseVersionId(versionId) {
+              return@get call.respond(
+                ArtifactRoutesErrors.ERR_INVALID_VERSION_ID.code,
+                mapOf("detail" to ArtifactRoutesErrors.ERR_INVALID_VERSION_ID.message),
+              )
             }
 
           val part =
@@ -227,6 +272,65 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
                 mapOf("detail" to ArtifactRoutesErrors.ERR_ARTIFACT_NOT_FOUND.message),
               )
           call.respond(part)
+        }
+
+        get("/metadata") {
+          val result = extractArtifactParams(call.parameters, requireArtifactName = true)
+          val params =
+            when (result) {
+              is ArtifactRoutesResult.Success -> result.params
+              is ArtifactRoutesResult.Error -> {
+                return@get call.respondDetail(result.error)
+              }
+            }
+          val artifactName = params.artifactName ?: return@get
+
+          val versions =
+            call.withMetadataSupport(
+              onUnsupported = {
+                return@get
+              }
+            ) {
+              artifactService.listArtifactVersions(
+                SessionKey(params.appName, params.userId, params.sessionId),
+                artifactName,
+              )
+            }
+          call.respond(versions.map { it.toDto() })
+        }
+
+        get("/{versionId}/metadata") {
+          val result = extractArtifactParams(call.parameters, requireArtifactName = true)
+          val params =
+            when (result) {
+              is ArtifactRoutesResult.Success -> result.params
+              is ArtifactRoutesResult.Error -> {
+                return@get call.respondDetail(result.error)
+              }
+            }
+          val artifactName = params.artifactName ?: return@get
+          val versionId = call.parameters["versionId"] ?: return@get
+          val version =
+            parseVersionId(versionId) {
+              return@get call.respondDetail(ArtifactRoutesErrors.ERR_INVALID_VERSION_ID)
+            }
+
+          val artifactVersion =
+            call.withMetadataSupport(
+              onUnsupported = {
+                return@get
+              }
+            ) {
+              artifactService.getArtifactVersion(
+                SessionKey(params.appName, params.userId, params.sessionId),
+                artifactName,
+                version,
+              )
+            }
+          if (artifactVersion == null) {
+            return@get call.respondDetail(ArtifactRoutesErrors.ERR_ARTIFACT_VERSION_NOT_FOUND)
+          }
+          call.respond(artifactVersion.toDto())
         }
       }
     }

@@ -96,6 +96,19 @@ data class SessionDto(
 )
 
 /**
+ * The JSON form of a [com.google.adk.kt.artifacts.ArtifactVersion]. [customMetadata] has no
+ * default, so `adkJson` always emits it, even when empty.
+ */
+@Serializable
+internal data class ArtifactVersionDto(
+  val version: Int,
+  val canonicalUri: String,
+  val customMetadata: Map<String, @Contextual Any?>,
+  @SerialName("createTime") val createTimeEpochSeconds: Double,
+  val mimeType: String?,
+)
+
+/**
  * Response for the `/apps/{appName}/app-info` endpoint.
  *
  * [agents] holds every LLM agent reachable from the root agent, indexed by agent name, so a caller

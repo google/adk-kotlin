@@ -21,6 +21,7 @@ import com.google.adk.kt.events.Event
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.webserver.models.AppInfo
+import com.google.adk.kt.webserver.models.ArtifactVersionDto
 import com.google.adk.kt.webserver.models.SessionDto
 import com.google.adk.kt.webserver.models.SseError
 import com.google.adk.kt.webserver.models.VersionInfo
@@ -58,6 +59,7 @@ class WireEmissionCoverageTest {
       "Event" to ListSerializer(Event.serializer()),
       "SseError" to SseError.serializer(),
       "AppInfo" to AppInfo.serializer(),
+      "ArtifactVersionDto" to ArtifactVersionDto.serializer(),
     )
 
   @Test
@@ -137,6 +139,7 @@ class WireEmissionCoverageTest {
         "Event[].content.parts[].functionCall.partialArgs[].value.value",
         "AppInfo.agents{}.subAgents",
         "AppInfo.agents{}.tools[].functionDeclarations[].parameters.properties{}.type",
+        "ArtifactVersionDto.customMetadata",
       )
   }
 
