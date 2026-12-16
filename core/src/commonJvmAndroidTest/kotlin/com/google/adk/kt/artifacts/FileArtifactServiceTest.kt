@@ -20,6 +20,7 @@ import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -458,6 +459,143 @@ class FileArtifactServiceTest {
   }
 
   @Test
+  fun deleteArtifact_parentOfNestedArtifact_keepsNested(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/nested", part("child"))
+
+    service.deleteArtifact(SESSION_KEY, "doc")
+
+    assertNull(service.loadArtifact(SESSION_KEY, "doc"))
+    assertEquals(part("child"), service.loadArtifact(SESSION_KEY, "doc/nested"))
+    assertContentEquals(listOf("doc/nested"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun deleteArtifact_parentMissingWithNestedPresent_keepsNested(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, "doc/nested", part("child"))
+
+    service.deleteArtifact(SESSION_KEY, "doc")
+
+    assertEquals(part("child"), service.loadArtifact(SESSION_KEY, "doc/nested"))
+    assertContentEquals(listOf("doc/nested"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun deleteArtifact_parentThenNested_prunesEmptyParentDir(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/nested", part("child"))
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+
+    service.deleteArtifact(SESSION_KEY, "doc")
+    assertEquals(part("child"), service.loadArtifact(SESSION_KEY, "doc/nested"))
+
+    service.deleteArtifact(SESSION_KEY, "doc/nested")
+    assertFalse(File(sessionRoot, "doc").exists())
+  }
+
+  @Test
+  fun deleteArtifact_nested_prunesEmptyParentsUpToScopeRoot(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/a/b", part("child"))
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+
+    service.deleteArtifact(SESSION_KEY, "doc/a/b")
+
+    assertFalse(File(sessionRoot, "doc/a").exists())
+    assertEquals(part("parent"), service.loadArtifact(SESSION_KEY, "doc"))
+
+    service.deleteArtifact(SESSION_KEY, "doc")
+
+    assertContentEquals(emptyArray<String>(), sessionRoot.list())
+  }
+
+  @Test
+  fun deleteArtifact_symlinkedParentHoldingSibling_keepsSymlinkAndSibling(): Unit = runBlocking {
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+    assertTrue(sessionRoot.mkdirs())
+    val externalDir = Files.createTempDirectory("external-artifacts").toFile()
+    val link = File(sessionRoot, "big").toPath()
+    try {
+      Files.createSymbolicLink(link, externalDir.toPath())
+      val unused0 = service.saveArtifact(SESSION_KEY, "big/a", part("first"))
+      val unused1 = service.saveArtifact(SESSION_KEY, "big/b", part("second"))
+
+      service.deleteArtifact(SESSION_KEY, "big/a")
+
+      assertTrue(Files.isSymbolicLink(link))
+      assertNull(service.loadArtifact(SESSION_KEY, "big/a"))
+      assertEquals(part("second"), service.loadArtifact(SESSION_KEY, "big/b"))
+    } finally {
+      Files.deleteIfExists(link)
+      externalDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun userScope_parentAndNestedArtifact_listsBothAndPrunesToUserRoot(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "user:doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "user:doc/nested", part("child"))
+    val userRoot = File(baseDir, "users/$USER_ID/artifacts")
+
+    assertContentEquals(
+      listOf("user:doc", "user:doc/nested"),
+      service.listArtifactKeys(SESSION_KEY),
+    )
+
+    service.deleteArtifact(SESSION_KEY, "user:doc/nested")
+    service.deleteArtifact(SESSION_KEY, "user:doc")
+
+    assertTrue(userRoot.exists())
+    assertContentEquals(emptyArray<String>(), userRoot.list())
+  }
+
+  @Test
+  fun listVersions_andSave_parentAndNested_areVersionIsolated(): Unit = runBlocking {
+    assertEquals(0, service.saveArtifact(SESSION_KEY, "doc", part("parent-v0")))
+    assertEquals(0, service.saveArtifact(SESSION_KEY, "doc/nested", part("child-v0")))
+    assertEquals(1, service.saveArtifact(SESSION_KEY, "doc/nested", part("child-v1")))
+
+    assertContentEquals(listOf(0), service.listVersions(SESSION_KEY, "doc"))
+    assertContentEquals(listOf(0, 1), service.listVersions(SESSION_KEY, "doc/nested"))
+    assertEquals(1, service.saveArtifact(SESSION_KEY, "doc", part("parent-v1")))
+  }
+
+  @Test
+  fun saveArtifact_siblingDeletePrunesNewParent_retriesAndSaves(): Unit = runBlocking {
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+    var pruned = false
+    // Simulate losing the race inside mkdirs(): the chain is gone after the attempt.
+    val service =
+      FileArtifactService.withStagingHook(baseDir.path) {
+        if (!pruned) {
+          pruned = true
+          assertTrue(File(sessionRoot, "doc").deleteRecursively())
+        }
+      }
+
+    val version = service.saveArtifact(SESSION_KEY, "doc/other", part("x"))
+
+    assertTrue(pruned)
+    assertEquals(0, version)
+    assertEquals(part("x"), service.loadArtifact(SESSION_KEY, "doc/other"))
+  }
+
+  @Test
+  fun saveArtifact_stagingDirKeepsVanishing_throwsWithoutTheFilename(): Unit = runBlocking {
+    val artifactDir = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts/$FILENAME")
+    val service =
+      FileArtifactService.withStagingHook(baseDir.path) {
+        assertTrue(artifactDir.deleteRecursively())
+      }
+
+    val error =
+      assertFailsWith<IOException> { service.saveArtifact(SESSION_KEY, FILENAME, part("x")) }
+
+    assertEquals(IOException::class, error::class)
+    assertFalse(FILENAME in error.message.orEmpty())
+  }
+
+  @Test
   fun userNamespacedArtifact_isVisibleAcrossSessionsForSameUser() = runTest {
     val userFile = "user:profile.json"
     val unused = service.saveArtifact(SESSION_KEY, userFile, part("shared"))
@@ -514,6 +652,52 @@ class FileArtifactServiceTest {
     val unused = service.saveArtifact(SESSION_KEY, "sub/../report.txt", part("x"))
 
     assertContentEquals(listOf("sub/../report.txt"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun listArtifactKeys_parentAndNestedArtifact_listsBoth(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val unused1 = service.saveArtifact(SESSION_KEY, "doc/nested", part("child"))
+
+    assertContentEquals(listOf("doc", "doc/nested"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun listArtifactKeys_strayDirInsideVersions_isIgnored(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val stray =
+      File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts/doc/versions/0/sub/versions/0")
+    assertTrue(stray.mkdirs())
+
+    assertContentEquals(listOf("doc"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun listArtifactKeys_emptyVersionsDir_isOmitted(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val emptyVersions =
+      File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts/aborted/versions")
+    assertTrue(emptyVersions.mkdirs())
+
+    assertContentEquals(listOf("doc"), service.listArtifactKeys(SESSION_KEY))
+  }
+
+  @Test
+  fun listArtifactKeys_symlinkDirectory_isSkipped(): Unit = runBlocking {
+    val unused0 = service.saveArtifact(SESSION_KEY, "doc", part("parent"))
+    val sessionRoot = File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts")
+    val externalDir = Files.createTempDirectory("external-artifacts").toFile()
+    val link = File(sessionRoot, "linked").toPath()
+    try {
+      val unused1 =
+        FileArtifactService(externalDir.path).saveArtifact(SESSION_KEY, "secret", part("outside"))
+      Files.createSymbolicLink(link, externalDir.toPath())
+
+      assertContentEquals(listOf("doc"), service.listArtifactKeys(SESSION_KEY))
+    } finally {
+      Files.deleteIfExists(link)
+      externalDir.deleteRecursively()
+    }
   }
 
   @Test

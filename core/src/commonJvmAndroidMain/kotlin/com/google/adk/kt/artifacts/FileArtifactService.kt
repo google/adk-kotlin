@@ -68,12 +68,22 @@ import kotlinx.serialization.SerializationException
  *
  * This impl lives in `commonJvmAndroidMain` because it only needs [java.io.File], so the same code
  * serves both Android and the JVM. On Android, prefer the `fromContext` factory (in the
- * `androidMain` source set) which roots [baseDir] at the app-specific external files directory.
- *
- * @property baseDir path to the root directory under which all artifacts are stored.
+ * `androidMain` source set) which roots `baseDir` at the app-specific external files directory.
  */
 @OptIn(FrameworkInternalApi::class)
-class FileArtifactService(private val baseDir: String) : ArtifactService {
+class FileArtifactService
+private constructor(
+  private val baseDir: String,
+  // Test hook, run after each attempt to create a staging directory.
+  private val afterStagingDirAttempt: () -> Unit,
+) : ArtifactService {
+
+  /**
+   * Creates a [FileArtifactService] rooted at [baseDir].
+   *
+   * @param baseDir path to the root directory under which all artifacts are stored.
+   */
+  constructor(baseDir: String) : this(baseDir, {})
 
   private val logger = LoggerFactory.getLogger(FileArtifactService::class)
 
@@ -118,9 +128,8 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
 
         // Stage payload + metadata in a temp dir, then publish with a single atomic move so a
         // reader never sees a version missing either file.
-        versionsDir.mkdirs()
         val staging = File(versionsDir, ".staging-$nextVersion-${System.nanoTime()}")
-        staging.mkdirs()
+        createStagingDir(staging)
         try {
           File(staging, basename).writeBytes(data)
           val metadata =
@@ -236,10 +245,14 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun deleteArtifact(sessionKey: SessionKey, filename: String): Unit =
     withContext(Dispatchers.IO) {
-      val artifactDir = resolveArtifactDir(sessionKey, filename)
+      val scopeRoot = artifactScopeRoot(sessionKey, filename)
+      val artifactDir = resolveScopedArtifactDir(scopeRoot, filename)
       lockFor(artifactDir).withLock {
-        if (artifactDir.exists()) {
-          val deleted = artifactDir.deleteRecursively()
+        val versionsDir = versionsDir(artifactDir)
+        if (versionsDir.exists()) {
+          // Delete only the versions: the artifact's directory may also hold nested artifacts.
+          val deleted = versionsDir.deleteRecursively()
+          pruneEmptyDirs(artifactDir, scopeRoot)
           logger.debug { "Deleted artifact (success=$deleted)." }
         } else {
           logger.debug { "Delete requested for missing artifact; nothing to do." }
@@ -399,19 +412,51 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
       ?.mapNotNull { it.name.toIntOrNull() }
       ?.sorted() ?: emptyList()
 
-  /** Walks [root], returning every directory that contains a `versions` subdirectory. */
+  /** Walks [root], returning every directory that has at least one published version. */
   private fun iterArtifactDirs(root: File): List<File> {
     if (!root.exists()) return emptyList()
     val result = mutableListOf<File>()
     fun walk(dir: File) {
-      if (File(dir, VERSIONS_DIR_NAME).exists()) {
-        result.add(dir)
-        return // An artifact directory is a leaf; do not descend into its versions.
+      if (listVersionsOnDisk(dir).isNotEmpty()) result.add(dir)
+      // Keep walking past an artifact: its directory may also hold nested ones ("doc/nested").
+      dir.listFiles()?.forEach {
+        if (it.isDirectory && it.name != VERSIONS_DIR_NAME && !Files.isSymbolicLink(it.toPath())) {
+          walk(it)
+        }
       }
-      dir.listFiles()?.forEach { if (it.isDirectory) walk(it) }
     }
     walk(root)
     return result
+  }
+
+  /**
+   * Creates [staging] and its missing parents, making up to [STAGING_DIR_ATTEMPTS] attempts before
+   * throwing [IOException]. Deleting a sibling artifact can prune an empty parent this save just
+   * created, while once [staging] exists its parents are non-empty and pruning leaves them alone.
+   */
+  private fun createStagingDir(staging: File) {
+    repeat(STAGING_DIR_ATTEMPTS) {
+      staging.mkdirs()
+      afterStagingDirAttempt()
+      if (staging.isDirectory) return
+    }
+    // No path in the message: it would carry the user, session and filename.
+    throw IOException("Failed to create a staging directory for an artifact.")
+  }
+
+  /**
+   * Deletes [leaf] if empty and each empty parent up to [scopeRoot], stopping at [scopeRoot] or any
+   * symbolic link so unlinking a symlink cannot orphan non-empty targets.
+   */
+  private fun pruneEmptyDirs(leaf: File, scopeRoot: File) {
+    val stop = scopeRoot.toPath()
+    var dir = leaf.toPath()
+    // File.delete removes symlinks even to non-empty directories, so stop before unlinking one.
+    while (
+      dir != stop && dir.startsWith(stop) && !Files.isSymbolicLink(dir) && dir.toFile().delete()
+    ) {
+      dir = dir.parent ?: break
+    }
   }
 
   private fun latestMetadata(artifactDir: File): FileArtifactMetadata? {
@@ -445,7 +490,14 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
     private const val USER_NAMESPACE_PREFIX: String = "user:"
     private const val METADATA_FILE_NAME: String = "metadata.json"
     private const val VERSIONS_DIR_NAME: String = "versions"
+    private const val STAGING_DIR_ATTEMPTS: Int = 3
     private const val DEFAULT_MIME_TYPE: String = "application/octet-stream"
+
+    @JvmSynthetic
+    internal fun withStagingHook(
+      baseDir: String,
+      afterStagingDirAttempt: () -> Unit,
+    ): FileArtifactService = FileArtifactService(baseDir, afterStagingDirAttempt)
   }
 }
 
