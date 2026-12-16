@@ -37,6 +37,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -203,6 +204,86 @@ class LiveRequestQueueTest {
     queue.send(LiveRequest(ContentInput(userMessage("after the close"))))
 
     assertTrue(queue.receiveAll().isEmpty())
+  }
+
+  @Test
+  fun isClosed_newQueue_isFalse() {
+    assertFalse(LiveRequestQueue().isClosed)
+  }
+
+  @Test
+  fun isClosed_afterClose_staysTrueOnceTheReaderHasReceivedEverything() = runBlocking {
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("before the close"))
+
+    queue.close()
+
+    assertTrue(queue.isClosed)
+    assertEquals(listOf("before the close"), queue.receiveAll().map { it.text() })
+    assertTrue(queue.isClosed, "reading to the end must not reopen the queue")
+  }
+
+  @Test
+  fun isClosed_whenCloseWakesAWaitingReader_isAlreadyTrue() = runBlocking {
+    val queue = LiveRequestQueue()
+    var closedAtTheEnd = false
+    // Unconfined, so close() resumes the waiting reader inline, before close() returns.
+    val reader =
+      launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        assertNull(queue.receiveRequest())
+        closedAtTheEnd = queue.isClosed
+      }
+
+    queue.close()
+    reader.join()
+
+    assertTrue(closedAtTheEnd, "the reader saw the end of the requests before isClosed")
+  }
+
+  @Test
+  fun isDrainedAfterClose_whenCloseWakesAClosedAwaiter_isTrue() = runBlocking {
+    val queue = LiveRequestQueue()
+    var drained = false
+    // Unconfined, so close() resumes the waiter on closed inline, before close() returns.
+    val waiter =
+      launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        queue.closed.await()
+        drained = queue.isDrainedAfterClose()
+      }
+
+    queue.close()
+    waiter.join()
+
+    assertTrue(drained, "a waiter on closed found the channel still open")
+  }
+
+  @Test
+  fun isClosed_afterSendingACloseRequest_isTrue() {
+    val queue = LiveRequestQueue()
+
+    queue.send(LiveRequest(close = true))
+
+    assertTrue(queue.isClosed)
+  }
+
+  @Test
+  fun isClosed_afterSendingACloseRequestCarryingAStateDelta_isTrueWhileTheDeltaIsQueued() =
+    runBlocking {
+      val queue = LiveRequestQueue()
+
+      queue.send(LiveRequest(close = true, stateDelta = mapOf("key" to "value")))
+
+      assertTrue(queue.isClosed)
+      assertEquals(mapOf("key" to "value"), queue.receiveAll().single().stateDelta)
+    }
+
+  @Test
+  fun isClosed_afterSendingWithoutClose_isFalse() {
+    val queue = LiveRequestQueue()
+
+    queue.send(LiveRequest(ContentInput(userMessage("still talking"))))
+
+    assertFalse(queue.isClosed)
   }
 
   @Test

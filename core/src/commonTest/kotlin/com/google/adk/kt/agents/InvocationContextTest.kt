@@ -190,6 +190,11 @@ class InvocationContextTest {
   }
 
   @Test
+  fun liveRequestQueue_onAPlainContext_isNull() {
+    assertThat(testInvocationContext().liveRequestQueue).isNull()
+  }
+
+  @Test
   fun branch_withChildAgent_returnsNewContextWithUpdatedBranchAndAgent() {
     val context =
       testInvocationContext(

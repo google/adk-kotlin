@@ -353,6 +353,44 @@ class RunLiveTest {
   }
 
   @Test
+  fun runLive_aToolsInvocationContext_hasTheCallersQueueWhileRunAsyncHasNone(): Unit = runBlocking {
+    val seen = mutableListOf<LiveRequestQueue?>()
+    val probe =
+      DummyTool(name = "probe", declares = true) { context, _ ->
+        seen += context.invocationContext.liveRequestQueue
+        "ok"
+      }
+    val liveModel =
+      DummyLiveModel(
+        listOf(
+          Respond(modelFunctionCallResponse("probe", id = "c1")),
+          AwaitSent("the probe's answer") { message ->
+            message is ContentInput && message.content.parts.any { it.functionResponse?.id == "c1" }
+          },
+          turnCompleteStep(),
+        )
+      )
+    val queue = LiveRequestQueue()
+    val liveRunner =
+      InMemoryRunner(agent = LlmAgent(name = "agent", model = liveModel, tools = listOf(probe)))
+    val unusedLive =
+      liveRunner.runLive("u", "s", queue).onEach { if (it.turnComplete) queue.close() }.toList()
+    var turnCalls = 0
+    val turnModel =
+      DummyModel("turn") {
+        flowOf(
+          if (turnCalls++ == 0) modelFunctionCallResponse("probe", id = "c2")
+          else LlmResponse(content = modelMessage("done"))
+        )
+      }
+    val turnRunner =
+      InMemoryRunner(agent = LlmAgent(name = "agent", model = turnModel, tools = listOf(probe)))
+    val unusedTurn = turnRunner.runAsync("u", "s", newMessage = userMessage("hi")).toList()
+
+    assertThat(seen).containsExactly(queue, null).inOrder()
+  }
+
+  @Test
   fun runLive_closingTheQueue_endsTheRun(): Unit = runBlocking {
     // If the run ignored the closed queue, toList() would never return and hang the test.
     val runner = InMemoryRunner(agent = LiveEchoAgent())

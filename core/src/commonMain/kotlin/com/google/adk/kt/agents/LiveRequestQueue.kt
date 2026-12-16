@@ -21,6 +21,7 @@ package com.google.adk.kt.agents
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.types.Content
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmOverloads
@@ -84,6 +85,9 @@ class LiveRequestQueue : AutoCloseable {
    */
   private val _closed = CompletableDeferred<Unit>()
 
+  // Backs [isClosed]; [close] sets it before it closes the channel.
+  private val closeRequested = AtomicBoolean(false)
+
   // Skips its call ids' answers and its requests until its mark, queued behind them, is received.
   private class Discard(
     val callIds: Set<String>,
@@ -120,9 +124,12 @@ class LiveRequestQueue : AutoCloseable {
   private val heldAnswers = ArrayDeque<QueuedLiveRequest>()
   private val releasedAnswers = ArrayDeque<QueuedLiveRequest>()
 
-  /** Whether the caller has closed the queue. */
-  internal val isClosed: Boolean
-    get() = _closed.isCompleted
+  /**
+   * Whether the caller has closed this queue, with [close] or a [send] of a [LiveRequest.close]
+   * request. Once true, it stays true.
+   */
+  val isClosed: Boolean
+    get() = closeRequested.load()
 
   /** Completes when the caller closes the queue. */
   internal val closed: Deferred<Unit>
@@ -383,9 +390,11 @@ class LiveRequestQueue : AutoCloseable {
    * them (up to 1 second more for cancellation).
    */
   override fun close() {
+    // First, so a reader that reaches the end of the requests already sees isClosed.
+    closeRequested.store(true)
     // Returns false on a second close.
     val unused = channel.close()
-    // Idempotent: a second close completes nothing new.
+    // Last, so its waiters find the channel closed; a second close completes nothing new.
     _closed.complete(Unit)
   }
 

@@ -256,8 +256,12 @@ data class InvocationContext(
   internal val liveRun: LiveRun?
     get() = frameworkData.liveRun
 
-  /** The user's input on a live run, or `null` on a turn-based one. */
-  internal val liveRequestQueue: LiveRequestQueue?
+  /**
+   * The queue a live run reads the user's input from, or `null` where this context runs turn-based,
+   * including the turn-based parts of a live run such as a single-turn agent. Contexts derived from
+   * this one with [copy] or [branch] share it.
+   */
+  val liveRequestQueue: LiveRequestQueue?
     get() = liveRun?.requestQueue
 
   /** Returns whether the current invocation is resumable. */
