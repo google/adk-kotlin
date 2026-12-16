@@ -144,12 +144,8 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
         if (blob?.exists() != true) return@withContext null
         Part(inlineData = Blob(data = blob.getContent(), mimeType = blob.contentType))
       } catch (e: StorageException) {
-        // Log only the exception type, not the throwable or filename: GCS messages embed the blob
-        // path (and thus userId/sessionId/filename), which must not reach the logs.
-        logger.warn {
-          "Failed to load artifact version $versionToLoad from GCS (${e::class.simpleName})"
-        }
-        null
+        if (e.code == 404) return@withContext null
+        throw IllegalStateException("Failed to load an artifact from GCS", e)
       }
     }
 

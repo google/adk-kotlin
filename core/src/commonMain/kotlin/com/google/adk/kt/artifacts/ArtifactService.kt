@@ -54,7 +54,8 @@ interface ArtifactService {
    * @param sessionKey identifies the user and session the operation is scoped to.
    * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
    * @param version Optional version number. If null, loads the latest version.
-   * @return the artifact or null if not found
+   * @return the artifact, or `null` only if the artifact or version does not exist.
+   * @throws IllegalStateException if the backing store fails to read the artifact.
    */
   suspend fun loadArtifact(sessionKey: SessionKey, filename: String, version: Int? = null): Part?
 

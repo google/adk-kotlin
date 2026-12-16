@@ -17,6 +17,7 @@
 package com.google.adk.kt.artifacts
 
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyAgent
@@ -450,6 +451,96 @@ class GcsArtifactServiceTest {
     assertThat(error).hasMessageThat().doesNotContain(USER_ID)
     assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
     assertCausedBy(error, storageException)
+  }
+
+  @Test
+  fun loadArtifact_storageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
+    val storageException = listFailure()
+    storage.stub { on { get(any<BlobId>()) } doThrow storageException }
+
+    val error =
+      assertFailsWith<IllegalStateException> { service.loadArtifact(SESSION_KEY, FILENAME, 0) }
+
+    assertThat(error).hasMessageThat().doesNotContain(FILENAME)
+    assertThat(error).hasMessageThat().doesNotContain(USER_ID)
+    assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
+    assertCausedBy(error, storageException)
+  }
+
+  @Test
+  fun loadArtifact_getContentNotFound_returnsNull(): Unit = runBlocking {
+    val storedBlob =
+      mock<GcsBlob> {
+        on { exists() } doReturn true
+        on { getContent() } doThrow StorageException(404, "Not Found")
+      }
+    storage.stub { on { get(any<BlobId>()) } doReturn storedBlob }
+
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 0)).isNull()
+  }
+
+  @Test
+  fun loadArtifact_getContentStorageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
+    val storageException =
+      StorageException(503, "Service Unavailable: $USER_ID/$SESSION_ID/$FILENAME")
+    val storedBlob =
+      mock<GcsBlob> {
+        on { exists() } doReturn true
+        on { getContent() } doThrow storageException
+      }
+    storage.stub { on { get(any<BlobId>()) } doReturn storedBlob }
+
+    val error =
+      assertFailsWith<IllegalStateException> { service.loadArtifact(SESSION_KEY, FILENAME, 0) }
+
+    assertThat(error).hasMessageThat().doesNotContain(FILENAME)
+    assertThat(error).hasMessageThat().doesNotContain(USER_ID)
+    assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
+    assertCausedBy(error, storageException)
+  }
+
+  @Test
+  fun rewindAsync_gcsLoadFailure_propagatesAndAppendsNoEvent(): Unit = runBlocking {
+    val storageException = StorageException(503, "Service Unavailable")
+    val storedBlob =
+      mock<GcsBlob> {
+        on { exists() } doReturn true
+        on { getContent() } doThrow storageException
+      }
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn storedBlob }
+
+    val runner = InMemoryRunner(agent = DummyAgent(), appName = APP_NAME, artifactService = service)
+    val session = runner.sessionService.createSession(SESSION_KEY)
+    val unused1 =
+      runner.sessionService.appendEvent(
+        session,
+        Event(
+          invocationId = "inv1",
+          author = Role.MODEL,
+          content = modelMessage("saved v0"),
+          actions = EventActions(artifactDelta = mutableMapOf(FILENAME to 0)),
+        ),
+      )
+    val unused2 =
+      runner.sessionService.appendEvent(
+        session,
+        Event(
+          invocationId = "inv2",
+          author = Role.MODEL,
+          content = modelMessage("saved v1"),
+          actions = EventActions(artifactDelta = mutableMapOf(FILENAME to 1)),
+        ),
+      )
+
+    val error =
+      assertFailsWith<IllegalStateException> {
+        runner.rewindAsync(USER_ID, SESSION_ID, rewindBeforeInvocationId = "inv2")
+      }
+
+    assertCausedBy(error, storageException)
+    verify(storage, never())
+      .create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>())
+    assertThat(runner.sessionService.getSession(SESSION_KEY)!!.events).hasSize(2)
   }
 
   @Test

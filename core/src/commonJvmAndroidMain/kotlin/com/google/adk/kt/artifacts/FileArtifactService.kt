@@ -163,6 +163,7 @@ class FileArtifactService(private val baseDir: String) : ArtifactService {
     )
   }
 
+  /** Returns `null` if an [IOException] occurs while reading the payload file. */
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun loadArtifact(
     sessionKey: SessionKey,
