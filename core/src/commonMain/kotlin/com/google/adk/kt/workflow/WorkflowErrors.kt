@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.workflow
 
+import com.google.adk.kt.events.Event
 import kotlin.jvm.JvmOverloads
 import kotlin.time.Duration
 
@@ -61,21 +62,31 @@ class WorkflowConfigurationException(message: String) : IllegalArgumentException
 
 /**
  * Thrown when a node run outside a node activation, such as under a tool a model calls, does what
- * such a run can't support yet: it pauses for input or is left waiting on the user, a `raiseOnWait`
- * child ends without an output, or it requests a `transfer_to_agent` handoff or hands off out of
- * the run. Like [WorkflowConfigurationException], it is never retried.
+ * such a run can't support: it pauses off its tool call's branch or in a live run, is left waiting
+ * on the user without a request for input, ends without an output under `raiseOnWait`, or requests
+ * a `transfer_to_agent` handoff or hands off out of the run. Like [WorkflowConfigurationException],
+ * it is never retried.
  */
 internal class UnsupportedWorkflowException(message: String) : IllegalStateException(message)
 
 /**
- * Ends a node's run while it waits for input: thrown by [requestInput] with its [requests], or when
- * a dispatched child pauses. Extends [Throwable] rather than [Exception] so `catch (Exception)` in
- * user code does not swallow it.
+ * Ends a node's run while it waits for input: thrown by [requestInput] with its [requests], when a
+ * dispatched child pauses, or out of a tool whose child paused, with that child's [interruptIds]
+ * and the [keptResponses] of the calls that finished beside it. Extends [Throwable] rather than
+ * [Exception] so `catch (Exception)` in user code does not swallow it.
  */
-internal class NodeInterruptedException(val requests: List<RequestInput> = emptyList()) :
-  Throwable("Node interrupted.") {
+internal class NodeInterruptedException(
+  val requests: List<RequestInput> = emptyList(),
+  val interruptIds: Set<String> = emptySet(),
+  val keptResponses: Event? = null,
+) : Throwable("Node interrupted.") {
   constructor(request: RequestInput) : this(listOf(request))
 }
+
+/** Returns the first [NodeInterruptedException] in this cause chain (e.g. under `get()`). */
+internal fun Throwable.findNodeInterruptedException(): NodeInterruptedException? =
+  generateSequence(this) { it.cause }.take(32).firstOrNull { it is NodeInterruptedException }
+    as? NodeInterruptedException
 
 /**
  * Thrown by [com.google.adk.kt.agents.Context.runNode] when the dispatched child fails: [error] is

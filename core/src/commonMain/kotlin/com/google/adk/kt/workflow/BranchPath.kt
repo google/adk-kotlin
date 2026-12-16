@@ -55,7 +55,16 @@ internal object BranchPath {
 
   /** The run ids of [branch]'s segments, e.g. `parent@1.child@a.node` -> `{1, a}`. */
   fun runIds(branch: String?): Set<String> =
-    segmentsOf(branch).mapNotNull { it.substringAfterLast('@', "").ifEmpty { null } }.toSet()
+    segmentsOf(branch).mapNotNull { it.runIdOrNull() }.toSet()
+
+  /**
+   * The run id of the first segment of [branch] strictly below [base] that carries one, e.g.
+   * `a@1.tool@fc.step@1` below `a@1` -> `fc`; null when none exists.
+   */
+  fun firstRunIdBelow(branch: String?, base: String?): String? =
+    segmentsBelow(branch, base).firstNotNullOfOrNull { it.runIdOrNull() }
+
+  private fun String.runIdOrNull(): String? = substringAfterLast('@', "").ifEmpty { null }
 
   /**
    * The segments of [branch] below [base], e.g. `a@1.b@2.c@3` below `a@1` -> `[b@2, c@3]`; empty

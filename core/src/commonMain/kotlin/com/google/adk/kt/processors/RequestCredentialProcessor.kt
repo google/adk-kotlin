@@ -23,6 +23,7 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.annotations.SecretAccess
+import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthConfigSerializer
 import com.google.adk.kt.auth.CredentialKey
 import com.google.adk.kt.auth.StoreSignInResponseOutcome
@@ -33,6 +34,9 @@ import com.google.adk.kt.auth.storeSignInResponse
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
+import com.google.adk.kt.sessions.State
+import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.Role
 
 /**
  * Before each model call, stores the credentials the app sent back for this agent's credential
@@ -59,16 +63,7 @@ internal class RequestCredentialProcessor : LlmRequestProcessor {
 
     // Only this agent's events count, so a peer can't choose what is stored or re-run.
     val agentEvents = events.filter { it.author == agent.name }
-    // The request's args went through JSON, so compare with each config as JSON gives it back.
-    val requestedConfigs =
-      agentEvents
-        .flatMap { it.actions.requestedAuthConfigs.entries }
-        .groupBy({ it.key }) { (_, config) ->
-          adkSecretRevealingJson.decodeFromJsonElement(
-            AuthConfigSerializer,
-            adkSecretRevealingJson.encodeToJsonElement(AuthConfigSerializer, config),
-          )
-        }
+    val requestedConfigs = agentEvents.requestedAuthConfigsByCallId()
     val requestingCallIds = mutableSetOf<String>()
     val storedKeys = mutableSetOf<CredentialKey>()
     for ((id, response) in signInResponses) {
@@ -109,6 +104,79 @@ internal class RequestCredentialProcessor : LlmRequestProcessor {
     private val logger = LoggerFactory.getLogger(RequestCredentialProcessor::class)
   }
 }
+
+/**
+ * Returns the subset of [callIds] whose credential requests by [agentName] have a matching user
+ * sign-in response in [events]. When [state] is non-null, also restores those credentials into
+ * [state] so a call replayed after pausing on a sub-branch can read them.
+ */
+internal fun applyRecordedCredentials(
+  events: List<Event>,
+  agentName: String,
+  callIds: Set<String>,
+  state: State? = null,
+): Set<String> {
+  if (callIds.isEmpty()) return emptySet()
+  val agentEvents = events.filter { it.author == agentName }
+  val requestedConfigs = agentEvents.requestedAuthConfigsByCallId()
+  if (requestedConfigs.isEmpty()) return emptySet()
+  val answered = mutableSetOf<String>()
+  val answeredRequestIds = mutableSetOf<String>()
+  val probe = State()
+  for (event in events) {
+    if (event.author != Role.USER) continue
+    for (response in event.functionResponses()) {
+      if (response.name != FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME) continue
+      val id = response.id ?: continue
+      val credentialRequest = agentEvents.findCredentialRequest(id, requestedConfigs) ?: continue
+      answeredRequestIds += id
+      val authConfig = credentialRequest.authConfig
+      val outcome = authConfig.storeSignInResponse(response.response, probe)
+      val storedKeys =
+        if (outcome == StoreSignInResponseOutcome.STORED) setOf(authConfig.credentialKey)
+        else emptySet()
+      val matched =
+        agentEvents.callIdsToRerun(setOf(credentialRequest.functionCallId), storedKeys).filter {
+          it in callIds
+        }
+      if (matched.isNotEmpty()) {
+        answered.addAll(matched)
+        if (state != null) {
+          val unused = authConfig.storeSignInResponse(response.response, state)
+        }
+      }
+    }
+  }
+  if (state == null && answered.isNotEmpty()) {
+    // A second unanswered credential request for the same call clears it from answered.
+    for (event in agentEvents) {
+      for (call in event.functionCalls()) {
+        val reqId =
+          call.id?.takeIf { call.name == FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME } ?: continue
+        if (reqId in answeredRequestIds) continue
+        val req = agentEvents.findCredentialRequest(reqId, requestedConfigs) ?: continue
+        answered.removeAll(
+          agentEvents.callIdsToRerun(setOf(req.functionCallId), setOf(req.authConfig.credentialKey))
+        )
+      }
+    }
+  }
+  return answered
+}
+
+/**
+ * Returns the auth configs requested by these events, grouped by tool call ID after a JSON
+ * round-trip so comparisons match the args parsed back out of `adk_request_credential` calls.
+ */
+@OptIn(SecretAccess::class)
+private fun List<Event>.requestedAuthConfigsByCallId(): Map<String, List<AuthConfig>> =
+  flatMap { it.actions.requestedAuthConfigs.entries }
+    .groupBy({ it.key }) { (_, config) ->
+      adkSecretRevealingJson.decodeFromJsonElement(
+        AuthConfigSerializer,
+        adkSecretRevealingJson.encodeToJsonElement(AuthConfigSerializer, config),
+      )
+    }
 
 /**
  * Returns the tool calls to re-run: [requestingCallIds], and each other call in the same

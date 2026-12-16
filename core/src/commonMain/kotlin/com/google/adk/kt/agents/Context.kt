@@ -57,6 +57,7 @@ import com.google.adk.kt.workflow.Route
 import com.google.adk.kt.workflow.UnsupportedWorkflowException
 import com.google.adk.kt.workflow.ValueCodec
 import com.google.adk.kt.workflow.Workflow
+import com.google.adk.kt.workflow.canPauseStandaloneRun
 import com.google.adk.kt.workflow.followHandoffs
 import com.google.adk.kt.workflow.isStandaloneRun
 import com.google.adk.kt.workflow.requireJsonForm
@@ -746,14 +747,16 @@ open class Context(
    * live as `App(rootNode = agent)` has no node path, so its child is recorded at the top level, or
    * under its ancestor agents if [node] is a sub-agent. If [node] fails, this call throws
    * [DynamicNodeFailedException], which fails a calling node unless caught. If [node] pauses for
-   * input in a node activation, this call throws an internal [Throwable] that is not an
-   * [Exception], so the runtime can mark this node as waiting; do not catch it with `runCatching`
-   * or `catch (t: Throwable)`. Outside a node activation, as from a tool a model calls, a pause
-   * fails the call instead: a request for input, such as a long-running tool call, throws
-   * [DynamicNodeFailedException] whose `error` is an [IllegalStateException], and a child left
-   * waiting, such as a task agent that asks the user something, throws [IllegalStateException]. A
-   * [Workflow] child whose task step waits on the user still returns, without an output, until
-   * tools can pause. A tool that a tool node runs is in that node's activation. Outside a node
+   * input, such as on a long-running tool call, this call throws an internal [Throwable] that is
+   * not an [Exception], so the runtime can mark the caller as waiting; do not catch it with
+   * `runCatching` or `catch (t: Throwable)`. Outside a node activation, as from a tool a model
+   * calls, [node] can pause only on a branch named after the tool call, such as with [runId] set to
+   * [functionCallId] and [useSubBranch], in a turn-based run: the agent that called the tool then
+   * waits, and runs the call again once the user answers. Elsewhere a request for input throws
+   * [DynamicNodeFailedException] whose `error` is an [IllegalStateException]. A child left waiting
+   * without a request for input, such as a task agent that asks the user something, throws
+   * [IllegalStateException], and a [Workflow] child whose task step waits on the user returns
+   * without an output. A tool that a tool node runs is in that node's activation. Outside a node
    * activation, [node] runs turn-based even in a live run, since the run's live input has one
    * reader.
    *
@@ -769,8 +772,9 @@ open class Context(
    *   that first finished or paused before it. When `null` or empty, the child gets the next number
    *   for its name, which follows call order, so concurrent children need explicit IDs. Outside a
    *   node activation, any path-safe ID is allowed, the default is `"1"`, and only finished steps
-   *   inside a [Workflow] child are replayed. When a confirmation or credential request runs the
-   *   tool again, [node] runs again.
+   *   inside a [Workflow] child are replayed. When a confirmation or credential request, or the
+   *   answer to a pause, runs the tool again, [node] runs again; after a pause it finds the answers
+   *   in its [resumeInputs], as in ADK Python, even when it does not set [Node.rerunOnResume].
    * @param useAsOutput When `true`, delegates this node's output to [node]. The first output this
    *   node produces afterwards (such as returning [node]'s result) is dropped, even if [node]
    *   produces none. A second output fails this node. The claim is released only if [node] fails
@@ -792,7 +796,7 @@ open class Context(
    *   already produced or delegated its output and [useAsOutput] is `true`, or, outside a node
    *   activation, if the invocation is not on the node path, which needs an [LlmAgent] run as
    *   `App(rootNode = agent)` or inside a [Workflow], if [node] requests a handoff, if [node] is
-   *   left waiting, or if [raiseOnWait] aborts.
+   *   left waiting without a request for input, or if [raiseOnWait] aborts.
    * @throws IllegalArgumentException if [node]'s name or [runId] is invalid, if [nodeInput] fails
    *   [node]'s input schema, or if a handoff can't be followed: a node that is not an agent
    *   requests one, or an agent requests one to itself, to an agent its transfer flags forbid, to a
@@ -801,8 +805,8 @@ open class Context(
    *   [NodeInputValidationException][com.google.adk.kt.workflow.NodeInputValidationException]
    *   instead. A [parallelNode][com.google.adk.kt.workflow.parallelNode] checks each item instead,
    *   and a rejected item fails it.
-   * @throws DynamicNodeFailedException if [node] fails, or, outside a node activation, requests
-   *   input or hands off out of [node]; its `error` is the child's failure.
+   * @throws DynamicNodeFailedException if [node] fails, or outside a node activation pauses off its
+   *   tool call's branch or hands off out of [node]; its `error` holds the failure.
    * @throws com.google.adk.kt.workflow.NodeExecutionException named `WorkflowInvariantException`
    *   if, on resume, [node] waits over 15 seconds for nodes or children recorded ahead of it.
    */
@@ -1226,9 +1230,16 @@ open class Context(
     get() = nodeState?.javaInteropHooks?.load()
 
   /**
+   * Set by a parallel tool-call batch so a standalone run that already queued an interrupt event
+   * before a sibling's pause cancelled it still reports that interrupt id.
+   */
+  internal var queuedInterrupts: MutableMap<String, Unit>? = null
+
+  /**
    * Runs [node] outside a node activation, as from a tool or a callback, under the caller's node
-   * path if any, on the invocation's event sink, and returns its output. Such a run can't pause or
-   * follow a handoff yet, so either fails the call.
+   * path if any, on the invocation's event sink, and returns its output. On a branch named after
+   * the tool call in a turn-based run, a request for input pauses the caller until the answer;
+   * elsewhere it fails the call, as does a handoff, which such a run can't follow yet.
    */
   @OptIn(FrameworkInternalApi::class)
   private suspend fun runStandaloneNode(
@@ -1259,13 +1270,14 @@ open class Context(
       NodeRunner.runStandalone(
         node,
         invocationContext,
-        sink.sink,
+        sink,
         id,
         node.validateInput(nodeInput),
         useSubBranch,
         overrideBranch,
         overrideIsolationScope,
         callId = functionCallId,
+        queuedInterrupts = queuedInterrupts,
       )
     val childState = childContext.requireNodeState()
     childState.failure?.let { throw DynamicNodeFailedException(it.cause, it.nodePath) }
@@ -1275,6 +1287,17 @@ open class Context(
           " activation cannot follow handoffs yet."
       )
     }
+    // As in ADK Python, a request for input pauses the caller, which waits on the child's ids.
+    if (childState.interruptIds.isNotEmpty()) {
+      if (!childState.eventSink.canPauseStandaloneRun) {
+        throw UnsupportedWorkflowException(
+          "Node '${node.name}' paused for input, and a run outside a node activation can pause" +
+            " only in a turn-based run on a sub-branch named after its tool call (without '.' or" +
+            " '@' in the call ID)."
+        )
+      }
+      throw NodeInterruptedException(interruptIds = childState.interruptIds)
+    }
     val leftWaiting = leftWaiting(node, childContext)
     // A workflow marks a task node that ends without an output as waiting on the user. A task
     // skipped because the caller ended the invocation is not waiting.
@@ -1282,11 +1305,11 @@ open class Context(
       leftWaiting &&
         !invocationContext.isEndOfInvocation &&
         (node as? LlmAgent)?.nodeMode(childContext.invocationContext) == AgentMode.TASK
-    // A request for input failed the child above; a child left waiting fails this call.
+    // Nothing would answer such a wait, so it fails this call.
     if (childState.isPaused || taskWaits || (raiseOnWait && leftWaiting)) {
       throw UnsupportedWorkflowException(
-        "Node '${node.name}' paused for input or ended without an output, and a run outside a" +
-          " node activation cannot pause yet."
+        "Node '${node.name}' is waiting on the user without a request for input or ended without" +
+          " an output, and a run outside a node activation cannot wait for either yet."
       )
     }
     // Only a call that succeeds passes the child's request on; a failed one is answered instead.

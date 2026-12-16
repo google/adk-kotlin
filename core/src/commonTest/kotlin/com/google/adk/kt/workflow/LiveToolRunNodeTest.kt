@@ -341,6 +341,21 @@ class LiveToolRunNodeTest {
   }
 
   @Test
+  fun nodeTool_ofLiveAgentRoot_pausingChildFailsWithoutStoringInterrupt() {
+    // Arrange: live runs cannot pause for input on a tool's child node.
+    val tool =
+      NodeTool(node<Unit, Any?>("ask_in_live") { _, _ -> requestInput(interruptId = "ask_live") })
+
+    // Act
+    val run = runLiveUntilAnswered(tool) { liveAgent(it, tool) }
+
+    // Assert
+    assertEquals(1, run.answers.size)
+    assertTrue("error" in run.answers.single().orEmpty())
+    assertTrue(run.session.events.none { it.longRunningToolIds.isNotEmpty() })
+  }
+
+  @Test
   fun runNode_inStreamOfLiveAgentRoot_callerHangsUpWhileTheChildRuns_cancelsTheChild(): Unit =
     runBlocking {
       // Arrange

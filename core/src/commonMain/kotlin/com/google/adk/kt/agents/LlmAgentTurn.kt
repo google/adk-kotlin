@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.auth.generateRequestCredentialEvent
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -24,6 +25,7 @@ import com.google.adk.kt.callbacks.runBeforeModelCallbacksPipeline
 import com.google.adk.kt.callbacks.runOnModelErrorCallbacksPipeline
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.events.generateRequestConfirmationEvent
 import com.google.adk.kt.events.getLongRunningFunctionIds
 import com.google.adk.kt.ids.Uuid
@@ -43,11 +45,13 @@ import com.google.adk.kt.models.withoutModelOutput
 import com.google.adk.kt.processors.LlmRequestProcessor
 import com.google.adk.kt.processors.LlmResponseProcessor
 import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
+import com.google.adk.kt.processors.applyRecordedCredentials
 import com.google.adk.kt.processors.createFinalModelResponseEvent
 import com.google.adk.kt.processors.findTransferTargets
 import com.google.adk.kt.processors.getStructuredModelResponse
 import com.google.adk.kt.processors.liveTransferTargets
 import com.google.adk.kt.processors.offersTaskCompletedTool
+import com.google.adk.kt.processors.recordedToolConfirmations
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.telemetry.EMPTY_JSON
 import com.google.adk.kt.telemetry.Span
@@ -71,6 +75,7 @@ import com.google.adk.kt.tools.createGoogleSearchAgent
 import com.google.adk.kt.tools.createVertexAiSearchAgent
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -309,6 +314,7 @@ internal class LlmAgentTurn(
    * 4. **POST-PROCESSING & ACTION EXECUTION**: Runs response processors on model outputs and
    *    executes tool calls, auth requests, or triggers agent transfers if applicable.
    */
+  @OptIn(FrameworkInternalApi::class)
   fun execute(): Flow<Event> = flow {
     if (context.isEndOfInvocation) return@flow
 
@@ -336,10 +342,41 @@ internal class LlmAgentTurn(
       }
 
     // STAGE 2: Resumption check.
-    // If this invocation paused on a long-running tool call, do not re-execute it. HITL resumption
-    // follows a separate path: the user replies with a `FunctionResponse` for the synthetic
-    // `adk_request_confirmation` call, handled by the RequestConfirmationProcessor in STAGE 1.
-    if (context.shouldPause()) {
+    // A user's answer on a paused tool's sub-branch replays its call before checking whether
+    // another call on this branch is still waiting, so a parallel long-running call doesn't block
+    // the sub-branch tool from resuming.
+    val events = context.getEvents(currentInvocation = true, currentBranch = true)
+    val lastEvent = events.lastOrNull()
+    val replay = callThatOpenedBranchOf(events)
+    if (replay != null) {
+      val replayCalls = buildMap {
+        for (call in replay.callEvent.functionCalls()) {
+          call.id?.let { put(it, call) }
+        }
+      }
+      val confirmations = recordedToolConfirmations(replay.laterEvents, agent.name, replayCalls)
+      val unused =
+        applyRecordedCredentials(
+          replay.laterEvents,
+          agent.name,
+          replayCalls.keys,
+          context.session.state,
+        )
+      emitAll(handleActions(replay.callEvent, getToolMap(request), confirmations))
+      return@flow
+    }
+    // Stay paused while any sub-branch pause or long-running call remains unanswered. HITL
+    // confirmation answers are handled earlier by RequestConfirmationProcessor in STAGE 1.
+    val subBranchByCall = pendingSubBranchInterruptsByCall(events)
+    val pendingInterrupts = buildSet {
+      for (ids in subBranchByCall.values) addAll(ids)
+      addAll(context.unansweredPausedInterruptIds())
+    }
+    if (pendingInterrupts.isNotEmpty() || context.hasUnansweredPausedCall()) {
+      // Throw when inside a NodeRunner so the node stays paused without emitting endOfAgent.
+      if (context.frameworkData.eventSink != null) {
+        throw NodeInterruptedException(interruptIds = pendingInterrupts)
+      }
       return@flow
     }
 
@@ -350,19 +387,11 @@ internal class LlmAgentTurn(
     // response here and won't re-run the parent's still-pending call. Mirrors Python ADK 1.x
     // `base_llm_flow._run_one_step_async`.
     //
-    // Ordering invariant with `shouldPause()` above: it has already returned for a still-unanswered
-    // long-running call (a `Unit` defer that emitted no response), so by this point a last
-    // function-call event is always a genuinely unresolved call (e.g. a transfer) -- never a
-    // long-running pause. A long-running call answered by a response (the tool's own value, or a
-    // user-injected resume) does not pause; the model summarizes it instead.
-    val events = context.getEvents(currentInvocation = true, currentBranch = true)
-    val lastEvent = events.lastOrNull()
-    // A user's answer on a paused single-turn tool's sub-branch replays its call, as in Python.
-    val subBranchCall = lastEvent?.let { callThatOpenedBranchOf(it, events) }
-    if (subBranchCall != null) {
-      emitAll(handleActions(subBranchCall, getToolMap(request)))
-      return@flow
-    }
+    // Ordering invariant with `hasUnansweredPausedCall()` above: it has already returned for a
+    // still-unanswered long-running call (a `Unit` defer that emitted no response), so by this
+    // point a last function-call event is always a genuinely unresolved call (e.g. a transfer) --
+    // never a long-running pause. A long-running call answered by a response (the tool's own value,
+    // or a user-injected resume) does not pause; the model summarizes it instead.
     if (context.isResumable && lastEvent != null && lastEvent.functionCalls().isNotEmpty()) {
       emitAll(handleActions(lastEvent, getToolMap(request)))
       return@flow
@@ -372,49 +401,257 @@ internal class LlmAgentTurn(
     invokeAndProcessModel(request).collect { emit(it) }
   }
 
+  /** A filtered call event to replay and the branch events strictly after it in this step. */
+  private class SubBranchReplay(val callEvent: Event, val laterEvents: List<Event>)
+
+  /** An unresolved interrupt ID recorded on [branch] under a paused tool call. */
+  private data class BranchInterrupt(val branch: String?, val interruptId: String)
+
   /**
-   * Returns the call event to replay when [answer] resumes a single-turn tool that paused, else
-   * null. For example, with this history:
-   * ```
-   * author       branch                 event
-   * coordinator  (none)                 calls helper (id c1) and lookup (id c2)
-   * coordinator  (none)                 lookup answers
-   * helper       coordinator.helper@c1  calls the long-running approve (id a1); the turn pauses
-   * user         coordinator.helper@c1  answers approve
-   * ```
-   *
-   * the answer's branch names `c1`, so this returns the coordinator's call event with only the
-   * helper call, since lookup already has a response. Python replays every unanswered call too.
+   * Returns the call event to replay (and the events after it) when an unanswered call of this
+   * agent has an unconsumed user answer on its sub-branch, else null. Scanning backwards past later
+   * events mirrors Python's `_find_answer_event`; unlike Python's `_unexecuted_calls_event`,
+   * confirmation and credential placeholder responses are not treated as settled answers so
+   * confirmed or signed-in tools that also pause in `Context.runNode` still replay, while sibling
+   * calls still awaiting input, confirmation, credentials, or a long-running answer are skipped.
    */
-  private fun callThatOpenedBranchOf(answer: Event, events: List<Event>): Event? {
-    // Only a user's function response resumes a paused tool.
-    if (answer.author != Role.USER || answer.functionResponses().isEmpty()) return null
-    // A tool's sub-branch ends in `<tool>@<call id>`, so its run ids name the calls that opened it.
-    val runIds = BranchPath.runIds(answer.branch)
-    if (runIds.isEmpty()) return null
-    val callIndex = events.indexOfLast { event ->
-      event.author == agent.name && event.functionCalls().any { it.id in runIds }
+  private suspend fun callThatOpenedBranchOf(events: List<Event>): SubBranchReplay? {
+    val allEvents = context.getEvents(currentInvocation = true, currentBranch = false)
+    for (answerIndex in allEvents.indices.reversed()) {
+      val answer = allEvents[answerIndex]
+      // Only a user's function response resumes a paused tool.
+      if (answer.author != Role.USER || answer.functionResponses().isEmpty()) continue
+      for (openedCallId in openedCallIdsForAnswer(allEvents, answerIndex, answer)) {
+        val callEvent =
+          (answerIndex - 1 downTo 0).firstNotNullOfOrNull { i ->
+            allEvents[i].takeIf {
+              it.author == agent.name &&
+                it.branch == context.branch &&
+                it.functionCalls().any { call -> call.id == openedCallId }
+            }
+          } ?: continue
+        val callIndex = events.indexOfLast { it.id == callEvent.id }
+        if (callIndex < 0) continue
+        val content = callEvent.content ?: continue
+        val laterEvents = events.drop(callIndex + 1)
+        // Settled responses on this branch mark calls done; ignore sub-branch answers and pending
+        // confirmation/auth placeholders, which still need replay.
+        val answeredIds =
+          laterEvents
+            .filter { BranchPath.segmentsBelow(it.branch, context.branch).isEmpty() }
+            .flatMap { event ->
+              event.functionResponses().mapNotNull { response ->
+                response.id?.takeUnless { isPendingRequestResponse(event, it) }
+              }
+            }
+            .toSet()
+        if (openedCallId in answeredIds) continue
+        val openedCall = callEvent.functionCalls().first { it.id == openedCallId }
+        val stillWaiting =
+          openedCallId in callEvent.longRunningToolIds ||
+            openedCallId in openSubBranchInterruptsByCall(allEvents, setOf(openedCallId))
+        // Skip answers already consumed by an earlier turn or a follow-up pause/request.
+        if (
+          (stillWaiting &&
+            (answer.id != context.frameworkData.turnUserEventId ||
+              hasSubBranchReplayAfter(allEvents, answerIndex, openedCallId))) ||
+            openedCallId in
+              unansweredPendingRequestIds(laterEvents, mapOf(openedCallId to openedCall))
+        ) {
+          continue
+        }
+        val siblingCalls = buildMap {
+          for (call in callEvent.functionCalls()) {
+            val id = call.id ?: continue
+            if (id !in answeredIds && id != openedCallId) put(id, call)
+          }
+        }
+        val waitingSiblings = buildSet {
+          for (id in siblingCalls.keys) {
+            if (id in callEvent.longRunningToolIds) add(id)
+          }
+          addAll(openSubBranchInterruptsByCall(allEvents, siblingCalls.keys).keys)
+          addAll(unansweredPendingRequestIds(laterEvents, siblingCalls))
+        }
+        val parts =
+          content.parts.filter { part ->
+            val id = part.functionCall?.id
+            id == null || (id !in answeredIds && id !in waitingSiblings)
+          }
+        return SubBranchReplay(callEvent.copy(content = content.copy(parts = parts)), laterEvents)
+      }
     }
-    if (callIndex < 0) return null
-    val callEvent = events[callIndex]
-    val content = callEvent.content ?: return null
-    // Calls answered after the call event are done; the rest run again.
-    val answeredIds =
-      events
-        .drop(callIndex + 1)
-        .flatMap { it.functionResponses() }
-        .mapNotNullTo(mutableSetOf()) { it.id }
-    val parts =
-      content.parts.filter { it.functionCall == null || it.functionCall.id !in answeredIds }
-    return callEvent.copy(content = content.copy(parts = parts))
+    return null
   }
+
+  /**
+   * Returns the first-level call IDs strictly below this branch answered by [answer]. For batched
+   * user messages (`size > 1`), also maps each response ID back to its request event's branch.
+   */
+  private fun openedCallIdsForAnswer(
+    allEvents: List<Event>,
+    answerIndex: Int,
+    answer: Event,
+  ): Set<String> = buildSet {
+    BranchPath.firstRunIdBelow(answer.branch, context.branch)?.let(::add)
+    val responses = answer.functionResponses()
+    if (responses.size <= 1) return@buildSet
+    for (response in responses) {
+      val id = response.id ?: continue
+      val req =
+        (answerIndex - 1 downTo 0).firstNotNullOfOrNull { i ->
+          allEvents[i].takeIf { id in it.longRunningToolIds }
+        } ?: continue
+      BranchPath.firstRunIdBelow(req.branch, context.branch)?.let(::add)
+    }
+  }
+
+  /**
+   * Whether [invocationEvents] already contains a non-user event after [answerIndex] on the
+   * descendant sub-branch opened by [openedCallId].
+   */
+  private fun hasSubBranchReplayAfter(
+    invocationEvents: List<Event>,
+    answerIndex: Int,
+    openedCallId: String,
+  ): Boolean =
+    (answerIndex + 1 until invocationEvents.size).any { i ->
+      val event = invocationEvents[i]
+      event.author != Role.USER &&
+        BranchPath.firstRunIdBelow(event.branch, context.branch) == openedCallId
+    }
+
+  /**
+   * Returns sibling call IDs in [siblingCalls] that still have an unanswered confirmation or
+   * credential placeholder in [laterEvents], so replaying another call does not duplicate them.
+   */
+  @OptIn(ExperimentalAuthApi::class)
+  private fun unansweredPendingRequestIds(
+    laterEvents: List<Event>,
+    siblingCalls: Map<String, FunctionCall>,
+  ): Set<String> {
+    if (siblingCalls.isEmpty()) return emptySet()
+    val confirmCalls = mutableMapOf<String, FunctionCall>()
+    val authIds = mutableSetOf<String>()
+    for (event in laterEvents) {
+      if (event.author != agent.name) continue
+      for (id in event.actions.requestedToolConfirmations.keys) {
+        siblingCalls[id]?.let { confirmCalls[id] = it }
+      }
+      for (id in event.actions.requestedAuthConfigs.keys) {
+        if (id in siblingCalls) authIds += id
+      }
+    }
+    val answeredConfirm = recordedToolConfirmations(laterEvents, agent.name, confirmCalls).keys
+    val answeredAuth = applyRecordedCredentials(laterEvents, agent.name, authIds)
+    return buildSet {
+      for (id in confirmCalls.keys) if (id !in answeredConfirm) add(id)
+      for (id in authIds) if (id !in answeredAuth) add(id)
+    }
+  }
+
+  /**
+   * Maps each unanswered call of this agent that still has open `longRunningToolIds` on a
+   * descendant sub-branch to those interrupt IDs, so the turn stays paused instead of invoking the
+   * model with an unpaired call.
+   */
+  private suspend fun pendingSubBranchInterruptsByCall(
+    branchEvents: List<Event>
+  ): Map<String, Set<String>> {
+    val openCallIds = mutableSetOf<String>()
+    for (event in branchEvents) {
+      if (event.author == agent.name) {
+        event.functionCalls().mapNotNullTo(openCallIds) { it.id }
+      }
+      if (BranchPath.segmentsBelow(event.branch, context.branch).isEmpty()) {
+        for (response in event.functionResponses()) {
+          val id = response.id ?: continue
+          if (!isPendingRequestResponse(event, id)) openCallIds.remove(id)
+        }
+      }
+    }
+    if (openCallIds.isEmpty()) return emptyMap()
+    val invocationEvents = context.getEvents(currentInvocation = true, currentBranch = false)
+    return openSubBranchInterruptsByCall(invocationEvents, openCallIds)
+  }
+
+  /**
+   * Maps each call ID in [callIds] that still has unresolved `longRunningToolIds` on a descendant
+   * sub-branch in [invocationEvents] to those unresolved interrupt IDs.
+   */
+  private fun openSubBranchInterruptsByCall(
+    invocationEvents: List<Event>,
+    callIds: Set<String>,
+  ): Map<String, Set<String>> {
+    if (callIds.isEmpty()) return emptyMap()
+    val byCall = mutableMapOf<String, MutableSet<BranchInterrupt>>()
+    for (event in invocationEvents) {
+      if (event.longRunningToolIds.isNotEmpty()) {
+        val runId = BranchPath.firstRunIdBelow(event.branch, context.branch)
+        if (runId != null && runId in callIds) {
+          val entries = byCall.getOrPut(runId) { mutableSetOf() }
+          for (id in event.longRunningToolIds) entries.add(BranchInterrupt(event.branch, id))
+        }
+      }
+      val isOwnBranch = event.branch == context.branch
+      val responseRunId =
+        if (event.author == Role.USER) null
+        else BranchPath.firstRunIdBelow(event.branch, context.branch)
+      for (response in event.functionResponses()) {
+        val id = response.id ?: continue
+        // Settling a call on this branch drops any orphan sub-branch pause (e.g. a failed step
+        // recovered by a callback) so reusing its call ID in a later step never hangs.
+        if (isOwnBranch && !isPendingRequestResponse(event, id)) {
+          byCall.remove(id)
+        }
+        // Non-user responses only clear interrupts on their exact branch; user messages may batch
+        // answers across sub-branches under the first matched call's branch.
+        if (event.author != Role.USER) {
+          val entries = responseRunId?.let(byCall::get) ?: continue
+          entries.remove(BranchInterrupt(event.branch, id))
+          if (entries.isEmpty()) byCall.remove(responseRunId)
+          continue
+        }
+        val iterator = byCall.values.iterator()
+        while (iterator.hasNext()) {
+          val entries = iterator.next()
+          entries.removeAll { it.interruptId == id }
+          if (entries.isEmpty()) iterator.remove()
+        }
+      }
+    }
+    return byCall.mapValues { (_, entries) -> entries.mapTo(mutableSetOf()) { it.interruptId } }
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  private suspend fun emitKeptResponses(event: Event, emitEvent: suspend (Event) -> Unit) {
+    context.frameworkData.emittingKeptResponses = true
+    try {
+      emitEvent(event)
+    } finally {
+      context.frameworkData.emittingKeptResponses = false
+    }
+  }
+
+  /**
+   * Whether [id] in [event] is a confirmation or credential placeholder rather than a real answer.
+   */
+  @OptIn(ExperimentalAuthApi::class)
+  private fun isPendingRequestResponse(event: Event, id: String): Boolean =
+    id in event.actions.requestedToolConfirmations || id in event.actions.requestedAuthConfigs
 
   private suspend fun prepareRequest(emitEvent: suspend (Event) -> Unit): RequestOrResponse {
     val request = LlmRequest()
 
     val processedRequest =
-      requestProcessors.fold(request) { req, processor ->
-        processor.process(context, req) { emitEvent(it) }
+      try {
+        requestProcessors.fold(request) { req, processor ->
+          processor.process(context, req) { emitEvent(it) }
+        }
+      } catch (e: NodeInterruptedException) {
+        // A confirmed or signed-in call paused; emit the sibling calls that finished first.
+        e.keptResponses?.let { emitKeptResponses(it, emitEvent) }
+        throw e
       }
 
     val toolContext = ToolContext(invocationContext = context)
@@ -3083,9 +3320,14 @@ internal class LlmAgentTurn(
           usageMetadata == null))
   }
 
-  private fun handleActions(actionEvent: Event, tools: Map<String, BaseTool>): Flow<Event> = flow {
+  private fun handleActions(
+    actionEvent: Event,
+    tools: Map<String, BaseTool>,
+    toolConfirmations: Map<String, ToolConfirmation> = emptyMap(),
+  ): Flow<Event> = flow {
     // Execute function calls and code blocks identified in the model response.
-    val functionResponseEvent = handleFunctionCalls(actionEvent, tools) { emit(it) }
+    val functionResponseEvent =
+      handleFunctionCalls(actionEvent, tools, toolConfirmations) { emit(it) }
 
     // A tool's transfer runs the target here, unless a node loop follows it.
     if (!agent.runsInNodeLoop(context)) {
@@ -3112,6 +3354,7 @@ internal class LlmAgentTurn(
   private suspend fun handleFunctionCalls(
     actionEvent: Event,
     tools: Map<String, BaseTool>,
+    toolConfirmations: Map<String, ToolConfirmation> = emptyMap(),
     emitEvent: suspend (Event) -> Unit,
   ): Event? {
     val calls = actionEvent.functionCalls()
@@ -3149,34 +3392,41 @@ internal class LlmAgentTurn(
       }
     }
     val functionResponseEvent =
-      functionCalls
-        .takeIf { it.isNotEmpty() }
-        ?.let { calls ->
-          // A live run runs tools through its streaming tools, so a returned Flow streams.
-          val runner: ToolRunner = if (liveTools == null) DEFAULT_TOOL_RUNNER else liveTools::run
-          // A background handover may cancel the reader while it awaits or runs these calls.
-          runningTurnCalls = true
-          try {
-            // A blocking call kept in the turn still runs after the earlier sequential calls.
-            if (sequential && calls.any { runsInBackground(tools[it.name], false) }) {
-              liveTools?.awaitLastSequential(toolFinishTimeout())
-              if (liveTools?.isPaused == true) return null
+      try {
+        functionCalls
+          .takeIf { it.isNotEmpty() }
+          ?.let { calls ->
+            // A live run runs tools through its streaming tools, so a returned Flow streams.
+            val runner: ToolRunner = if (liveTools == null) DEFAULT_TOOL_RUNNER else liveTools::run
+            // A background handover may cancel the reader while it awaits or runs these calls.
+            runningTurnCalls = true
+            try {
+              // A blocking call kept in the turn still runs after the earlier sequential calls.
+              if (sequential && calls.any { runsInBackground(tools[it.name], false) }) {
+                liveTools?.awaitLastSequential(toolFinishTimeout())
+                if (liveTools?.isPaused == true) return null
+              }
+              // A failed live call gets an error answer, so it cannot end the conversation.
+              context.handleFunctionCallsWith(
+                calls,
+                tools,
+                toolConfirmations = toolConfirmations,
+                toolRunner = runner,
+                onCallFailed = if (liveTools == null) null else liveTools::onCallFailed,
+              )
+            } finally {
+              runningTurnCalls = false
             }
-            // A failed live call gets an error answer, so it cannot end the conversation.
-            context.handleFunctionCallsWith(
-              calls,
-              tools,
-              toolRunner = runner,
-              onCallFailed = if (liveTools == null) null else liveTools::onCallFailed,
-            )
-          } finally {
-            runningTurnCalls = false
           }
-        }
-        // A live answer names the session its call came from, as in ADK Python.
-        ?.copy(liveSessionId = liveSessionId)
-        // Rejected here, so the open connection hears what the stored event says.
-        ?.let { if (delegated.load()) it.withFinishTaskRejected() else it }
+          // A live answer names the session its call came from, as in ADK Python.
+          ?.copy(liveSessionId = liveSessionId)
+          // Rejected here, so the open connection hears what the stored event says.
+          ?.let { if (delegated.load()) it.withFinishTaskRejected() else it }
+      } catch (e: NodeInterruptedException) {
+        // A paused call pauses the turn; the calls that finished first are answered before it.
+        e.keptResponses?.let { emitKeptResponses(it, emitEvent) }
+        throw e
+      }
 
     functionResponseEvent?.let { responseEvent ->
       // A live run can't take approvals or sign-ins yet, so it asks for neither.
@@ -3199,9 +3449,6 @@ internal class LlmAgentTurn(
     }
     return functionResponseEvent
   }
-
-  // Pauses while any long-running call remains unanswered, mirroring Python decide_resume.
-  private suspend fun InvocationContext.shouldPause(): Boolean = hasUnansweredPausedCall()
 }
 
 private val logger = LoggerFactory.getLogger(LlmAgentTurn::class)
