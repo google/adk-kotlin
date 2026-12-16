@@ -56,7 +56,7 @@ import java.util.stream.IntStream;
  */
 public final class LiveMultiAgentJava {
 
-  /** Starts every agent's instruction: no app-wide instruction reaches a live connection. */
+  /** Starts every agent's instruction with the persona they share. */
   private static final String PERSONA =
       "You are DicePrimeBot, ready to roll dice and check prime numbers.\n\n";
 

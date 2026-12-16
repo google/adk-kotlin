@@ -25,11 +25,12 @@ import com.google.adk.kt.processors.InstructionStateInjector
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import kotlin.jvm.JvmOverloads
+import kotlin.jvm.JvmSynthetic
 
 /**
  * Prepends an app-wide instruction (such as a common identity or set of rules) to the system
- * instruction of every model request so all agents in the app share it. Mirrors Python ADK's
- * `GlobalInstructionPlugin`.
+ * instruction of every model request, including the one that opens a live connection, so all agents
+ * in the app share it.
  *
  * ```kotlin
  * val company = GlobalInstructionPlugin("You work for Acme.")
@@ -45,8 +46,8 @@ class GlobalInstructionPlugin : Plugin {
    * Creates a plugin that applies [globalInstruction], filling in session state placeholders such
    * as `{user_name}` for each request, as an agent's text instruction does. An instruction that
    * resolves to an empty string leaves the request unchanged. If a placeholder names a missing
-   * state variable, [beforeModel] throws [IllegalArgumentException] unless the placeholder is
-   * marked optional, as in `{nickname?}`.
+   * state variable, the model call or live connection fails with [IllegalArgumentException] unless
+   * the placeholder is marked optional, as in `{nickname?}`.
    *
    * @param name The unique name of the plugin instance.
    */
@@ -76,9 +77,17 @@ class GlobalInstructionPlugin : Plugin {
   override suspend fun beforeModel(
     context: CallbackContext,
     request: LlmRequest,
-  ): CallbackChoice<LlmRequest, LlmResponse> {
+  ): CallbackChoice<LlmRequest, LlmResponse> =
+    CallbackChoice.Continue(withGlobalInstruction(context, request))
+
+  /** Returns [request] with the global instruction first in its system instruction. */
+  @JvmSynthetic
+  internal suspend fun withGlobalInstruction(
+    context: CallbackContext,
+    request: LlmRequest,
+  ): LlmRequest {
     val instruction = resolveInstruction(context)
-    if (instruction.isNullOrEmpty()) return CallbackChoice.Continue(request)
+    if (instruction.isNullOrEmpty()) return request
     val existing = request.config.systemInstruction
     val parts =
       if (existing == null || existing.parts.isEmpty()) {
@@ -88,9 +97,7 @@ class GlobalInstructionPlugin : Plugin {
         listOf(Part(text = "$instruction\n\n")) + existing.parts
       }
     val systemInstruction = existing?.copy(parts = parts) ?: Content(parts = parts)
-    return CallbackChoice.Continue(
-      request.copy(config = request.config.copy(systemInstruction = systemInstruction))
-    )
+    return request.copy(config = request.config.copy(systemInstruction = systemInstruction))
   }
 
   companion object {

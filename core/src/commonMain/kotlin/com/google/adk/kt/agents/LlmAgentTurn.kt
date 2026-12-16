@@ -40,6 +40,7 @@ import com.google.adk.kt.models.liveSocketLossCause
 import com.google.adk.kt.models.toTracePayload
 import com.google.adk.kt.models.withInlineDataSummarized
 import com.google.adk.kt.models.withoutModelOutput
+import com.google.adk.kt.plugins.GlobalInstructionPlugin
 import com.google.adk.kt.processors.LlmRequestProcessor
 import com.google.adk.kt.processors.LlmResponseProcessor
 import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
@@ -660,6 +661,8 @@ internal class LlmAgentTurn(
         liveRun().historyKeptCallIds = emptySet()
       } ?: return false
     if (firstSession) agent.warnIfLiveOutputSchemaUnsupported()
+    // Once per session, as the agent's instruction is; screening keeps the plain request.
+    val connectBase = request.withGlobalInstructionPlugins()
     // A fresh session's history may already hold a queued background answer; send it only once.
     if (resumptionHandle.load() == null) {
       val dropped = liveTools?.discardQueuedAnswers(liveRun().historyAnswerIds).orEmpty()
@@ -681,7 +684,9 @@ internal class LlmAgentTurn(
       pendingTurnEnd.store(null)
       val handle = resumptionHandle.load()
       val attemptRequest = if (handle == null) request else request.resumingFrom(handle)
-      val result = connectAndCollect(attemptRequest, fresh = handle == null, queue, collector)
+      val connectRequest = if (handle == null) connectBase else connectBase.resumingFrom(handle)
+      val result =
+        connectAndCollect(attemptRequest, connectRequest, fresh = handle == null, queue, collector)
       val droppedBy = result.droppedBy
       // A failed write fails the run wherever it would end, but not where it goes on.
       val failure = droppedBy ?: result.writeFailure
@@ -802,14 +807,16 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Opens one connection for [request], sends the history to a [fresh] session, and emits the
-   * connection's events into [collector] until it ends. A transport drop ends it without throwing
-   * and is kept in the result; any other failure is rethrown.
+   * Opens one connection with [connectRequest], which is [request] plus the global instructions,
+   * sends the history to a [fresh] session, and emits the connection's events into [collector]
+   * until it ends. A transport drop ends it without throwing and is kept in the result; any other
+   * failure is rethrown.
    */
   // closeQuietly runs under NonCancellable itself, so the finally's close survives cancellation.
   @Suppress("SuspendInFinally")
   private suspend fun connectAndCollect(
     request: LlmRequest,
+    connectRequest: LlmRequest,
     fresh: Boolean,
     queue: LiveRequestQueue,
     collector: FlowCollector<Event>,
@@ -833,7 +840,7 @@ internal class LlmAgentTurn(
     var collectorFailed = false
     try {
       // Inside the try so a drop while opening is retried; a model without live support throws.
-      val opened = agent.model.connect(request)
+      val opened = agent.model.connect(connectRequest)
       connection = opened
       result.opened = true
       // The model replies only if history ends with the user; a resumed session already has it.
@@ -870,6 +877,19 @@ internal class LlmAgentTurn(
       }
     }
     return result
+  }
+
+  /**
+   * Returns this request with each [GlobalInstructionPlugin]'s instruction added in plugin order,
+   * since opening a live connection runs no before-model callback.
+   */
+  private suspend fun LlmRequest.withGlobalInstructionPlugins(): LlmRequest {
+    val plugins = context.pluginManager.plugins.filterIsInstance<GlobalInstructionPlugin>()
+    if (plugins.isEmpty()) return this
+    val callbackContext = CallbackContext(context)
+    return plugins.fold(this) { request, plugin ->
+      plugin.withGlobalInstruction(callbackContext, request)
+    }
   }
 
   /** Sends [request]'s history on [connection], traced as the data a live run sends at connect. */

@@ -173,7 +173,7 @@ private fun liveModel(voiceName: String): Gemini =
       SpeechConfig(voiceConfig = VoiceConfig(prebuiltVoiceConfig = PrebuiltVoiceConfig(voiceName))),
   )
 
-/** Starts [instruction] with the persona: no app-wide instruction reaches a live connection. */
+/** Starts [instruction] with the persona that all three agents share. */
 private fun withPersona(instruction: String): Instruction =
   Instruction(
     "You are DicePrimeBot, ready to roll dice and check prime numbers.\n\n" +

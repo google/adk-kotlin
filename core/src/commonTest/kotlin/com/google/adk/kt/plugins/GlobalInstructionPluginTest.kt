@@ -16,22 +16,40 @@
 
 package com.google.adk.kt.plugins
 
+import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.agents.Instruction
+import com.google.adk.kt.agents.LiveRequest
+import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ReadonlyContext
 import com.google.adk.kt.agents.toCallbackContext
 import com.google.adk.kt.callbacks.CallbackChoice
+import com.google.adk.kt.events.Event
+import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.Model
+import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.State
+import com.google.adk.kt.testing.DummyLiveModel
+import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
+import com.google.adk.kt.testing.DummyLiveStep.EndStream
+import com.google.adk.kt.testing.DummyLiveStep.Fail
+import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyModel
+import com.google.adk.kt.testing.connectionDrop
+import com.google.adk.kt.testing.handleUpdate
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.modelTransferToAgentResponse
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testSession
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.testing.wholeText
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.Part
@@ -42,7 +60,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertSame
 import kotlin.test.fail
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
@@ -197,6 +217,275 @@ class GlobalInstructionPluginTest {
     assertContains(helper?.text().orEmpty(), "Helper instruction.")
   }
 
+  @Test
+  fun runLive_connectionOpensWithTheGlobalInstructionsFirst() = runBlocking {
+    val model = DummyLiveModel(listOf(wholeText("Hi."), EndStream))
+    val agent =
+      LlmAgent(name = "root", model = model, instruction = Instruction("Root instruction."))
+    val plugins =
+      listOf(
+        GlobalInstructionPlugin("You work for Acme."),
+        GlobalInstructionPlugin({ "Be brief." }, name = "rules"),
+      )
+
+    val unusedEvents =
+      InMemoryRunner(agent = agent, plugins = plugins)
+        .runLive("user1", "session1", LiveRequestQueue())
+        .toList()
+
+    val instruction = model.connectRequests.single().config.systemInstruction
+    // Each plugin prepends in turn, as their before-model callbacks do on a model call.
+    assertEquals(
+      listOf(Part(text = "Be brief.\n\n"), Part(text = "You work for Acme.\n\n")),
+      instruction?.parts?.take(2),
+    )
+    assertContains(instruction?.text().orEmpty(), "Root instruction.")
+  }
+
+  @Test
+  fun runLive_transfer_eachAgentConnectsWithItsGlobalInstruction() = runBlocking {
+    val childModel = DummyLiveModel(listOf(wholeText("Sunny."), EndStream))
+    val child =
+      LlmAgent(
+        name = "weather_agent",
+        model = childModel,
+        instruction = Instruction("Report the weather."),
+      )
+    val parentModel =
+      DummyLiveModel(listOf(Respond(modelTransferToAgentResponse("weather_agent")), EndStream))
+    val parent =
+      LlmAgent(
+        name = "router",
+        model = parentModel,
+        instruction = Instruction("Route the user."),
+        subAgents = listOf(child),
+      )
+    val plugin = GlobalInstructionPlugin({ context -> "You speak for ${context.agentName}." })
+
+    val unusedEvents =
+      InMemoryRunner(agent = parent, plugins = listOf(plugin))
+        .runLive("user1", "session1", LiveRequestQueue())
+        .toList()
+
+    val parentInstruction = parentModel.connectRequests.single().config.systemInstruction
+    assertEquals(Part(text = "You speak for router.\n\n"), parentInstruction?.parts?.first())
+    val childInstruction = childModel.connectRequests.single().config.systemInstruction
+    assertEquals(Part(text = "You speak for weather_agent.\n\n"), childInstruction?.parts?.first())
+    assertContains(childInstruction?.text().orEmpty(), "Report the weather.")
+  }
+
+  @Test
+  fun runLive_resumedConnection_opensWithTheGlobalInstructionOnce() = runBlocking {
+    val model =
+      DummyLiveModel.perConnection(
+        listOf(
+          listOf(Respond(handleUpdate("h1")), Fail(connectionDrop())),
+          listOf(wholeText("Back."), EndStream),
+        )
+      )
+    val agent = LlmAgent(name = "root", model = model)
+    val queue = LiveRequestQueue()
+
+    val unusedEvents =
+      InMemoryRunner(agent = agent, plugins = listOf(GlobalInstructionPlugin("You work for Acme.")))
+        .runLive("user1", "session1", queue)
+        .closingAfter(queue, "Back.")
+        .toList()
+
+    val requests = model.connectRequests
+    assertEquals("h1", requests.last().liveConnectConfig.sessionResumption?.handle)
+    assertEquals(
+      listOf(1, 1),
+      requests.map { it.config.systemInstruction.timesSaying("You work for Acme.") },
+    )
+  }
+
+  @Test
+  fun runLive_screenedInput_getsTheGlobalInstructionOnceAndConnectingRunsNoCallback() =
+    runBlocking {
+      val screened = mutableListOf<LlmRequest>()
+      val recorder =
+        object : Plugin {
+          override val name = "recorder"
+
+          override suspend fun beforeModel(
+            context: CallbackContext,
+            request: LlmRequest,
+          ): CallbackChoice<LlmRequest, LlmResponse> {
+            screened += request
+            return CallbackChoice.Continue(request)
+          }
+        }
+      val model =
+        DummyLiveModel(
+          listOf(
+            AwaitSent("the user's question") { it is ContentInput && it.content.text() == "Hi?" },
+            wholeText("Hello."),
+            EndStream,
+          )
+        )
+      val agent = LlmAgent(name = "root", model = model)
+      val queue = LiveRequestQueue().apply { sendContent(userMessage("Hi?")) }
+      val plugins = listOf(GlobalInstructionPlugin("You work for Acme."), recorder)
+
+      val unusedEvents =
+        InMemoryRunner(agent = agent, plugins = plugins)
+          .runLive("user1", "session1", queue)
+          .toList()
+
+      // Only the user's input reaches the before-model callbacks, never the connection's request.
+      val request = screened.single()
+      assertEquals("Hi?", request.contents.single().text())
+      assertEquals(1, request.config.systemInstruction.timesSaying("You work for Acme."))
+      assertEquals(
+        1,
+        model.connectRequests.single().config.systemInstruction.timesSaying("You work for Acme."),
+      )
+    }
+
+  @Test
+  fun runLive_missingStateVariable_failsBeforeConnecting() = runBlocking {
+    val model = DummyLiveModel(listOf(wholeText("Hi."), EndStream))
+    val plugin = GlobalInstructionPlugin("Address {user_name} by name.")
+    val runner =
+      InMemoryRunner(agent = LlmAgent(name = "root", model = model), plugins = listOf(plugin))
+
+    val thrown =
+      assertFailsWith<IllegalArgumentException> {
+        runner.runLive("user1", "session1", LiveRequestQueue()).toList()
+      }
+
+    assertEquals("Context variable not found: `user_name`.", thrown.message)
+    assertEquals(emptyList(), model.connectRequests)
+  }
+
+  @Test
+  fun runLive_stateChangedBeforeResume_resumesWithTheInstructionsItOpenedWith() = runBlocking {
+    val model = droppingAfterTheUserAudio()
+    val runner = modeRunner(model)
+    val queue = LiveRequestQueue()
+    queue.send(LiveRequest(audio, stateDelta = mapOf("mode" to "beta")))
+
+    val unusedEvents =
+      runner.runLive("user1", "session1", queue).closingAfter(queue, "Back.").toList()
+
+    val (opened, resumed) = model.connectRequests
+    assertEquals("h1", resumed.liveConnectConfig.sessionResumption?.handle)
+    assertEquals(opened.config.systemInstruction, resumed.config.systemInstruction)
+    assertContains(resumed.config.systemInstruction?.text().orEmpty(), "Global knows alpha.")
+    assertContains(resumed.config.systemInstruction?.text().orEmpty(), "Agent knows alpha.")
+  }
+
+  @Test
+  fun runLive_stateKeyRemovedBeforeResume_stillResumes() = runBlocking {
+    val model = droppingAfterTheUserAudio()
+    val runner = modeRunner(model)
+    val queue = LiveRequestQueue()
+    queue.send(LiveRequest(audio, stateDelta = mapOf("mode" to State.REMOVED)))
+
+    val events = runner.runLive("user1", "session1", queue).closingAfter(queue, "Back.").toList()
+
+    assertEquals(2, model.connectRequests.size)
+    assertContains(events.mapNotNull { it.content?.text() }, "Back.")
+  }
+
+  @Test
+  fun runLive_failedReopens_resolveTheGlobalInstructionOnce() = runBlocking {
+    var globalCalls = 0
+    var agentCalls = 0
+    val live =
+      DummyLiveModel.perConnection(
+        listOf(
+          listOf(Respond(handleUpdate("h1")), Fail(connectionDrop())),
+          listOf(wholeText("Back."), EndStream),
+        )
+      )
+    val model = FailingOpensModel(live, failingOpens = setOf(2, 3))
+    val agent =
+      LlmAgent(
+        name = "root",
+        model = model,
+        instruction =
+          Instruction {
+            agentCalls++
+            Content(parts = listOf(Part(text = "Agent.")))
+          },
+      )
+    val plugin =
+      GlobalInstructionPlugin({
+        globalCalls++
+        "Global."
+      })
+    val queue = LiveRequestQueue()
+
+    val unusedEvents =
+      InMemoryRunner(agent = agent, plugins = listOf(plugin))
+        .runLive("user1", "session1", queue)
+        .closingAfter(queue, "Back.")
+        .toList()
+
+    assertEquals(4, model.opens)
+    assertEquals(1, agentCalls)
+    assertEquals(1, globalCalls)
+  }
+
+  /** A live model whose first connection hands out a handle and drops after the user's audio. */
+  private fun droppingAfterTheUserAudio(): DummyLiveModel =
+    DummyLiveModel.perConnection(
+      listOf(
+        listOf(
+          Respond(handleUpdate("h1")),
+          AwaitSent("the user's audio") { it is RealtimeInput },
+          Fail(connectionDrop()),
+        ),
+        listOf(wholeText("Back."), EndStream),
+      )
+    )
+
+  /** A runner whose global and agent instructions both read `mode`, which starts as `alpha`. */
+  private suspend fun modeRunner(model: DummyLiveModel): InMemoryRunner {
+    val agent =
+      LlmAgent(name = "root", model = model, instruction = Instruction("Agent knows {mode}."))
+    val runner =
+      InMemoryRunner(
+        agent = agent,
+        plugins = listOf(GlobalInstructionPlugin("Global knows {mode}.")),
+      )
+    val unusedSession =
+      runner.sessionService.createSession(
+        SessionKey(runner.appName, "user1", "session1"),
+        mapOf("mode" to "alpha"),
+      )
+    return runner
+  }
+
+  /** Closes [queue] once the model says [text], so a run that still holds a handle ends. */
+  private fun Flow<Event>.closingAfter(queue: LiveRequestQueue, text: String): Flow<Event> =
+    onEach {
+      if (it.content?.text() == text) queue.close()
+    }
+
+  /** Fails the opens numbered in [failingOpens], counting from 1, with a dropped socket. */
+  private class FailingOpensModel(
+    private val live: DummyLiveModel,
+    private val failingOpens: Set<Int>,
+  ) : Model {
+    override val name = "failing-opens"
+
+    var opens = 0
+      private set
+
+    override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flowOf()
+
+    override suspend fun connect(request: LlmRequest): LiveConnection {
+      opens++
+      if (opens in failingOpens) throw connectionDrop()
+      return live.connect(request)
+    }
+  }
+
+  private fun Content?.timesSaying(text: String): Int = this?.text().orEmpty().split(text).size - 1
+
   private fun requestWith(systemInstruction: Content): LlmRequest =
     LlmRequest(config = GenerateContentConfig(systemInstruction = systemInstruction))
 
@@ -212,5 +501,10 @@ class GlobalInstructionPluginTest {
       is CallbackChoice.Continue -> choice.value
       is CallbackChoice.Break -> fail("Expected the plugin to let the model call proceed.")
     }
+  }
+
+  companion object {
+    // Audio, unlike text, is not screened, so only the resume reads the changed state.
+    private val audio = RealtimeInput.Audio(Blob(mimeType = "audio/pcm", data = byteArrayOf(7)))
   }
 }
