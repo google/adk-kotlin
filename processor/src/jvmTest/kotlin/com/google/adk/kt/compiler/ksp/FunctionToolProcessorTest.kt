@@ -761,6 +761,101 @@ class FunctionToolProcessorTest {
   }
 
   @Test
+  fun execute_toolReturningAListOfListsOfParts_passesThemThrough() {
+    runBlocking {
+      assertThat(RenderChartGridTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to listOf(listOf(chart))))
+    }
+  }
+
+  @Test
+  fun execute_toolReturningAListOfLists_keepsTheNesting() {
+    runBlocking {
+      assertThat(ReturnNestedListsTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to listOf(listOf("a", "b"), listOf("c"))))
+    }
+  }
+
+  @Test
+  fun declaration_toolReturningAListOfLists_describesAnArrayOfArrays() {
+    val result = ReturnNestedListsTool().declaration()!!.response?.properties!!["result"]!!
+
+    assertThat(result.type).isEqualTo(Type.ARRAY)
+    assertThat(result.items?.type).isEqualTo(Type.ARRAY)
+    assertThat(result.items?.items?.type).isEqualTo(Type.STRING)
+  }
+
+  @Test
+  fun execute_toolReturningAMapOfMaps_keepsTheNesting() {
+    runBlocking {
+      assertThat(ReturnNestedMapsTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to mapOf("scores" to mapOf("GOOG" to 300))))
+    }
+  }
+
+  @Test
+  fun execute_toolReturningDataClassesWithAListField_convertsEachOne() {
+    runBlocking {
+      assertThat(ReturnArticlesTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to listOf(mapOf("title" to "Q3", "tags" to listOf("revenue")))))
+    }
+  }
+
+  @Test
+  fun execute_toolReturningAFlowOfListsOfLists_keepsTheNesting() {
+    runBlocking {
+      val result = StreamNestedListsTool().execute(createDummyContext(), emptyMap())
+
+      assertThat((result as Flow<*>).toList())
+        .containsExactly(mapOf("result" to listOf(listOf("a"), listOf("b", "c"))))
+    }
+  }
+
+  @Test
+  fun execute_toolTakingAListOfDataClassesWithCollectionFields_readsEachField() {
+    val baskets = listOf(basketArgs)
+
+    runBlocking {
+      assertThat(EchoBasketsTool().execute(createDummyContext(), mapOf("baskets" to baskets)))
+        .isEqualTo(mapOf("result" to baskets))
+    }
+  }
+
+  @Test
+  fun execute_toolTakingAMapOfDataClassesWithCollectionFields_readsEachField() {
+    val baskets = mapOf("north" to basketArgs)
+    val args = mapOf("baskets" to baskets)
+
+    runBlocking {
+      assertThat(EchoBasketsByStoreTool().execute(createDummyContext(), args))
+        .isEqualTo(mapOf("result" to baskets))
+    }
+  }
+
+  @Test
+  fun execute_toolTakingAMapOfDataClassesHoldingAMap_namesBothKeysOfABadValue() {
+    val badBasket = basketArgs + ("cratesByShelf" to mapOf("top" to mapOf("label" to 5)))
+    val args = mapOf("baskets" to mapOf("north" to badBasket))
+
+    runBlocking {
+      val result = EchoBasketsByStoreTool().execute(createDummyContext(), args) as Map<*, *>
+
+      assertThat(result["error"] as String)
+        .contains("""Parameter 'baskets["north"].cratesByShelf["top"].label'""")
+    }
+  }
+
+  @Test
+  fun declaration_toolTakingDataClassesWithAListField_describesTheInnerArray() {
+    val baskets = EchoBasketsTool().declaration()!!.parameters?.properties!!["baskets"]!!
+
+    assertThat(baskets.type).isEqualTo(Type.ARRAY)
+    val fruits = baskets.items?.properties!!["fruits"]!!
+    assertThat(fruits.type).isEqualTo(Type.ARRAY)
+    assertThat(fruits.items?.type).isEqualTo(Type.STRING)
+  }
+
+  @Test
   fun execute_toolReturningAFlowSubtypeWithAnUnrelatedTypeParameter_wrapsTheFlowsValues() {
     runBlocking {
       val result = KeyedToolTool().execute(createDummyContext(), emptyMap())
@@ -1115,6 +1210,15 @@ class FunctionToolProcessorTest {
   }
 
   companion object {
+    /** A `Basket` argument with every kind of collection field. */
+    private val basketArgs =
+      mapOf(
+        "fruits" to listOf("fig"),
+        "prices" to mapOf("fig" to 2),
+        "crates" to listOf(mapOf("label" to "a")),
+        "cratesByShelf" to mapOf("top" to mapOf("label" to "b")),
+      )
+
     /**
      * Matches a message that answers call [id] with exactly [response], and with [scheduling] when
      * one is given.
@@ -1520,3 +1624,32 @@ private val chart = Part(inlineData = Blob(mimeType = "image/png", data = byteAr
 internal data class Report(val title: String, val charts: List<Part>)
 
 @Tool internal fun renderReport(): Report = Report("Revenue", listOf(chart))
+
+@Tool internal fun renderChartGrid(): List<List<Part>> = listOf(listOf(chart))
+
+@Tool internal fun returnNestedLists(): List<List<String>> = listOf(listOf("a", "b"), listOf("c"))
+
+@Tool
+internal fun streamNestedLists(): Flow<List<List<String>>> =
+  flowOf(listOf(listOf("a"), listOf("b", "c")))
+
+@Tool
+internal fun returnNestedMaps(): Map<String, Map<String, Int>> =
+  mapOf("scores" to mapOf("GOOG" to 300))
+
+internal data class Article(val title: String, val tags: List<String>)
+
+@Tool internal fun returnArticles(): List<Article> = listOf(Article("Q3", listOf("revenue")))
+
+internal data class Crate(val label: String)
+
+internal data class Basket(
+  val fruits: List<String>,
+  val prices: Map<String, Int>,
+  val crates: List<Crate>,
+  val cratesByShelf: Map<String, Crate>,
+)
+
+@Tool internal fun echoBaskets(baskets: List<Basket>): List<Basket> = baskets
+
+@Tool internal fun echoBasketsByStore(baskets: Map<String, Basket>): Map<String, Basket> = baskets

@@ -493,6 +493,7 @@ internal class FunctionToolGenerator(
               paramType,
               isRequired,
               executeFun,
+              param,
               mutableSetOf(),
               keyName = keyName,
               pathName = keyName,
@@ -708,6 +709,7 @@ internal class FunctionToolGenerator(
               "raw_${paramName}?.get(%S)",
               cpName,
               pathName = "${pathName}.${cpName}",
+              resultVar = tempVarName,
             )
           ) {
             return false
@@ -720,10 +722,12 @@ internal class FunctionToolGenerator(
               cpType,
               cpIsRequired,
               executeFun,
+              cp,
               visited,
               "raw_${paramName}?.get(%S)",
               cpName,
               pathName = "${pathName}.${cpName}",
+              resultVar = tempVarName,
             )
           ) {
             return false
@@ -759,6 +763,8 @@ internal class FunctionToolGenerator(
     origin: String = ARGS_ORIGIN,
     keyName: String = paramName,
     pathName: String = paramName,
+    // A data-class field passes the name its constructor call reads.
+    resultVar: String = "arg_${paramName}",
   ): Boolean {
     val listTypeArg = paramType.arguments.firstOrNull()?.type?.resolve()
     val listTypeArgDeclaration = listTypeArg?.declaration as? KSClassDeclaration
@@ -785,7 +791,6 @@ internal class FunctionToolGenerator(
 
     val safeCall = if (isRequired) "" else "?"
     if (isListDataClass) {
-      val resultVar = "arg_${paramName}"
       val listBuilder = "list_${paramName}"
       val itemVar = "item_${paramName}"
       val dataClassItem = "dc_${paramName}"
@@ -817,7 +822,7 @@ internal class FunctionToolGenerator(
     } else {
       val elementCoercion = getPrimitiveCoercion(listTypeNameString, "it") ?: "it"
       executeFun.addStatement(
-        "val arg_${paramName} = raw_${paramName}${safeCall}.mapNotNull { ${elementCoercion} }"
+        "val ${resultVar} = raw_${paramName}${safeCall}.mapNotNull { ${elementCoercion} }"
       )
     }
     return true
@@ -828,15 +833,30 @@ internal class FunctionToolGenerator(
     paramType: KSType,
     isRequired: Boolean,
     executeFun: FunSpec.Builder,
+    param: KSValueParameter,
     visited: MutableSet<String>,
     origin: String = ARGS_ORIGIN,
     keyName: String = paramName,
     pathName: String = paramName,
+    // A data-class field passes the name its constructor call reads.
+    resultVar: String = "arg_${paramName}",
   ): Boolean {
     val valueTypeArg = paramType.arguments.getOrNull(1)?.type?.resolve()
     val valueTypeNameString = valueTypeArg?.declaration?.qualifiedName?.asString()
     val valueTypeArgDeclaration = valueTypeArg?.declaration as? KSClassDeclaration
     val isMapValueDataClass = valueTypeArgDeclaration?.isDataClass() == true
+
+    if (
+      !isMapValueDataClass &&
+        valueTypeNameString != ANY_QUALIFIED_NAME &&
+        (valueTypeNameString == null || valueTypeNameString !in PRIMITIVE_OR_STRING_QUALIFIED_NAMES)
+    ) {
+      logger.error(
+        "Unsupported Map value type: ${valueTypeNameString} for parameter '${paramName}'",
+        param,
+      )
+      return false
+    }
 
     executeFun.addStatement("val raw_${paramName} = $origin as? Map<*, *>", keyName)
     if (isRequired) {
@@ -847,10 +867,11 @@ internal class FunctionToolGenerator(
 
     val safeCall = if (isRequired) "" else "?"
     if (isMapValueDataClass) {
-      val resultVar = "arg_${paramName}"
       val mapBuilder = "map_${paramName}"
       val entryVar = "entry_${paramName}"
       val dataClassItem = "dc_${paramName}"
+      // Named after the map, so a map inside its values does not shadow it.
+      val keyVar = "key_${paramName}"
       executeFun.addStatement(
         "val ${mapBuilder} = mutableMapOf<String, %T>()",
         valueTypeArg.toClassName(),
@@ -858,8 +879,8 @@ internal class FunctionToolGenerator(
       executeFun.beginControlFlow(
         "for (${entryVar} in raw_${paramName}?.entries ?: emptySet<Map.Entry<Any?, Any?>>())"
       )
-      executeFun.addStatement("val key = ${entryVar}.key as? String")
-      executeFun.beginControlFlow("if (key != null)")
+      executeFun.addStatement("val ${keyVar} = ${entryVar}.key as? String")
+      executeFun.beginControlFlow("if (${keyVar} != null)")
       if (
         !buildDataClassParameter(
           paramName + "_mv",
@@ -872,23 +893,23 @@ internal class FunctionToolGenerator(
           visited,
           keyName = "",
           isListItemContext = true, // Treat map value as a list item context for raw value access.
-          pathName = "${pathName}[\"\${key}\"]",
+          pathName = "${pathName}[\"\${${keyVar}}\"]",
         )
       ) {
         return false
       }
       executeFun.beginControlFlow("if (${dataClassItem} == null)")
-      executeFun.addFailure("Missing or invalid value in map ${pathName} for key \${key}")
+      executeFun.addFailure("Missing or invalid value in map ${pathName} for key \${${keyVar}}")
       executeFun.endControlFlow()
-      executeFun.addStatement("${mapBuilder}[key] = ${dataClassItem}")
-      executeFun.endControlFlow() // if key != null
+      executeFun.addStatement("${mapBuilder}[${keyVar}] = ${dataClassItem}")
+      executeFun.endControlFlow() // if key_<paramName> != null
       executeFun.endControlFlow() // for loop
       executeFun.addStatement("val ${resultVar} = ${mapBuilder}.toMap()")
     } else {
       val valueCoercion = getPrimitiveCoercion(valueTypeNameString, "it.value") ?: "it.value"
 
       executeFun.addStatement(
-        "val arg_${paramName} = raw_${paramName}${safeCall}.entries${safeCall}.mapNotNull { " +
+        "val ${resultVar} = raw_${paramName}${safeCall}.entries${safeCall}.mapNotNull { " +
           "val k = it.key as? String; val v = $valueCoercion; " +
           "if (k != null && v != null) k to v else null }${safeCall}.toMap()"
       )
@@ -903,14 +924,15 @@ internal class FunctionToolGenerator(
   ): String? {
     val typeName = type.declaration.qualifiedName?.asString()
     val typeDeclaration = type.declaration as? KSClassDeclaration
-    val qualifiedName = typeDeclaration?.qualifiedName?.asString()
+    // Only a data class can hold itself; a list or map met twice on one path is not a cycle.
+    val dataClassName = typeDeclaration?.takeIf { it.isDataClass() }?.qualifiedName?.asString()
 
-    if (qualifiedName != null) {
-      if (visited.contains(qualifiedName)) {
-        // Cycle detection
+    if (dataClassName != null) {
+      if (visited.contains(dataClassName)) {
+        logger.error("Circular dependency detected for type ${dataClassName}", typeDeclaration)
         return null
       }
-      visited.add(qualifiedName)
+      visited.add(dataClassName)
     }
 
     val result =
@@ -983,7 +1005,7 @@ internal class FunctionToolGenerator(
         else -> null
       }
 
-    if (qualifiedName != null) visited.remove(qualifiedName)
+    if (dataClassName != null) visited.remove(dataClassName)
     return result
   }
 
@@ -1071,6 +1093,7 @@ internal class FunctionToolGenerator(
               )
               return false
             }
+            warnAboutDeepParts(function, elementType)
             executeFun.addStatement(
               "return mapOf(%T.RESULT_KEY to $serialized)",
               BaseTool::class.asClassName(),
@@ -1099,6 +1122,7 @@ internal class FunctionToolGenerator(
           )
           return false
         }
+        warnAboutDeepParts(function, elementType)
 
         val wrapped = "mapOf(%T.RESULT_KEY to $element)"
         val body =
@@ -1129,6 +1153,7 @@ internal class FunctionToolGenerator(
           )
           return false
         }
+        warnAboutDeepParts(function, returnType)
         executeFun.addStatement(
           "return mapOf(%T.RESULT_KEY to $serializedResult)",
           BaseTool::class.asClassName(),
@@ -1224,7 +1249,7 @@ internal class FunctionToolGenerator(
     ) {
       return null
     }
-    if (holdsPart(returnType, mutableSetOf())) return null
+    if (partPaths(returnType).isNotEmpty()) return null
     if (!describesFaithfully(returnType, mutableSetOf())) return null
 
     val resultSchema =
@@ -1270,23 +1295,49 @@ internal class FunctionToolGenerator(
     }
   }
 
-  /** Whether [type] can hold a `Part`, whose media the runtime moves out of the response. */
-  private fun holdsPart(type: KSType, visited: MutableSet<String>): Boolean {
+  /** Warns about each `Part` in a [resultType] value that sits deeper than the runtime looks. */
+  private fun warnAboutDeepParts(function: KSFunctionDeclaration, resultType: KSType) {
+    for ((path, depth) in partPaths(resultType, "${function.simpleName.asString()}()")) {
+      if (depth > MAX_CONTAINERS_AROUND_PART) {
+        logger.warn(
+          "A Part more than one list, map or data class inside the returned value stays in the " +
+            "response instead of reaching the model as media: $path",
+          function,
+        )
+      }
+    }
+  }
+
+  /**
+   * The path to each `Part` that [type] can hold, paired with the number of lists, maps and data
+   * classes around it. A path starts at [path] and writes a list element or map value as `[]`.
+   */
+  private fun partPaths(
+    type: KSType,
+    path: String = "",
+    depth: Int = 0,
+    enclosing: Set<String> = emptySet(),
+  ): List<Pair<String, Int>> {
     val qualifiedName = type.declaration.qualifiedName?.asString()
     val typeDeclaration = type.declaration as? KSClassDeclaration
     return when {
-      qualifiedName == PART_QUALIFIED_NAME -> true
-      qualifiedName in LIST_QUALIFIED_NAMES || qualifiedName in MAP_QUALIFIED_NAMES ->
-        type.arguments.any { argument ->
-          argument.type?.resolve()?.let { holdsPart(it, visited) } == true
-        }
-      typeDeclaration?.isDataClass() == true -> {
-        if (qualifiedName != null && !visited.add(qualifiedName)) return false
-        typeDeclaration.primaryConstructor?.parameters.orEmpty().any {
-          holdsPart(it.type.resolve(), visited)
-        }
+      qualifiedName == PART_QUALIFIED_NAME -> listOf(path to depth)
+      // Only a list's element or a map's value, its last type argument, is searched for media.
+      qualifiedName in LIST_QUALIFIED_NAMES || qualifiedName in MAP_QUALIFIED_NAMES -> {
+        val entry = type.arguments.lastOrNull()?.type?.resolve() ?: return emptyList()
+        partPaths(entry, "$path[]", depth + 1, enclosing)
       }
-      else -> false
+      // A data class that holds itself fails to serialize, so stopping there is enough.
+      typeDeclaration?.isDataClass() == true && qualifiedName !in enclosing ->
+        typeDeclaration.primaryConstructor?.parameters.orEmpty().flatMap {
+          partPaths(
+            it.type.resolve(),
+            "$path.${it.name!!.asString()}",
+            depth + 1,
+            enclosing + listOfNotNull(qualifiedName),
+          )
+        }
+      else -> emptyList()
     }
   }
 
@@ -1421,16 +1472,17 @@ internal class FunctionToolGenerator(
   ): CodeBlock? {
     val typeString = type.declaration.qualifiedName?.asString()
     val typeDeclaration = type.declaration as? KSClassDeclaration
-    val qualifiedName = typeDeclaration?.qualifiedName?.asString()
+    // Only a data class can hold itself; a list met twice on one path is not a cycle.
+    val dataClassName = typeDeclaration?.takeIf { it.isDataClass() }?.qualifiedName?.asString()
 
-    if (qualifiedName != null) {
-      if (visited.contains(qualifiedName)) {
+    if (dataClassName != null) {
+      if (visited.contains(dataClassName)) {
         logger.error(
-          "Circular dependency detected in schema for type ${qualifiedName} at path ${path}"
+          "Circular dependency detected in schema for type ${dataClassName} at path ${path}"
         )
         return null
       }
-      visited.add(qualifiedName)
+      visited.add(dataClassName)
     }
 
     val typeEnum =
@@ -1508,7 +1560,7 @@ internal class FunctionToolGenerator(
     resultBuilder.unindent()
     resultBuilder.add(")")
 
-    if (qualifiedName != null) visited.remove(qualifiedName)
+    if (dataClassName != null) visited.remove(dataClassName)
     return resultBuilder.build()
   }
 
@@ -1560,7 +1612,7 @@ internal class FunctionToolGenerator(
     fileSpecBuilder.build().writeTo(codeGenerator, dependencies)
   }
 
-  // A template (%P), so a map key in [message] (`${key}`) names the actual key.
+  // A template (%P), so a map key in [message] (`${key_items}`) names the actual key.
   private fun FunSpec.Builder.addFailure(message: String) {
     addStatement("return mapOf(%T.ERROR_KEY to %P)", FunctionTool::class.asClassName(), message)
   }
@@ -1589,7 +1641,7 @@ internal class FunctionToolGenerator(
       "return·mapOf(%T.ERROR_KEY·to·listOf(%P, %P, %S).joinToString(%L))",
       FunctionTool::class.asClassName(),
       "Invoking `\${this.name}()` failed due to argument validation errors:",
-      // A template, so a map key in the path (`items["${key}"].field`) names the actual key.
+      // A template, so a map key in the path (`items["${key_items}"].field`) names the actual key.
       "Parameter '$name': expected type '$typeName'",
       "You could retry calling this tool with corrected argument types.",
       NEWLINE_LITERAL,
@@ -1615,6 +1667,8 @@ internal class FunctionToolGenerator(
     private val TOOL_ANNOTATION_QUALIFIED_NAME = ToolAnnotation::class.qualifiedName!!
     private val PARAM_ANNOTATION_QUALIFIED_NAME = ParamAnnotation::class.qualifiedName!!
     private val PART_QUALIFIED_NAME = Part::class.qualifiedName
+    // ToolResultMedia.kt looks for media in the returned list, map or data class and one inside it.
+    private const val MAX_CONTAINERS_AROUND_PART = 2
     // The source text of a "\n" literal; `%S` would render a newline as a multi-line raw string.
     private const val NEWLINE_LITERAL = "\"\\n\""
     // Where generated code reads a top-level argument; nested fields read their parent's raw map.
