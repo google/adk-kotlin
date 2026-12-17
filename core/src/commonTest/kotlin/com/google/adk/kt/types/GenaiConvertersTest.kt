@@ -109,6 +109,20 @@ class GenaiConvertersTest {
   }
 
   @Test
+  fun functionResponse_withAPartLeftInItsResponse_sendsThePartsWireForm() {
+    val untyped = Part(inlineData = Blob(data = byteArrayOf(1, 2, 3)))
+
+    val genaiFunctionResponse =
+      FunctionResponse(name = "renderChart", response = mapOf("result" to untyped)).toGenaiSdk()
+
+    val wireForm = JsonObject(mapOf("data" to JsonPrimitive("AQID")))
+    assertEquals(
+      mapOf("result" to JsonObject(mapOf("inlineData" to wireForm))),
+      genaiFunctionResponse.response,
+    )
+  }
+
+  @Test
   fun functionResponse_toGenaiSdk_preservesTopLevelNullValue() {
     // A top-level `null` response value reaches the GenAI SDK as JsonNull, not dropped.
     val adkFunctionResponse =

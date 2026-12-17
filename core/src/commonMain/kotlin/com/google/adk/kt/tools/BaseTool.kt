@@ -83,14 +83,16 @@ abstract class BaseTool(
   /**
    * Executes the tool and returns its result.
    *
-   * The result must be JSON-native (a [Map], [List], [String], number, [Boolean], or `null`) or a
-   * [com.google.adk.kt.types.FunctionResponse] (whose payload map and optional `scheduling` are
-   * unwrapped while the framework stamps `name` and `id`); any other non-[Map] result is wrapped
-   * under [RESULT_KEY], with a regular tool's `Unit` (no result) sent as `null`. Returning another
-   * non-JSON type such as a Kotlin data class throws when the resulting event is persisted. To
-   * return structured data, return a [Map], or expose the function via
-   * [com.google.adk.kt.annotations.Tool], which converts data classes (and enums, lists, and nested
-   * structures) into Maps automatically.
+   * The result must be JSON-native (a [Map], [List], [String], number, [Boolean], or `null`), a
+   * [com.google.adk.kt.types.Part] holding typed media, or a
+   * [com.google.adk.kt.types.FunctionResponse] (whose payload map, optional `scheduling` and
+   * `parts` are unwrapped while the framework stamps `name` and `id`); any other non-[Map] result
+   * is wrapped under [RESULT_KEY], with a regular tool's `Unit` (no result) sent as `null`. Media
+   * is found alone, or in the returned map or list or a map or list inside it, and reaches the
+   * model beside the result if the model's backend can send it. Returning another non-JSON type
+   * such as a Kotlin data class throws when the resulting event is persisted. To return structured
+   * data, return a [Map], or expose the function via [com.google.adk.kt.annotations.Tool], which
+   * converts data classes (and enums, lists, and nested structures) into Maps automatically.
    *
    * In a live run, a returned [kotlinx.coroutines.flow.Flow] streams: the call is answered as
    * pending at once, each value then reaches the model as it arrives, and each emitted

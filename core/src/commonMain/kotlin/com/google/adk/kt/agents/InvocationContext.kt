@@ -32,6 +32,7 @@ import com.google.adk.kt.events.ToolConfirmation
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.memory.MemoryService
+import com.google.adk.kt.models.withoutPartBytes
 import com.google.adk.kt.plugins.PluginManager
 import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.sessions.Session
@@ -51,6 +52,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -772,9 +774,10 @@ data class InvocationContext(
       if ((tool.isLongRunning || tool is TaskAgentTool) && toolResult === Unit) {
         return@withSpan null
       }
-      // A returned FunctionResponse contributes its payload map and per-call scheduling; its name
-      // and id are stamped below, since the call it answers is not the tool's to choose.
+      // A returned FunctionResponse contributes its payload map, per-call scheduling and parts; its
+      // name and id are stamped below, since the call it answers is not the tool's to choose.
       val returnedScheduling = (toolResult as? FunctionResponse)?.scheduling
+      val returnedParts = (toolResult as? FunctionResponse)?.parts.orEmpty()
       val unwrapped = unwrapToolResult(toolResult)
       // A regular tool's `Unit`, or a `null` leaked by a Java tool that breaks the non-null `run`
       // contract, is Python's `None`: it answers as `{"result": null}`, since the spec requires
@@ -795,9 +798,6 @@ data class InvocationContext(
         span[TelemetryAttributes.ERROR_TYPE] = errorType
         span.setErrorStatus(errorType)
       }
-      span[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_RESPONSE] = capturedJson {
-        toTraceJson(toFinalResponseMap(toolResult))
-      }
 
       // The callbacks see the result as a map; what a user sees stays the tool's own output unless
       // a callback changed it, as in ADK Python.
@@ -805,13 +805,15 @@ data class InvocationContext(
         if (afterResult == null || afterResult == toFinalResponseMap(rawResult)) rawResult
         else afterResult
       buildResponseEvent(
-        tool,
-        toolResult,
-        toolContext,
-        responseEventId,
-        shownResult,
-        returnedScheduling,
-      )
+          tool,
+          toolResult,
+          toolContext,
+          responseEventId,
+          shownResult,
+          returnedScheduling,
+          returnedParts,
+        )
+        .also { span.recordToolResponse(it) }
     }
   }
 
@@ -848,10 +850,9 @@ data class InvocationContext(
           }
           buildToolNotFoundResponse(tool.name, availableToolNames)
         }
-    span[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_RESPONSE] = capturedJson {
-      toTraceJson(toFinalResponseMap(response))
+    return buildResponseEvent(tool, response, toolContext, responseEventId).also {
+      span.recordToolResponse(it)
     }
-    return buildResponseEvent(tool, response, toolContext, responseEventId)
   }
 
   /**
@@ -916,6 +917,13 @@ data class InvocationContext(
     this[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_CALL_ARGS] = capturedJson { toTraceJson(args) }
   }
 
+  /** Records the response [event] answers with, which leaves out the media moved into its parts. */
+  private fun Span.recordToolResponse(event: Event) {
+    this[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_RESPONSE] = capturedJson {
+      toTraceJson(event.functionResponses().single().response)
+    }
+  }
+
   private fun buildResponseEvent(
     tool: BaseTool,
     toolResult: Any?,
@@ -923,7 +931,9 @@ data class InvocationContext(
     eventId: String,
     shownResult: Any? = toolResult,
     scheduling: FunctionResponseScheduling? = null,
+    returnedParts: List<FunctionResponsePart> = emptyList(),
   ): Event {
+    val media = extractMediaParts(toolResult)
     return Event(
       id = eventId,
       invocationId = this.invocationId,
@@ -937,10 +947,11 @@ data class InvocationContext(
                 functionResponse =
                   FunctionResponse(
                     name = tool.name,
-                    response = toFinalResponseMap(toolResult),
+                    response = toFinalResponseMap(media.remaining),
                     id = toolContext.functionCallId,
                     // Stamped outside live runs too, so a tool's answers look the same in history.
                     scheduling = scheduling ?: tool.responseScheduling,
+                    parts = returnedParts + media.parts,
                   )
               ),
               skippedSummaryText(tool, toolResult, shownResult, toolContext)?.let {
@@ -955,8 +966,9 @@ data class InvocationContext(
 
   /**
    * Returns the text ADK Python adds when a [NodeTool] call skips summarization: [shown] itself if
-   * it is a string, else its JSON, so a UI that shows no function responses still shows it. Null
-   * for other calls, errors and empty outputs.
+   * it is a string, else its JSON, so a UI that shows no function responses still shows it. Media
+   * goes to the model as parts instead, and a leftover part keeps no bytes. Null for other calls,
+   * errors, and empty or media-only outputs.
    */
   @OptIn(ExperimentalNodeToolApi::class, FrameworkInternalApi::class)
   private fun skippedSummaryText(
@@ -967,12 +979,14 @@ data class InvocationContext(
   ): String? {
     if (tool !is NodeTool || !toolContext.actions.skipSummarization) return null
     if (FunctionTool.ERROR_KEY in toFinalResponseMap(result)) return null
-    return when (shown) {
+    val media = extractMediaParts(shown)
+    if (media.parts.isNotEmpty() && media.remaining == emptyMap<String, Any?>()) return null
+    return when (val rest = withoutPartBytes(media.remaining)) {
       null,
       "",
       mapOf(BaseTool.RESULT_KEY to null) -> null
-      is String -> shown
-      else -> anyToJsonElement(shown).toString()
+      is String -> rest
+      else -> anyToJsonElement(rest).toString()
     }
   }
 
@@ -1078,10 +1092,10 @@ data class InvocationContext(
   /**
    * Converts a tool-call args or tool-response payload (JSON-native maps/lists/primitives) into a
    * [JsonElement] via the shared `adkJson` serializer, so tool span payloads serialize identically
-   * on every platform.
+   * on every platform. A [Part] left in the payload is written without its bytes.
    */
   @OptIn(FrameworkInternalApi::class)
-  private fun toTraceJson(payload: Any?): JsonElement = anyToJsonElement(payload)
+  private fun toTraceJson(payload: Any?): JsonElement = anyToJsonElement(withoutPartBytes(payload))
 
   /**
    * Coerces an arbitrary payload into the `Map<String, Any?>` shape used by tool arguments and the

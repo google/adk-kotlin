@@ -32,7 +32,10 @@ import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
+import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.Part
 import com.google.genai.kotlin.ClientException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -268,6 +271,31 @@ class ToolTelemetryTest {
     assertNotNull(toolResponse)
     assertNotEquals("{}", toolResponse)
     assertContains(toolResponse, "success")
+  }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsMedia_capturesTheResponseWithoutIt() = runBlocking {
+    TelemetryConfig.captureMessageContent = true
+
+    val span = recordToolSpan(ResponseBaseTool(chartAndSummary))
+
+    assertEquals(
+      """{"summary":"up"}""",
+      span.attributes[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_RESPONSE],
+    )
+  }
+
+  @Test
+  fun executeSingleFunctionCall_mediaLeftInTheResponse_capturesItWithoutBytes() = runBlocking {
+    TelemetryConfig.captureMessageContent = true
+
+    val span = recordToolSpan(ResponseBaseTool(leftoverMedia))
+
+    assertEquals(
+      """{"untyped":{"inlineData":{}},"reply":{"parts":[{"inlineData":{}}]},"nested":""" +
+        """[[{"inlineData":{"mimeType":"image/png"}}]]}""",
+      span.attributes[TelemetryAttributes.GCP_VERTEX_AGENT_TOOL_RESPONSE],
+    )
   }
 
   @Test
@@ -825,5 +853,22 @@ class ToolTelemetryTest {
 
     override suspend fun execute(context: ToolContext, args: Map<String, Any?>): Any =
       mapOf("output" to "success")
+  }
+
+  private companion object {
+    val chartAndSummary =
+      mapOf(
+        "chart" to Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))),
+        "summary" to "up",
+      )
+
+    /** Media that stays in the response: untyped, in a [Content], or nested too deep to search. */
+    val leftoverMedia =
+      mapOf(
+        "untyped" to Part(inlineData = Blob(data = byteArrayOf(1))),
+        "reply" to Content(parts = listOf(Part(inlineData = Blob(data = byteArrayOf(1))))),
+        "nested" to
+          listOf(listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))))),
+      )
   }
 }

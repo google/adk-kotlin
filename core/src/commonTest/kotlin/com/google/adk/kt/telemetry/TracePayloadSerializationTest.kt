@@ -17,14 +17,20 @@
 package com.google.adk.kt.telemetry
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.annotations.SecretAccess
+import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.toTracePayload
 import com.google.adk.kt.models.withInlineDataSummarized
+import com.google.adk.kt.models.withoutPartBytes
 import com.google.adk.kt.serialization.anyToJsonElement
+import com.google.adk.kt.sessions.SessionJson
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseBlob
@@ -144,6 +150,53 @@ class TracePayloadSerializationTest {
   }
 
   @Test
+  fun llmRequest_partLeftInFunctionResponse_leavesOutItsBytes() {
+    val untyped = Part(inlineData = Blob(data = byteArrayOf(1, 2, 3)))
+    val response =
+      FunctionResponse(name = "render_chart", response = mapOf("charts" to listOf(untyped)))
+    val request = LlmRequest(contents = listOf(userMessage(Part(functionResponse = response))))
+
+    assertEquals(
+      "{\"config\":{},\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionResponse\":" +
+        "{\"name\":\"render_chart\",\"response\":{\"charts\":[{\"inlineData\":{}}]}}}]}]}",
+      request.toTracePayload().toString(),
+    )
+  }
+
+  @OptIn(SecretAccess::class)
+  @Test
+  fun llmRequest_partLeftInAReloadedFunctionResponse_leavesOutItsBytes() {
+    val untyped = Part(inlineData = Blob(data = byteArrayOf(1, 2, 3)))
+    val response = FunctionResponse(name = "render_chart", response = mapOf("chart" to untyped))
+    val stored = Event(author = "agent", content = userMessage(Part(functionResponse = response)))
+    val reloaded = SessionJson.decodeEvent(SessionJson.encodeEvent(stored))
+
+    val json = LlmRequest(contents = listOfNotNull(reloaded.content)).toTracePayload().toString()
+
+    assertFalse("AQID" in json)
+    assertTrue("\"chart\":{\"inlineData\":{}}" in json)
+  }
+
+  @Test
+  fun withoutPartBytes_inlineDataKeyThatIsNotABlob_keepsItsData() {
+    val value = mapOf("inlineData" to mapOf("data" to mapOf("count" to 5)))
+
+    assertEquals(value, withoutPartBytes(value))
+  }
+
+  @Test
+  fun withoutPartBytes_functionResponseInALeftoverContent_leavesOutItsMediaBytes() {
+    val reply = Content(parts = listOf(Part(functionResponse = renderedChart(inlineChart))))
+
+    val stripped = withoutPartBytes(mapOf("reply" to reply)) as Map<*, *>
+
+    val media =
+      checkNotNull((stripped["reply"] as Content).parts.single().functionResponse).parts.single()
+    assertEquals(null, media.inlineData?.data)
+    assertEquals(inlineChart.inlineData?.mimeType, media.inlineData?.mimeType)
+  }
+
+  @Test
   fun liveHistory_functionResponseMedia_leavesOutInlineBytes() {
     val history = userMessage(Part(functionResponse = renderedChart(inlineChart, fileChart)))
 
@@ -193,6 +246,18 @@ class TracePayloadSerializationTest {
     assertEquals(
       "{\"result\":{\"temp\":20,\"unit\":\"C\"},\"tags\":[\"a\",\"b\"]}",
       anyToJsonElement(response).toString(),
+    )
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun toolResponse_partLeftInIt_serializesInItsWireForm() {
+    val untyped = Part(fileData = FileData(fileUri = "gs://b/c"))
+
+    // Compared as a result, so a part with no JSON form fails this assertion instead of throwing.
+    assertEquals(
+      Result.success("{\"result\":{\"fileData\":{\"fileUri\":\"gs://b/c\"}}}"),
+      runCatching { anyToJsonElement(mapOf("result" to untyped)).toString() },
     )
   }
 

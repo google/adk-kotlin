@@ -25,6 +25,7 @@ import com.google.adk.kt.auth.revealsSecrets
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionResponsePart
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
 import com.google.genai.kotlin.types.ByteArrayAsBase64Serializer
 import com.google.genai.kotlin.types.DurationStringSerializer
@@ -101,9 +102,9 @@ internal object AnySerializer : KSerializer<Any> {
 }
 
 /**
- * Returns the JSON form of [value], a JSON-native value, [Content], [Schema], or a typed credential
- * or secret written without its secrets. Throws [IllegalArgumentException] for a value with no JSON
- * form.
+ * Returns the JSON form of [value], a JSON-native value, [Content], [Part], [Schema], or a typed
+ * credential or secret written without its secrets. Throws [IllegalArgumentException] for a value
+ * with no JSON form.
  */
 @FrameworkInternalApi
 fun anyToJsonElement(value: Any?): JsonElement = anyToJsonElement(value, adkJson)
@@ -149,6 +150,8 @@ internal fun anyToJsonElement(
     is List<*> -> JsonArray(value.map { anyToJsonElement(it, json, onUnsupported) })
     // A framework value in workflow outputs, written in its wire form as in Event.content.
     is Content -> json.encodeToJsonElement(Content.serializer(), value)
+    // A part left in a tool result, such as one whose media has no MIME type.
+    is Part -> json.encodeToJsonElement(Part.serializer(), value)
     // A schema nested in an `Any` field, such as `Schema.additionalProperties`.
     is Schema -> json.encodeToJsonElement(Schema.serializer(), value)
     else -> json.encodeCredentialOrNull(value) ?: onUnsupported(value)

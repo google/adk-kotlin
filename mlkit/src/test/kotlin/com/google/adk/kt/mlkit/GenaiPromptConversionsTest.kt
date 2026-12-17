@@ -20,6 +20,7 @@ package com.google.adk.kt.mlkit
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.core.net.toUri
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -37,6 +38,9 @@ import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall as AdkFunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart as AdkFunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
 import com.google.adk.kt.types.GoogleSearch
 import com.google.adk.kt.types.Part
@@ -67,6 +71,7 @@ import org.junit.Before
 import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.shadows.ShadowLog
 
 /**
  * Tests for the ML Kit request/response conversions: per-turn roles, text, images, config, tools,
@@ -956,6 +961,71 @@ class GenaiPromptConversionsTest {
     assertThat(frPart.id).isEqualTo("call_id_123")
     assertThat(frPart.response["result"]).isEqualTo("success")
     assertThat(frPart.response["code"]).isEqualTo(200)
+  }
+
+  @Test
+  fun toGenerateContentRequest_functionResponseWithMedia_convertsAndWarnsOnce() {
+    fun requestWith(response: FunctionResponse) =
+      LlmRequest(
+        contents = listOf(Content(role = "user", parts = listOf(Part(functionResponse = response))))
+      )
+    fun warnings() =
+      ShadowLog.getLogsForTag("GenaiPromptConversions")
+        .filter { it.type == Log.WARN }
+        .map { it.msg }
+
+    val inlineResponse =
+      FunctionResponse(
+        name = "chart_tool",
+        response = mapOf("title" to "Q4"),
+        parts =
+          listOf(
+            AdkFunctionResponsePart(
+              inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1))
+            )
+          ),
+      )
+    val fileResponse =
+      FunctionResponse(
+        name = "doc_tool",
+        parts =
+          listOf(
+            AdkFunctionResponsePart(
+              fileData =
+                FunctionResponseFileData(
+                  mimeType = "application/pdf",
+                  fileUri = "gs://bucket/doc.pdf",
+                )
+            )
+          ),
+      )
+
+    GenaiPromptConversions.warnedToolResponseMedia.set(false)
+    ShadowLog.clear()
+    try {
+      val plain =
+        requestWith(FunctionResponse(name = "plain_tool", response = mapOf("ok" to true)))
+          .toGenerateContentRequest()
+      assertThat(plain.contents).hasSize(1)
+      assertThat(warnings()).isEmpty()
+
+      val converted =
+        requestWith(inlineResponse).toGenerateContentRequest().contents.single().parts.single()
+      val frPart = assertIs<FunctionResponsePart>(converted)
+      assertThat(frPart.name).isEqualTo("chart_tool")
+      assertThat(frPart.response).containsExactly("title", "Q4")
+      val second = requestWith(fileResponse).toGenerateContentRequest()
+      assertThat(second.contents).hasSize(1)
+      assertThat(warnings()).containsExactly("ML Kit drops media attached to function responses.")
+
+      GenaiPromptConversions.warnedToolResponseMedia.set(false)
+      ShadowLog.clear()
+      val fileOnly = requestWith(fileResponse).toGenerateContentRequest()
+      assertThat(fileOnly.contents).hasSize(1)
+      assertThat(warnings()).containsExactly("ML Kit drops media attached to function responses.")
+    } finally {
+      GenaiPromptConversions.warnedToolResponseMedia.set(false)
+    }
   }
 
   /** A function response without declared tools or a function call still selects native roles. */

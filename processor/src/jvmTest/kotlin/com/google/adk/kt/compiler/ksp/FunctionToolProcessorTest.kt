@@ -49,8 +49,10 @@ import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Behavior
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseScheduling
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Type
 import com.google.common.truth.Truth.assertThat
 import java.util.concurrent.CompletableFuture
@@ -717,6 +719,45 @@ class FunctionToolProcessorTest {
   @Test
   fun declaration_toolReturningAFlowOfFunctionResponses_declaresNoResponse() {
     assertThat(FlowResponsesTool().declaration()!!.response).isNull()
+  }
+
+  @Test
+  fun execute_toolReturningAPart_passesItThrough() {
+    runBlocking {
+      assertThat(RenderChartTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to chart))
+    }
+  }
+
+  @Test
+  fun execute_toolReturningAMapOfParts_passesThemThrough() {
+    runBlocking {
+      assertThat(RenderChartsTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to mapOf("first" to chart)))
+    }
+  }
+
+  @Test
+  fun execute_toolReturningADataClassWithAListOfParts_passesThemThrough() {
+    runBlocking {
+      assertThat(RenderReportTool().execute(createDummyContext(), emptyMap()))
+        .isEqualTo(mapOf("result" to mapOf("title" to "Revenue", "charts" to listOf(chart))))
+    }
+  }
+
+  @Test
+  fun declaration_toolReturningAPart_declaresNoResponse() {
+    assertThat(RenderChartTool().declaration()!!.response).isNull()
+  }
+
+  @Test
+  fun declaration_toolReturningAMapOfParts_declaresNoResponse() {
+    assertThat(RenderChartsTool().declaration()!!.response).isNull()
+  }
+
+  @Test
+  fun declaration_toolReturningADataClassWithAListOfParts_declaresNoResponse() {
+    assertThat(RenderReportTool().declaration()!!.response).isNull()
   }
 
   @Test
@@ -1469,3 +1510,13 @@ class SingleResultFixtures {
 
   @Tool fun nullableResponse(): FunctionResponse? = null
 }
+
+private val chart = Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))
+
+@Tool internal fun renderChart(): Part = chart
+
+@Tool internal fun renderCharts(): Map<String, Part> = mapOf("first" to chart)
+
+internal data class Report(val title: String, val charts: List<Part>)
+
+@Tool internal fun renderReport(): Report = Report("Revenue", listOf(chart))

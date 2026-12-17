@@ -43,9 +43,13 @@ import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testToolContext
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Behavior
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
@@ -67,6 +71,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -131,6 +136,8 @@ private class OutputNode(override val name: String, private val output: (Any?) -
 
   override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flowOf(output(nodeInput))
 }
+
+private val chart = Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1, 2, 3)))
 
 /** Asserts that [result] is the error answer for arguments that fail validation. */
 private fun assertValidationError(result: Any) {
@@ -503,6 +510,42 @@ class NodeToolTest {
 
     assertEquals(mapOf("id" to "user_123", "role" to "admin"), result)
   }
+
+  @Test
+  fun agentCall_nodeOutputsMediaAndSkipsSummarization_sendsItAsPartsAndTheRestAsText() =
+    runBlocking {
+      val last = lastEventOfNodeSkippingSummary(mapOf("charts" to listOf(chart), "caption" to "up"))
+
+      val media = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+      assertEquals(
+        listOf(FunctionResponsePart(inlineData = media)),
+        last.functionResponses().single().parts,
+      )
+      assertEquals(
+        listOf("""{"caption":"up"}"""),
+        last.content?.parts.orEmpty().mapNotNull { it.text },
+      )
+    }
+
+  @Test
+  fun agentCall_nodeOutputsOnlyMediaAndSkipsSummarization_addsNoText() = runBlocking {
+    val last = lastEventOfNodeSkippingSummary(chart)
+
+    assertEquals(emptyList(), last.content?.parts.orEmpty().mapNotNull { it.text })
+  }
+
+  @Test
+  fun agentCall_nodeOutputsUntypedMediaAndSkipsSummarization_leavesItsBytesOutOfTheText() =
+    runBlocking {
+      val untyped = Part(inlineData = Blob(data = byteArrayOf(1, 2, 3)))
+
+      val last = lastEventOfNodeSkippingSummary(mapOf("raw" to untyped))
+
+      assertEquals(
+        listOf("""{"raw":{"inlineData":{}}}"""),
+        last.content?.parts.orEmpty().mapNotNull { it.text },
+      )
+    }
 
   @Test
   fun run_noOutput_answersWithNullResult() = runBlocking {
@@ -1496,6 +1539,22 @@ class NodeToolTest {
   /** Runs one turn of an agent whose model first returns [firstResponse], then [DONE]. */
   private suspend fun runAgent(tool: NodeTool, firstResponse: LlmResponse): List<Event> =
     runRoot(agent(tool, firstResponse))
+
+  /** The last event of a turn where the model calls a node that skips summarization. */
+  private suspend fun lastEventOfNodeSkippingSummary(output: Any): Event {
+    val render =
+      object : Node {
+        override val name = "render"
+        override val inputSchema = Schema(type = Type.STRING)
+
+        override fun runNode(context: Context, nodeInput: Any?) = flow {
+          context.actions.skipSummarization = true
+          emit(output)
+        }
+      }
+    val call = modelFunctionCallResponse("render", mapOf("request" to "x"))
+    return runAgent(NodeTool(render), call).last()
+  }
 
   /** Runs one turn of an app whose root node is [root] and returns its events. */
   private suspend fun runRoot(root: Node, message: String = "go"): List<Event> =

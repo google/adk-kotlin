@@ -48,6 +48,7 @@ import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.MonotonicTimestampSessionService
 import com.google.adk.kt.testing.compactionEvent
 import com.google.adk.kt.testing.modelFunctionCall
+import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.simplifyEvents
 import com.google.adk.kt.testing.userFunctionResponse
@@ -56,9 +57,12 @@ import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.NodeTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.tools.Toolset
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -732,6 +736,37 @@ class InMemoryRunnerTest {
         }
       )
       .isTrue()
+  }
+
+  @Test
+  fun runAsync_toolReturnsMedia_sendsItToTheModelAsFunctionResponseParts(): Unit = runBlocking {
+    val chart = Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1, 2, 3)))
+    val replies =
+      listOf(
+        modelFunctionCallResponse("render", id = "c1"),
+        LlmResponse(content = modelMessage("ok")),
+      )
+    val requests = mutableListOf<LlmRequest>()
+    val model =
+      DummyModel(name = "model") { request ->
+        requests += request
+        flowOf(replies[requests.size - 1])
+      }
+    val tool = DummyTool(name = "render", declares = true) { _, _ -> chart }
+    val runner =
+      InMemoryRunner(agent = LlmAgent(name = "agent", model = model, tools = listOf(tool)))
+
+    val unused =
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userMessage("draw")).toList()
+
+    val sent = requests.last().contents.last().parts.single().functionResponse
+    assertThat(sent?.parts)
+      .containsExactly(
+        FunctionResponsePart(
+          inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+        )
+      )
+    assertThat(sent?.response).isEmpty()
   }
 
   @Test

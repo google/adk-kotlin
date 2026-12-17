@@ -24,9 +24,13 @@ import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling.INTERRUPT
 import com.google.adk.kt.types.FunctionResponseScheduling.SILENT
 import com.google.adk.kt.types.FunctionResponseScheduling.WHEN_IDLE
@@ -51,6 +55,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -122,6 +127,24 @@ class LiveStreamingToolsTest {
         rest()
       }
     }
+
+  private val chart = Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1, 2, 3)))
+  private val chartMedia =
+    FunctionResponsePart(
+      inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+    )
+
+  /** The answer a [ScheduledTool] streaming [value] for call `c1` sends the model. */
+  private suspend fun relayed(value: Any): FunctionResponse {
+    val queue = LiveRequestQueue()
+    val tools = LiveStreamingTools(queue, "agent", "invocation", currentCoroutineContext())
+    return try {
+      tools.startStream(ScheduledTool { flowOf(value) }, "c1")
+      queue.nextAnswers(1).single()
+    } finally {
+      withContext(NonCancellable) { tools.close() }
+    }
+  }
 
   @Test
   fun onAnswersQueued_handingOver_neverStartsTheStream() {
@@ -1062,6 +1085,50 @@ class LiveStreamingToolsTest {
         .inOrder()
     }
   }
+
+  @Test
+  fun relay_functionResponseValueWithMedia_movesItIntoPartsAndKeepsItsScheduling(): Unit =
+    runBlocking {
+      val value =
+        FunctionResponse(
+          name = "other",
+          response = mapOf("caption" to "a chart", "image" to chart),
+          scheduling = SILENT,
+        )
+
+      assertThat(relayed(value))
+        .isEqualTo(
+          FunctionResponse(
+            name = "monitor",
+            response = mapOf("caption" to "a chart"),
+            id = "c1",
+            scheduling = SILENT,
+            parts = listOf(chartMedia),
+          )
+        )
+    }
+
+  @Test
+  fun relay_valueIsAResultWrappedMediaPart_sendsItAsAPart(): Unit = runBlocking {
+    // What a `@Tool` returning `Flow<Part>` emits.
+    val answer = relayed(mapOf(BaseTool.RESULT_KEY to chart))
+
+    assertThat(answer.parts).containsExactly(chartMedia)
+    assertThat(answer.response).isEmpty()
+  }
+
+  @Test
+  fun relay_functionResponseValueWithParts_sendsThemBeforeTheMediaInItsPayload(): Unit =
+    runBlocking {
+      val own =
+        FunctionResponsePart(
+          fileData = FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://b/a")
+        )
+      val value =
+        FunctionResponse(name = "other", response = mapOf("image" to chart), parts = listOf(own))
+
+      assertThat(relayed(value).parts).containsExactly(own, chartMedia).inOrder()
+    }
 
   @Test
   fun relay_streamFails_errorAnswerCarriesTheToolsScheduling() {

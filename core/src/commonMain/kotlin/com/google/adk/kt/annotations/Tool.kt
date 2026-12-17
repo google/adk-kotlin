@@ -26,12 +26,15 @@ import com.google.adk.kt.types.FunctionResponseScheduling
  * The generated wrapper converts the function's return value into a JSON-native [Map]: data
  * classes, enums, lists, maps, and nested structures are translated at compile time. A function may
  * therefore return a data class directly, unlike a hand-written [com.google.adk.kt.tools.BaseTool],
- * whose result must already be JSON-native. Returning a [com.google.adk.kt.types.FunctionResponse]
- * directly from a non-streaming tool unwraps its payload map and per-call `scheduling`. On JVM and
- * Android, a method may also return a `CompletionStage<T>` (such as `CompletableFuture<T>`) or a
- * `@SingleResult` `Publisher<T>` to run non-streaming and persist its final `FunctionResponse` (a
- * `FunctionResponse` passes through; `null`/`Unit`/`Void` maps to `Unit`; other values wrap under
- * [com.google.adk.kt.tools.BaseTool.RESULT_KEY]). It may also return a
+ * whose result must already be JSON-native. A returned `Part` with inline data or a file URI and a
+ * MIME type, also from inside the returned list, map or data class or one level inside it, reaches
+ * the model as media if the model's backend can send it. A deeper `Part` stays in the response.
+ * Returning a [com.google.adk.kt.types.FunctionResponse] directly from a non-streaming tool unwraps
+ * its payload map, per-call `scheduling` and `parts`, which go ahead of any media found. On JVM
+ * and Android, a method may also return a `CompletionStage<T>` (such as `CompletableFuture<T>`) or
+ * a `@SingleResult` `Publisher<T>` to run non-streaming and persist its final `FunctionResponse`
+ * (a `FunctionResponse` passes through; `null`/`Unit`/`Void` maps to `Unit`; other values wrap
+ * under [com.google.adk.kt.tools.BaseTool.RESULT_KEY]). It may also return a
  * [kotlinx.coroutines.flow.Flow] or a streaming Reactive Streams `Publisher`; a `Flow` or
  * `Publisher` of `Event`, `FunctionResponse` (whose `scheduling`, when set, overrides
  * [responseScheduling] for that value) or `Any` passes its values through unconverted. A connected

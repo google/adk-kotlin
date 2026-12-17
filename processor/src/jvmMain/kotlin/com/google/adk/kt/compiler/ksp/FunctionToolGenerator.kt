@@ -26,6 +26,7 @@ import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import com.google.devtools.ksp.findActualType
@@ -915,6 +916,8 @@ internal class FunctionToolGenerator(
     val result =
       when {
         typeName in PRIMITIVE_OR_STRING_QUALIFIED_NAMES -> valueExpr
+        // Passed through, so the runtime can send its media beside the response.
+        typeName == PART_QUALIFIED_NAME -> valueExpr
         typeDeclaration?.classKind == ClassKind.ENUM_CLASS ->
           if (type.isMarkedNullable) "${valueExpr}?.name" else "${valueExpr}.name"
         typeName in LIST_QUALIFIED_NAMES -> {
@@ -1187,7 +1190,8 @@ internal class FunctionToolGenerator(
    * element type of a returned [FLOW], `CompletionStage`, or `@SingleResult Publisher`), leaving
    * `result` optional. Returns `null` when the shape is unknown or passed through directly: `Unit`,
    * `Void`, `FunctionResponse`, a long-running tool, an async `Any`, a stream of
-   * `Event`/`FunctionResponse`/`Any`, or a type that [describesFaithfully] rejects.
+   * `Event`/`FunctionResponse`/`Any`, a type that can hold a `Part`, or a type that
+   * [describesFaithfully] rejects.
    */
   private fun buildResponseSchema(
     function: KSFunctionDeclaration,
@@ -1220,6 +1224,7 @@ internal class FunctionToolGenerator(
     ) {
       return null
     }
+    if (holdsPart(returnType, mutableSetOf())) return null
     if (!describesFaithfully(returnType, mutableSetOf())) return null
 
     val resultSchema =
@@ -1262,6 +1267,26 @@ internal class FunctionToolGenerator(
         }
       }
       else -> true
+    }
+  }
+
+  /** Whether [type] can hold a `Part`, whose media the runtime moves out of the response. */
+  private fun holdsPart(type: KSType, visited: MutableSet<String>): Boolean {
+    val qualifiedName = type.declaration.qualifiedName?.asString()
+    val typeDeclaration = type.declaration as? KSClassDeclaration
+    return when {
+      qualifiedName == PART_QUALIFIED_NAME -> true
+      qualifiedName in LIST_QUALIFIED_NAMES || qualifiedName in MAP_QUALIFIED_NAMES ->
+        type.arguments.any { argument ->
+          argument.type?.resolve()?.let { holdsPart(it, visited) } == true
+        }
+      typeDeclaration?.isDataClass() == true -> {
+        if (qualifiedName != null && !visited.add(qualifiedName)) return false
+        typeDeclaration.primaryConstructor?.parameters.orEmpty().any {
+          holdsPart(it.type.resolve(), visited)
+        }
+      }
+      else -> false
     }
   }
 
@@ -1589,6 +1614,7 @@ internal class FunctionToolGenerator(
     private val ANY_QUALIFIED_NAME = Any::class.qualifiedName
     private val TOOL_ANNOTATION_QUALIFIED_NAME = ToolAnnotation::class.qualifiedName!!
     private val PARAM_ANNOTATION_QUALIFIED_NAME = ParamAnnotation::class.qualifiedName!!
+    private val PART_QUALIFIED_NAME = Part::class.qualifiedName
     // The source text of a "\n" literal; `%S` would render a newline as a multi-line raw string.
     private const val NEWLINE_LITERAL = "\"\\n\""
     // Where generated code reads a top-level argument; nested fields read their parent's raw map.

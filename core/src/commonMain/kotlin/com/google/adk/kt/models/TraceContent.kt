@@ -27,15 +27,53 @@ internal fun Part.withoutThoughtSignature(): Part =
   if (thoughtSignature == null) this else copy(thoughtSignature = null)
 
 /**
- * Returns this part with the bytes left out of its function response's inline media, so a span
- * never carries raw media.
+ * Returns this part with the bytes left out of its function response's inline media, including a
+ * [Part] left in its `response`, so a span never carries raw media.
  */
 internal fun Part.withoutFunctionResponseBytes(): Part {
   val response = functionResponse ?: return this
-  if (response.parts.none { it.inlineData != null }) return this
-  val stripped = response.parts.map { it.copy(inlineData = it.inlineData?.copy(data = null)) }
-  return copy(functionResponse = response.copy(parts = stripped))
+  return copy(
+    functionResponse =
+      response.copy(
+        response = response.response.withoutPartBytes(),
+        parts = response.parts.map { it.copy(inlineData = it.inlineData?.copy(data = null)) },
+      )
+  )
 }
+
+/**
+ * Returns [value] with the bytes left out of each [Part] in it, alone or in a [Content], map or
+ * list, at any depth, and without `data` in a blob's wire form, as a reloaded session holds it. A
+ * tool result can keep a part whose media did not move into the function response's parts, such
+ * as one with no MIME type.
+ */
+internal fun withoutPartBytes(value: Any?): Any? =
+  when (value) {
+    is Part -> value.withoutInlineBytes()
+    is Content -> value.copy(parts = value.parts.map { it.withoutInlineBytes() })
+    is Map<*, *> -> value.withoutPartBytes()
+    is List<*> -> value.map(::withoutPartBytes)
+    else -> value
+  }
+
+private fun <K> Map<K, *>.withoutPartBytes(): Map<K, Any?> = mapValues { (key, entry) ->
+  val blob = if (key is String && key in INLINE_DATA_KEYS) entry.asBlobWireForm() else null
+  blob?.filterKeys { it != "data" } ?: withoutPartBytes(entry)
+}
+
+/** The keys a part's wire form holds its inline media under, in either JSON naming. */
+private val INLINE_DATA_KEYS = setOf("inlineData", "inline_data")
+
+private val BLOB_WIRE_KEYS = setOf("data", "mimeType", "mime_type", "displayName", "display_name")
+
+/** This value if it is a blob's wire form with encoded bytes, else null. */
+private fun Any?.asBlobWireForm(): Map<*, *>? =
+  (this as? Map<*, *>)?.takeIf { map ->
+    map["data"] is String && map.all { (k, v) -> k in BLOB_WIRE_KEYS && (v == null || v is String) }
+  }
+
+private fun Part.withoutInlineBytes(): Part =
+  copy(inlineData = inlineData?.copy(data = null)).withoutFunctionResponseBytes()
 
 /**
  * Returns this content with each inline media part replaced by its MIME type and byte count, and

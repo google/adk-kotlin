@@ -49,6 +49,7 @@ import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Behavior
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
@@ -144,6 +145,17 @@ class Fixture {
 
   @Tool(description = "Echoes the text back in a map.")
   fun echo(@Param(name = "text") text: String): Map<String, String> = mapOf("text" to text)
+
+  @Tool(description = "Renders two charts.")
+  fun renderCharts(): Map<String, Any> =
+    mapOf(
+      "images" to
+        listOf(
+          Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))),
+          Part(inlineData = Blob(mimeType = "image/jpeg", data = byteArrayOf(2))),
+        ),
+      "summary" to "two charts",
+    )
 
   @Tool(description = "Reads session state.")
   fun readState(context: ToolContext): String {
@@ -542,6 +554,32 @@ class ReflectiveToolsTest {
       mapOf("result" to "ordered pizza"),
       resumed.flatMap { it.functionResponses() }.first { it.name == "placeOrder" }.response,
     )
+  }
+
+  @Test
+  fun runAsync_methodReturningAMapWithAListOfParts_sendsThemAsMedia(): Unit = runBlocking {
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model =
+          DummyModel.createSequential(
+            "model",
+            listOf(
+              modelFunctionCallResponse("renderCharts", id = "c1"),
+              LlmResponse(content = modelMessage("done")),
+            ),
+          ),
+        tools = listOf(ReflectiveTools.fromMethod(fixture, "renderCharts")),
+      )
+
+    val runner = InMemoryRunner(agent = agent)
+
+    val events =
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userMessage("draw")).toList()
+
+    val answer = events.flatMap { it.functionResponses() }.single()
+    assertEquals(mapOf("result" to mapOf("summary" to "two charts")), answer.response)
+    assertEquals(listOf("image/png", "image/jpeg"), answer.parts.map { it.inlineData?.mimeType })
   }
 
   @Test

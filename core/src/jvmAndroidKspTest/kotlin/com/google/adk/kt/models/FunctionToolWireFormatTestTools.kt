@@ -17,6 +17,8 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.annotations.Tool
+import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.Part
 
 // `@Tool` fixtures shared by the `jvmAndroidKspTest` tests; the KSP `FunctionToolGenerator` emits a
 // `<Name>Tool` `FunctionTool` subclass for each, built in a per-backend library.
@@ -107,4 +109,18 @@ fun returnsKitchenSink(): Map<String, Any?> =
     "tags" to listOf("alpha", "beta"),
     "items" to listOf(mapOf("id" to 1, "label" to "first"), mapOf("id" to 2, "label" to "second")),
     "scores" to mapOf("alice" to 100, "bob" to 87),
+  )
+
+@Tool
+fun renderChart(): Part = Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))
+
+@Tool
+fun renderCharts(): Map<String, Any> =
+  mapOf(
+    "images" to
+      listOf(
+        Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1))),
+        Part(inlineData = Blob(mimeType = "image/jpeg", data = byteArrayOf(2))),
+      ),
+    "summary" to "two charts",
   )

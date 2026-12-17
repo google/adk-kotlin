@@ -47,9 +47,14 @@ import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.tools.ToolContext
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseBlob
+import com.google.adk.kt.types.FunctionResponseFileData
+import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -2060,5 +2065,180 @@ class InvocationContextTest {
 
     assertTrue("wf@1/target@1" in data.cancelledNodePaths)
     assertEquals(listOf("1", "2"), listOf(first, second))
+  }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsAMediaPart_sendsItAsAPartWithAnEmptyResponse(): Unit =
+    runBlocking {
+      val answer = answerOfToolReturning(chart)
+
+      assertThat(answer.parts).containsExactly(chartMedia)
+      assertThat(answer.response).isEmpty()
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsMediaBesideData_keepsTheDataInTheResponse(): Unit =
+    runBlocking {
+      val answer = answerOfToolReturning(mapOf("chart" to chart, "summary" to "up 3%"))
+
+      assertThat(answer.parts).containsExactly(chartMedia)
+      assertThat(answer.response).containsExactly("summary", "up 3%")
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsAListOfMedia_sendsEachAsAPart(): Unit = runBlocking {
+    val answer = answerOfToolReturning(listOf(chart, photo, "two charts"))
+
+    assertThat(answer.parts).containsExactly(chartMedia, photoMedia).inOrder()
+    assertThat(answer.response).containsExactly(BaseTool.RESULT_KEY, listOf("two charts"))
+  }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsAFileReference_sendsItAsAPart(): Unit = runBlocking {
+    val file = FileData(mimeType = "image/png", fileUri = "gs://bucket/chart.png")
+
+    val answer = answerOfToolReturning(Part(fileData = file))
+
+    assertThat(answer.parts)
+      .containsExactly(
+        FunctionResponsePart(
+          fileData =
+            FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://bucket/chart.png")
+        )
+      )
+    assertThat(answer.response).isEmpty()
+  }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsMediaWithoutAMimeType_leavesItInTheResponse(): Unit =
+    runBlocking {
+      val untyped = Part(fileData = FileData(fileUri = "gs://bucket/chart"))
+      val untypedBytes = Part(inlineData = Blob(mimeType = "", data = byteArrayOf(9)))
+
+      val answer = answerOfToolReturning(listOf(untyped, untypedBytes, chart))
+
+      // The model could not tell how to read them, so only the typed part moves.
+      assertThat(answer.parts).containsExactly(chartMedia)
+      assertThat(answer.response)
+        .containsExactly(BaseTool.RESULT_KEY, listOf(untyped, untypedBytes))
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsMediaInAListUnderAKey_dropsTheEmptiedList(): Unit =
+    runBlocking {
+      val result = mapOf("images" to listOf(chart, photo), "summary" to "two charts")
+
+      val answer = answerOfToolReturning(result)
+
+      assertThat(answer.parts).containsExactly(chartMedia, photoMedia).inOrder()
+      assertThat(answer.response).containsExactly("summary", "two charts")
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsMediaBuriedTooDeep_leavesItInTheResponse(): Unit =
+    runBlocking {
+      val report = mapOf("charts" to mapOf("first" to chart))
+
+      val answer = answerOfToolReturning(mapOf("photo" to photo, "report" to report))
+
+      assertThat(answer.parts).containsExactly(photoMedia)
+      assertThat(answer.response).containsExactly("report", report)
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsAListOfMediaInAList_sendsEachAsAPart(): Unit =
+    runBlocking {
+      val answer = answerOfToolReturning(listOf(listOf(chart, photo), "x"))
+
+      assertThat(answer.parts).containsExactly(chartMedia, photoMedia).inOrder()
+      assertThat(answer.response).containsExactly(BaseTool.RESULT_KEY, listOf("x"))
+    }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsAMapHoldingOnlyResult_searchesItsValueOneLevelDeeper():
+    Unit = runBlocking {
+    val result = mapOf(BaseTool.RESULT_KEY to mapOf("report" to mapOf("chart" to chart)))
+
+    val answer = answerOfToolReturning(result)
+
+    // Searched as if its value were returned, so one level deeper than an ordinary map.
+    assertThat(answer.parts).containsExactly(chartMedia)
+    assertThat(answer.response).isEmpty()
+  }
+
+  @Test
+  fun executeSingleFunctionCall_afterToolCallbackRewritesAListOfMediaInAList_sendsTheNewMedia():
+    Unit = runBlocking {
+    var seen: Any? = null
+    val rewrite = AfterToolCallback { _, _, _, result ->
+      seen = result[BaseTool.RESULT_KEY]
+      mapOf(BaseTool.RESULT_KEY to listOf(listOf(photo), "rewritten"))
+    }
+    val agent =
+      LlmAgent(name = "agent", model = DummyModel("model"), afterToolCallbacks = listOf(rewrite))
+
+    val answer = answerOfToolReturning(listOf(listOf(chart), "x"), agent)
+
+    // The callback gets the media still in place, under the key a list result is wrapped in.
+    assertThat(seen).isEqualTo(listOf(listOf(chart), "x"))
+    assertThat(answer.parts).containsExactly(photoMedia)
+    assertThat(answer.response).containsExactly(BaseTool.RESULT_KEY, listOf("rewritten"))
+  }
+
+  @Test
+  fun executeSingleFunctionCall_unknownToolName_errorCallbackRecoversWithMedia_sendsItAsAPart():
+    Unit = runBlocking {
+    val recover = OnToolErrorCallback { _, _, _, _ ->
+      CallbackChoice.Break(mapOf("chart" to chart))
+    }
+
+    val answer = checkNotNull(executeUnknownTool(emptyMap(), recover)).functionResponses().single()
+
+    assertThat(answer.parts).containsExactly(chartMedia)
+    assertThat(answer.response).isEmpty()
+  }
+
+  @Test
+  fun executeSingleFunctionCall_toolReturnsAFunctionResponseWithParts_sendsThemBeforeItsMedia():
+    Unit = runBlocking {
+    val own =
+      FunctionResponsePart(
+        fileData = FunctionResponseFileData(mimeType = "image/png", fileUri = "gs://b/a")
+      )
+    val returned =
+      FunctionResponse(name = "other", response = mapOf("chart" to chart), parts = listOf(own))
+
+    val answer = answerOfToolReturning(returned)
+
+    assertThat(answer.parts).containsExactly(own, chartMedia).inOrder()
+    assertThat(answer.response).isEmpty()
+  }
+
+  /** The function response to a call to a tool returning [result], run by [agent]. */
+  private suspend fun answerOfToolReturning(
+    result: Any,
+    agent: LlmAgent = LlmAgent(name = "agent", model = DummyModel("model")),
+  ): FunctionResponse {
+    val tool = DummyTool(name = "render") { _, _ -> result }
+    val event =
+      testInvocationContext(agent = agent)
+        .executeSingleFunctionCall(
+          FunctionCall(name = "render", id = "c1"),
+          mapOf("render" to tool),
+        )
+    return checkNotNull(event).functionResponses().single()
+  }
+
+  private companion object {
+    val chart = Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1, 2, 3)))
+    val photo = Part(inlineData = Blob(mimeType = "image/jpeg", data = byteArrayOf(4)))
+    val chartMedia =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/png", data = byteArrayOf(1, 2, 3))
+      )
+    val photoMedia =
+      FunctionResponsePart(
+        inlineData = FunctionResponseBlob(mimeType = "image/jpeg", data = byteArrayOf(4))
+      )
   }
 }

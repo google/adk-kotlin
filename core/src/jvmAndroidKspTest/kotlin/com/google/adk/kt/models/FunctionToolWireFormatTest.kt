@@ -24,6 +24,7 @@ import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.tools.FunctionTool
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.toGenaiSdk
+import com.google.genai.kotlin.types.FunctionResponse as GenAiFunctionResponse
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlinx.coroutines.flow.Flow
@@ -340,18 +341,55 @@ class FunctionToolWireFormatTest {
     )
   }
 
+  @Test
+  fun toolReturningAPart_sendsItAsMediaWithAnEmptyResponse(): Unit = runBlocking {
+    val functionResponse = wireFunctionResponse(RenderChartTool())
+
+    assertEquals(JsonObject(emptyMap()), JsonObject(functionResponse.response ?: emptyMap()))
+    assertEquals(listOf("image/png"), functionResponse.parts?.map { it.inlineData?.mimeType })
+  }
+
+  @Test
+  fun toolReturningAMapWithAListOfParts_sendsThePartsAsMedia(): Unit = runBlocking {
+    val functionResponse = wireFunctionResponse(RenderChartsTool())
+
+    assertEquals(
+      Json.parseToJsonElement("""{"result":{"summary":"two charts"}}"""),
+      JsonObject(functionResponse.response ?: emptyMap()),
+    )
+    assertEquals(
+      listOf("image/png", "image/jpeg"),
+      functionResponse.parts?.map { it.inlineData?.mimeType },
+    )
+  }
+
   // -- Helpers -----------------------------------------------------------------------------------
 
   /**
-   * Calls [tool] with [args] through the runtime's function-call path, converts the resulting
-   * function response through the real ADK -> GenAI SDK converter, and asserts the converted
-   * `functionResponse` (name, id, and the `JsonElement` response map) matches [expected].
+   * Asserts that [tool]'s wire response to [args] has its name, id and the [expected] response map.
    */
   private suspend fun assertWireResponse(
     tool: FunctionTool,
     args: Map<String, Any?> = emptyMap(),
     expected: String,
   ) {
+    val functionResponse = wireFunctionResponse(tool, args)
+    assertEquals(tool.name, functionResponse.name)
+    assertEquals("${tool.name}-call", functionResponse.id)
+    assertEquals(
+      Json.parseToJsonElement(expected),
+      JsonObject(functionResponse.response ?: emptyMap()),
+    )
+  }
+
+  /**
+   * Calls [tool] with [args] through the runtime's function-call path and returns the function
+   * response converted through the real ADK -> GenAI SDK converter.
+   */
+  private suspend fun wireFunctionResponse(
+    tool: FunctionTool,
+    args: Map<String, Any?> = emptyMap(),
+  ): GenAiFunctionResponse {
     val event =
       checkNotNull(
         dummyInvocationContext()
@@ -360,15 +398,7 @@ class FunctionToolWireFormatTest {
             mapOf(tool.name to tool),
           )
       )
-    val genaiContent = checkNotNull(event.content).toGenaiSdk()
-
-    val functionResponse = genaiContent.parts!!.single().functionResponse!!
-    assertEquals(tool.name, functionResponse.name)
-    assertEquals("${tool.name}-call", functionResponse.id)
-    assertEquals(
-      Json.parseToJsonElement(expected),
-      JsonObject(functionResponse.response ?: emptyMap()),
-    )
+    return checkNotNull(event.content).toGenaiSdk().parts!!.single().functionResponse!!
   }
 
   /** The JSON of a response that carries only [message] as its error. */

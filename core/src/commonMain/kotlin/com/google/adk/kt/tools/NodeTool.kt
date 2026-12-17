@@ -28,6 +28,7 @@ import com.google.adk.kt.serialization.jsonElementToAny
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponseScheduling
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import com.google.adk.kt.workflow.BranchPath
@@ -134,10 +135,22 @@ constructor(
       } catch (e: NodeInputValidationException) {
         return InternalToolHelpers.argumentValidationError(name, e.message)
       }
-    // A tool result must be plain JSON, so any Content or JsonElement in the output is converted.
-    val output = jsonElementToAny(anyToJsonElement(runNodeInToolContext(nodeInput, context)))
+    val output = plainJsonKeepingParts(runNodeInToolContext(nodeInput, context))
     return output ?: mapOf(RESULT_KEY to null)
   }
+
+  /**
+   * Returns [value] as plain JSON, as a tool result must be, but keeps each [Part] in it, so its
+   * media can move into the function response's parts.
+   */
+  @OptIn(FrameworkInternalApi::class)
+  private fun plainJsonKeepingParts(value: Any?): Any? =
+    when (value) {
+      is Part -> value
+      is Map<*, *> -> value.entries.associate { (k, v) -> k.toString() to plainJsonKeepingParts(v) }
+      is List<*> -> value.map(::plainJsonKeepingParts)
+      else -> jsonElementToAny(anyToJsonElement(value))
+    }
 
   override fun detectErrorInResponse(response: Any?): String? =
     InternalToolHelpers.errorEntryFailure(response)

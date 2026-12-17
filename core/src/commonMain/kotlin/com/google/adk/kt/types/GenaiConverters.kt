@@ -116,6 +116,8 @@ internal fun Any?.toJsonElement(): JsonElement =
       JsonObject(this.entries.associate { (k, v) -> k.toString() to v.toJsonElement() })
     is Iterable<*> -> JsonArray(this.map { it.toJsonElement() })
     is Array<*> -> JsonArray(this.map { it.toJsonElement() })
+    // A part left in a tool result, in the wire form sessions and traces write.
+    is Part -> adkJson.encodeToJsonElement(Part.serializer(), this)
     // Edge-case fallback for a custom object arriving as erased `Any`; KSP `@Tool`s don't reach
     // here (data-class returns are decomposed to maps). Best-effort via the platform [Json].
     else ->

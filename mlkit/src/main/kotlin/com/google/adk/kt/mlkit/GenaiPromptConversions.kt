@@ -25,6 +25,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall as AdkFunctionCall
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
@@ -47,6 +48,7 @@ import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.schema.tools.FunctionDeclaration as MlKitFunctionDeclaration
 import com.google.mlkit.genai.schema.tools.FunctionSchema as MlKitFunctionSchema
 import com.google.mlkit.genai.schema.tools.FunctionType
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Separator between grouped text segments and system-instruction parts. */
 internal const val instructionSeparator = "\n\n"
@@ -77,6 +79,9 @@ internal fun LlmRequest.systemInstructionText(): String? =
 /** Utility functions for converting between ADK and ML Kit request and response formats. */
 internal object GenaiPromptConversions {
   private val logger = LoggerFactory.getLogger(GenaiPromptConversions::class)
+
+  // History is converted again on every request, so dropped tool media is reported once.
+  internal val warnedToolResponseMedia = AtomicBoolean()
 
   /**
    * Guidance prepended to the system instruction for multi-turn requests that carry role markers.
@@ -220,6 +225,7 @@ internal object GenaiPromptConversions {
         part.toImagePartOrNull()
           ?: functionCall?.let { FunctionCallPart(it.toMlKit()) }
           ?: functionResponse?.let {
+            warnIfDropsMedia(it)
             FunctionResponsePart(id = it.id, name = it.name, response = it.response)
           }
           ?: continue
@@ -234,6 +240,14 @@ internal object GenaiPromptConversions {
     flushText()
 
     return if (addedPart) builder.build() else null
+  }
+
+  /** Warns once that the media a tool response carries is not sent. */
+  private fun warnIfDropsMedia(response: FunctionResponse) {
+    if (response.parts.none { it.inlineData != null || it.fileData != null }) return
+    if (warnedToolResponseMedia.compareAndSet(false, true)) {
+      logger.warn { "ML Kit drops media attached to function responses." }
+    }
   }
 
   /** This turn's native ML Kit role; ML Kit has no system role for history, so it gets `user`. */

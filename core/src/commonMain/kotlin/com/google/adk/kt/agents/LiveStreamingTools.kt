@@ -79,11 +79,15 @@ private const val ERROR_KEY = "error"
 /**
  * Wraps [value] in a user [Content] carrying a [FunctionResponse] for [tool] and [callId], with the
  * tool's [BaseTool.responseScheduling]. `Unit` becomes `{"result": null}`, and a [FunctionResponse]
- * [value] contributes its payload and, when set, its own scheduling; its name and id are replaced,
- * since the call it answers is not the tool's to choose.
+ * [value] contributes its payload, its parts and, when set, its own scheduling; its name and id are
+ * replaced, since the call it answers is not the tool's to choose. Media in the payload joins the
+ * parts.
  */
 private fun functionResponseContent(tool: BaseTool, callId: String, value: Any?): Content {
+  val yielded = value as? FunctionResponse
   val payload = unwrapToolResult(value)
+  // Taken out after the unwrap, so media in a yielded FunctionResponse's payload is found too.
+  val media = extractMediaParts(payload.takeUnless { it === Unit })
   return Content(
     role = Role.USER,
     parts =
@@ -92,9 +96,10 @@ private fun functionResponseContent(tool: BaseTool, callId: String, value: Any?)
           functionResponse =
             FunctionResponse(
               name = tool.name,
-              response = toFinalResponseMap(payload.takeUnless { it === Unit }),
+              response = toFinalResponseMap(media.remaining),
               id = callId,
-              scheduling = (value as? FunctionResponse)?.scheduling ?: tool.responseScheduling,
+              scheduling = yielded?.scheduling ?: tool.responseScheduling,
+              parts = yielded?.parts.orEmpty() + media.parts,
             )
         )
       ),
