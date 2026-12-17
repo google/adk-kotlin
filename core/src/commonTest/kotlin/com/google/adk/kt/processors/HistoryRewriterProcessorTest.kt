@@ -43,7 +43,6 @@ import com.google.adk.kt.workflow.NodeInfo
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -1372,6 +1371,18 @@ class HistoryRewriterProcessorTest {
   }
 
   @Test
+  fun rewrite_emptyCallAndResponseIds_stayPaired() {
+    val events =
+      listOf(
+        userEvent("Start"),
+        Event(author = "agent", content = modelFunctionCall("lookup", id = "")),
+        Event(author = "user", content = userFunctionResponse("lookup", "")),
+      )
+
+    assertEquals(listOf("Start", "lookup", "lookup"), partNames(rewrite(events)))
+  }
+
+  @Test
   fun rewrite_unansweredCall_isDroppedButAnsweredAndIdlessCallsStay() {
     val events =
       listOf(
@@ -1707,7 +1718,7 @@ class HistoryRewriterProcessorTest {
   }
 
   @Test
-  fun rewrite_responsePrecedingFirstCallWithSameId_pairsWithFirstCall() {
+  fun rewrite_responsePrecedingItsCall_dropsTheResponseAndTheUnansweredCall() {
     val events =
       listOf(
         userEvent("Start"),
@@ -1721,8 +1732,60 @@ class HistoryRewriterProcessorTest {
 
     val contents = rewrite(events)
 
-    assertEquals(listOf("Start", "lookup", "early", "Follow up"), summaries(contents))
+    assertEquals(listOf("Start", "Follow up"), summaries(contents))
   }
+
+  @Test
+  fun rewrite_strandedAnswerWhoseIdALaterCallReuses_isDroppedOnEveryPath() {
+    val events =
+      windowWithStrandedAnswer(
+        Event(author = "agent", content = modelFunctionCall("fleet_summary", id = "call_807")),
+        userEvent("Cancel that"),
+      )
+
+    val expected = listOf("Turn 1 done", "Turn 2", "Cancel that")
+    assertEquals(expected, partNames(rewrite(events)))
+    assertEquals(expected, partNames(rewriteAtNode(events)))
+  }
+
+  @Test
+  fun rewrite_strandedAnswer_pendingLongRunningCallReusingItsIdStaysUnanswered() {
+    val events = windowWithStrandedAnswer(longRunningCall("fleet_summary", "call_807"))
+
+    val expected = listOf("Turn 1 done", "Turn 2", "fleet_summary")
+    assertEquals(expected, partNames(rewrite(events)))
+    assertEquals(expected, partNames(rewriteAtNode(events)))
+  }
+
+  @Test
+  fun rewrite_strandedAnswer_laterCallReusingItsIdKeepsItsOwnAnswer() {
+    val events =
+      windowWithStrandedAnswer(
+        Event(author = "agent", content = modelFunctionCall("fleet_summary", id = "call_807")),
+        Event(
+          author = "agent",
+          content = userFunctionResponse("fleet_summary", "call_807", status("fleet-ok")),
+        ),
+      )
+
+    val expected = listOf("Turn 1 done", "Turn 2", "fleet_summary", "fleet-ok")
+    assertEquals(expected, summaries(rewrite(events)))
+    assertEquals(expected, summaries(rewriteAtNode(events)))
+  }
+
+  /**
+   * A loaded window whose first event answers `site_posture` call `call_807`, which the window
+   * leaves out, followed by [rest].
+   */
+  private fun windowWithStrandedAnswer(vararg rest: Event): List<Event> =
+    listOf(
+      Event(
+        author = "agent",
+        content = userFunctionResponse("site_posture", "call_807", status("old-site")),
+      ),
+      Event(author = "agent", content = modelMessage("Turn 1 done")),
+      userEvent("Turn 2"),
+    ) + rest
 
   @Test
   fun rewrite_compaction_reusedCallIdAcrossTurns_pairsWithLatestPrecedingCall() {
@@ -1848,7 +1911,7 @@ class HistoryRewriterProcessorTest {
   }
 
   @Test
-  fun rewrite_compaction_orphanedResponseWithNoCallInHistory_throws() {
+  fun rewrite_compaction_orphanedResponseWithNoCallInHistory_isDropped() {
     val compaction = compactionEvent(startTs = 100L, endTs = 120L, summary = "SUM")
     val orphanedResponse =
       Event(
@@ -1857,9 +1920,28 @@ class HistoryRewriterProcessorTest {
         timestamp = 200L,
       )
 
-    val error =
-      assertFailsWith<IllegalStateException> { rewrite(listOf(compaction, orphanedResponse)) }
-    assertTrue(error.message?.contains("ghost_1") == true, "unexpected message: ${error.message}")
+    val contents = rewrite(listOf(compaction, orphanedResponse))
+
+    assertEquals(listOf("SUM"), summaries(contents))
+    assertTrue(contents.flatMap { it.parts }.none { it.functionResponse != null })
+  }
+
+  @Test
+  fun rewrite_orphanedResponseWithAThoughtPart_dropsTheEvent() {
+    val events =
+      listOf(
+        userEvent("Start"),
+        Event(
+          author = "user",
+          content =
+            userMessage(
+              Part(text = "Thinking.", thought = true),
+              Part(functionResponse = FunctionResponse(name = "ghost", id = "ghost_1")),
+            ),
+        ),
+      )
+
+    assertEquals(listOf("Start"), summaries(rewrite(events)))
   }
 
   @Test
@@ -2053,16 +2135,71 @@ class HistoryRewriterProcessorTest {
     val contents =
       rewrite(listOf(call1, call2, sharedSiblingResponse, compaction, resumeLr1, resumeLr2))
 
+    // The shared response is split, so each sibling's answer follows its own call.
     assertEquals(5, contents.size)
     assertEquals("SUM", contents[0].parts.single().text)
     assertEquals(listOf("sib_1", "lr_1"), contents[1].parts.mapNotNull { it.functionCall?.id })
-    assertEquals(
-      listOf("sib_1", "sib_2", "lr_1"),
-      contents[2].parts.mapNotNull { it.functionResponse?.id },
-    )
+    assertEquals(listOf("sib_1", "lr_1"), contents[2].parts.mapNotNull { it.functionResponse?.id })
     assertEquals(listOf("sib_2", "lr_2"), contents[3].parts.mapNotNull { it.functionCall?.id })
-    assertEquals(listOf("lr_2"), contents[4].parts.mapNotNull { it.functionResponse?.id })
+    assertEquals(listOf("sib_2", "lr_2"), contents[4].parts.mapNotNull { it.functionResponse?.id })
   }
+
+  @Test
+  fun rewrite_compaction_staleAnswerInASharedSiblingResponse_isNotReinjectedWithAnotherCall() {
+    // sib_1 is "pending" in the shared response and "final" in the resume that survived.
+    val call1 = parallelCallEvent("sib_1", "lr_1", timestamp = 100L)
+    val call2 = parallelCallEvent("sib_2", "lr_2", timestamp = 110L)
+    val shared = answersEvent("sib_1" to "pending", "sib_2" to "ok", timestamp = 120L)
+    val compaction = compactionEvent(startTs = 100L, endTs = 120L, summary = "SUM")
+    val resumeCall1 = answersEvent("sib_1" to "final", "lr_1" to "lr-1-ok", timestamp = 200L)
+    val resumeLr2 = answersEvent("lr_2" to "lr-2-ok", timestamp = 210L)
+
+    val contents = rewrite(listOf(call1, call2, shared, compaction, resumeCall1, resumeLr2))
+
+    assertEquals(
+      listOf(
+        listOf("SUM"),
+        listOf("sib_1", "lr_1"),
+        listOf("sib_1=final", "lr_1=lr-1-ok"),
+        listOf("sib_2", "lr_2"),
+        listOf("sib_2=ok", "lr_2=lr-2-ok"),
+      ),
+      contents.map { content ->
+        content.parts.map { part ->
+          part.text
+            ?: part.functionCall?.id
+            ?: part.functionResponse?.let { "${it.id}=${it.response["status"]}" }
+        }
+      },
+    )
+  }
+
+  /** A model event calling [siblingId] and the long-running [longRunningId] in parallel. */
+  private fun parallelCallEvent(siblingId: String, longRunningId: String, timestamp: Long): Event =
+    Event(
+      author = "agent",
+      content =
+        modelMessage(callPart(siblingId, siblingId), callPart(longRunningId, longRunningId)),
+      longRunningToolIds = setOf(longRunningId),
+      timestamp = timestamp,
+    )
+
+  /** A user event answering each call id in [answers] with its status. */
+  private fun answersEvent(vararg answers: Pair<String, String>, timestamp: Long): Event =
+    Event(
+      author = "user",
+      content =
+        Content(
+          role = Role.USER,
+          parts =
+            answers.map { (id, value) ->
+              Part(
+                functionResponse = FunctionResponse(name = id, id = id, response = status(value))
+              )
+            },
+        ),
+      timestamp = timestamp,
+    )
 
   @Test
   fun rewrite_nonLiveTrailingCallAfterLongRunningPlaceholder_truncatesToResumedAnswer() {

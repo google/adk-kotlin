@@ -40,6 +40,7 @@ import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.plugins.Plugin
+import com.google.adk.kt.sessions.GetSessionConfig
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -62,6 +63,7 @@ import com.google.adk.kt.testing.outputTranscriptionStep
 import com.google.adk.kt.testing.simpleAudioTurn
 import com.google.adk.kt.testing.storedEvents
 import com.google.adk.kt.testing.turnCompleteStep
+import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.testing.wholeText
 import com.google.adk.kt.tools.FunctionTool
@@ -440,6 +442,65 @@ class RunLiveTest {
     val events = runner.runLive("u", "s", queue).toList()
 
     assertThat(events.map { it.content?.parts?.single()?.text }).containsExactly("echo: one")
+  }
+
+  @Test
+  fun runLive_sessionLoadConfig_agentSeesOnlyTheSelectedEvents(): Unit = runBlocking {
+    val agent = LiveEchoAgent()
+    val sessionService = ConfigRecordingSessionService()
+    val runner = InMemoryRunner(agent = agent, sessionService = sessionService)
+    val session = sessionService.createSession(SessionKey(runner.appName, "u", "s"))
+    for (text in listOf("one", "two", "three")) {
+      val unused =
+        sessionService.appendEvent(session, Event(author = "user", content = userMessage(text)))
+    }
+    val sessionLoadConfig = GetSessionConfig(numRecentEvents = 1)
+    val queue = LiveRequestQueue()
+    queue.close()
+
+    val unused =
+      runner.runLive("u", "s", queue, RunConfig(sessionLoadConfig = sessionLoadConfig)).toList()
+
+    assertThat(sessionService.configs).containsExactly(sessionLoadConfig)
+    assertThat(agent.seenContext?.session?.events?.map { it.content?.parts?.single()?.text })
+      .containsExactly("three")
+  }
+
+  @Test
+  fun runLive_sessionLoadConfigCutsOffACall_dropsItsResponseAndConnects(): Unit = runBlocking {
+    val model = DummyLiveModel(simpleAudioTurn())
+    val runner = InMemoryRunner(agent = LlmAgent(name = "live_agent", model = model))
+    val session = runner.sessionService.createSession(SessionKey(runner.appName, "u", "s"))
+    val history =
+      listOf(
+        Event(author = "user", content = userMessage("look it up")),
+        Event(author = "live_agent", content = modelFunctionCall("lookup", id = "c1")),
+        Event(author = "live_agent", content = modelMessage("still looking")),
+        Event(author = "user", content = userFunctionResponse("lookup", "c1")),
+      )
+    for (event in history) {
+      val unused = runner.sessionService.appendEvent(session, event)
+    }
+
+    val unused =
+      runLiveWith(runner, RunConfig(sessionLoadConfig = GetSessionConfig(numRecentEvents = 2)))
+
+    val contents = model.connectRequests.single().contents
+    assertThat(contents.flatMap { it.parts }.mapNotNull { it.text })
+      .containsExactly("still looking")
+    assertThat(contents.flatMap { it.parts }.mapNotNull { it.functionResponse }).isEmpty()
+  }
+
+  @Test
+  fun runLive_noSessionLoadConfig_passesNoConfig(): Unit = runBlocking {
+    val sessionService = ConfigRecordingSessionService()
+    val runner = InMemoryRunner(agent = LiveEchoAgent(), sessionService = sessionService)
+    val queue = LiveRequestQueue()
+    queue.close()
+
+    val unused = runner.runLive("u", "s", queue, runConfig = null).toList()
+
+    assertThat(sessionService.configs).isEqualTo(listOf<GetSessionConfig?>(null))
   }
 
   @Test
@@ -2829,6 +2890,18 @@ class RunLiveTest {
     assertWithMessage("a tool's message to the caller is not the agent's output")
       .that(session?.state?.get("out"))
       .isNull()
+  }
+
+  /** Forwards to [delegate] and records the config each [getSession] call passes. */
+  private class ConfigRecordingSessionService(
+    private val delegate: SessionService = InMemorySessionService()
+  ) : SessionService by delegate {
+    val configs = mutableListOf<GetSessionConfig?>()
+
+    override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? {
+      configs += config
+      return delegate.getSession(key, config)
+    }
   }
 
   companion object {

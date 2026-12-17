@@ -18,6 +18,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.sessions.GetSessionConfig
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 
@@ -83,6 +84,11 @@ enum class ToolExecutionMode {
  * @property live Settings that only a live run reads.
  * @property toolExecutionMode How multiple tool calls in a single turn run,
  *   [ToolExecutionMode.PARALLEL] or [ToolExecutionMode.SEQUENTIAL].
+ * @property sessionLoadConfig Limits the session events a run loads through
+ *   [com.google.adk.kt.sessions.SessionService.getSession]; null loads every event. The window must
+ *   hold the whole in-progress invocation, the latest compaction event and any active rewind
+ *   target. Compaction and [Context.addSessionToMemory] see only the loaded events, and with
+ *   [com.google.adk.kt.sessions.BufferedSessionService] a non-null value bypasses its cache.
  */
 data class RunConfig
 @JvmOverloads
@@ -92,6 +98,7 @@ constructor(
   val customMetadata: Map<String, Any>? = null,
   val live: LiveRunConfig = LiveRunConfig(),
   val toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL,
+  val sessionLoadConfig: GetSessionConfig? = null,
 ) {
   init {
     require(maxLlmCalls != Int.MAX_VALUE) { "maxLlmCalls should be less than Int.MAX_VALUE." }
@@ -115,6 +122,7 @@ constructor(
       .customMetadata(customMetadata)
       .live(live)
       .toolExecutionMode(toolExecutionMode)
+      .sessionLoadConfig(sessionLoadConfig)
 
   /**
    * Fluent builder for [RunConfig], provided primarily for Java callers. Any property left unset
@@ -128,6 +136,7 @@ constructor(
     private var customMetadata: Map<String, Any>? = null
     private var live: LiveRunConfig = LiveRunConfig()
     private var toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL
+    private var sessionLoadConfig: GetSessionConfig? = null
 
     fun streamingMode(streamingMode: StreamingMode): Builder = apply {
       this.streamingMode = streamingMode
@@ -145,6 +154,10 @@ constructor(
       this.toolExecutionMode = toolExecutionMode
     }
 
+    fun sessionLoadConfig(sessionLoadConfig: GetSessionConfig?): Builder = apply {
+      this.sessionLoadConfig = sessionLoadConfig
+    }
+
     fun build(): RunConfig =
       RunConfig(
         streamingMode = streamingMode,
@@ -152,6 +165,7 @@ constructor(
         customMetadata = customMetadata,
         live = live,
         toolExecutionMode = toolExecutionMode,
+        sessionLoadConfig = sessionLoadConfig,
       )
   }
 

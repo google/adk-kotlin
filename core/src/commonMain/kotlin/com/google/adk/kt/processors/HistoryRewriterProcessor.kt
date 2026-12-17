@@ -154,8 +154,8 @@ internal class HistoryRewriterProcessor {
     // Rearrange for latest function response (merge scenarios) and async function responses
     val contents =
       filteredEvents
-        // Node filters can hide a call; elsewhere a trailing orphan still fails, unlike Python.
-        .let { if (nodePath != null) dropOrphanedFunctionResponses(it) else it }
+        // A loaded window or a node filter can hide the call a response answers.
+        .let { dropOrphanedFunctionResponses(it) }
         .let { rearrangeEventsForLatestFunctionResponse(it, keepLaterSplitTurnCalls) }
         .let { rearrangeEventsForAsyncFunctionResponsesInHistory(it) }
         // Last, so a dropped trailing call never makes an earlier answer the one to rearrange.
@@ -351,8 +351,8 @@ internal class HistoryRewriterProcessor {
    *
    * The canonical case is a paused long-running or confirmation-gated tool call: the call and its
    * intermediate placeholder response are compacted, then the real result arrives on resume -- a
-   * later event not covered by the summary. That surviving response would be orphaned, which breaks
-   * call/response pairing in [rearrangeEventsForLatestFunctionResponse] (it throws).
+   * later event not covered by the summary. That surviving response would be orphaned, and
+   * [dropOrphanedFunctionResponses] would drop it, losing the resumed result.
    *
    * For each response whose owning call is no longer present, the original call event is restored
    * from [sourceEvents] (the pre-compaction list, paired by event identity with the latest
@@ -360,11 +360,11 @@ internal class HistoryRewriterProcessor {
    * that references it. The whole call event is recovered so parallel calls stay intact; for every
    * call in that event whose response was *also* compacted away, the freshest (latest) response for
    * that call is re-injected too in [sourceEvents] order, so a parallel sibling is not surfaced as
-   * a phantom pending call.
+   * a phantom pending call. A recovered call gets back only its own answers, so a response event
+   * that also answers another call is split between them.
    *
-   * A response whose call is absent from [sourceEvents] entirely is left unrecovered, so a
-   * genuinely unmatched response still surfaces via the throw in
-   * [rearrangeEventsForLatestFunctionResponse].
+   * A response whose call is absent from [sourceEvents] entirely is left unrecovered, so
+   * [dropOrphanedFunctionResponses] discards a genuinely unmatched response.
    *
    * @param events The post-compaction events being assembled into request contents. Surviving raw
    *   events must be the same [Event] instances as in [sourceEvents] (matched by reference
@@ -387,7 +387,8 @@ internal class HistoryRewriterProcessor {
     // FunctionCall of the same ID, and record the freshest response per call for each owning
     // call event.
     val latestCallById = mutableMapOf<String, EventRef>()
-    val callsByResponse = mutableMapOf<EventRef, MutableList<EventRef>>()
+    // The call each response id in a response event answers.
+    val callsByResponse = mutableMapOf<EventRef, MutableMap<String, EventRef>>()
     val responseByCall = mutableMapOf<EventRef, MutableMap<String, EventRef>>()
     val survivingResponses = mutableMapOf<EventRef, MutableSet<String>>()
 
@@ -400,7 +401,7 @@ internal class HistoryRewriterProcessor {
       for (response in event.functionResponses()) {
         val responseId = response.id?.takeIf { it.isNotEmpty() } ?: continue
         val callRef = latestCallById[responseId] ?: continue
-        callsByResponse.getOrPut(eventRef) { mutableListOf() }.add(callRef)
+        callsByResponse.getOrPut(eventRef) { mutableMapOf() }[responseId] = callRef
         if (eventRef in presentEvents) {
           survivingResponses.getOrPut(callRef) { mutableSetOf() }.add(responseId)
         }
@@ -414,10 +415,10 @@ internal class HistoryRewriterProcessor {
 
     val result = mutableListOf<Event>()
     val reinjectedCalls = mutableSetOf<EventRef>()
-    val reinjectedResponses = mutableSetOf<EventRef>()
+    val reinjectedParts = mutableSetOf<PartRef>()
     for (event in events) {
       val eventRef = EventRef(event)
-      for (callRef in callsByResponse[eventRef].orEmpty()) {
+      for (callRef in callsByResponse[eventRef].orEmpty().values) {
         if (callRef in presentEvents || !reinjectedCalls.add(callRef)) continue
         result.add(callRef.event)
 
@@ -429,17 +430,28 @@ internal class HistoryRewriterProcessor {
         for (siblingCall in callRef.event.functionCalls()) {
           val siblingId = siblingCall.id?.takeIf { it.isNotEmpty() } ?: continue
           if (siblingId !in survivingForCall) {
-            val siblingResponse = responsesForCall[siblingId]
-            if (siblingResponse != null && reinjectedResponses.add(siblingResponse)) {
-              siblingResponsesToAdd.add(siblingResponse)
-            }
+            responsesForCall[siblingId]?.let(siblingResponsesToAdd::add)
           }
         }
         if (siblingResponsesToAdd.isNotEmpty()) {
           for (sourceEvent in sourceEvents) {
-            if (EventRef(sourceEvent) in siblingResponsesToAdd) {
-              result.add(sourceEvent)
-            }
+            val sourceRef = EventRef(sourceEvent)
+            if (sourceRef !in siblingResponsesToAdd) continue
+            val content = sourceEvent.content ?: continue
+            val callsById = callsByResponse[sourceRef].orEmpty()
+            // Only this call's compacted answers, and any other part once.
+            val parts =
+              content.parts.filter { part ->
+                val id = part.functionResponse?.id
+                val call = id?.let(callsById::get)
+                (call == null || (call == callRef && id !in survivingForCall)) &&
+                  reinjectedParts.add(PartRef(part))
+              }
+            if (parts.isEmpty()) continue
+            result.add(
+              if (parts.size == content.parts.size) sourceEvent
+              else sourceEvent.copy(content = content.copy(parts = parts))
+            )
           }
         }
       }
@@ -879,12 +891,14 @@ internal class HistoryRewriterProcessor {
   }
 
   /**
-   * Drops function responses that answer no earlier function call in [events]. A response without
-   * an id answers none, since the later steps pair calls and responses by id.
+   * Drops function responses that answer no earlier call in [events], and any event left with
+   * nothing visible. A later call with the same id is another call, and a response without an id
+   * answers none, since later steps pair by id.
    */
   private fun dropOrphanedFunctionResponses(events: List<Event>): List<Event> {
     val callIds = mutableSetOf<String>()
-    return events.mapNotNull { event ->
+    var dropped = 0
+    val result = events.mapNotNull { event ->
       val content = event.content
       val kept =
         if (content == null || event.functionResponses().isEmpty()) {
@@ -895,15 +909,21 @@ internal class HistoryRewriterProcessor {
               val response = part.functionResponse ?: return@filter true
               response.id in callIds
             }
-          when (parts.size) {
-            0 -> null
-            content.parts.size -> event
+          dropped += content.parts.size - parts.size
+          when {
+            parts.size == content.parts.size -> event
+            parts.all(::isPartInvisible) -> null
             else -> event.copy(content = content.copy(parts = parts))
           }
         }
       event.functionCalls().mapNotNullTo(callIds) { it.id }
       kept
     }
+    // Only the count: response ids and names come from the model, tools and the caller.
+    if (dropped > 0) {
+      logger.warn { "Dropped $dropped function response(s) with no matching call from history." }
+    }
+    return result
   }
 
   /**

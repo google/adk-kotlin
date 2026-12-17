@@ -38,8 +38,10 @@ import com.google.adk.kt.sessions.State
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.SessionServiceAssertions
+import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
+import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
@@ -551,6 +553,34 @@ class RoomSessionServiceTest {
     assertThat(retrieved.events.map { it.timestamp })
       .containsExactly(timestamps[3], timestamps[4])
       .inOrder()
+  }
+
+  @Test
+  fun getSession_callAndAnswerInOneMillisecond_returnsThemInAppendOrder(): Unit = runBlocking {
+    val session = service.createSession(SessionKey("app", "user", "session1"))
+    val ts = session.lastUpdateTime.toEpochMilliseconds() + 1
+    // The ids sort in the reverse of the append order.
+    service.append(
+      session,
+      Event(id = "z", author = "agent", content = modelFunctionCall("f", id = "c1"), timestamp = ts),
+    )
+    service.append(
+      session,
+      Event(id = "a", author = "agent", content = userFunctionResponse("f", "c1"), timestamp = ts),
+    )
+
+    for (config in
+      listOf(
+        null,
+        GetSessionConfig(numRecentEvents = 2),
+        GetSessionConfig(afterTimestamp = Instant.fromEpochMilliseconds(ts)),
+      )) {
+      assertThat(service.getSession(session.key, config)!!.events.map { it.id })
+        .containsExactly("z", "a")
+        .inOrder()
+    }
+    val latest = service.getSession(session.key, GetSessionConfig(numRecentEvents = 1))!!
+    assertThat(latest.events.map { it.id }).containsExactly("a")
   }
 
   @Test

@@ -90,13 +90,13 @@ internal interface SessionsDao {
 
   // ---------------- events ----------------
 
-  // Event queries tie-break on `id` so same-millisecond appends return in a stable order across
-  // calls. Without the tie-breaker SQLite is free to return ties in any order.
+  // Event queries break timestamp ties by `rowid`, the append order, so a call and its answer
+  // written in the same millisecond reload in order. Event rows are only ever inserted.
   @Query(
     """
     SELECT * FROM StorageEvent
      WHERE appName = :appName AND userId = :userId AND sessionId = :sessionId
-     ORDER BY timestamp ASC, id ASC
+     ORDER BY timestamp ASC, rowid ASC
   """
   )
   suspend fun listEvents(appName: String, userId: String, sessionId: String): List<StorageEvent>
@@ -106,7 +106,7 @@ internal interface SessionsDao {
     SELECT * FROM StorageEvent
      WHERE appName = :appName AND userId = :userId AND sessionId = :sessionId
        AND timestamp >= :sinceTimestampMs
-     ORDER BY timestamp ASC, id ASC
+     ORDER BY timestamp ASC, rowid ASC
   """
   )
   suspend fun listEventsAfter(
@@ -116,14 +116,17 @@ internal interface SessionsDao {
     sinceTimestampMs: Long,
   ): List<StorageEvent>
 
+  // Filters by rowid rather than reading a subquery, whose rows carry no table rowid to order by.
   @Query(
     """
-    SELECT * FROM (
-      SELECT * FROM StorageEvent
-       WHERE appName = :appName AND userId = :userId AND sessionId = :sessionId
-       ORDER BY timestamp DESC, id DESC
-       LIMIT :limit
-    ) ORDER BY timestamp ASC, id ASC
+    SELECT * FROM StorageEvent
+     WHERE rowid IN (
+       SELECT rowid FROM StorageEvent
+        WHERE appName = :appName AND userId = :userId AND sessionId = :sessionId
+        ORDER BY timestamp DESC, rowid DESC
+        LIMIT :limit
+     )
+     ORDER BY timestamp ASC, rowid ASC
   """
   )
   suspend fun listRecentEvents(

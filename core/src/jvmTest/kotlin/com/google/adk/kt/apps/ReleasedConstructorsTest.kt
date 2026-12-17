@@ -21,9 +21,11 @@ import com.google.adk.kt.agents.ContextCacheConfig
 import com.google.adk.kt.agents.ContextFrameworkData
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.InvocationCostManager
+import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
+import com.google.adk.kt.agents.ToolExecutionMode
 import com.google.adk.kt.agents.TypedData
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.events.Event
@@ -467,6 +469,43 @@ class ReleasedConstructorsTest {
         streamingMode = streamingMode,
         maxLlmCalls = maxLlmCalls,
         customMetadata = customMetadata,
+      ),
+      config,
+    )
+  }
+
+  @Test
+  fun runConfig_releasedFiveParameterConstructor_stillLinks() {
+    // Arrange: the released constructor before `sessionLoadConfig` was added, with distinct
+    // non-default values for all 5 parameters, so a swap is caught.
+    val streamingMode = StreamingMode.SSE
+    val maxLlmCalls = 7
+    val customMetadata = mapOf<String, Any>("k" to "v")
+    val live = LiveRunConfig(saveLiveBlob = true)
+    val toolExecutionMode = ToolExecutionMode.SEQUENTIAL
+
+    // Act
+    val config =
+      RunConfig::class
+        .java
+        .getConstructor(
+          StreamingMode::class.java,
+          Int::class.java,
+          Map::class.java,
+          LiveRunConfig::class.java,
+          ToolExecutionMode::class.java,
+        )
+        .newInstance(streamingMode, maxLlmCalls, customMetadata, live, toolExecutionMode)
+        as RunConfig
+
+    // Assert
+    assertEquals(
+      RunConfig(
+        streamingMode = streamingMode,
+        maxLlmCalls = maxLlmCalls,
+        customMetadata = customMetadata,
+        live = live,
+        toolExecutionMode = toolExecutionMode,
       ),
       config,
     )

@@ -54,6 +54,7 @@ import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.memory.MemoryService
 import com.google.adk.kt.plugins.PluginManager
+import com.google.adk.kt.sessions.GetSessionConfig
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionNotFoundException
@@ -232,7 +233,7 @@ abstract class AbstractRunner : Runner {
     // thread where the caller's ambient context is gone, so parent the invocation span here.
     val parentContext = currentTelemetryContext()
     val turn = flow {
-      val session = getOrCreateSession(userId, sessionId)
+      val session = getOrCreateSession(userId, sessionId, runConfig?.sessionLoadConfig)
       runThenFlush(flush = { sessionService.flush(session.key) }) {
         runInvocation(session, invocationId, newMessage, stateDelta, runConfig)
       }
@@ -243,13 +244,18 @@ abstract class AbstractRunner : Runner {
   }
 
   /**
-   * Returns the session [sessionId], creating it if it is missing and [autoCreateSession] is set.
+   * Returns the session [sessionId] with the events [config] selects, creating it if it is missing
+   * and [autoCreateSession] is set.
    *
    * @throws SessionNotFoundException if the session is missing and [autoCreateSession] is not set.
    */
-  private suspend fun getOrCreateSession(userId: String, sessionId: String): Session {
+  private suspend fun getOrCreateSession(
+    userId: String,
+    sessionId: String,
+    config: GetSessionConfig?,
+  ): Session {
     val key = SessionKey(appName, userId, sessionId)
-    val session = sessionService.getSession(key)
+    val session = sessionService.getSession(key, config)
     return when {
       session != null -> session
       autoCreateSession -> sessionService.createSession(key)
@@ -332,7 +338,7 @@ abstract class AbstractRunner : Runner {
     // Captured here, as in runAsync: the cold flow may be collected on another thread later.
     val parentContext = currentTelemetryContext()
     return flow {
-        val session = getOrCreateSession(userId, sessionId)
+        val session = getOrCreateSession(userId, sessionId, runConfig?.sessionLoadConfig)
         runThenFlush(flush = { sessionService.boundedFlush(session.key) }) {
           val context = createLiveInvocationContext(session, runConfig)
           // Copies share frameworkData by reference, so every context derived later sees the run.

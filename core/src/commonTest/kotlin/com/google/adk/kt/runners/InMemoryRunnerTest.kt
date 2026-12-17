@@ -32,14 +32,19 @@ import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.plugins.Plugin
+import com.google.adk.kt.sessions.GetSessionConfig
+import com.google.adk.kt.sessions.InMemorySessionService
+import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionNotFoundException
+import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.summarizer.EventSummarizer
 import com.google.adk.kt.summarizer.EventsCompactionConfig
 import com.google.adk.kt.summarizer.LlmEventSummarizer
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.DummyModel
+import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.MonotonicTimestampSessionService
 import com.google.adk.kt.testing.compactionEvent
 import com.google.adk.kt.testing.modelFunctionCall
@@ -1091,6 +1096,160 @@ class InMemoryRunnerTest {
       runner.runAsync(userId = "u", sessionId = "new", newMessage = userMessage("hi")).toList()
 
     assertThat(runner.sessionService.getSession(SessionKey(runner.appName, "u", "new"))).isNotNull()
+  }
+
+  @Test
+  fun runAsync_sessionLoadConfig_modelSeesOnlyTheSelectedEvents(): Unit = runBlocking {
+    val requests = mutableListOf<LlmRequest>()
+    val sessionService = ConfigRecordingSessionService()
+    val runner = InMemoryRunner(agent = recordingAgent(requests), sessionService = sessionService)
+    val session = sessionService.createSession(SessionKey(runner.appName, "u", "s"))
+    for (text in listOf("one", "two", "three")) {
+      val unused =
+        sessionService.appendEvent(session, Event(author = Role.USER, content = userMessage(text)))
+    }
+    val sessionLoadConfig = GetSessionConfig(numRecentEvents = 1)
+
+    val unused =
+      runner
+        .runAsync(
+          userId = "u",
+          sessionId = "s",
+          newMessage = userMessage("four"),
+          runConfig = RunConfig(sessionLoadConfig = sessionLoadConfig),
+        )
+        .toList()
+
+    assertThat(sessionService.configs).containsExactly(sessionLoadConfig)
+    assertThat(requests.single().contents.flatMap { it.parts }.map { it.text })
+      .containsExactly("three", "four")
+      .inOrder()
+    // The config narrows only what the run reads; the session still stores every event.
+    val stored = sessionService.delegate.getSession(session.key)!!.events
+    assertThat(stored.map { it.content?.parts?.single()?.text })
+      .containsExactly("one", "two", "three", "four", "hi")
+      .inOrder()
+  }
+
+  @Test
+  fun runAsync_noSessionLoadConfig_passesNoConfig(): Unit = runBlocking {
+    val sessionService = ConfigRecordingSessionService()
+    val runner =
+      InMemoryRunner(agent = recordingAgent(mutableListOf()), sessionService = sessionService)
+
+    val unused =
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userMessage("hi")).toList()
+
+    assertThat(sessionService.configs).isEqualTo(listOf<GetSessionConfig?>(null))
+  }
+
+  @Test
+  fun runAsync_resumeWithSessionLoadConfig_modelSeesOnlyThePausedInvocation(): Unit = runBlocking {
+    val requests = mutableListOf<LlmRequest>()
+    val responses =
+      listOf(
+        LlmResponse(content = modelMessage("first answer")),
+        LlmResponse(content = modelFunctionCall(name = "pending_tool", id = "call-1")),
+        LlmResponse(content = modelMessage("done")),
+      )
+    val model =
+      DummyModel(name = "model") { request ->
+        requests += request
+        flowOf(responses[requests.size - 1])
+      }
+    val pendingTool =
+      DummyTool(name = "pending_tool", isLongRunning = true, onRun = { _, _ -> Unit })
+    val runner =
+      InMemoryRunner(
+        App(
+          appName = "InMemoryRunner",
+          rootAgent = LlmAgent(name = "agent", model = model, tools = listOf(pendingTool)),
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+        )
+      )
+    val unused = runner.runAsync("u", "s", newMessage = userMessage("earlier question")).toList()
+    val paused = runner.runAsync("u", "s", newMessage = userMessage("use the tool")).toList()
+    val events = runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))!!.events
+    // The window starts at the paused invocation's first event, so it holds all of it.
+    val window =
+      events.size - events.indexOfFirst { it.invocationId == paused.first().invocationId }
+    val callId = paused.flatMap { it.functionCalls() }.single().id!!
+
+    val resumed =
+      runner
+        .runAsync(
+          userId = "u",
+          sessionId = "s",
+          newMessage =
+            userFunctionResponse(name = "pending_tool", id = callId, response = mapOf("r" to "ok")),
+          runConfig = RunConfig(sessionLoadConfig = GetSessionConfig(numRecentEvents = window)),
+        )
+        .toList()
+
+    assertThat(resumed.mapNotNull { it.content?.parts?.firstOrNull()?.text }).contains("done")
+    assertThat(requests.last().contents.flatMap { it.parts }.mapNotNull { it.text })
+      .containsExactly("use the tool")
+  }
+
+  @Test
+  fun runAsync_sessionLoadConfigStrandsAnAnswerWhoseIdALaterCallReuses_dropsTheStaleAnswer(): Unit =
+    runBlocking {
+      val requests = mutableListOf<LlmRequest>()
+      val runner = InMemoryRunner(agent = recordingAgent(requests))
+      val session = runner.sessionService.createSession(SessionKey(runner.appName, "u", "s"))
+      val history =
+        listOf(
+          Event(
+            author = "agent",
+            content = modelFunctionCall(name = "site_posture", id = "call_807"),
+          ),
+          Event(
+            author = "agent",
+            content =
+              userFunctionResponse(
+                name = "site_posture",
+                id = "call_807",
+                response = mapOf("status" to "old-site"),
+              ),
+          ),
+          Event(author = "agent", content = modelMessage("Turn 1 done")),
+          Event(author = Role.USER, content = userMessage("Turn 2")),
+          Event(
+            author = "agent",
+            content = modelFunctionCall(name = "fleet_summary", id = "call_807"),
+          ),
+        )
+      for (event in history) {
+        val unused = runner.sessionService.appendEvent(session, event)
+      }
+
+      val unused =
+        runner
+          .runAsync(
+            userId = "u",
+            sessionId = "s",
+            newMessage = userMessage("Cancel that"),
+            // Leaves out the site_posture call but keeps its answer.
+            runConfig = RunConfig(sessionLoadConfig = GetSessionConfig(numRecentEvents = 4)),
+          )
+          .toList()
+
+      val parts = requests.single().contents.flatMap { it.parts }
+      assertThat(parts.map { it.text ?: it.functionCall?.name ?: it.functionResponse?.name })
+        .containsExactly("Turn 1 done", "Turn 2", "Cancel that")
+        .inOrder()
+    }
+}
+
+/** Forwards to [delegate] and records the config each [getSession] call passes. */
+private class ConfigRecordingSessionService(
+  val delegate: SessionService = InMemorySessionService()
+) : SessionService by delegate {
+  val configs = mutableListOf<GetSessionConfig?>()
+
+  override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? {
+    configs += config
+    return delegate.getSession(key, config)
   }
 }
 

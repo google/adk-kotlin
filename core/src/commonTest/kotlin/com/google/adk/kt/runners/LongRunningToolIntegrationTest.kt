@@ -47,7 +47,6 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.flowOf
@@ -1245,11 +1244,11 @@ class LongRunningToolIntegrationTest {
   }
 
   /**
-   * Recovery must not swallow a response whose call is absent from the pre-compaction events: with
-   * no originating call to restore, the unmatched response still surfaces as a throw.
+   * A response whose call is absent from the pre-compaction events has no call to restore, so the
+   * history drops it rather than send the model an answer to nothing.
    */
   @Test
-  fun rewrite_orphanedResponseWithNoSourceCall_stillThrows() {
+  fun rewrite_orphanedResponseWithNoSourceCall_isDropped() {
     val compaction = compactionEvent(startTs = 1L, endTs = 5L, timestamp = 5L)
     val orphanedResponse =
       eventWithFunctionResponse(
@@ -1260,16 +1259,16 @@ class LongRunningToolIntegrationTest {
         response = mapOf("result" to "done"),
       )
 
-    val error =
-      assertFailsWith<IllegalStateException> {
-        HistoryRewriterProcessor()
-          .rewrite(
-            events = listOf(compaction, orphanedResponse),
-            agentName = "model",
-            currentBranch = null,
-          )
-      }
-    assertTrue(error.message?.contains("ghost-1") == true, "unexpected message: ${error.message}")
+    val contents =
+      HistoryRewriterProcessor()
+        .rewrite(
+          events = listOf(compaction, orphanedResponse),
+          agentName = "model",
+          currentBranch = null,
+        )
+
+    assertEquals(listOf("summary"), contents.map { it.parts.single().text?.trim() })
+    assertTrue(contents.flatMap { it.parts }.none { it.functionResponse != null })
   }
 
   /**
