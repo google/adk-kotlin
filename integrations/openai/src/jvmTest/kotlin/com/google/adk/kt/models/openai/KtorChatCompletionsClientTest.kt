@@ -213,7 +213,7 @@ class KtorChatCompletionsClientTest {
 
   @Test
   fun create_timesOutWhenTheBodyStalls() {
-    // Headers arrive at once, so only the deadline on the whole attempt can end it.
+    // Headers arrive at once, so the attempt's request or socket timeout must end it.
     repeat(3) {
       server.enqueue(
         MockResponse.Builder()
@@ -225,22 +225,26 @@ class KtorChatCompletionsClientTest {
     }
     val client = clientWith(apiKey = { null }, timeout = 200.milliseconds)
 
-    assertFailsWith<HttpRequestTimeoutException> { runBlocking { client.create(request()) } }
+    // The request timer races OkHttp's read timer and cancellation, so any IOException can fire.
+    assertFailsWith<IOException> { runBlocking { client.create(request()) } }
 
-    // A timed-out attempt is retried like a connection failure.
-    assertThat(server.requestCount).isEqualTo(3)
+    // Count retries on the client; a cold-JVM attempt can time out before the server counts it.
+    assertThat(retryDelays).containsExactly(0 to null, 1 to null).inOrder()
   }
 
   @Test
   fun create_timeoutClosesTheConnectionWhileTheResponseStalls() {
-    assertTimeoutClosesTheConnection {
+    // The request timer races OkHttp's read timer and cancellation, so any IOException can fire.
+    assertTimeoutClosesTheConnection<IOException> {
       val unused = it.create(request())
     }
   }
 
   @Test
   fun createStream_timeoutClosesTheConnectionWhileHeadersAreLate() {
-    assertTimeoutClosesTheConnection { it.createStream(request()).toList() }
+    assertTimeoutClosesTheConnection<HttpRequestTimeoutException> {
+      it.createStream(request()).toList()
+    }
   }
 
   @Test
@@ -886,10 +890,12 @@ class KtorChatCompletionsClientTest {
   }
 
   /**
-   * Runs [call] with a short timeout against a server that never answers, and checks that the
-   * timed-out attempt does not keep its connection open, since it is retried.
+   * Runs [call] with a short timeout against a server that never answers, checks that it fails with
+   * [T], and checks that the timed-out attempt closes its connection, since it is retried.
    */
-  private fun assertTimeoutClosesTheConnection(call: suspend (KtorChatCompletionsClient) -> Unit) {
+  private inline fun <reified T : IOException> assertTimeoutClosesTheConnection(
+    crossinline call: suspend (KtorChatCompletionsClient) -> Unit
+  ) {
     ServerSocket(0).use { listener ->
       val closed = CompletableFuture.runAsync {
         listener.accept().use { socket ->
@@ -909,7 +915,7 @@ class KtorChatCompletionsClientTest {
           retryDelay = { _, _ -> Duration.ZERO },
         )
 
-      assertFailsWith<HttpRequestTimeoutException> { runBlocking { call(client) } }
+      assertFailsWith<T> { runBlocking { call(client) } }
 
       closed.get(5, TimeUnit.SECONDS)
     }
