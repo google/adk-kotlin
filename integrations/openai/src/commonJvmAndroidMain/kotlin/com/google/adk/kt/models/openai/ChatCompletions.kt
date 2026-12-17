@@ -88,7 +88,11 @@ internal constructor(private val client: ChatCompletionsClient, override val nam
     generate(request, stream).catch { error ->
       // Add mitigation advice to a quota error, as the Gemini model does.
       if (error is ChatCompletionsApiException && error.statusCode == 429) {
-        throw ChatCompletionsApiException("$RESOURCE_EXHAUSTED_FIX\n\n${error.message}", error, 429)
+        throw ChatCompletionsApiException(
+          "${rateLimitAdvice("Chat Completions")}\n\n${error.message}",
+          error,
+          429,
+        )
       }
       throw error
     }
@@ -145,39 +149,8 @@ internal constructor(private val client: ChatCompletionsClient, override val nam
 
 /** Builds the client for the API-key constructor. */
 private fun apiKeyClient(apiKey: String?, httpOptions: HttpOptions?): ChatCompletionsClient {
-  val key = apiKeyOrDefault(apiKey, httpOptions)
+  val key = apiKeyOrDefault(apiKey, httpOptions, caller = "ChatCompletions")
   return KtorChatCompletionsClient({ bearerAuth(key) }, withEnvBaseUrl(httpOptions))
-}
-
-/**
- * [apiKey], or `OPENAI_API_KEY` when [httpOptions] sets no base URL, so that key never goes to a
- * base URL the caller sets. Fails with no key unless a non-blank base URL is set, as the OpenAI
- * SDKs do for OpenAI's own endpoint; other servers, such as a local one, may need none.
- */
-internal fun apiKeyOrDefault(
-  apiKey: String?,
-  httpOptions: HttpOptions?,
-  env: (String) -> String? = System::getenv,
-): String? {
-  val key =
-    apiKey?.ifBlank { null }
-      ?: env("OPENAI_API_KEY")?.ifBlank { null }?.takeIf { httpOptions?.baseUrl == null }
-  require(key != null || !withEnvBaseUrl(httpOptions, env)?.baseUrl.isNullOrBlank()) {
-    "ChatCompletions found no OpenAI API key: pass apiKey, or set OPENAI_API_KEY and no baseUrl."
-  }
-  return key
-}
-
-/**
- * [httpOptions] with the base URL from `OPENAI_BASE_URL` when it sets none, as the OpenAI SDKs do.
- */
-internal fun withEnvBaseUrl(
-  httpOptions: HttpOptions?,
-  env: (String) -> String? = System::getenv,
-): HttpOptions? {
-  if (httpOptions?.baseUrl != null) return httpOptions
-  val baseUrl = env("OPENAI_BASE_URL")?.ifBlank { null } ?: return httpOptions
-  return (httpOptions ?: HttpOptions()).copy(baseUrl = baseUrl)
 }
 
 /**
@@ -295,7 +268,3 @@ private class ChatCompletionsStreamState {
     var thoughtSignature: ByteArray? = null
   }
 }
-
-private const val RESOURCE_EXHAUSTED_FIX =
-  "You have exceeded the Chat Completions API rate limit. Reduce the request rate or " +
-    "check your provider's quota."
