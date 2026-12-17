@@ -20,6 +20,7 @@ import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.DEFERRED_HANDOFF_KEY
 import com.google.adk.kt.agents.FinishTaskTool
 import com.google.adk.kt.agents.InvocationContext
+import com.google.adk.kt.agents.LiveRequest
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.LlmAgent
@@ -34,9 +35,11 @@ import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.AfterToolCallback
+import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.LiveConnection
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
@@ -126,7 +129,8 @@ private class LiveNodeModel(
   private val stallOn: String? = null,
   private val completesTurns: Boolean = true,
   private val turnReplies: List<Content> = emptyList(),
-  private val failSendOnce: ((Content) -> Boolean)? = null,
+  private val failSend: ((Content) -> Boolean)? = null,
+  private val failedSendsMax: Int = 1,
   private val stallAfterSend: ((Content) -> Boolean)? = null,
   private val beforeSend: suspend (Content) -> Unit = {},
   private val endsAfterItsTurns: Boolean = false,
@@ -139,15 +143,15 @@ private class LiveNodeModel(
   /** Completes once this model connects a second time. */
   val reconnected = CompletableDeferred<Unit>()
   private var nextTurnReply = 0
-  private var failedSend = false
+  private var failedSends = 0
 
   override suspend fun connect(request: LlmRequest): LiveConnection {
     log += "$name connect"
     requests += request
     val turns = checkNotNull(scripts.getOrNull(connections.size)) { "$name connected unscripted" }
     val shouldFailSend: (Content) -> Boolean = { content ->
-      if (!failedSend && failSendOnce?.invoke(content) == true) {
-        failedSend = true
+      if (failedSends < failedSendsMax && failSend?.invoke(content) == true) {
+        failedSends++
         true
       } else {
         false
@@ -6516,6 +6520,72 @@ class WorkflowLiveTest {
     }
 
   @Test
+  fun chatNode_callerAnswersADeferredCallBesideText_endsTheStep() = runBlocking {
+    // Arrange: as above, but the caller sends its answer after some text, in one turn.
+    val log = mutableListOf<String>()
+    val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+    val turn =
+      modelMessage(
+        Part(functionCall = FunctionCall("approve", emptyMap())),
+        Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+      )
+    val audio = Blob(mimeType = "audio/pcm;rate=24000", data = byteArrayOf(1, 2))
+    val spoken = Content(role = null, parts = listOf(Part(inlineData = audio)))
+    val chatModel =
+      LiveNodeModel("planner", listOf(listOf(turn, spoken), listOf(modelMessage("Approved."))), log)
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = chatModel,
+        subAgents = listOf(booker(taskModel)),
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+        mode = AgentMode.CHAT,
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book"))
+    val sessionService = InMemorySessionService()
+
+    // Act: the caller answers beside text, and hangs up once the chat talks again, or once it hears
+    // the role-less reply, which reaches it only while the step stays open.
+    val events =
+      withTimeout(10.seconds) {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, planner))),
+          queue,
+          sessionService = sessionService,
+        ) { event ->
+          if (event.contentText() == "Approved." || event.hasAudio()) queue.close()
+          event
+            .functionCalls()
+            .firstOrNull { it.name == "approve" }
+            ?.let { call ->
+              val answer =
+                FunctionResponse(id = call.id, name = "approve", response = mapOf("ok" to true))
+              queue.sendContent(
+                userMessage(Part(text = "approved"), Part(functionResponse = answer))
+              )
+            }
+        }
+      }
+
+    // Assert: the answer counted, so the role-less reply ended the step unheard and the task ran,
+    // and only the deferred function response (not the text beside it) was stored in the session.
+    assertEquals(emptyList(), events.filter { it.hasAudio() })
+    assertEquals(listOf("booker connect", "booker close"), log.filter { "booker" in it })
+    val storedEvents =
+      sessionService.getSession(SessionKey("app", "user", "live"))?.events.orEmpty()
+    val storedAnswerParts =
+      storedEvents
+        .single { it.functionResponses().any { fr -> fr.name == "approve" } }
+        .content
+        ?.parts
+        .orEmpty()
+    assertEquals(1, storedAnswerParts.size)
+    assertEquals("approve", storedAnswerParts.single().functionResponse?.name)
+    assertTrue(storedEvents.none { it.contentText() == "approved" })
+  }
+
+  @Test
   fun chatNode_modelSpeaksWithoutARoleBeforeTheCallerAnswersADeferredCall_keepsTheStepOpen() =
     runBlocking {
       // Arrange: after its delegating turn the chat speaks role-less audio, then talks again.
@@ -6570,6 +6640,152 @@ class WorkflowLiveTest {
       )
       assertEquals(listOf("Booked."), events.filter { it.author == "planner" }.replies())
     }
+
+  @Test
+  fun chatNode_callbackDropsTheAnswerBesideTheCallersText_keepsTheStepOpen() = runBlocking {
+    // Arrange: as above, but a before-model callback strips function responses from the caller's
+    // turns, so an answer sent beside text never reaches the model.
+    val log = mutableListOf<String>()
+    val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+    val turn =
+      modelMessage(
+        Part(functionCall = FunctionCall("approve", emptyMap())),
+        Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+      )
+    val audio = Blob(mimeType = "audio/pcm;rate=24000", data = byteArrayOf(1, 2))
+    val spoken = Content(role = null, parts = listOf(Part(inlineData = audio)))
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        listOf(listOf(turn, spoken, modelMessage("Still here.")), listOf(modelMessage("Booked."))),
+        log,
+      )
+    val stripAnswers = BeforeModelCallback { _, request ->
+      val contents =
+        request.contents.map { c -> c.copy(parts = c.parts.filter { it.text != null }) }
+      CallbackChoice.Continue(request.copy(contents = contents))
+    }
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = chatModel,
+        subAgents = listOf(booker(taskModel)),
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+        mode = AgentMode.CHAT,
+        beforeModelCallbacks = listOf(stripAnswers),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book"))
+
+    val sessionService = InMemorySessionService()
+
+    // Act: the caller answers the deferred call beside text, then talks again.
+    val events =
+      withTimeout(10.seconds) {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, planner))),
+          queue,
+          sessionService = sessionService,
+        ) { event ->
+          if (event.contentText() == "Booked.") queue.close()
+          event
+            .functionCalls()
+            .firstOrNull { it.name == "approve" }
+            ?.let { call ->
+              val answer =
+                FunctionResponse(id = call.id, name = "approve", response = mapOf("ok" to true))
+              queue.sendContent(userMessage(Part(functionResponse = answer), Part(text = "hello?")))
+              queue.sendContent(userMessage("still there?"))
+            }
+        }
+      }
+
+    // Assert: the stripped answer neither reached any connection nor entered the session.
+    assertTrue(chatModel.connections.first().receivedResponses().isEmpty())
+    assertEquals(
+      emptyList(),
+      chatModel.connections.flatMap { it.receivedResponses() }.filter { it.name == "approve" },
+    )
+    val storedAnswers =
+      sessionService
+        .getSession(SessionKey("app", "user", "live"))
+        ?.events
+        .orEmpty()
+        .flatMap { it.functionResponses() }
+        .filter { it.name == "approve" }
+    assertEquals(emptyList(), storedAnswers)
+    assertEquals(
+      listOf(audio),
+      events
+        .filter { it.author == "planner" && it.hasAudio() }
+        .map { it.content?.parts?.single()?.inlineData },
+    )
+  }
+
+  @Test
+  fun chatNode_callbackBlocksMixedDeferredAnswer_doesNotStoreOrSendIt() = runBlocking {
+    // Arrange: a before-model callback blocks any turn carrying a function response.
+    val log = mutableListOf<String>()
+    val taskModel = LiveNodeModel("booker", listOf(listOf(finishTask("result" to "booked"))), log)
+    val turn =
+      modelMessage(
+        Part(functionCall = FunctionCall("approve", emptyMap())),
+        Part(functionCall = FunctionCall("booker", mapOf("request" to "book"))),
+      )
+    val chatModel = LiveNodeModel("planner", listOf(listOf(turn)), log)
+    val blockMixed = BeforeModelCallback { _, request ->
+      if (request.contents.any { c -> c.parts.any { it.functionResponse != null } }) {
+        CallbackChoice.Break(LlmResponse(content = modelMessage("Blocked.")))
+      } else {
+        CallbackChoice.Continue(request)
+      }
+    }
+    val planner =
+      LlmAgent(
+        name = "planner",
+        model = chatModel,
+        subAgents = listOf(booker(taskModel)),
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+        mode = AgentMode.CHAT,
+        beforeModelCallbacks = listOf(blockMixed),
+      )
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("book"))
+    val sessionService = InMemorySessionService()
+
+    // Act: the caller answers the deferred call beside text, which the callback blocks.
+    val events =
+      withTimeout(10.seconds) {
+        runLiveWorkflow(
+          Workflow("wf", listOf(Edge(Start, planner))),
+          queue,
+          sessionService = sessionService,
+        ) { event ->
+          if (event.contentText() == "Blocked.") queue.close()
+          event
+            .functionCalls()
+            .firstOrNull { it.name == "approve" }
+            ?.let { call ->
+              val answer =
+                FunctionResponse(id = call.id, name = "approve", response = mapOf("ok" to true))
+              val mixed = userMessage(Part(functionResponse = answer), Part(text = "hello?"))
+              queue.send(LiveRequest(ContentInput(mixed), stateDelta = mapOf("k" to "v")))
+            }
+        }
+      }
+
+    // Assert: the blocked reply was emitted, the answer stayed out of the model and session, and
+    // the request's state change was still stored.
+    assertTrue(events.any { it.contentText() == "Blocked." })
+    assertTrue(chatModel.connections.all { it.receivedResponses().isEmpty() })
+    val sessionEvents =
+      sessionService.getSession(SessionKey("app", "user", "live"))?.events.orEmpty()
+    val storedAnswers =
+      sessionEvents.flatMap { it.functionResponses() }.filter { it.name == "approve" }
+    assertEquals(emptyList(), storedAnswers)
+    val deltaEvent = sessionEvents.single { it.actions.stateDelta["k"] == "v" }
+    assertEquals(null, deltaEvent.content)
+  }
 
   @Test
   fun chatNode_modelSpeaksWithoutARoleBeforeTheCallerAnswers_theCallerHearsItFirst() = runBlocking {
@@ -7610,6 +7826,80 @@ class WorkflowLiveTest {
   }
 
   @Test
+  fun taskNode_callerAnswerBesideTextStoredBeforeFreshRestart_sendsTheTextToTheNewSession() =
+    runBlocking {
+      // Arrange: as above, but the caller sends a note beside the answer it waits on.
+      val model = failApproveSendModel()
+      val sessionService = InMemorySessionService()
+
+      val events = runApprovalBesideNote(model, sessionService)
+
+      // Assert: history replays the first turn and the stored answer, and the note follows as a
+      // turn that the session does not store.
+      assertEquals(2, model.connections.size)
+      assertEquals(listOf("write", "note"), model.connections[1].receivedTexts())
+      assertEquals(1, model.connections[1].receivedResponses().count { it.name == "approve" })
+      assertEquals(Role.USER, model.connections[1].received.last().role)
+      assertTrue(storedTexts(sessionService).none { it == "note" })
+      assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+    }
+
+  @Test
+  fun taskNode_noteBesideAStoredAnswerCutTwiceByFreshRestarts_reachesTheThirdSession() =
+    runBlocking {
+      // Arrange: the answer's send fails, then the note's replay fails too.
+      val model =
+        LiveNodeModel(
+          "writer",
+          scripts =
+            listOf(
+              listOf(modelFunctionCall("approve", mapOf("item" to "memo"))),
+              emptyList(),
+              listOf(finishTask("result" to "approved")),
+            ),
+          failSend = { answersApprove(it) || it.text() == "note" },
+          failedSendsMax = 2,
+        )
+
+      val events = runApprovalBesideNote(model, InMemorySessionService())
+
+      // Assert: the note survives a second restart, and history carries the answer once.
+      assertEquals(3, model.connections.size)
+      assertEquals(listOf("write", "note"), model.connections[2].receivedTexts())
+      assertEquals(1, model.connections[2].receivedResponses().count { it.name == "approve" })
+      assertEquals(listOf("wf"), events.filter { it.actions.endOfAgent }.map { it.author })
+    }
+
+  /** Runs the writer task, answering each `approve` call with a note beside the answer. */
+  private suspend fun runApprovalBesideNote(
+    model: LiveNodeModel,
+    sessionService: InMemorySessionService,
+  ): List<Event> {
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("write"))
+    return runLiveWorkflow(
+      writerCaptureWorkflow(approvingTask(model)),
+      queue,
+      resumable = true,
+      sessionService = sessionService,
+    ) { event ->
+      for (call in event.functionCalls().filter { it.name == "approve" }) {
+        val answer =
+          FunctionResponse(id = call.id, name = "approve", response = mapOf("ok" to true))
+        // Role-less, as a live caller sends a tool answer.
+        queue.sendContent(
+          Content(parts = listOf(Part(functionResponse = answer), Part(text = "note")))
+        )
+      }
+    }
+  }
+
+  private suspend fun storedTexts(sessionService: InMemorySessionService): List<String> =
+    sessionService.getSession(SessionKey("app", "user", "live"))?.events.orEmpty().mapNotNull {
+      it.contentText()
+    }
+
+  @Test
   fun taskNode_overrunningItsTimeoutLive_failsNamingTheAgentAndClosesItsConnection() = runTest {
     // Arrange: the model never answers; under virtual time the timeout fires once the node waits.
     val log = mutableListOf<String>()
@@ -8269,7 +8559,7 @@ private fun failApproveSendModel() =
         listOf(modelFunctionCall("approve", mapOf("item" to "memo"))),
         listOf(finishTask("result" to "approved")),
       ),
-    failSendOnce = ::answersApprove,
+    failSend = ::answersApprove,
   )
 
 private fun resumableRunner(workflow: Workflow) =

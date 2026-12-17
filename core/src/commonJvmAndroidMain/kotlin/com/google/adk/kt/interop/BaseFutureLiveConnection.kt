@@ -125,8 +125,9 @@ abstract class BaseFutureLiveConnection : LiveConnection {
 
   /**
    * Sends [content] as [LiveConnection.sendContent] describes: reject content that breaks
-   * `ContentInput`'s rules with [IllegalArgumentException]; function responses answer the model's
-   * calls, and other content completes the turn unless [partial] is true.
+   * `ContentInput`'s rules with [IllegalArgumentException]; its function responses answer the
+   * model's calls, and its other parts, if any, are one turn, which completes unless [partial] is
+   * true.
    */
   protected abstract fun sendContentAsync(
     content: Content,

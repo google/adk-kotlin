@@ -1661,6 +1661,24 @@ class CascadeLiveConnectionTest {
     }
 
   @Test
+  fun answerBeforeTextAfterAnOpenPartial_queuesTheSpeechEnd() =
+    runBlocking<Unit> {
+      val stt = SpeechToText { audio ->
+        flow { audio.collect { emit(SttEvent.Transcript("what", partial = true)) } }
+      }
+      val connection = connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), stt = stt)
+
+      connection.sendRealtime(audio("what"))
+      connection.settle()
+      connection.sendContent(Content(parts = listOf(weatherResponse(), Part(text = FOLLOW_UP))))
+      val responses = withTimeout(TIMEOUT) { connection.receive().toList() }
+      connection.closeSession()
+
+      // Text beside a tool answer is a typed turn, so it ends the open partial with the marker.
+      assertThat(responses).contains(LlmResponse())
+    }
+
+  @Test
   fun typedTurnAfterFinishedSpeech_queuesNoEmptyResponse() =
     runBlocking<Unit> {
       val stt = SpeechToText { audio ->

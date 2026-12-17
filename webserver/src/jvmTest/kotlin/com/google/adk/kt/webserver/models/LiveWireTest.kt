@@ -289,12 +289,17 @@ class LiveWireTest {
   }
 
   @Test
-  fun decodeLiveRequests_functionResponseMixedWithText_throws() {
-    assertThrows(IllegalArgumentException::class.java) {
+  fun decodeLiveRequests_partialFunctionResponseBesideText_decodesWithoutPartial() {
+    // The function response is answered at once, so the frame's `partial` cannot hold the model.
+    val request =
       decodeLiveRequest(
-        """{"content":{"role":"user","parts":[{"function_response":{"name":"f","response":{}}},{"text":"hi"}]}}"""
+        """{"content":{"role":"user","parts":[{"text":"hi"},{"function_response":{"name":"f","response":{}}}]},"partial":true}"""
       )
-    }
+
+    val input = request.input as ContentInput
+    assertThat(input.content.parts.last().functionResponse?.name).isEqualTo("f")
+    assertThat(input.content.parts.map { it.text }).containsExactly("hi", null).inOrder()
+    assertThat(input.partial).isFalse()
   }
 
   @Test

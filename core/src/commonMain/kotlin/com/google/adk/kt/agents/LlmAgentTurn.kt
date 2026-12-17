@@ -36,7 +36,10 @@ import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
 import com.google.adk.kt.models.SPOKEN_REPLY_WAIT_TIMEOUT
+import com.google.adk.kt.models.answersCallsOnly
+import com.google.adk.kt.models.hasFunctionResponse
 import com.google.adk.kt.models.liveSocketLossCause
+import com.google.adk.kt.models.mixesAnswers
 import com.google.adk.kt.models.toTracePayload
 import com.google.adk.kt.models.withInlineDataSummarized
 import com.google.adk.kt.models.withoutModelOutput
@@ -1187,6 +1190,23 @@ internal class LlmAgentTurn(
             throw e
           }
         }
+        suspend fun awaitAnswerBeforeStore(toStore: PendingSend) {
+          // Only an input the session stores as a turn waits behind the answer.
+          if (toStore.persisted || !storesTurn(toStore)) return
+          try {
+            // yield() lets the receiver record an answer that already arrived; best effort.
+            yield()
+            answerTaken.load()?.await()
+          } catch (e: CancellationException) {
+            // A stopped or failed attempt still stores the turn, unless the caller left an
+            // answer untaken: that answer is not stored, and the turn must not go before it.
+            val ended = !this@channelFlow.isActive || liveTools?.isPaused == true
+            if (ended && answerTaken.load()?.isCompleted != false) {
+              storeQuietly(toStore)
+            }
+            throw e
+          }
+        }
         /**
          * Writes [pending]; on a [LiveWriteFailure] it records the error when the turn was already
          * stored, then waits for `receiver` to end, and if it is still running after
@@ -1195,23 +1215,7 @@ internal class LlmAgentTurn(
          */
         suspend fun sendOrReplay(pending: PendingSend): Boolean {
           try {
-            // Only an input the session stores as a turn waits behind the answer.
-            if (!pending.persisted && storesTurn(pending)) {
-              try {
-                // yield() lets the receiver record an answer that already arrived; best effort.
-                yield()
-                answerTaken.load()?.await()
-              } catch (e: CancellationException) {
-                // A stopped or failed attempt still stores the turn, unless the caller left an
-                // answer untaken: that answer is not stored, and the turn must not go before it.
-                val ended = !this@channelFlow.isActive || liveTools?.isPaused == true
-                if (ended && answerTaken.load()?.isCompleted != false) {
-                  storeQuietly(pending)
-                }
-                throw e
-              }
-            }
-            writeRequest(request, connection, pending, deliver)
+            writeRequest(request, connection, pending, deliver, ::awaitAnswerBeforeStore)
             return true
           } catch (e: LiveWriteFailure) {
             // Nothing more is written here, so a handover waiting for its answer goes on now.
@@ -1253,6 +1257,7 @@ internal class LlmAgentTurn(
                 persisted = false,
                 screened = null,
                 ownAnswer = queued.ownAnswer,
+                unstoredRest = queued.besideAnswers,
               )
             pendingRequest.store(pending)
             // Copied once, as taken off the queue; the replay above is not copied again.
@@ -1988,13 +1993,21 @@ internal class LlmAgentTurn(
         reconnectRandom,
       )
     val pending = pendingRequest.load()
+    val mixed = (pending?.request?.input as? ContentInput)?.mixesAnswers == true
+    val replayUnstoredMixed = pending != null && mixed && !pending.storedTurn
     if (
-      pending != null && (!pending.persisted || liveTools?.isQueuedAnswer(pending.request) == true)
+      pending != null &&
+        (!pending.persisted ||
+          replayUnstoredMixed ||
+          pending.unstoredRest ||
+          liveTools?.isQueuedAnswer(pending.request) == true)
     ) {
       next.pendingRequest.store(pending)
     } else {
       // A stored tool answer goes to the next connection in history, so record it as sent now.
       recordPendingCallerAnswer(storedOnly = true)
+      // History has the stored answers, so the other parts sent beside them replay as a turn.
+      if (pending != null && mixed) pending.withoutAnswers()?.let(next.pendingRequest::store)
     }
     // The restart stays in this round, which still cannot finish once it delegated.
     next.delegated.store(delegated.load())
@@ -2009,8 +2022,9 @@ internal class LlmAgentTurn(
     val pending = pendingRequest.load() ?: return
     if (pending.ownAnswer || !(if (storedOnly) pending.storedTurn else pending.persisted)) return
     val input = pending.request.input
-    if (input is ContentInput && input.answersTools) {
-      recordSentAnswers(input.content, byCaller = true)
+    if (input is ContentInput) {
+      val content = if (input.answersCallsOnly) input.content else pending.screened ?: return
+      recordSentAnswers(content, byCaller = true)
     }
   }
 
@@ -2129,16 +2143,16 @@ internal class LlmAgentTurn(
    * Records what the caller said, so the session holds both halves of a live conversation and a
    * later or resumed run sees what it is replying to.
    *
-   * Partial content is skipped as superseded, and function responses reach the session by their own
-   * path, except as [turnPartsToStore] says. Realtime audio is not stored here; `saveLiveBlob`
-   * records it through the audio cache.
+   * Partial content is skipped as superseded; other parts sent beside a function response are not
+   * stored either, and function responses are skipped except as [turnPartsToStore] says. Realtime
+   * audio is not stored here; `saveLiveBlob` records it through the audio cache.
    */
   private suspend fun persistUserTurn(pending: PendingSend): Boolean {
     val parts = turnPartsToStore(pending)
     if (parts.isEmpty()) return false
     val liveRun = liveRun()
     if (!liveRun.storesEvents) return false
-    val content = (pending.request.input as ContentInput).content
+    val content = pending.screened ?: (pending.request.input as ContentInput).content
     // A tool answer is sent without a role but stored as the user's, as a turn-based answer is.
     val stored = Content(role = content.role ?: Role.USER, parts = parts)
     liveRun.append(userEvent(pending.request.stateDelta, stored))
@@ -2155,12 +2169,14 @@ internal class LlmAgentTurn(
   @OptIn(FrameworkInternalApi::class)
   private fun turnPartsToStore(pending: PendingSend): List<Part> {
     val input = pending.request.input as? ContentInput ?: return emptyList()
-    if (input.partial) return emptyList()
-    if (!input.answersTools) return input.content.parts
+    if (input.partial || pending.unstoredRest) return emptyList()
+    if (!input.hasFunctionResponse) return input.content.parts
     if (pending.ownAnswer) return emptyList()
+    val content =
+      if (input.answersCallsOnly) input.content else pending.screened ?: return emptyList()
     val node = context.frameworkData.nodeContext ?: return emptyList()
     val waits = node.requireNodeState().interruptIds
-    return input.content.parts.filter { it.functionResponse?.id in waits }
+    return content.parts.filter { it.functionResponse?.id in waits }
   }
 
   /**
@@ -2280,7 +2296,8 @@ internal class LlmAgentTurn(
 
   /**
    * Writes one queued request to the connection: records it, screens it with the before-model
-   * callbacks unless it only answers tool calls, as ADK Python does, then sends it.
+   * callbacks unless it is made only of function responses (mixed content is screened before it is
+   * recorded), then sends it.
    *
    * A blocked input is not sent; the callback's response is emitted as a completed turn instead.
    * [pending] carries what a replay after a drop already did, so neither step runs twice, and a
@@ -2291,11 +2308,17 @@ internal class LlmAgentTurn(
     connection: LiveConnection,
     pending: PendingSend,
     emitEvent: suspend (Event) -> Unit,
+    beforeStore: suspend (PendingSend) -> Unit,
   ) {
     val input = pending.request.input
+    val screenBeforeStore = input is ContentInput && input.mixesAnswers
 
     // Skipped on a replay, so a re-sent request does not record the same user turn twice.
-    if (!pending.persisted) storeRequest(pending)
+    // Mixed content screens first so a stripped or blocked answer stays out of the session.
+    if (!pending.persisted && !screenBeforeStore) {
+      beforeStore(pending)
+      storeRequest(pending)
+    }
     // A sender cancelled mid-append stops here, so the request replays on the next connection.
     currentCoroutineContext().ensureActive()
     when (input) {
@@ -2312,7 +2335,7 @@ internal class LlmAgentTurn(
         val sent = input.contentWithRole()
         val toSend =
           when {
-            input.answersTools -> sent
+            input.answersCallsOnly -> sent
             pending.screened != null -> pending.screened
             else ->
               when (val screened = screenUserContent(request, sent)) {
@@ -2326,6 +2349,9 @@ internal class LlmAgentTurn(
                   screened.value
                 }
                 is CallbackChoice.Break -> {
+                  if (!pending.persisted && screenBeforeStore) {
+                    persistStateDeltaOnly(pending.request)
+                  }
                   // Dropped before the event, so a reconnect neither re-sends nor re-screens it.
                   pendingRequest.store(null)
                   // Kept so a drop mid-emit cannot lose it; runLiveSession re-emits it after.
@@ -2335,12 +2361,20 @@ internal class LlmAgentTurn(
                 }
               }
           }
-        if (!input.partial && !input.answersTools) {
+        if (!pending.persisted && screenBeforeStore) {
+          // The callbacks above ran before this wait, so they may miss a model reply in flight.
+          val toStore = pendingRequest.load() ?: pending.copy(screened = toSend)
+          beforeStore(toStore)
+          storeRequest(toStore)
+          currentCoroutineContext().ensureActive()
+        }
+        if (!input.partial && toSend.parts.any { it.functionResponse == null }) {
           modelTurnEnded.store(true)
           nodePath()?.let(liveRun()::recordTurnBoundary)
         }
         // The connection closes on handover, so a reply to this answer would be discarded.
-        val handover = pendingHandover.load()?.takeIf { input.answersTools && it.answer == sent }
+        val handover =
+          pendingHandover.load()?.takeIf { input.answersCallsOnly && it.answer == sent }
         sendingToConnection {
           if (handover != null && connection is CascadeLiveConnection) {
             connection.recordHandoverAnswer(toSend)
@@ -2350,9 +2384,7 @@ internal class LlmAgentTurn(
         }
         // Only once written, so a write replayed after a drop does not count as answered early. A
         // reply that overtakes this record can still reach the round first, as speech before it.
-        if (input.answersTools) {
-          recordSentAnswers(sent, byCaller = !pending.ownAnswer)
-        }
+        recordSentAnswers(toSend, byCaller = !pending.ownAnswer)
         if (handover != null) {
           val unused = handover.written.complete(Unit)
         }
@@ -2370,6 +2402,7 @@ internal class LlmAgentTurn(
   private fun recordSentAnswers(answers: Content, byCaller: Boolean) {
     val node = context.frameworkData.nodeContext ?: return
     val ids = answers.parts.mapNotNullTo(mutableSetOf()) { it.functionResponse?.id }
+    if (ids.isEmpty()) return
     liveRun().recordSentAnswers(node.nodePath, ids)
     if (byCaller) node.requireNodeState().removeInterruptIds(ids)
   }
@@ -3455,6 +3488,8 @@ private val DRAIN_GRACE = 1.seconds
  * @property ownAnswer whether the agent queued this request as its own tool answer, not the caller.
  * @property storedTurn whether those writes stored a user turn, which a failed write must not drop
  *   silently.
+ * @property unstoredRest whether this holds only the parts sent beside answers, which no session
+ *   stores, so a fresh restart before they are written resends them.
  */
 private data class PendingSend(
   val request: LiveRequest,
@@ -3462,7 +3497,24 @@ private data class PendingSend(
   val screened: Content?,
   val ownAnswer: Boolean,
   val storedTurn: Boolean = false,
-)
+  val unstoredRest: Boolean = false,
+) {
+  /** This screened request without its function responses, or null when nothing else is left. */
+  fun withoutAnswers(): PendingSend? {
+    val content = screened ?: return null
+    val rest = content.parts.filter { it.functionResponse == null }
+    if (rest.isEmpty()) return null
+    // Without the answers it is plain user content, so it takes the user role as typed text does.
+    val turn = content.copy(role = content.role ?: Role.USER, parts = rest)
+    // Never stored, so a failed write restarts the session rather than failing the run.
+    return copy(
+      request = request.copy(input = ContentInput(turn)),
+      screened = turn,
+      storedTurn = false,
+      unstoredRest = true,
+    )
+  }
+}
 
 /**
  * A handover the model or a background call's answer asked for: a transfer to [transferTo], or,
@@ -3663,13 +3715,12 @@ private fun LlmRequest.resumingFrom(handle: String): LlmRequest =
       )
   )
 
-/** Whether this input answers the model's tool calls; its parts are all tool answers or none. */
-private val ContentInput.answersTools: Boolean
-  get() = content.parts.first().functionResponse != null
-
-/** The content to send: without a role it is the user's; tool answers keep it unset. */
+/**
+ * The content to send: without a role it is the user's, unless it holds a tool answer, which keeps
+ * the role as sent.
+ */
 private fun ContentInput.contentWithRole(): Content =
-  if (content.role == null && !answersTools) content.copy(role = Role.USER) else content
+  if (content.role == null && !hasFunctionResponse) content.copy(role = Role.USER) else content
 
 /**
  * The behavior a live run declares for [tool], or null to leave its declaration as it is. A
