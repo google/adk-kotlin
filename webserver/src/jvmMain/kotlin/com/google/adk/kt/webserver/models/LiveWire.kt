@@ -22,11 +22,9 @@ import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.serialization.adkJson
-import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import java.lang.invoke.MethodHandles
-import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -57,7 +55,9 @@ private data class LiveRequestFrame(
   @JsonNames("audio_stream_end") val audioStreamEnd: Boolean = false,
   val close: Boolean = false,
   val partial: Boolean = false,
-  @JsonNames("state_delta") val stateDelta: Map<String, @Contextual Any?> = emptyMap(),
+  @JsonNames("state_delta")
+  val stateDelta: Map<String, @Serializable(with = StateDeltaValueSerializer::class) Any> =
+    emptyMap(),
 )
 
 /** The empty object a client sends to mark an activity boundary; its presence is the signal. */
@@ -186,9 +186,7 @@ private fun nestsDeeperThan(text: String, limit: Int): Boolean {
 }
 
 private fun LiveRequestFrame.toLiveRequests(): List<LiveRequest> {
-  // A top-level null value removes its key, since session state cannot hold null.
-  val delta = stateDelta.mapValues { (_, value) -> value ?: State.REMOVED }
-  if (close) return listOf(LiveRequest(close = true, stateDelta = delta))
+  if (close) return listOf(LiveRequest(close = true, stateDelta = stateDelta))
   val realtime =
     when {
       activityStart != null -> RealtimeInput.ActivityStart
@@ -201,14 +199,20 @@ private fun LiveRequestFrame.toLiveRequests(): List<LiveRequest> {
   // ContentInput rejects `partial` on function responses, so it is masked off them.
   val contentInput = if (content != null) ContentInput(content, partial && !answersTools) else null
   if (realtime == null || contentInput == null) {
-    return listOf(LiveRequest(input = realtime ?: contentInput, stateDelta = delta))
+    return listOf(LiveRequest(input = realtime ?: contentInput, stateDelta = stateDelta))
   }
   // The delta rides on the content only when the content becomes a user event.
   val contentRecordsDelta = !partial && !answersTools
   return if (contentRecordsDelta) {
-    listOf(LiveRequest(input = realtime), LiveRequest(input = contentInput, stateDelta = delta))
+    listOf(
+      LiveRequest(input = realtime),
+      LiveRequest(input = contentInput, stateDelta = stateDelta),
+    )
   } else {
-    listOf(LiveRequest(input = realtime, stateDelta = delta), LiveRequest(input = contentInput))
+    listOf(
+      LiveRequest(input = realtime, stateDelta = stateDelta),
+      LiveRequest(input = contentInput),
+    )
   }
 }
 

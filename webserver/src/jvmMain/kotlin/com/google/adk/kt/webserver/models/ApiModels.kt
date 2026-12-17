@@ -16,13 +16,22 @@
 
 package com.google.adk.kt.webserver.models
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.serialization.jsonElementToAny
+import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Tool
 import kotlinx.serialization.Contextual
+import kotlinx.serialization.ContextualSerializer
 import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonNames
 
 /**
@@ -49,8 +58,9 @@ data class VersionInfo(
 /**
  * Body of `/run` and `/run_sse`.
  *
- * [stateDelta] may not change `app:` or `user:` state, which other sessions read: a run whose delta
- * would is refused with 400. Such keys sent back unchanged from a session read are dropped.
+ * A top-level null value in [stateDelta] removes its key because session state cannot hold null. A
+ * change to `app:` or `user:` state, which other sessions read, is refused with 400, but such keys
+ * sent back unchanged from a session read are dropped.
  */
 @Serializable
 data class AgentRunRequest(
@@ -59,9 +69,28 @@ data class AgentRunRequest(
   @JsonNames("session_id") val sessionId: String? = null,
   @JsonNames("new_message") val newMessage: Content? = null,
   val streaming: Boolean = false,
-  @JsonNames("state_delta") val stateDelta: Map<String, @Contextual Any>? = null,
+  @JsonNames("state_delta")
+  val stateDelta: Map<String, @Serializable(with = StateDeltaValueSerializer::class) Any>? = null,
   @JsonNames("invocation_id") val invocationId: String? = null,
 )
+
+/**
+ * Reads a state-delta value like the contextual `Any` serializer, but maps JSON null to
+ * [State.REMOVED] because session state cannot hold null.
+ */
+internal object StateDeltaValueSerializer : KSerializer<Any> {
+  private val delegate = ContextualSerializer(Any::class)
+
+  override val descriptor: SerialDescriptor = delegate.descriptor
+
+  override fun serialize(encoder: Encoder, value: Any) = delegate.serialize(encoder, value)
+
+  @OptIn(FrameworkInternalApi::class)
+  override fun deserialize(decoder: Decoder): Any {
+    if (decoder !is JsonDecoder) return delegate.deserialize(decoder)
+    return jsonElementToAny(decoder.decodeJsonElement()) ?: State.REMOVED
+  }
+}
 
 /**
  * Body of the session-creation routes; every field is optional, and a request carrying no body at

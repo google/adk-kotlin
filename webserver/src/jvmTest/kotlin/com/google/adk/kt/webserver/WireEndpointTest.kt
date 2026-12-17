@@ -27,7 +27,9 @@ import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
+import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
@@ -337,16 +339,21 @@ class WireEndpointTest {
   }
 
   @Test
-  fun run_stateDeltaHoldingANullValue_isUnprocessable() = testApplication {
-    // AnySerializer raises IllegalStateException, which a SerializationException catch would miss.
-    application { adkApiModule(testConfig()) }
+  fun run_stateDeltaHoldingANullValue_removesTheKey() = testApplication {
+    // A null value removes its key, as on /run_live; the reference server accepts it too.
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("echo-agent", "testUser", "testSession"), null)
+    application { adkApiModule(testConfig(sessionService = sessions)) }
 
-    val response =
-      client.post("/run") {
-        jsonBody("""{"appName": "echo-agent", "userId": "u", "stateDelta": {"k": null}}""")
-      }
+    for (path in listOf("/run", "/run_sse")) {
+      assertThat(client.post(path) { jsonBody(camelCaseRun) }.bodyAsText())
+        .contains("state=probe_value")
 
-    assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+      val response = client.post(path) { jsonBody(camelCaseRun.replace("\"probe_value\"", "null")) }
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+      assertThat(response.bodyAsText()).contains("state=;")
+    }
   }
 
   @Test
@@ -640,6 +647,7 @@ class WireEndpointTest {
   private fun testConfig(
     appLoader: AppLoader = this.appLoader,
     artifactService: ArtifactService = this.artifactService,
+    sessionService: SessionService = this.sessionService,
   ) =
     AdkServerConfig(
       appLoader = appLoader,

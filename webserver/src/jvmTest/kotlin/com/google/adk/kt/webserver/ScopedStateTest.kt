@@ -196,6 +196,47 @@ class ScopedStateTest {
   }
 
   @Test
+  fun run_nullValue_removesTheSessionKeyAndKeepsTheRest() = testApplication {
+    serve()
+    for (path in RUN_PATHS) {
+      assertThat(run(path, "mallory", MALLORY_SESSION, """{"topic":"t"}""").status)
+        .isEqualTo(HttpStatusCode.OK)
+
+      val response = run(path, "mallory", MALLORY_SESSION, """{"topic":null,"mood":"calm"}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+      val state = readState("mallory", MALLORY_SESSION)
+      assertThat(state).doesNotContainKey("topic")
+      assertThat(state["mood"]).isEqualTo(JsonPrimitive("calm"))
+    }
+  }
+
+  @Test
+  fun run_nullForASharedKey_isRefusedLikeAnyRemoval() = testApplication {
+    serve()
+
+    for (path in RUN_PATHS) {
+      val response = run(path, "mallory", MALLORY_SESSION, """{"app:prompt":null}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.BadRequest)
+    }
+    assertThat(appPrompt()).isEqualTo(APP_PROMPT)
+  }
+
+  @Test
+  fun run_nullForAnAbsentSharedKey_isDroppedAsAnEcho() = testApplication {
+    // The read omits a removed key, so a null for an absent shared key changes nothing.
+    serve()
+
+    for (path in RUN_PATHS) {
+      val response = run(path, "mallory", MALLORY_SESSION, """{"user:gone":null,"topic":"own"}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    }
+    assertThat(writtenKeys()).containsExactly("topic", "topic")
+  }
+
+  @Test
   fun everyEntryPoint_leavesAnotherUsersInstructionAsTheAppSetIt() = testApplication {
     serve()
     val aliceBefore = client.post("$SESSIONS/alice/sessions/before")

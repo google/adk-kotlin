@@ -218,6 +218,22 @@ class RunRoutesTest {
   }
 
   @Test
+  fun runRoutes_nullStateDeltaValue_removesTheKey() {
+    val key = SessionKey(APP_NAME, "u", "s")
+    for (path in listOf("/run", "/run_sse")) {
+      runBlocking {
+        val unused = sessions.createSession(key, mapOf("k" to "v"))
+      }
+
+      val response = send(post(path, runBody(delta = """{"k": null}""")))
+
+      assertThat(response.statusCode()).isEqualTo(200)
+      assertThat(runBlocking { sessions.getSession(key)?.state }).doesNotContainKey("k")
+      runBlocking { sessions.deleteSession(key) }
+    }
+  }
+
+  @Test
   fun createSession_sharedKeys_areDropped() {
     val created =
       send(
