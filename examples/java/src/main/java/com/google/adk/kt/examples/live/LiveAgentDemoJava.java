@@ -101,8 +101,6 @@ public final class LiveAgentDemoJava {
    * Holds a spoken conversation with {@code agent} until the user presses Enter, and returns the
    * exit status: 0, or 1 after a failure.
    */
-  // Kotlin code can throw undeclared checked exceptions; log anything else as a bug.
-  @SuppressWarnings("CatchingUnchecked")
   static int converse(BaseAgent agent, String appName) {
     RunConfig config =
         RunConfig.builder()
@@ -169,6 +167,7 @@ public final class LiveAgentDemoJava {
               + e.getMessage()
               + ". Run this on a machine with audio.");
     } catch (Exception e) {
+      // Kotlin code can throw undeclared checked exceptions; log anything else as a bug.
       logger.log(Level.SEVERE, "The live demo failed unexpectedly", e);
     }
     return 1;

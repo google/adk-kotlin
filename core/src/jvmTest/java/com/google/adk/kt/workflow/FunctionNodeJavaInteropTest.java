@@ -1516,7 +1516,6 @@ public final class FunctionNodeJavaInteropTest {
   }
 
   @Test
-  @SuppressWarnings("CatchingUnchecked") // The test shows what `catch (Exception e)` misses.
   public void of_requestInputInsideCatchException_stillAsks() {
     // Arrange: a catch-all for exceptions around the call does not swallow the request.
     FunctionNode<Content, String> askName =
@@ -3486,7 +3485,6 @@ public final class FunctionNodeJavaInteropTest {
   }
 
   @Test
-  @SuppressWarnings("CatchingUnchecked") // The test shows what `catch (Exception e)` misses.
   public void runNodeBlocking_childAsksInsideCatchException_callerStillWaitsThenGetsTheAnswer() {
     // Arrange: the pause must pass `catch (Exception e)`, or the node would output the fallback
     // now and the answer next turn.
