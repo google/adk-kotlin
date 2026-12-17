@@ -74,6 +74,13 @@ class RequestFramingTest {
   }
 
   @Test
+  fun patch_noLengthAndNoType_isBadRequest() {
+    val status = statusOf("PATCH $UPDATE_SESSION_ROUTE HTTP/1.1\r\n$BASE_HEADERS\r\n")
+
+    assertThat(status).isEqualTo(HttpStatusCode.BadRequest.value)
+  }
+
+  @Test
   fun run_malformedContentType_isBadRequestNotAServerError() {
     // Parsing this header throws, and Ktor logs its value; the guard must read it, not parse it.
     val status =

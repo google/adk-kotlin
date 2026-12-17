@@ -27,7 +27,9 @@ import com.google.adk.kt.webserver.telemetry.OtlpReceiver
 import com.google.adk.kt.webserver.telemetry.ServerTelemetry
 import com.google.adk.kt.webserver.telemetry.withSystemProperties
 import com.google.common.truth.Truth.assertThat
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
@@ -40,8 +42,6 @@ import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.trace.data.SpanData
 import io.opentelemetry.sdk.trace.export.SpanExporter
-import java.io.ByteArrayOutputStream
-import java.io.PrintStream
 import java.util.Collections
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
@@ -149,6 +149,52 @@ class ServerSessionFlushTest {
       assertThat(response.status).isEqualTo(HttpStatusCode.OK)
       assertThat(sessionService.calls).isEmpty()
     }
+  }
+
+  @Test
+  fun updateSession_flushesTheSessionBeforeResponding() {
+    val sessionService = RecordingSessionService()
+
+    testApplication {
+      application {
+        adkApiModule(testConfig(sessionService))
+        recordResponsesIn(sessionService.calls)
+      }
+      client.post("/apps/mock-agent/users/u/sessions/s1")
+      sessionService.calls.clear()
+
+      val response =
+        client.patch("/apps/mock-agent/users/u/sessions/s1") {
+          jsonBody("""{"stateDelta":{"k":"v"}}""")
+        }
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+      assertThat(sessionService.calls).containsExactly("append", "flush:s1", "respond").inOrder()
+    }
+  }
+
+  @Test
+  fun updateSession_flushFails_answersAFixedErrorAndLogsOnlyItsType() {
+    val sessionService =
+      RecordingSessionService(onFlush = { throw SessionException("store-details-sentinel") })
+
+    val log = captureStandardError {
+      testApplication {
+        application { adkApiModule(testConfig(sessionService)) }
+        client.post("/apps/mock-agent/users/u/sessions/s1")
+
+        val response =
+          client.patch("/apps/mock-agent/users/u/sessions/s1") {
+            jsonBody("""{"stateDelta":{"k":"v"}}""")
+          }
+
+        assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+        assertThat(response.bodyAsText()).isEqualTo("Session could not be updated")
+      }
+    }
+
+    assertThat(log).contains("Updating the session failed: SessionException")
+    assertThat(log).doesNotContain("store-details-sentinel")
   }
 
   @Test
@@ -325,19 +371,6 @@ class ServerSessionFlushTest {
 
   private fun emitSpan(name: String) {
     GlobalOpenTelemetry.getTracer("test").spanBuilder(name).startSpan().end()
-  }
-
-  /** Runs [block] and returns what it wrote to standard error, where the server logs. */
-  private fun captureStandardError(block: () -> Unit): String {
-    val original = System.err
-    val captured = ByteArrayOutputStream()
-    System.setErr(PrintStream(captured, true))
-    try {
-      block()
-    } finally {
-      System.setErr(original)
-    }
-    return captured.toString()
   }
 
   /** Records each sent response in [calls], so a test can see whether a flush came before it. */

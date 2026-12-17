@@ -18,15 +18,24 @@ package com.google.adk.kt.webserver.routes
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.ids.Uuid
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionException
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
+import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.Role
 import com.google.adk.kt.webserver.models.CreateSessionRequest
 import com.google.adk.kt.webserver.models.SessionDto
+import com.google.adk.kt.webserver.models.UpdateSessionRequest
+import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_INVALID_SESSION_ID
+import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_FOUND
+import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_LOADED
+import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SESSION_NOT_UPDATED
+import com.google.adk.kt.webserver.routes.SessionRoutesErrors.ERR_SHARED_STATE_DELTA
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
@@ -37,12 +46,18 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
+import java.lang.invoke.MethodHandles
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import org.slf4j.LoggerFactory
+
+private val logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass())
 
 internal data class SessionRoutesError(val message: String, val code: HttpStatusCode)
 
@@ -54,6 +69,8 @@ internal object SessionRoutesErrors {
   // A fixed message: the store's own can carry connection details.
   val ERR_SESSION_NOT_LOADED =
     SessionRoutesError("Session could not be loaded", HttpStatusCode.InternalServerError)
+  val ERR_SESSION_NOT_UPDATED =
+    SessionRoutesError("Session could not be updated", HttpStatusCode.InternalServerError)
   // Names the prefixes but not the keys, which are the caller's input.
   val ERR_SHARED_STATE_DELTA =
     SessionRoutesError(
@@ -420,6 +437,61 @@ internal fun Route.sessionRoutes(sessionService: SessionService) {
 
         sessionService.deleteSession(SessionKey(appName, userId, sessionId))
         call.respond(HttpStatusCode.NoContent)
+      }
+
+      patch {
+        val result = extractSessionParams(call.parameters, requireSessionId = true)
+        val params =
+          when (result) {
+            is SessionRoutesResult.Success -> result.params
+            is SessionRoutesResult.Error -> {
+              return@patch call.respond(result.error.code, result.error.message)
+            }
+          }
+        val sessionId = params.sessionId ?: return@patch
+        val request = call.receiveRequiredBodyOrRespond<UpdateSessionRequest>() ?: return@patch
+        val key = SessionKey(params.appName, params.userId, sessionId)
+        val session =
+          try {
+            sessionService.getSession(key)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            // A backend throws IllegalArgumentException for an unaddressable id, as on creation.
+            // SerializationException is a subclass, but means stored data failed to decode.
+            if (e is IllegalArgumentException && e !is SerializationException) {
+              return@patch call.respond(ERR_INVALID_SESSION_ID.code, ERR_INVALID_SESSION_ID.message)
+            }
+            logger.warn("Loading the session for an update failed: {}", e.typeName)
+            return@patch call.respond(ERR_SESSION_NOT_LOADED.code, ERR_SESSION_NOT_LOADED.message)
+          } ?: return@patch call.respond(ERR_SESSION_NOT_FOUND.code, ERR_SESSION_NOT_FOUND.message)
+        // Drop unchanged keys (reads omit credential secrets) and `temp:` keys (no invocation).
+        val stateDelta =
+          request.stateDelta.withoutEchoedKeys(session.state).filterKeys {
+            !it.startsWith(State.TEMP_PREFIX)
+          }
+        if (stateDelta.writesSharedState()) {
+          return@patch call.respond(ERR_SHARED_STATE_DELTA.code, ERR_SHARED_STATE_DELTA.message)
+        }
+        if (stateDelta.isNotEmpty()) {
+          val event =
+            Event(
+              invocationId = "p-${Uuid.random()}",
+              author = Role.USER,
+              actions = EventActions(stateDelta = stateDelta.toMutableMap()),
+            )
+          try {
+            val unused = sessionService.appendEvent(session, event)
+            // A buffering session service must persist the change before the caller reads it.
+            sessionService.flush(key)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            logger.warn("Updating the session failed: {}", e.typeName)
+            return@patch call.respond(ERR_SESSION_NOT_UPDATED.code, ERR_SESSION_NOT_UPDATED.message)
+          }
+        }
+        call.respond(session.toDto())
       }
     }
   }

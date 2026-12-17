@@ -100,4 +100,39 @@ class CallerStateTest {
 
     assertThat(sent.withoutEchoedSharedKeys(emptyMap())).isEqualTo(sent)
   }
+
+  @OptIn(ExperimentalAuthApi::class)
+  @Test
+  fun withoutEchoedKeys_dropsUnchangedSessionKeysToo() {
+    val stored =
+      mapOf<String, Any>("key" to AuthCredential.ApiKey(Secret("stored-secret")), "kept" to "a")
+    val sent = mapOf<String, Any>("key" to mapOf("authType" to "apiKey"), "kept" to "b")
+
+    assertThat(sent.withoutEchoedKeys(stored)).containsExactly("kept", "b")
+  }
+
+  @Test
+  fun withoutEchoedKeys_sessionNumberOneRoundingAway_isKeptButASharedOneDropped() {
+    // A client may write an exact 64-bit value; only shared keys tolerate the browser's rounding.
+    val stored =
+      mapOf<String, Any>(
+        "id" to 9007199254740992L,
+        "cfg" to mapOf("id" to 9007199254740992L),
+        "ids" to listOf(9007199254740992L),
+        "app:id" to 9007199254740992L,
+        "app:cfg" to mapOf("id" to 9007199254740992L),
+        "app:ids" to listOf(9007199254740992L),
+      )
+    val sent =
+      mapOf<String, Any>(
+        "id" to 9007199254740993L,
+        "cfg" to mapOf("id" to 9007199254740993L),
+        "ids" to listOf(9007199254740993L),
+        "app:id" to 9007199254740993L,
+        "app:cfg" to mapOf("id" to 9007199254740993L),
+        "app:ids" to listOf(9007199254740993L),
+      )
+
+    assertThat(sent.withoutEchoedKeys(stored).keys).containsExactly("id", "cfg", "ids")
+  }
 }

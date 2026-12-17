@@ -161,6 +161,7 @@ class ModuleSurfaceTest {
         "/apps/{appName}/users/{userId}/sessions/{sessionId}/(method:GET)",
         "/apps/{appName}/users/{userId}/sessions/{sessionId}/(method:POST)",
         "/apps/{appName}/users/{userId}/sessions/{sessionId}/(method:DELETE)",
+        "/apps/{appName}/users/{userId}/sessions/{sessionId}/(method:PATCH)",
         "/apps/{appName}/users/{userId}/sessions/{sessionId}/artifacts/(method:GET)",
         "/apps/{appName}/users/{userId}/sessions/{sessionId}/artifacts/(method:POST)",
         "/apps/{appName}/users/{userId}/sessions/{sessionId}/artifacts/{artifactName}/(method:GET)",

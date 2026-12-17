@@ -234,6 +234,20 @@ class RunRoutesTest {
   }
 
   @Test
+  fun updateSession_nullValue_removesTheKeyWithoutCallingTheModel() {
+    val key = SessionKey(APP_NAME, "u", "s")
+    runBlocking {
+      val unused = sessions.createSession(key, mapOf("k" to "v"))
+    }
+
+    val response = send(patch(SESSION_PATH, """{"stateDelta": {"k": null, "j": "w"}}"""))
+
+    assertThat(response.statusCode()).isEqualTo(200)
+    assertThat(runBlocking { sessions.getSession(key)?.state }).containsExactly("j", "w")
+    assertThat(model.calls.get()).isEqualTo(0)
+  }
+
+  @Test
   fun createSession_sharedKeys_areDropped() {
     val created =
       send(
@@ -660,6 +674,12 @@ class RunRoutesTest {
 
   private fun get(path: String): HttpRequest =
     HttpRequest.newBuilder(URI("http://$LOOPBACK:$port$path")).GET().build()
+
+  private fun patch(path: String, body: String): HttpRequest =
+    HttpRequest.newBuilder(URI("http://$LOOPBACK:$port$path"))
+      .header("Content-Type", "application/json")
+      .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
+      .build()
 
   private fun send(request: HttpRequest): HttpResponse<String> =
     httpClient.send(request, HttpResponse.BodyHandlers.ofString())

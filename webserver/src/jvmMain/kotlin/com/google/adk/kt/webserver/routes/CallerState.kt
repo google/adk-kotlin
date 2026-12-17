@@ -44,26 +44,47 @@ internal fun Map<String, *>?.writesSharedState(): Boolean =
  */
 internal fun Map<String, Any>.withoutEchoedSharedKeys(stored: Map<String, Any>): Map<String, Any> =
   filterNot { (key, value) ->
-    isSharedStateKey(key) &&
-      if (key in stored) value !== State.REMOVED && sameJson(stored.getValue(key), value)
-      else value === State.REMOVED
+    isSharedStateKey(key) && isEcho(stored, key, value, tolerateRounding = true)
   }
 
 /**
- * Whether [stored] and [sent] are the same JSON value. A session read writes [stored] the way
- * [anyToJsonElement] does, typed credentials without their secrets, and a client sends that back.
- * Numbers compare by value, since a browser sends a stored `5.0` back as `5`. A stored value with
- * no JSON form counts as different.
+ * This caller-sent delta without the keys echoed unchanged from [stored], matching shared keys by
+ * the rule of [withoutEchoedSharedKeys] and other keys only on exact equality. Because a read omits
+ * a typed credential's secrets, applying an echo would replace the stored credential with a copy
+ * missing them.
+ */
+internal fun Map<String, Any>.withoutEchoedKeys(stored: Map<String, Any>): Map<String, Any> =
+  filterNot { (key, value) ->
+    isEcho(stored, key, value, tolerateRounding = isSharedStateKey(key))
+  }
+
+private fun isEcho(
+  stored: Map<String, Any>,
+  key: String,
+  value: Any,
+  tolerateRounding: Boolean,
+): Boolean =
+  if (key in stored) {
+    value !== State.REMOVED && sameJson(stored.getValue(key), value, tolerateRounding)
+  } else {
+    value === State.REMOVED
+  }
+
+/**
+ * Whether [stored] and [sent] are the same JSON value; a stored value with no JSON form never
+ * matches. Session reads serialize [stored] with [anyToJsonElement], which omits secrets from typed
+ * credentials, and clients may send that back. Numbers compare by value because a browser turns a
+ * stored `5.0` into `5`; with [tolerateRounding], numbers that round to the same double also match.
  */
 @OptIn(FrameworkInternalApi::class)
-private fun sameJson(stored: Any, sent: Any): Boolean =
+private fun sameJson(stored: Any, sent: Any, tolerateRounding: Boolean): Boolean =
   try {
-    sameJson(anyToJsonElement(stored), anyToJsonElement(sent))
+    sameJson(anyToJsonElement(stored), anyToJsonElement(sent), tolerateRounding)
   } catch (_: IllegalArgumentException) {
     false
   }
 
-private fun sameJson(a: JsonElement, b: JsonElement): Boolean =
+private fun sameJson(a: JsonElement, b: JsonElement, tolerateRounding: Boolean): Boolean =
   when {
     a is JsonPrimitive && b is JsonPrimitive && !a.isString && !b.isString -> {
       val x = a.content.toBigDecimalOrNull()
@@ -74,11 +95,13 @@ private fun sameJson(a: JsonElement, b: JsonElement): Boolean =
         // The dev UI reads state as JSON, where a number above 2^53 loses precision, so its echo
         // comes back rounded. Count that as unchanged, which drops the key: a drop is never
         // applied.
-        else -> x.toDouble() == y.toDouble()
+        else -> tolerateRounding && x.toDouble() == y.toDouble()
       }
     }
     a is JsonObject && b is JsonObject ->
-      a.keys == b.keys && a.all { (key, value) -> sameJson(value, b.getValue(key)) }
-    a is JsonArray && b is JsonArray -> a.size == b.size && a.indices.all { sameJson(a[it], b[it]) }
+      a.keys == b.keys &&
+        a.all { (key, value) -> sameJson(value, b.getValue(key), tolerateRounding) }
+    a is JsonArray && b is JsonArray ->
+      a.size == b.size && a.indices.all { sameJson(a[it], b[it], tolerateRounding) }
     else -> a == b
   }

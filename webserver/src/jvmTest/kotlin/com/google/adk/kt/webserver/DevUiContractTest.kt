@@ -216,11 +216,7 @@ class DevUiContractTest {
         UiEndpoint("GET", "/apps/{appName}/users/{userId}/sessions"),
         UiEndpoint("POST", "/apps/{appName}/users/{userId}/sessions"),
         UiEndpoint("GET", "/apps/{appName}/users/{userId}/sessions/{sessionId}"),
-        UiEndpoint(
-          "PATCH",
-          "/apps/{appName}/users/{userId}/sessions/{sessionId}",
-          unsupported = "renaming a session or editing its state is not implemented",
-        ),
+        UiEndpoint("PATCH", "/apps/{appName}/users/{userId}/sessions/{sessionId}"),
         UiEndpoint("DELETE", "/apps/{appName}/users/{userId}/sessions/{sessionId}"),
         UiEndpoint(
           "GET",

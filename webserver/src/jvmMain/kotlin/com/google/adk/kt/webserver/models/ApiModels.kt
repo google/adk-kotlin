@@ -105,6 +105,17 @@ internal data class CreateSessionRequest(
   val events: List<Event>? = null,
 )
 
+/**
+ * Body of `PATCH /apps/{app}/users/{uid}/sessions/{sessionId}`. [stateDelta] follows the rules of
+ * [AgentRunRequest.stateDelta], except that `temp:` keys are dropped because no invocation runs,
+ * and keys sent back unchanged are dropped because a read omits credential secrets.
+ */
+@Serializable
+internal data class UpdateSessionRequest(
+  @JsonNames("state_delta")
+  val stateDelta: Map<String, @Serializable(with = StateDeltaValueSerializer::class) Any>
+)
+
 @Serializable internal data class RunResponse(val output: String, val sessionId: String)
 
 /**

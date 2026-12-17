@@ -26,6 +26,7 @@ import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.serialization.adkJson
+import com.google.adk.kt.sessions.GetSessionConfig
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.ListSessionsResponse
 import com.google.adk.kt.sessions.Session
@@ -33,11 +34,13 @@ import com.google.adk.kt.sessions.SessionException
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.sessions.State
+import com.google.adk.kt.webserver.captureStandardError
 import com.google.adk.kt.webserver.jsonBody
 import com.google.adk.kt.webserver.textBody
 import com.google.common.truth.Truth.assertThat
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
@@ -47,12 +50,18 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
 
 private const val DEEP_NESTING = 5000
+
+/** A store failure's message, which carries details a client must not see. */
+private const val STORE_DETAILS = "jdbc://db.internal password=hunter2"
 
 @OptIn(FrameworkInternalApi::class)
 @RunWith(JUnit4::class)
@@ -106,6 +115,9 @@ class SessionRoutesTest {
   /** A service that rejects an id it cannot address, as the Vertex-backed one does. */
   class IdRejectingSessionService : FakeSessionService() {
     override suspend fun createSession(key: SessionKey, state: Map<String, Any>?): Session =
+      throw IllegalArgumentException("Invalid session id.")
+
+    override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? =
       throw IllegalArgumentException("Invalid session id.")
   }
 
@@ -919,6 +931,48 @@ class SessionRoutesTest {
   }
 
   @Test
+  @OptIn(ExperimentalAuthApi::class)
+  fun updateSession_eventRequestingACredential_omitsItsSecrets() = testApplication {
+    val sessions = InMemorySessionService()
+    val session = sessions.createSession(SessionKey("testApp", "testUser", "s1"), null)
+    val config =
+      AuthConfig(
+        AuthScheme.OpenIdConnect(
+          authorizationEndpoint = "https://a/auth",
+          tokenEndpoint = "https://a/token",
+          scopes = listOf("openid"),
+        ),
+        exchangedAuthCredential =
+          AuthCredential.OAuth2(
+            clientId = "cid",
+            clientSecret = Secret("client-secret-sentinel"),
+            codeVerifier = Secret("verifier-sentinel"),
+          ),
+        credentialKey = CredentialKey("key"),
+      )
+    val unused =
+      sessions.appendEvent(
+        session,
+        Event(
+          author = "agent",
+          actions = EventActions(requestedAuthConfigs = mutableMapOf("call-1" to config)),
+        ),
+      )
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"stateDelta":{"key":"val"}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    val body = response.bodyAsText()
+    assertThat(body).contains("\"clientId\":\"cid\"")
+    assertThat(body).doesNotContain("client-secret-sentinel")
+    assertThat(body).doesNotContain("verifier-sentinel")
+  }
+
+  @Test
   fun getSession_existing_returnsSession() = testApplication {
     val fakeService = FakeSessionService()
     fakeService.createdSessions.add(
@@ -951,6 +1005,237 @@ class SessionRoutesTest {
     assertThat(response.status).isEqualTo(HttpStatusCode.NoContent)
     assertThat(fakeService.deletedSessions).contains("test-session")
     assertThat(fakeService.createdSessions).isEmpty()
+  }
+
+  @Test
+  fun updateSession_stateDelta_appliesItAndRecordsAUserEvent() = testApplication {
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("testApp", "testUser", "s1"), mapOf("kept" to "a"))
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"stateDelta":{"topic":"weather","count":42}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    val body = adkJson.parseToJsonElement(response.bodyAsText()).jsonObject
+    assertThat(body.getValue("state").jsonObject.keys).containsExactly("kept", "topic", "count")
+    val stored = checkNotNull(sessions.getSession(SessionKey("testApp", "testUser", "s1")))
+    assertThat(stored.state).containsExactly("kept", "a", "topic", "weather", "count", 42L)
+    val event = stored.events.single()
+    assertThat(event.author).isEqualTo("user")
+    assertThat(event.content).isNull()
+    assertThat(event.invocationId).startsWith("p-")
+    assertThat(event.actions.stateDelta).containsExactly("topic", "weather", "count", 42L)
+  }
+
+  @Test
+  fun updateSession_snakeCaseBody_isRead() = testApplication {
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("testApp", "testUser", "s1"), null)
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"state_delta":{"topic":"weather"}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(sessions.getSession(SessionKey("testApp", "testUser", "s1"))?.state)
+      .containsExactly("topic", "weather")
+  }
+
+  @Test
+  fun updateSession_nullValue_removesTheKey() = testApplication {
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("testApp", "testUser", "s1"), mapOf("thread" to "t1"))
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"stateDelta":{"thread":null,"space":"s"}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(sessions.getSession(SessionKey("testApp", "testUser", "s1"))?.state)
+      .containsExactly("space", "s")
+  }
+
+  @Test
+  fun updateSession_unknownSession_answersNotFoundAndCreatesNothing() = testApplication {
+    val sessions = InMemorySessionService()
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/missing") {
+        jsonBody("""{"stateDelta":{"topic":"weather"}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.NotFound)
+    assertThat(response.bodyAsText()).isEqualTo("Session not found")
+    assertThat(sessions.listSessions("testApp", "testUser").sessions).isEmpty()
+  }
+
+  @Test
+  fun updateSession_emptyDelta_recordsNoEvent() = testApplication {
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("testApp", "testUser", "s1"), mapOf("kept" to "a"))
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") { jsonBody("""{"stateDelta":{}}""") }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(response.bodyAsText()).contains("\"kept\":\"a\"")
+    assertThat(sessions.getSession(SessionKey("testApp", "testUser", "s1"))?.events).isEmpty()
+  }
+
+  @Test
+  fun updateSession_bodyWithoutStateDelta_isUnprocessable() = testApplication {
+    // The reference server requires the field and returns 422 without it.
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("testApp", "testUser", "s1"), null)
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") { jsonBody("""{"other":1}""") }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+    assertThat(sessions.getSession(SessionKey("testApp", "testUser", "s1"))?.events).isEmpty()
+  }
+
+  @Test
+  fun updateSession_idTheBackendRejects_is400() = testApplication {
+    application { sessionApp(IdRejectingSessionService()) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/a.b") {
+        jsonBody("""{"stateDelta":{"topic":"weather"}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.BadRequest)
+    assertThat(response.bodyAsText()).isEqualTo("Invalid sessionId")
+  }
+
+  @Test
+  fun updateSession_storeFailsOnRead_answersAFixedErrorAndLogsOnlyItsType() {
+    val failing =
+      object : FakeSessionService() {
+        override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? =
+          throw IllegalStateException(STORE_DETAILS)
+      }
+
+    val log = captureStandardError {
+      testApplication {
+        application { sessionApp(failing) }
+
+        val response =
+          client.patch("/apps/testApp/users/testUser/sessions/s1") {
+            jsonBody("""{"stateDelta":{"topic":"weather"}}""")
+          }
+
+        assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+        assertThat(response.bodyAsText()).isEqualTo("Session could not be loaded")
+      }
+    }
+
+    assertThat(log).contains("Loading the session for an update failed: IllegalStateException")
+    assertThat(log).doesNotContain(STORE_DETAILS)
+  }
+
+  @Test
+  fun updateSession_storedDataFailsToDecode_answersAFixedErrorAndLogsOnlyItsType() {
+    val failing =
+      object : FakeSessionService() {
+        override suspend fun getSession(key: SessionKey, config: GetSessionConfig?): Session? =
+          throw SerializationException(STORE_DETAILS)
+      }
+
+    val log = captureStandardError {
+      testApplication {
+        application { sessionApp(failing) }
+
+        val response =
+          client.patch("/apps/testApp/users/testUser/sessions/s1") {
+            jsonBody("""{"stateDelta":{"topic":"weather"}}""")
+          }
+
+        assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+        assertThat(response.bodyAsText()).isEqualTo("Session could not be loaded")
+      }
+    }
+
+    assertThat(log).contains("Loading the session for an update failed: SerializationException")
+    assertThat(log).doesNotContain(STORE_DETAILS)
+  }
+
+  @Test
+  fun updateSession_storeFailsOnWrite_answersAFixedErrorAndLogsOnlyItsType() {
+    val delegate = InMemorySessionService()
+    val failing =
+      object : SessionService by delegate {
+        override suspend fun appendEvent(session: Session, event: Event): Event =
+          throw IllegalStateException(STORE_DETAILS)
+      }
+
+    val log = captureStandardError {
+      testApplication {
+        delegate.createSession(SessionKey("testApp", "testUser", "s1"), null)
+        application { sessionApp(failing) }
+
+        val response =
+          client.patch("/apps/testApp/users/testUser/sessions/s1") {
+            jsonBody("""{"stateDelta":{"topic":"weather"}}""")
+          }
+
+        assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+        assertThat(response.bodyAsText()).isEqualTo("Session could not be updated")
+      }
+    }
+
+    assertThat(log).contains("Updating the session failed: IllegalStateException")
+    assertThat(log).doesNotContain(STORE_DETAILS)
+  }
+
+  @Test
+  @OptIn(ExperimentalAuthApi::class)
+  fun updateSession_renameEchoingAStoredCredential_keepsItsSecrets() = testApplication {
+    // A read omits the token, so applying the dev UI's echo would store a copy without it.
+    val sessions = InMemorySessionService()
+    val key = SessionKey("testApp", "testUser", "s1")
+    val credential = AuthCredential.OAuth2(clientId = "cid", accessToken = Secret("token-sentinel"))
+    sessions.createSession(key, mapOf("credential" to credential))
+    application { sessionApp(sessions) }
+    val read = client.get("/apps/testApp/users/testUser/sessions/s1").bodyAsText()
+    val state = adkJson.parseToJsonElement(read).jsonObject.getValue("state").jsonObject
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"stateDelta":${JsonObject(state + ("name" to JsonPrimitive("chat")))}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    val stored = checkNotNull(sessions.getSession(key))
+    assertThat(stored.state["credential"]).isEqualTo(credential)
+    assertThat(stored.events.single().actions.stateDelta.keys).containsExactly("name")
+  }
+
+  @Test
+  fun updateSession_tempKeys_areDroppedAndRecordNoEvent() = testApplication {
+    // `temp:` state lasts one invocation, and a session update runs none.
+    val sessions = InMemorySessionService()
+    sessions.createSession(SessionKey("testApp", "testUser", "s1"), mapOf("kept" to "a"))
+    application { sessionApp(sessions) }
+
+    val response =
+      client.patch("/apps/testApp/users/testUser/sessions/s1") {
+        jsonBody("""{"stateDelta":{"temp:scratch":"x"}}""")
+      }
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(response.bodyAsText()).doesNotContain("temp:scratch")
+    assertThat(sessions.getSession(SessionKey("testApp", "testUser", "s1"))?.events).isEmpty()
   }
 
   private fun Application.sessionApp(sessionService: SessionService) {

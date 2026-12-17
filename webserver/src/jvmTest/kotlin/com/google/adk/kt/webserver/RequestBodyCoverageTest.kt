@@ -19,6 +19,7 @@ package com.google.adk.kt.webserver
 import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
 import com.google.common.truth.Truth.assertThat
 import io.ktor.client.request.get
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
@@ -39,7 +40,7 @@ import org.junit.runners.JUnit4
 internal const val PROBE = "probe"
 
 /**
- * The routes that read a body today, in the form [PROBE] gives them.
+ * The POST routes that read a body today, in the form [PROBE] gives them.
  *
  * Shared so a route added later is declared once: the survey below checks it reached these, and
  * `RequestFramingTest` drives the same three over a socket.
@@ -47,8 +48,12 @@ internal const val PROBE = "probe"
 internal val BODY_READING_ROUTES =
   listOf("/run", "/run_sse", "/apps/$PROBE/users/$PROBE/sessions/$PROBE/artifacts")
 
+/** The PATCH route that reads a body, in the form [PROBE] gives it. */
+internal const val UPDATE_SESSION_ROUTE = "/apps/$PROBE/users/$PROBE/sessions/$PROBE"
+
 /**
- * Holds the rule on reading a body to every POST route, not only the ones that read one today.
+ * Holds the rule on reading a body to every POST and PATCH route, not only the ones that read one
+ * today.
  *
  * A route added later with a plain `receive` compiles and passes its own test while quietly
  * bringing back the defects these rules exist to prevent: the wrong status for an empty body, the
@@ -61,7 +66,7 @@ class RequestBodyCoverageTest {
   @Test
   fun noPostRoute_answersUnsupportedMediaType_toAnEmptyBody() = testApplication {
     val app = startedApplication()
-    val paths = app.postRoutePaths()
+    val paths = app.routePaths(HttpMethod.Post)
 
     val offenders = paths.filter { path ->
       client.post(path) { jsonBody("") }.status == HttpStatusCode.UnsupportedMediaType
@@ -75,7 +80,7 @@ class RequestBodyCoverageTest {
   @Test
   fun noPostRoute_answersUnsupportedMediaType_toNoBodyAtAll() = testApplication {
     val app = startedApplication()
-    val paths = app.postRoutePaths()
+    val paths = app.routePaths(HttpMethod.Post)
 
     // Nothing was sent, so nothing has a media type to be unsupported; 415 names the wrong fault
     // and leaves the caller adding a header when the body is what is missing.
@@ -90,7 +95,7 @@ class RequestBodyCoverageTest {
   @Test
   fun noPostRoute_answersBadRequestOrFails_toABodyThatParses() = testApplication {
     val app = startedApplication()
-    val paths = app.postRoutePaths()
+    val paths = app.routePaths(HttpMethod.Post)
 
     assertThat(paths).containsAtLeastElementsIn(BODY_READING_ROUTES)
     val statusByPath = paths.associateWith { client.post(it) { jsonBody("[1, 2, 3]") }.status }
@@ -110,7 +115,7 @@ class RequestBodyCoverageTest {
   fun noPostRoute_quotesTheBody_inAFailureItRaises() = testApplication {
     val raised = CopyOnWriteArrayList<Throwable>()
     val app = startedApplication { raised.add(it) }
-    val paths = app.postRoutePaths()
+    val paths = app.routePaths(HttpMethod.Post)
 
     for (path in paths) {
       client.post(path) { jsonBody("{\"field\": \"$CANARY") }
@@ -124,11 +129,32 @@ class RequestBodyCoverageTest {
     assertThat(quoted).isEmpty()
   }
 
-  /** Every POST route the server mounts, with a value substituted for each path parameter. */
-  private fun Application.postRoutePaths(): List<String> =
+  @Test
+  fun patchRoute_readsItsBodyByTheSameRules() = testApplication {
+    val raised = CopyOnWriteArrayList<Throwable>()
+    val app = startedApplication { raised.add(it) }
+    val paths = app.routePaths(HttpMethod.Patch)
+
+    assertThat(paths).containsExactly(UPDATE_SESSION_ROUTE)
+    for (path in paths) {
+      assertThat(client.patch(path) { jsonBody("") }.status)
+        .isNotEqualTo(HttpStatusCode.UnsupportedMediaType)
+      assertThat(client.patch(path).status).isNotEqualTo(HttpStatusCode.UnsupportedMediaType)
+      assertThat(client.patch(path) { jsonBody("[1, 2, 3]") }.status)
+        .isEqualTo(HttpStatusCode.UnprocessableEntity)
+      client.patch(path) { jsonBody("{\"field\": \"$CANARY") }
+    }
+    val quoted = raised.flatMap { failure ->
+      generateSequence(failure) { it.cause }.map { it.message.orEmpty() }
+    }
+    assertThat(quoted.filter { it.contains(CANARY) }).isEmpty()
+  }
+
+  /** Every [method] route the server mounts, with a value substituted for each path parameter. */
+  private fun Application.routePaths(method: HttpMethod): List<String> =
     plugin(RoutingRoot)
       .getAllRoutes()
-      .filter { (it.selector as? HttpMethodRouteSelector)?.method == HttpMethod.Post }
+      .filter { (it.selector as? HttpMethodRouteSelector)?.method == method }
       .map { PATH_PARAMETER.replace(it.parent.toString(), PROBE) }
 
   /** Returns the application, which `testApplication` builds lazily on the first request. */

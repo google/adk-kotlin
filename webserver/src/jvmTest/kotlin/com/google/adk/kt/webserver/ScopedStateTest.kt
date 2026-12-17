@@ -31,6 +31,7 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.webserver.telemetry.ApiServerSpanExporter
 import com.google.common.truth.Truth.assertThat
 import io.ktor.client.request.get
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
@@ -49,8 +50,8 @@ import org.junit.runners.JUnit4
 
 /**
  * A caller can't change `app:` or `user:` state, which other sessions read, through a run's state
- * delta or a new session's state, but the dev UI flows that send such state back unchanged still
- * work.
+ * delta, a session update or a new session's state, but the dev UI flows that send such state back
+ * unchanged still work.
  */
 @OptIn(FrameworkInternalApi::class)
 @RunWith(JUnit4::class)
@@ -237,6 +238,38 @@ class ScopedStateTest {
   }
 
   @Test
+  fun updateSession_changedSharedKeys_areRefusedAndWriteNothing() = testApplication {
+    serve()
+    for (delta in REFUSED_DELTAS + """{"app:prompt":null}""") {
+      val response = patch("mallory", MALLORY_SESSION, delta)
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.BadRequest)
+      assertThat(response.bodyAsText()).doesNotContain("prompt")
+    }
+    assertThat(appPrompt()).isEqualTo(APP_PROMPT)
+    assertThat(writtenKeys()).isEmpty()
+  }
+
+  @Test
+  fun updateSession_renameEchoingTheWholeState_writesOnlyTheNewName() = testApplication {
+    // The dev UI renames a session by sending back the state it read with the new display name.
+    serve()
+    val state = readState("mallory", MALLORY_SESSION)
+    val renamed =
+      JsonObject(
+        state + ("__session_metadata__" to JsonObject(mapOf("displayName" to JsonPrimitive(NAME))))
+      )
+
+    val response = patch("mallory", MALLORY_SESSION, renamed.toString())
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(readState("mallory", MALLORY_SESSION)["__session_metadata__"])
+      .isEqualTo(JsonObject(mapOf("displayName" to JsonPrimitive(NAME))))
+    assertThat(writtenKeys()).containsExactly("__session_metadata__")
+    assertThat(appPrompt()).isEqualTo(APP_PROMPT)
+  }
+
+  @Test
   fun everyEntryPoint_leavesAnotherUsersInstructionAsTheAppSetIt() = testApplication {
     serve()
     val aliceBefore = client.post("$SESSIONS/alice/sessions/before")
@@ -249,6 +282,7 @@ class ScopedStateTest {
       jsonBody("""{"state":{"app:prompt":"injected-create"}}""")
     }
     for (path in RUN_PATHS) run(path, "mallory", MALLORY_SESSION, """{"app:prompt":"injected"}""")
+    patch("mallory", MALLORY_SESSION, """{"app:prompt":"injected-update"}""")
     client.post("$SESSIONS/alice/sessions/after")
 
     for (session in listOf("before", "after")) {
@@ -299,6 +333,13 @@ class ScopedStateTest {
       )
     }
 
+  private suspend fun ApplicationTestBuilder.patch(
+    userId: String,
+    sessionId: String,
+    delta: String,
+  ): HttpResponse =
+    client.patch("$SESSIONS/$userId/sessions/$sessionId") { jsonBody("""{"stateDelta":$delta}""") }
+
   private suspend fun ApplicationTestBuilder.readState(
     userId: String,
     sessionId: String,
@@ -309,7 +350,7 @@ class ScopedStateTest {
       .getValue("state")
       .jsonObject
 
-  /** The state keys the runs wrote through events of mallory's session. */
+  /** The state keys that runs and updates wrote through events of mallory's session. */
   private suspend fun writtenKeys(): List<String> =
     checkNotNull(sessions.getSession(SessionKey(APP, "mallory", MALLORY_SESSION), null))
       .events
@@ -336,6 +377,7 @@ class ScopedStateTest {
     const val APP = "scoped_app"
     const val APP_PROMPT = "set-by-app"
     const val MALLORY_SESSION = "m1"
+    const val NAME = "Renamed chat"
     const val SESSIONS = "/apps/$APP/users"
     const val MESSAGE = """{"role":"user","parts":[{"text":"hi"}]}"""
     val RUN_PATHS = listOf("/run", "/run_sse")

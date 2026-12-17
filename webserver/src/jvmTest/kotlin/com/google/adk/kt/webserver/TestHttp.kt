@@ -23,6 +23,8 @@ import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.server.testing.ApplicationTestBuilder
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 
 /** Sends [body] as JSON, the shape every route test posts in. */
 internal fun HttpRequestBuilder.jsonBody(body: String) {
@@ -39,4 +41,17 @@ internal fun HttpRequestBuilder.textBody(body: String) {
 /** A websocket client for the application under test. */
 internal fun ApplicationTestBuilder.liveClient(): HttpClient = createClient {
   install(ClientWebSockets)
+}
+
+/** Runs [block] and returns its standard error output (where the server logs under Gradle). */
+internal fun captureStandardError(block: () -> Unit): String {
+  val original = System.err
+  val captured = ByteArrayOutputStream()
+  System.setErr(PrintStream(captured, true))
+  try {
+    block()
+  } finally {
+    System.setErr(original)
+  }
+  return captured.toString()
 }
