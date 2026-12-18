@@ -54,6 +54,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
@@ -264,18 +265,16 @@ internal class LiveStreamingTools(
 
   private val inputState = AtomicReference(InputState(emptyList(), closed = false))
 
+  // Each stream's input since it was returned, until its first collection or HELD_INPUT_TIMEOUT.
+  private val heldInput = AtomicReference<Map<Context, InputCollector>>(emptyMap())
+
   /**
    * The run's input from when this flow is collected until the queue closes, the run ends or
-   * [owner]'s stream ends. Each collection gets its own channel, dropped when the collection stops.
+   * [owner]'s stream ends; a first collection within [HELD_INPUT_TIMEOUT] of the stream starting
+   * also gets what was taken since the tool returned it. Each collection gets its own channel.
    */
   fun requests(owner: Context): Flow<LiveRequest> = flow {
-    val collector = InputCollector(owner, Channel(Channel.UNLIMITED))
-    while (true) {
-      val current = inputState.load()
-      if (current.closed) return@flow
-      val next = InputState(current.collectors + collector, closed = false)
-      if (inputState.compareAndSet(current, next)) break
-    }
+    val collector = takeHeldInput(owner) ?: addCollector(owner) ?: return@flow
     try {
       // If the owner's stream ended before this registered, closeInputOf has already run.
       if (owner.liveInputSource !== this@LiveStreamingTools) return@flow
@@ -283,6 +282,32 @@ internal class LiveStreamingTools(
     } finally {
       inputState.mutate { current -> InputState(current.collectors - collector, current.closed) }
     }
+  }
+
+  /** Starts a copy of the run's input for [owner], or returns null if that input has closed. */
+  private fun addCollector(owner: Context): InputCollector? {
+    val collector = InputCollector(owner, Channel(Channel.UNLIMITED))
+    while (true) {
+      val current = inputState.load()
+      if (current.closed) return null
+      val next = InputState(current.collectors + collector, closed = false)
+      if (inputState.compareAndSet(current, next)) return collector
+    }
+  }
+
+  private fun takeHeldInput(owner: Context): InputCollector? {
+    while (true) {
+      val held = heldInput.load()
+      val collector = held[owner] ?: return null
+      if (heldInput.compareAndSet(held, held - owner)) return collector
+    }
+  }
+
+  /** Drops the input held for [owner]'s stream, which no collection took. */
+  private fun dropHeldInput(owner: Context) {
+    val collector = takeHeldInput(owner) ?: return
+    collector.channel.close()
+    inputState.mutate { current -> InputState(current.collectors - collector, current.closed) }
   }
 
   /**
@@ -734,6 +759,8 @@ internal class LiveStreamingTools(
     val job = scope.launch(start = CoroutineStart.LAZY) { relay(tool, callId, context, stream) }
     // A copy, so a caller changing its map cannot change what later calls are compared with.
     val call = StreamingCall(tool, callId, args.toMap(), job, beforeHandover = !handingOver())
+    // Held before the call is listed or can end, so whatever starts or ends it finds the hold.
+    addCollector(context)?.let { collector -> heldInput.mutate { it + (context to collector) } }
     val stale: List<StreamingCall>
     while (true) {
       val calls = active.load()
@@ -742,6 +769,7 @@ internal class LiveStreamingTools(
       if (original != null) {
         original.repeatIds.mutate { ids -> ids + callId }
         call.job.cancel()
+        dropHeldInput(context)
         return false
       }
       // An id answered twice streams once, from the newer call; a background call is not replaced.
@@ -752,6 +780,7 @@ internal class LiveStreamingTools(
       }
     }
     call.job.invokeOnCompletion {
+      dropHeldInput(context)
       finished.mutate { ids -> ids + call.callId }
       active.mutate { calls -> calls - call }
     }
@@ -773,6 +802,7 @@ internal class LiveStreamingTools(
   private suspend fun relay(tool: BaseTool, callId: String, context: ToolContext, stream: Flow<*>) {
     // Set only while the tool's flow runs; its end closes every collection made through context.
     context.liveInputSource = this
+    val expiry = expireHeldInput(context)
     try {
       stream.collect { value ->
         // A flow that never suspends would otherwise outlive a stop or a handover.
@@ -800,9 +830,18 @@ internal class LiveStreamingTools(
         queue.sendOwnAnswer(error)
       }
     } finally {
+      expiry.cancel()
       context.liveInputSource = null
       closeInputOf(context)
     }
+  }
+
+  /** Drops [owner]'s held input [HELD_INPUT_TIMEOUT] from now, bounding what a non-reader keeps. */
+  // The coroutine uses owner only as the key of an atomic update.
+  @Suppress("UnsafeCoroutineCrossing")
+  private fun expireHeldInput(owner: Context): Job = scope.launch {
+    delay(HELD_INPUT_TIMEOUT)
+    dropHeldInput(owner)
   }
 
   /**
@@ -990,6 +1029,11 @@ internal class LiveStreamingTools(
   companion object {
     private val logger = LoggerFactory.getLogger(LiveStreamingTools::class)
     private val STOP_TIMEOUT = 1.seconds
+
+    /**
+     * How long after its stream starts a call keeps the input taken since it returned the stream.
+     */
+    private val HELD_INPUT_TIMEOUT = 1.seconds
     private const val STATUS_KEY = "status"
 
     /**
