@@ -84,6 +84,16 @@ private constructor(private val context: Context, private val coroutineContext: 
     context.saveArtifact(name, artifact)
   }
 
+  /**
+   * Calls [Context.saveArtifact] with [customMetadata]; the returned future completes with the
+   * saved version. Await it before the node emits another output or finishes.
+   */
+  fun saveArtifact(
+    name: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): CompletableFuture<Int> = call { context.saveArtifact(name, artifact, customMetadata) }
+
   /** Calls [Context.addSessionToMemory]. */
   fun addSessionToMemory(): CompletableFuture<Void?> = call {
     context.addSessionToMemory()

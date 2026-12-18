@@ -16,15 +16,18 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.Level
 import com.google.adk.kt.logging.SafeLogger
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.SaveHookArtifactService
 import com.google.adk.kt.testing.storedBytes
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -502,6 +505,35 @@ class AudioCacheManagerTest {
     manager.cacheInput(Blob(mimeType = "audio/pcm;rate=16000"))
 
     assertEquals(emptyList(), manager.flush(flushUserAudio = true, flushModelAudio = true))
+  }
+
+  @Test
+  fun flush_audio_reachesAWrapperOverridingOnlyTheThreeArgumentSave() = runBlocking {
+    val saved = mutableListOf<String>()
+    val wrapper =
+      object : ArtifactService by artifacts {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int {
+          saved += filename
+          return artifacts.saveArtifact(sessionKey, filename, artifact)
+        }
+      }
+    val context =
+      testInvocationContext(agent = DummyAgent(name = "a"), artifactService = wrapper).apply {
+        openLiveRun(LiveRequestQueue())
+      }
+    val manager = AudioCacheManager(context)
+    manager.cacheInput(pcm(1))
+    manager.cacheOutput(pcm(2))
+
+    val events = manager.flush(flushUserAudio = true, flushModelAudio = true)
+
+    assertEquals(2, events.size)
+    assertEquals(2, saved.size)
+    assertTrue(saved.all { it.startsWith("adk_live_audio_storage_") })
   }
 
   @Test
