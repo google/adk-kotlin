@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.2.1](https://github.com/google/adk-kotlin/compare/v2.2.0...v2.2.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **bigquery:** log function_call args, drop invocation placeholders, harden URI redaction ([46ac33a](https://github.com/google/adk-kotlin/commit/46ac33ad5c86dba53f1f03010b13fd0413b54300))
+* **bigquery:** move setup off callbacks and harden write retries ([74204f4](https://github.com/google/adk-kotlin/commit/74204f4564b7f11a0f7f538e9e0d4b10227af677))
+
 ## [2.2.0](https://github.com/google/adk-kotlin/compare/v2.1.0...v2.2.0) (2026-12-18)
 
 
