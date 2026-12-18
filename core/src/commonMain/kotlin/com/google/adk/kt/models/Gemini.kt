@@ -353,6 +353,7 @@ internal constructor(
         vertexAi = client.enterprise,
         // The session connects to the request's model, so its capabilities decide the connection.
         capabilities = request.model?.resolvedCapabilities ?: capabilities,
+        reportsConsumedIndex = request.liveConnectConfig.sessionResumption?.transparent == true,
       )
     // Return only once the server confirms setup; a refused setup throws and closes the socket.
     connection.awaitSetup()

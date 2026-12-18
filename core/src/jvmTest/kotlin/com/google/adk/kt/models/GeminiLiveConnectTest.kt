@@ -388,45 +388,47 @@ class GeminiLiveConnectTest {
   fun connect_resumingOnVertexWithTransparentUnset_leavesItUnset() = runBlocking {
     val recorder = RecordingLive()
 
-    vertexGemini()
-      .apply { live = recorder }
-      .connect(resumeRequest(transparent = null))
-      .closeSession()
+    val connection =
+      vertexGemini().apply { live = recorder }.connect(resumeRequest(transparent = null))
+    connection.closeSession()
 
     assertEquals(null, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertEquals(false, (connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test
   fun connect_resumingOnVertexWithTransparentFalse_keepsTheCallersChoice() = runBlocking {
     val recorder = RecordingLive()
 
-    vertexGemini()
-      .apply { live = recorder }
-      .connect(resumeRequest(transparent = false))
-      .closeSession()
+    val connection =
+      vertexGemini().apply { live = recorder }.connect(resumeRequest(transparent = false))
+    connection.closeSession()
 
     assertEquals(false, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertEquals(false, (connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test
   fun connect_resumingOnVertexWithTransparentTrue_keepsTheCallersChoice() = runBlocking {
     val recorder = RecordingLive()
 
-    vertexGemini()
-      .apply { live = recorder }
-      .connect(resumeRequest(transparent = true))
-      .closeSession()
+    val connection =
+      vertexGemini().apply { live = recorder }.connect(resumeRequest(transparent = true))
+    connection.closeSession()
 
     assertEquals(true, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertTrue((connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test
   fun connect_resumingOnGeminiApiClient_leavesTransparentUnset() = runBlocking {
     val recorder = RecordingLive()
 
-    gemini().apply { live = recorder }.connect(resumeRequest(transparent = null)).closeSession()
+    val connection = gemini().apply { live = recorder }.connect(resumeRequest(transparent = null))
+    connection.closeSession()
 
     assertEquals(null, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertEquals(false, (connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test
@@ -437,9 +439,11 @@ class GeminiLiveConnectTest {
         liveConnectConfig = LiveConnectConfig(sessionResumption = SessionResumptionConfig())
       )
 
-    vertexGemini().apply { live = recorder }.connect(request).closeSession()
+    val connection = vertexGemini().apply { live = recorder }.connect(request)
+    connection.closeSession()
 
     assertEquals(null, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertEquals(false, (connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test
@@ -451,9 +455,11 @@ class GeminiLiveConnectTest {
           LiveConnectConfig(sessionResumption = SessionResumptionConfig(transparent = false))
       )
 
-    vertexGemini().apply { live = recorder }.connect(request).closeSession()
+    val connection = vertexGemini().apply { live = recorder }.connect(request)
+    connection.closeSession()
 
     assertEquals(false, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertEquals(false, (connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test
@@ -465,9 +471,11 @@ class GeminiLiveConnectTest {
           LiveConnectConfig(sessionResumption = SessionResumptionConfig(transparent = true))
       )
 
-    vertexGemini().apply { live = recorder }.connect(request).closeSession()
+    val connection = vertexGemini().apply { live = recorder }.connect(request)
+    connection.closeSession()
 
     assertEquals(true, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertTrue((connection as SentMessageCount).reportsConsumedIndex)
   }
 
   @Test

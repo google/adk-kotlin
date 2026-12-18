@@ -31,11 +31,13 @@ import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.CascadeLiveConnection
 import com.google.adk.kt.models.ContentInput
 import com.google.adk.kt.models.LiveConnection
+import com.google.adk.kt.models.LiveInput
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
 import com.google.adk.kt.models.SPOKEN_REPLY_WAIT_TIMEOUT
+import com.google.adk.kt.models.SentMessageCount
 import com.google.adk.kt.models.answersCallsOnly
 import com.google.adk.kt.models.hasFunctionResponse
 import com.google.adk.kt.models.liveSocketLossCause
@@ -203,6 +205,9 @@ internal class LlmAgentTurn(
    * conversation.
    */
   private val resumptionHandle = AtomicReference<String?>(null)
+
+  /** The input a transparent session's handle does not cover yet, which a resume re-sends. */
+  private val unconsumed = UnconsumedInput()
 
   /**
    * Whether this turn sent the caller's audio, which the history holds only as its transcription.
@@ -848,6 +853,9 @@ internal class LlmAgentTurn(
       result.opened = true
       // The model replies only if history ends with the user; a resumed session already has it.
       if (fresh && request.contents.isNotEmpty()) sendTracedHistory(opened, request)
+      // Only a transparent connection that counts its sends can match its handles' indices.
+      val counter = (opened as? SentMessageCount)?.takeIf { it.reportsConsumedIndex }
+      unconsumed.startConnection(resumed = !fresh, sentBefore = counter?.sentMessages)
       collectLiveTurns(request, opened, queue, close, result).collect { event ->
         // A failure thrown here is the caller's, not the connection's; never retry it.
         try {
@@ -1208,21 +1216,23 @@ internal class LlmAgentTurn(
           }
         }
         /**
-         * Writes [pending]; on a [LiveWriteFailure] it records the error when the turn was already
-         * stored, then waits for `receiver` to end, and if it is still running after
-         * [CONNECTION_TEARDOWN_TIMEOUT] records the error anyway and closes the connection. Returns
-         * false after a failed write, so the sender stops and keeps the request to replay.
+         * Runs [write]; on a [LiveWriteFailure] it records the error when the pending turn, or a
+         * [storedTurn] still to be re-sent, was already stored, then waits for `receiver` to end,
+         * and if it is still running after [CONNECTION_TEARDOWN_TIMEOUT] records the error anyway
+         * and closes the connection. Returns false after a failed write, so the sender stops and
+         * keeps the request to replay.
          */
-        suspend fun sendOrReplay(pending: PendingSend): Boolean {
+        suspend fun writeOrStop(storedTurn: Boolean = false, write: suspend () -> Unit): Boolean {
           try {
-            writeRequest(request, connection, pending, deliver, ::awaitAnswerBeforeStore)
+            write()
             return true
           } catch (e: LiveWriteFailure) {
             // Nothing more is written here, so a handover waiting for its answer goes on now.
             val unused = result.writeFailed.complete(Unit)
             if (liveTools?.isPaused == true) return false
             // A turn the session already stored must reach the model, or the run fails with it.
-            if (pendingRequest.load()?.storedTurn == true) result.writeFailure = e.cause
+            val stored = storedTurn || pendingRequest.load()?.storedTurn == true
+            if (stored) result.writeFailure = e.cause
             if (withTimeoutOrNull(CONNECTION_TEARDOWN_TIMEOUT) { receiver.join() } == null) {
               result.writeFailure = e.cause
               result.outlivedWriteFailure = true
@@ -1239,7 +1249,16 @@ internal class LlmAgentTurn(
             return false
           }
         }
+        /** Writes [pending], storing its turn first, through [writeOrStop]. */
+        suspend fun sendOrReplay(pending: PendingSend): Boolean = writeOrStop {
+          writeRequest(request, connection, pending, deliver, ::awaitAnswerBeforeStore)
+        }
         val sender = launch {
+          // Input the resumed handle does not cover goes first, as written before, without a store.
+          val replayed = unconsumed.replay { input, storedTurn ->
+            writeOrStop(storedTurn) { sendingToConnection { connection.sendAgain(input) } }
+          }
+          if (!replayed) return@launch
           // Re-send what the dead attempt had taken off the queue but not yet written.
           pendingRequest.load()?.let { pending ->
             if (!sendOrReplay(pending)) return@launch
@@ -1490,6 +1509,7 @@ internal class LlmAgentTurn(
           response.liveSessionResumptionUpdate?.let { update ->
             val handle = update.newHandle?.takeIf { it.isNotEmpty() }
             if (handle != null) resumptionHandle.store(handle)
+            if (handle != null) unconsumed.onHandle(update.lastConsumedClientMessageIndex)
             result.unresumable = handle == null
           }
           // A go-away warns of a close; it is not an event.
@@ -1703,9 +1723,10 @@ internal class LlmAgentTurn(
   /**
    * Ends the drain at a tool call without running it, dropping the handle so the session restarts
    * fresh with the user's question last and the model answers it again. Without input transcription
-   * a fresh history would lack the spoken turns, so it keeps the handle before the question and the
-   * model waits for the user to ask again. [runLiveSession] still drops that handle after an update
-   * without one when this session heard no speech.
+   * a fresh history would lack the spoken turns, so it keeps the handle before the question; unless
+   * a transparent session re-sends the question, the model waits for the user to ask again.
+   * [runLiveSession] still drops that handle after an update without one when this session heard no
+   * speech.
    *
    * @return [LiveTurnsEnd.BLOCKED] when a callback blocks the user's unfinished speech, else
    *   [LiveTurnsEnd.GO_AWAY].
@@ -2329,7 +2350,7 @@ internal class LlmAgentTurn(
         }
         // Before the write, since the server may hear part of a write that fails.
         if (input is RealtimeInput.Audio) sentAudio = true
-        sendingToConnection { connection.sendRealtime(input) }
+        sendingAndKeeping(connection, input) { connection.sendRealtime(input) }
       }
       is ContentInput -> {
         val sent = input.contentWithRole()
@@ -2375,7 +2396,7 @@ internal class LlmAgentTurn(
         // The connection closes on handover, so a reply to this answer would be discarded.
         val handover =
           pendingHandover.load()?.takeIf { input.answersCallsOnly && it.answer == sent }
-        sendingToConnection {
+        sendingAndKeeping(connection, ContentInput(toSend, input.partial)) {
           if (handover != null && connection is CascadeLiveConnection) {
             connection.recordHandoverAnswer(toSend)
           } else {
@@ -2420,6 +2441,27 @@ internal class LlmAgentTurn(
     } catch (e: Exception) {
       if (e is CancellationException || e.isLiveTransportDrop()) throw e
       throw LiveWriteFailure(e)
+    }
+  }
+
+  /**
+   * Runs a connection [write] of [input] like [sendingToConnection], keeping [input] until a
+   * resumption handle covers it.
+   */
+  private suspend inline fun sendingAndKeeping(
+    connection: LiveConnection,
+    input: LiveInput,
+    write: () -> Unit,
+  ) {
+    val counter = connection as? SentMessageCount
+    val sentBefore = counter?.sentMessages
+    sendingToConnection(write)
+    // A connection that drops the input, such as media the model refuses, sent no message.
+    if (counter != null && counter.sentMessages == sentBefore) return
+    val stored = pendingRequest.load()?.storedTurn == true
+    // Kept per message, so a handle covering only the answers re-sends the unstored rest.
+    for ((index, message) in input.messages().withIndex()) {
+      unconsumed.keep(message, storedTurn = stored && index == 0)
     }
   }
 
@@ -3515,6 +3557,187 @@ private data class PendingSend(
     )
   }
 }
+
+/**
+ * The client messages written on a transparent session that its latest resumption handle may not
+ * cover, oldest first, so a resume can re-send them.
+ *
+ * The server numbers each connection's messages from 1 and, with each handle, names the last one
+ * the handle covers. Past [MAX_REPLAY_MESSAGES] or [MAX_REPLAY_BYTES] nothing is re-sent until a
+ * handle covers the overflow, so a stalled server cannot grow the buffer without bound.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+private class UnconsumedInput {
+  /**
+   * A kept message, with its [number] on the current connection or null until re-sent there, and
+   * whether it is a [storedTurn] that must reach the model.
+   */
+  private class Kept(
+    val input: LiveInput,
+    val number: Long?,
+    val bytes: Long,
+    val storedTurn: Boolean,
+  ) {
+    fun numbered(number: Long?) = Kept(input, number, bytes, storedTurn)
+  }
+
+  /**
+   * @property toReplay the kept messages this connection started with, re-sent whatever handles
+   *   arrive meanwhile.
+   * @property counted whether this connection's messages are numbered as its server numbers them.
+   * @property covered the last message on this connection that the latest handle covers.
+   * @property overflowed the last message sent but not kept, which a handle must cover before a
+   *   resume re-sends anything again.
+   * @property replayable whether a resume from the latest handle re-sends exactly what it lacks;
+   *   true at first and on a counted resume, whose handle covers none of what follows.
+   */
+  private data class State(
+    val kept: List<Kept> = emptyList(),
+    val toReplay: List<Kept> = emptyList(),
+    val counted: Boolean = false,
+    val lastNumber: Long = 0,
+    val covered: Long = 0,
+    val overflowed: Long = 0,
+    val replayable: Boolean = true,
+  )
+
+  private val state = AtomicReference(State())
+
+  /** Set once the bound first drops input, so the warning is logged once per turn. */
+  @Volatile private var warnedFull = false
+
+  /**
+   * Starts a connection that already sent [sentBefore] messages, or whose messages are not counted
+   * when that is null. A [resumed] connection re-sends what its handle does not cover, when the
+   * handle said; any other start forgets the kept messages.
+   */
+  fun startConnection(resumed: Boolean, sentBefore: Long?) = state.mutate { current ->
+    val replay = resumed && current.replayable
+    val toReplay = if (replay) current.kept.map { it.numbered(null) } else emptyList()
+    State(
+      kept = toReplay,
+      toReplay = toReplay,
+      counted = sentBefore != null,
+      lastNumber = sentBefore ?: 0,
+      // What the connection sent first is not kept, so a handle must cover it too.
+      overflowed = sentBefore ?: 0,
+      replayable = replay || (resumed && sentBefore == 0L),
+    )
+  }
+
+  /** Numbers [input], just written, and keeps it unless a handle already covers it. */
+  fun keep(input: LiveInput, storedTurn: Boolean) {
+    var overflowed = false
+    state.mutate { current ->
+      overflowed = false
+      if (!current.counted) return@mutate current
+      val number = current.lastNumber + 1
+      if (number <= current.covered) return@mutate current.copy(lastNumber = number)
+      val kept = current.kept + Kept(input, number, input.replayBytes(), storedTurn)
+      if (kept.size <= MAX_REPLAY_MESSAGES && kept.sumOf { it.bytes } <= MAX_REPLAY_BYTES) {
+        return@mutate current.copy(kept = kept, lastNumber = number)
+      }
+      // A partial replay could re-send a later message without the earlier one it follows.
+      overflowed = true
+      current.copy(kept = emptyList(), lastNumber = number, overflowed = number, replayable = false)
+    }
+    if (overflowed && !warnedFull) {
+      warnedFull = true
+      logger.warn {
+        "Live input outgrew $MAX_REPLAY_MESSAGES messages or $MAX_REPLAY_BYTES bytes before a " +
+          "resumption handle covered it, so a resume re-sends none of it."
+      }
+    }
+  }
+
+  /**
+   * Drops the messages a new handle covers, up to [lastConsumed] on this connection; the server
+   * leaves out an index of 0. On an uncounted connection nothing written so far can be matched.
+   */
+  fun onHandle(lastConsumed: Long?) = state.mutate { current ->
+    if (!current.counted) {
+      current.copy(kept = emptyList(), overflowed = current.lastNumber, replayable = false)
+    } else {
+      // Messages an earlier handle covered are gone, so a lower index cannot bring them back.
+      val overflowed = maxOf(current.overflowed, current.covered)
+      val index = lastConsumed ?: 0
+      current.copy(
+        kept = current.kept.filter { it.number == null || it.number > index },
+        covered = index,
+        overflowed = overflowed,
+        replayable = index >= overflowed,
+      )
+    }
+  }
+
+  /**
+   * Re-sends, in order, the messages this connection started with, numbering each before [send] so
+   * a handle that covers it drops it. [send] learns whether a stored turn is among the messages not
+   * yet re-sent; returns false as soon as [send] fails.
+   */
+  suspend fun replay(
+    send: suspend (input: LiveInput, storedTurnLeft: Boolean) -> Boolean
+  ): Boolean {
+    var unsent = emptyList<Kept>()
+    state.mutate { current ->
+      unsent = current.toReplay
+      current.copy(toReplay = emptyList())
+    }
+    for ((index, message) in unsent.withIndex()) {
+      currentCoroutineContext().ensureActive()
+      state.mutate { current ->
+        if (!current.counted) return@mutate current
+        val number = current.lastNumber + 1
+        val kept = current.kept.map { if (it === message) it.numbered(number) else it }
+        current.copy(kept = kept, lastNumber = number)
+      }
+      val storedTurnLeft = unsent.subList(index, unsent.size).any { it.storedTurn }
+      if (!send(message.input, storedTurnLeft)) return false
+    }
+    return true
+  }
+}
+
+/**
+ * This input as the messages a connection sends for it: content that mixes function responses with
+ * other parts goes as the responses, then the rest as a user turn.
+ */
+private fun LiveInput.messages(): List<LiveInput> {
+  if (this !is ContentInput || !mixesAnswers) return listOf(this)
+  val (answers, rest) = content.parts.partition { it.functionResponse != null }
+  return listOf(
+    ContentInput(content.copy(parts = answers)),
+    ContentInput(content.copy(role = content.role ?: Role.USER, parts = rest)),
+  )
+}
+
+/** Sends [input] as it was written before, without screening or storing it again. */
+private suspend fun LiveConnection.sendAgain(input: LiveInput) =
+  when (input) {
+    is ContentInput -> sendContent(input.content, input.partial)
+    is RealtimeInput -> sendRealtime(input)
+  }
+
+/** Roughly how much memory keeping this input for a replay holds: its media, text and answers. */
+private fun LiveInput.replayBytes(): Long =
+  when (this) {
+    is RealtimeInput.Audio -> blob.data?.size?.toLong() ?: 0
+    is RealtimeInput.Video -> blob.data?.size?.toLong() ?: 0
+    RealtimeInput.ActivityStart,
+    RealtimeInput.ActivityEnd,
+    RealtimeInput.AudioStreamEnd -> 0
+    is ContentInput ->
+      content.parts.sumOf {
+        val answer = it.functionResponse?.response?.toString()?.length ?: 0
+        (it.text?.length ?: 0).toLong() + (it.inlineData?.data?.size ?: 0) + answer
+      }
+  }
+
+/** The most client messages kept for a resume while the server's handle lags them. */
+internal const val MAX_REPLAY_MESSAGES = 1000
+
+/** The most media and text bytes kept for a resume, about two minutes of 16 kHz audio. */
+internal const val MAX_REPLAY_BYTES = 4L * 1024 * 1024
 
 /**
  * A handover the model or a background call's answer asked for: a transfer to [transferTo], or,
