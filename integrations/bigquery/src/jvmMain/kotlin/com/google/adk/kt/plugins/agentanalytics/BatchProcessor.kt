@@ -96,10 +96,11 @@ internal class DropCounter {
 
 /**
  * Queues rows and writes them in batches, retrying failed ones, from one background coroutine in
- * [context], which must allow the blocking calls [writer] makes.
+ * [context], which must allow the blocking calls that [prepare] and [writer] make.
  *
  * Appending never blocks: a row that finds the queue full, or the processor shut down, is dropped
- * and counted in [drops]. The writer is released after [idleTimeout] without rows, since an open
+ * and counted in [drops], and so is a batch for which [prepare], run before each batch is written,
+ * fails or returns false. The writer is released after [idleTimeout] without rows, since an open
  * connection keeps the JVM running, and the caller closes [writer] after [shutdown].
  */
 internal class BatchProcessor(
@@ -111,6 +112,7 @@ internal class BatchProcessor(
   context: CoroutineContext,
   private val drops: DropCounter,
   private val idleTimeout: Duration = IDLE_TIMEOUT,
+  private val prepare: suspend () -> Boolean = { true },
 ) {
   private val reservedSlots = reservedTerminalSlots(queueMaxSize)
 
@@ -230,9 +232,32 @@ internal class BatchProcessor(
   private suspend fun writeBatches() {
     while (true) {
       val batch = nextBatch() ?: return
-      writeWithRetry(batch)
+      val isReady = isPrepared()
+      // A shutdown that gave up on the batch meanwhile has counted it, so it is not written.
+      if (synchronized(lock) { abandoned }) return
+      if (isReady) {
+        writeWithRetry(batch)
+      } else {
+        logger.debug { "Dropped ${batch.size} BigQuery analytics row(s): setup is unavailable." }
+        settle(batch.size, mapOf(SETUP_UNAVAILABLE to batch.size))
+        finish(batch.size)
+      }
     }
   }
+
+  // Runs [prepare], whose failure leaves the batch that waits for it unwritten.
+  private suspend fun isPrepared(): Boolean =
+    try {
+      prepare()
+    } catch (e: CancellationException) {
+      // Only this worker's own cancellation ends it; any other fails just this preparation.
+      currentCoroutineContext().ensureActive()
+      logger.error { "Preparing a BigQuery write was cancelled." }
+      false
+    } catch (e: Exception) {
+      logger.error { "Preparing a BigQuery write failed: ${e::class.simpleName}" }
+      false
+    }
 
   // Waits for a full batch, a flush, shutdown, or the flush interval after the first row.
   private suspend fun nextBatch(): List<Map<String, Any?>>? {
@@ -365,6 +390,7 @@ internal class BatchProcessor(
     const val ROW_TOO_LARGE = "row_too_large"
     const val PERMISSION_DENIED = "permission_denied"
     const val NOT_FOUND = "not_found"
+    const val SETUP_UNAVAILABLE = "setup_unavailable"
     const val UNEXPECTED_ERROR = "unexpected_error"
     const val SHUTDOWN_TIMEOUT = "shutdown_timeout"
     const val SHUTDOWN_CANCELLED = "shutdown_cancelled"
@@ -378,6 +404,7 @@ internal class BatchProcessor(
         ROW_TOO_LARGE,
         PERMISSION_DENIED,
         NOT_FOUND,
+        SETUP_UNAVAILABLE,
         UNEXPECTED_ERROR,
         SHUTDOWN_TIMEOUT,
         SHUTDOWN_CANCELLED,

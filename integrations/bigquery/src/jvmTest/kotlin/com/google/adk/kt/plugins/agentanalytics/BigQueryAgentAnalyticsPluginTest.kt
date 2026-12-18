@@ -72,8 +72,11 @@ import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Handler
+import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import java.util.logging.SimpleFormatter
@@ -91,12 +94,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration as KotlinDuration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlin.time.measureTime
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -111,6 +118,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import org.mockito.kotlin.any
 import org.mockito.kotlin.check
@@ -155,8 +163,8 @@ class BigQueryAgentAnalyticsPluginTest {
     val result = plugin.beforeRun(invocationContext)
 
     assertEquals(CallbackChoice.Continue(Unit), result)
-    verify(mockBigQuery).getTable(tableId)
     val row = capturedRows().single()
+    verify(mockBigQuery).getTable(tableId)
     assertEquals("INVOCATION_STARTING", row["event_type"])
     assertEquals("test_agent", row["agent"])
     assertEquals("test_user_id", row["user_id"])
@@ -172,6 +180,7 @@ class BigQueryAgentAnalyticsPluginTest {
     val result = plugin.beforeRun(invocationContext)
 
     assertEquals(CallbackChoice.Continue(Unit), result)
+    val row = capturedRows().single()
     verify(mockBigQuery).getTable(tableId)
     verify(mockBigQuery)
       .create(
@@ -187,7 +196,6 @@ class BigQueryAgentAnalyticsPluginTest {
           assertEquals(BigQuerySchema.getDefaultClusteringFields(), definition.clustering?.fields)
         }
       )
-    val row = capturedRows().single()
     assertEquals("INVOCATION_STARTING", row["event_type"])
     assertEquals("test_agent", row["agent"])
     assertEquals("test_user_id", row["user_id"])
@@ -356,6 +364,7 @@ class BigQueryAgentAnalyticsPluginTest {
 
     plugin.beforeRun(invocationContext)
     plugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { plugin.flush() }
 
     verify(mockBigQuery, times(1)).getTable(tableId)
   }
@@ -379,8 +388,8 @@ class BigQueryAgentAnalyticsPluginTest {
 
     plugin.beforeRun(invocationContext)
 
-    verify(mockBigQuery).getTable(tableId)
     assertTrue(capturedRows().isEmpty())
+    verify(mockBigQuery).getTable(tableId)
   }
 
   @Test
@@ -426,6 +435,7 @@ class BigQueryAgentAnalyticsPluginTest {
 
     val jobs = List(10) { launch(Dispatchers.Default) { plugin.beforeRun(invocationContext) } }
     jobs.joinAll()
+    withTimeout(5.seconds) { plugin.flush() }
 
     verify(mockBigQuery, times(1)).getTable(tableId)
   }
@@ -439,11 +449,13 @@ class BigQueryAgentAnalyticsPluginTest {
     whenever(mockBigQuery.getTable(tableId)).thenThrow(RuntimeException("Bq Error"))
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     clearInvocations(mockBigQuery)
     testTimeSource += 5.seconds
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     verify(mockBigQuery, never()).getTable(any())
   }
@@ -457,13 +469,66 @@ class BigQueryAgentAnalyticsPluginTest {
     whenever(mockBigQuery.getTable(tableId)).thenThrow(RuntimeException("Bq Error"))
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     clearInvocations(mockBigQuery)
     testTimeSource += 11.seconds
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
 
     verify(mockBigQuery, times(1)).getTable(tableId)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun failedSetup_dropsRowsLoggedBeforeItsRetryWithoutUploadingTheirParts(): Unit = runBlocking {
+    val offloader = TestOffloader()
+    val offloadPlugin =
+      newPlugin(config.copy(gcsBucketName = "my-bucket"), createOffloader = { offloader })
+    whenever(mockBigQuery.getTable(any<TableId>())).thenThrow(BigQueryException(503, "unavailable"))
+    val imageMessage =
+      Content(
+        role = "user",
+        parts = listOf(Part(inlineData = Blob(mimeType = "image/png", data = byteArrayOf(1)))),
+      )
+    offloadPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { offloadPlugin.flush() }
+
+    offloadPlugin.onUserMessage(invocationContext, imageMessage)
+
+    assertTrue(capturedRows(offloadPlugin).isEmpty())
+    assertEquals(emptyList(), offloader.paths)
+    assertEquals(mapOf("setup_unavailable" to 2L), offloadPlugin.getDropStats().nonZero())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeRun_returnsImmediatelyWhileTableSetupBlocks(): Unit = runBlocking {
+    val setupStarted = CountDownLatch(1)
+    val releaseSetup = CountDownLatch(1)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenAnswer {
+      setupStarted.countDown()
+      releaseSetup.await()
+      mockTable
+    }
+    val writer = RecordingRowWriter()
+    val backgroundPlugin = newPlugin(writer = writer, ioContext = Dispatchers.IO)
+
+    val callback = launch(Dispatchers.Default) { backgroundPlugin.beforeRun(invocationContext) }
+    try {
+      eventually { setupStarted.count == 0L }
+      // The callback returns although the table setup that its row waits for is still blocked.
+      withTimeout(5.seconds) { callback.join() }
+      assertTrue(writer.rows.isEmpty())
+    } finally {
+      releaseSetup.countDown()
+    }
+
+    assertEquals(
+      listOf<Any?>("INVOCATION_STARTING"),
+      capturedRows(backgroundPlugin, writer).map { it["event_type"] },
+    )
   }
 
   @Test
@@ -1041,33 +1106,385 @@ class BigQueryAgentAnalyticsPluginTest {
     whenever(mockBigQuery.update(any<TableInfo>())).thenThrow(BigQueryException(403, "denied"))
 
     testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
     testTimeSource += 11.seconds
     testPlugin.beforeRun(invocationContext)
 
-    verify(mockBigQuery, times(2)).update(any<TableInfo>())
     assertTrue(capturedRows(testPlugin).isEmpty())
+    verify(mockBigQuery, times(2)).update(any<TableInfo>())
   }
 
   @Test
   @Suppress("CheckReturnValue")
-  fun cancelledViewCreation_stopsTheViewsAndRetriesSetupOnTheNextCallback(): Unit = runBlocking {
-    val testPlugin = newPlugin(config.copy(createViews = true), timeSource = TestTimeSource())
+  fun cancelledViewCreation_dropsNoRowAndIsResumedByTheNextPipeline(): Unit = runBlocking {
+    val writer = RecordingRowWriter()
+    val viewsConfig = config.copy(createViews = true, shutdownTimeout = Duration.ofMillis(100))
+    // The close cancels the view creation's own job; a job in the context must not shield it.
+    val callerJob = Job()
+    val testPlugin = newPlugin(viewsConfig, writer, ioContext = Dispatchers.IO + callerJob)
     whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
-    val run = launch(start = CoroutineStart.LAZY) { testPlugin.beforeRun(invocationContext) }
+    val viewsStarted = AtomicInteger()
+    val createdViews = CopyOnWriteArrayList<String>()
+    val releaseViews = CountDownLatch(1)
+    stubViewQueriesWithSql { sql ->
+      viewsStarted.incrementAndGet()
+      releaseViews.await()
+      createdViews.add(Regex("""VIEW `[^`]+\.(\w+)`""").find(sql)!!.groupValues[1])
+      null
+    }
+    testPlugin.beforeRun(invocationContext)
+    try {
+      // As many views as are created at once.
+      eventually { viewsStarted.get() == 4 }
+      // The row is written without them, and the close gives up on them after its timeout.
+      assertEquals(1, capturedRows(testPlugin, writer).size)
+      val logs = logRecordsDuring { testPlugin.close() }
+      assertTrue(logs.any { it.level == Level.WARNING })
+      testPlugin.beforeRun(invocationContext)
+      assertEquals(2, capturedRows(testPlugin, writer).size)
+      // The next pipeline's view creation waits for the cancelled one, whose queries still run.
+      assertNull(withTimeoutOrNull(200.milliseconds) { eventually { viewsStarted.get() > 4 } })
+    } finally {
+      releaseViews.countDown()
+    }
+
+    // The cancelled creation finished its first four views; the next creates only the remaining 15.
+    eventually { createdViews.size == 19 }
+    assertEquals(19, createdViews.toSet().size)
+    verifyViewQueries(count = 19)
+    verify(mockBigQuery, times(1)).getTable(any<TableId>())
+    assertEquals(emptyMap(), testPlugin.getDropStats().nonZero())
+    assertTrue(callerJob.isActive)
+  }
+
+  @Test
+  fun closeAfterARunThatDoesNotFlush_writesItsRowsBeforeItWaitsForTheViews(): Unit = runBlocking {
+    val writer = RecordingRowWriter()
+    // Nothing writes the rows of the run before the close: no full batch, no flush at its end.
+    val queueingConfig =
+      config.copy(
+        createViews = true,
+        flushOnRunEnd = false,
+        batchSize = 100,
+        batchFlushInterval = Duration.ofMinutes(1),
+      )
+    val testPlugin = newPlugin(queueingConfig, writer, ioContext = Dispatchers.IO)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    val releaseViews = CountDownLatch(1)
     stubViewQueries {
-      run.cancel()
+      releaseViews.await()
+      null
+    }
+    val agent =
+      DummyAgent(
+        "test_agent",
+        onRunAsync = { emit(Event(author = "test_agent", content = modelText("done"))) },
+      )
+    val runner = InMemoryRunner(agent, plugins = listOf(testPlugin))
+    runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).collect()
+
+    // Closing the runner closes the plugin.
+    val closing = thread { runner.close() }
+    try {
+      // Every row of the run is written although no view can be created yet.
+      eventually { writer.rows.any { it["event_type"] == "INVOCATION_COMPLETED" } }
+      // With the writer closed, the close gives the views the time that it has left.
+      eventually { writer.closeCount.get() == 1 && closing.state == Thread.State.TIMED_WAITING }
+    } finally {
+      releaseViews.countDown()
+    }
+    eventually { !closing.isAlive }
+
+    verifyViewQueries(count = 19)
+    assertEquals(emptyMap(), testPlugin.getDropStats().nonZero())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun close_interruptedWhileItWaitsForTheViews_returnsAndStaysInterrupted(): Unit = runBlocking {
+    val writer = RecordingRowWriter()
+    val testPlugin = newPlugin(config.copy(createViews = true), writer, ioContext = Dispatchers.IO)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    val releaseViews = CountDownLatch(1)
+    stubViewQueries {
+      releaseViews.await()
+      null
+    }
+    testPlugin.beforeRun(invocationContext)
+    val interruptedAfterClose = CompletableDeferred<Boolean>()
+    val closing = thread {
+      testPlugin.close()
+      interruptedAfterClose.complete(Thread.currentThread().isInterrupted)
+    }
+    try {
+      // With the writer closed, the close waits for the views, for which it has 10 s left.
+      eventually { writer.closeCount.get() == 1 && closing.state == Thread.State.TIMED_WAITING }
+      closing.interrupt()
+
+      assertTrue(withTimeout(5.seconds) { interruptedAfterClose.await() })
+    } finally {
+      releaseViews.countDown()
+    }
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun close_writerAndViewsThatBlock_returnsWithinOneShutdownTimeout(): Unit = runBlocking {
+    val closeBlocker = CountDownLatch(1)
+    val writer = RecordingRowWriter(closeBlocker = closeBlocker)
+    val viewsConfig = config.copy(createViews = true, shutdownTimeout = Duration.ofSeconds(1))
+    val testPlugin = newPlugin(viewsConfig, writer, ioContext = Dispatchers.IO)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    val releaseViews = CountDownLatch(1)
+    stubViewQueries {
+      releaseViews.await()
+      null
+    }
+    testPlugin.beforeRun(invocationContext)
+    try {
+      val logs = logRecordsDuring {
+        val elapsed = measureTime { testPlugin.close() }
+        // One deadline for the writer and the views: a second for each would make it two.
+        assertTrue(elapsed < 1800.milliseconds, "took $elapsed")
+      }
+
+      assertTrue(logs.any { it.level == Level.WARNING })
+    } finally {
+      closeBlocker.countDown()
+      releaseViews.countDown()
+    }
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun close_whenTheTableCouldNotBeSetUp_neitherCreatesTheViewsNorWaitsForThem(): Unit =
+    runBlocking {
+      val viewsPlugin = newPlugin(config.copy(createViews = true))
+      whenever(mockBigQuery.getTable(any<TableId>()))
+        .thenThrow(BigQueryException(503, "unavailable"))
+      viewsPlugin.beforeRun(invocationContext)
+
+      val elapsed = measureTime { viewsPlugin.close() }
+
+      // A view creation that never starts never ends, and the close has 10 s to wait for one.
+      assertTrue(elapsed < 5.seconds, "took $elapsed")
+      verifyViewQueries(count = 0)
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun closedPlugin_onTheNextRow_setsUpNeitherTheTableNorTheViewsAgain(): Unit = runBlocking {
+    val viewsPlugin = newPlugin(config.copy(createViews = true))
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    viewsPlugin.beforeRun(invocationContext)
+    viewsPlugin.close()
+
+    viewsPlugin.beforeRun(invocationContext)
+
+    assertEquals(2, capturedRows(viewsPlugin).size)
+    verify(mockBigQuery, times(1)).getTable(any<TableId>())
+    verifyViewQueries(count = 19)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun failedViewCreation_isLoggedAndRedoneByTheNextPipeline(): Unit = runBlocking {
+    val viewsPlugin = newPlugin(config.copy(createViews = true))
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    val failuresLeft = AtomicInteger(1)
+    // Unlike an error of BigQuery, which fails one view, this one fails the whole creation.
+    stubViewQueries {
+      if (failuresLeft.getAndDecrement() > 0) throw IllegalStateException("boom")
       null
     }
 
-    run.join()
-    verifyViewQueries(count = 1)
-    stubViewQueries { null }
-    testPlugin.beforeRun(invocationContext)
+    val logs = logRecordsDuring { viewsPlugin.beforeRun(invocationContext) }
 
-    assertTrue(run.isCancelled)
-    verify(mockBigQuery, times(2)).getTable(any<TableId>())
-    assertEquals(1, capturedRows(testPlugin).size)
+    // Only the class of the failure is logged, since its message may hold what logs must not.
+    val warning = logs.single { it.level == Level.WARNING }
+    val message = assertNotNull(warning.message)
+    assertTrue(message.contains("IllegalStateException"))
+    assertFalse(message.contains("boom"))
+    assertNull(warning.thrown)
+    viewsPlugin.close()
+    clearInvocations(mockBigQuery)
+    viewsPlugin.beforeRun(invocationContext)
+    // Neither row waited for the views, which the second pipeline creates.
+    assertEquals(2, capturedRows(viewsPlugin).size)
+    assertEquals(emptyMap(), viewsPlugin.getDropStats().nonZero())
+    verifyViewQueries(count = 19)
   }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun shortClose_cancelsInFlightViews_nextPipelineResumesOnlyRemainingViews(): Unit = runBlocking {
+    val viewsConfig = config.copy(createViews = true, shutdownTimeout = Duration.ofMillis(200))
+    val viewsPlugin = newPlugin(viewsConfig, ioContext = Dispatchers.IO)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    val trailingViews = setOf("v_a2a_interaction", "v_agent_response", "v_hitl_input_request")
+    val createdInLaunch1 = CopyOnWriteArrayList<String>()
+    val createdInLaunch2 = CopyOnWriteArrayList<String>()
+    val activeBucket = AtomicReference(createdInLaunch1)
+    val blockTrailing = AtomicBoolean(true)
+    val nonTrailingDone = CountDownLatch(19 - trailingViews.size)
+    val trailingStarted = CountDownLatch(trailingViews.size)
+    val releaseTrailing = CountDownLatch(1)
+    stubViewQueriesWithSql { sql ->
+      val viewName = Regex("""VIEW `[^`]+\.(\w+)`""").find(sql)!!.groupValues[1]
+      if (blockTrailing.get() && viewName in trailingViews) {
+        trailingStarted.countDown()
+        releaseTrailing.await()
+        // Fail the stalled views after close() gives up on them so the next pass must create them.
+        throw BigQueryException(503, "unavailable")
+      }
+      activeBucket.get().add(viewName)
+      nonTrailingDone.countDown()
+      null
+    }
+
+    try {
+      // Launch 1 finishes 16 views, then blocks on the trailing 3 until close() cancels views.
+      viewsPlugin.beforeRun(invocationContext)
+      eventually { nonTrailingDone.count == 0L }
+      eventually { trailingStarted.count == 0L }
+      viewsPlugin.close()
+    } finally {
+      blockTrailing.set(false)
+      releaseTrailing.countDown()
+    }
+
+    assertEquals(16, createdInLaunch1.size)
+
+    // Launch 2 resumes only the remaining 3 views and finishes all 19.
+    activeBucket.set(createdInLaunch2)
+    viewsPlugin.beforeRun(invocationContext)
+    viewsPlugin.flush()
+    eventually { createdInLaunch2.size == trailingViews.size }
+    viewsPlugin.close()
+
+    assertEquals(trailingViews, createdInLaunch2.toSet())
+    assertEquals(3, createdInLaunch2.size)
+    assertEquals(19, (createdInLaunch1 + createdInLaunch2).toSet().size)
+
+    // Launch 3 runs no further view queries because every view is already created.
+    clearInvocations(mockBigQuery)
+    viewsPlugin.beforeRun(invocationContext)
+    viewsPlugin.close()
+
+    verifyViewQueries(count = 0)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun singleViewBigQueryFailure_inCompletedPass_isNotRetriedByNextPipeline(): Unit = runBlocking {
+    val viewsPlugin = newPlugin(config.copy(createViews = true))
+    whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
+    stubViewQueriesWithSql { sql ->
+      if ("v_llm_request`" in sql) throw BigQueryException(500, "boom")
+      null
+    }
+
+    viewsPlugin.beforeRun(invocationContext)
+    viewsPlugin.close()
+    clearInvocations(mockBigQuery)
+
+    viewsPlugin.beforeRun(invocationContext)
+    viewsPlugin.close()
+
+    verifyViewQueries(count = 0)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun setupLeftRunningByAClose_keepsTheNextPipelinesSetupWaiting(): Unit = runBlocking {
+    val lookups = AtomicInteger()
+    val releaseFirstLookup = CountDownLatch(1)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenAnswer {
+      if (lookups.incrementAndGet() == 1) releaseFirstLookup.await()
+      mockTable
+    }
+    val writer = RecordingRowWriter()
+    val quickCloseConfig = config.copy(shutdownTimeout = Duration.ofMillis(100))
+    val testPlugin = newPlugin(quickCloseConfig, writer, ioContext = Dispatchers.IO)
+    try {
+      testPlugin.beforeRun(invocationContext)
+      eventually { lookups.get() == 1 }
+      // The close gives up on the setup, which keeps the setup lock while its lookup blocks.
+      testPlugin.close()
+      testPlugin.beforeRun(invocationContext)
+
+      // The setup of the new pipeline waits for that lock, and so does its row.
+      assertNull(withTimeoutOrNull(200.milliseconds) { testPlugin.flush() })
+      assertEquals(1, lookups.get())
+    } finally {
+      releaseFirstLookup.countDown()
+    }
+
+    assertEquals(1, capturedRows(testPlugin, writer).size)
+    assertEquals(mapOf(BatchProcessor.SHUTDOWN_TIMEOUT to 1L), testPlugin.getDropStats().nonZero())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun setupAttempt_afterACloseGaveUpOnItsWriter_makesNoCall(): Unit = runBlocking {
+    val callbackThread = Thread.currentThread()
+    val attemptIsNext = CountDownLatch(1)
+    val releaseAttempt = CountDownLatch(1)
+    // On this clock the retry interval is always over; a writer reads it right before an attempt.
+    val clock =
+      object : TimeSource {
+        override fun markNow(): TimeMark =
+          object : TimeMark {
+            override fun elapsedNow(): KotlinDuration {
+              if (Thread.currentThread() !== callbackThread) {
+                attemptIsNext.countDown()
+                releaseAttempt.await()
+              }
+              return 11.seconds
+            }
+          }
+      }
+    val quickCloseConfig = config.copy(shutdownTimeout = Duration.ofMillis(100))
+    val testPlugin = newPlugin(quickCloseConfig, timeSource = clock, ioContext = Dispatchers.IO)
+    whenever(mockBigQuery.getTable(any<TableId>())).thenThrow(BigQueryException(503, "unavailable"))
+    // Only an attempt that follows a failed one reads the clock.
+    testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
+
+    testPlugin.beforeRun(invocationContext)
+    try {
+      eventually { attemptIsNext.count == 0L }
+      // The close gives up on the writer, which holds the setup lock but has made no call yet.
+      testPlugin.close()
+    } finally {
+      releaseAttempt.countDown()
+    }
+    // The next writer's attempt waits for the setup lock, so it comes after the cancelled one.
+    testPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { testPlugin.flush() }
+
+    // The first attempt and the last one; the writer that the close gave up on made none.
+    verify(mockBigQuery, times(2)).getTable(any<TableId>())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeRun_jobOfTheIoContextCancelled_stillWritesTheRowAndCreatesTheViews(): Unit =
+    runBlocking {
+      val callerJob = Job()
+      val writer = RecordingRowWriter()
+      val viewsConfig = config.copy(createViews = true)
+      val testPlugin =
+        newPlugin(viewsConfig, writer, ioContext = Dispatchers.Unconfined + callerJob)
+      callerJob.cancel()
+
+      testPlugin.beforeRun(invocationContext)
+
+      // The writer and the view creation run in jobs of their own, which the cancelled one spares.
+      assertEquals(1, capturedRows(testPlugin, writer).size)
+      assertEquals(emptyMap(), testPlugin.getDropStats().nonZero())
+      verifyViewQueries(count = 19)
+    }
 
   @Test
   fun shortCircuitedModelCall_closesTheAgentAndInvocationSpans(): Unit = runBlocking {
@@ -1507,10 +1924,10 @@ class BigQueryAgentAnalyticsPluginTest {
 
     viewsPlugin.beforeRun(invocationContext)
 
+    assertEquals(1, capturedRows(viewsPlugin).size)
     verify(mockBigQuery, times(2)).getTable(tableId)
     verify(mockBigQuery).update(any<TableInfo>())
     verifyViewQueries(count = 19)
-    assertEquals(1, capturedRows(viewsPlugin).size)
   }
 
   @Test
@@ -1555,6 +1972,7 @@ class BigQueryAgentAnalyticsPluginTest {
     val customClusterPlugin = newPlugin(config.copy(clusteringFields = listOf("event_type")))
 
     customClusterPlugin.beforeRun(invocationContext)
+    withTimeout(5.seconds) { customClusterPlugin.flush() }
 
     verify(mockBigQuery)
       .create(
@@ -1574,8 +1992,8 @@ class BigQueryAgentAnalyticsPluginTest {
 
     noUpgradePlugin.beforeRun(invocationContext)
 
-    verify(mockBigQuery, never()).update(any<TableInfo>())
     assertEquals(1, capturedRows(noUpgradePlugin, noUpgradeWriter).size)
+    verify(mockBigQuery, never()).update(any<TableInfo>())
   }
 
   @Test
@@ -1733,6 +2151,33 @@ class BigQueryAgentAnalyticsPluginTest {
 
   @Test
   @Suppress("CheckReturnValue")
+  fun close_whenCloseExecutorRejects_doesNotThrow(): Unit = runBlocking {
+    val rejecting = Executors.newSingleThreadExecutor().apply { shutdown() }
+    val writer = RecordingRowWriter()
+    // Built directly, since no other test replaces the executor that closes the writer.
+    val rejectedPlugin =
+      BigQueryAgentAnalyticsPlugin(
+          config,
+          mockBigQuery,
+          Dispatchers.Unconfined,
+          TimeSource.Monotonic,
+          createRowWriter = { writer },
+          closeExecutor = rejecting,
+        )
+        .also { plugins += it }
+    rejectedPlugin.beforeRun(invocationContext)
+
+    val logs = logRecordsDuring { rejectedPlugin.close() }
+
+    // The close still writes the row; only the writer stays open.
+    assertEquals(1, writer.rows.size)
+    assertEquals(0, writer.closeCount.get())
+    assertTrue(logs.any { it.level == Level.WARNING })
+    assertEquals(emptyMap(), rejectedPlugin.getDropStats().nonZero())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
   fun flush_whileCloseWaitsForAWrite_waitsForTheRowsToBeWritten(): Unit = runBlocking {
     val gate = CompletableDeferred<Unit>()
     val writer = RecordingRowWriter(gate = gate)
@@ -1870,10 +2315,21 @@ class BigQueryAgentAnalyticsPluginTest {
 
   @Test
   fun getDropStats_listsEveryReasonBeforeAnyDrop() {
-    assertEquals(
-      (BatchProcessor.DROP_REASONS + "setup_unavailable").associateWith { 0L },
-      plugin.getDropStats(),
-    )
+    val reasons =
+      listOf(
+        "non_retryable",
+        "not_found",
+        "permission_denied",
+        "queue_full",
+        "retry_exhausted",
+        "row_too_large",
+        "setup_unavailable",
+        "shutdown_cancelled",
+        "shutdown_timeout",
+        "unexpected_error",
+      )
+
+    assertEquals(reasons.associateWith { 0L }, plugin.getDropStats())
   }
 
   @Test
@@ -2099,6 +2555,7 @@ class BigQueryAgentAnalyticsPluginTest {
       .use {
         assertEquals(listOf(enabledConfig), createdFrom)
         it.beforeRun(invocationContext)
+        withTimeout(5.seconds) { it.flush() }
         assertEquals(mapOf("setup_unavailable" to 1L), it.getDropStats().nonZero())
       }
   }
@@ -2124,6 +2581,7 @@ class BigQueryAgentAnalyticsPluginTest {
     for (explicit in explicitPlugins) {
       explicit.use {
         it.beforeRun(invocationContext)
+        withTimeout(5.seconds) { it.flush() }
         assertEquals(mapOf("setup_unavailable" to 1L), it.getDropStats().nonZero())
       }
     }
@@ -2952,6 +3410,12 @@ class BigQueryAgentAnalyticsPluginTest {
   // Kept out of suspend bodies, since BigQuery.query declares InterruptedException (SuspendBlocks).
   private fun stubViewQueries(answer: () -> TableResult?) {
     whenever(mockBigQuery.query(any<QueryJobConfiguration>())).thenAnswer { answer() }
+  }
+
+  private fun stubViewQueriesWithSql(answer: (String) -> TableResult?) {
+    whenever(mockBigQuery.query(any<QueryJobConfiguration>())).thenAnswer { invocation ->
+      answer(invocation.getArgument<QueryJobConfiguration>(0).query)
+    }
   }
 
   private fun verifyViewQueries(count: Int) {

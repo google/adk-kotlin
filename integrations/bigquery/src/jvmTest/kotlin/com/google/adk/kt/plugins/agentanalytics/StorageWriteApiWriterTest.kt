@@ -24,6 +24,7 @@ import com.google.api.gax.rpc.InvalidArgumentException
 import com.google.api.gax.rpc.NotFoundException
 import com.google.api.gax.rpc.StatusCode
 import com.google.auth.Credentials
+import com.google.auth.Retryable
 import com.google.cloud.bigquery.storage.v1.AppendRowsResponse
 import com.google.cloud.bigquery.storage.v1.Exceptions
 import com.google.cloud.bigquery.storage.v1.StorageError
@@ -35,7 +36,12 @@ import io.grpc.Status
 import io.grpc.StatusRuntimeException
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
+import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import kotlin.test.Test
@@ -130,11 +136,11 @@ class StorageWriteApiWriterTest {
         Status.INTERNAL to WriteResult.Retryable,
         Status.DEADLINE_EXCEEDED to WriteResult.Retryable,
         Status.RESOURCE_EXHAUSTED to WriteResult.Retryable,
+        Status.ABORTED to WriteResult.Retryable,
         Status.PERMISSION_DENIED to WriteResult.Dropped(BatchProcessor.PERMISSION_DENIED),
         Status.NOT_FOUND to WriteResult.Dropped(BatchProcessor.NOT_FOUND),
         Status.INVALID_ARGUMENT to WriteResult.Dropped(BatchProcessor.NON_RETRYABLE),
         Status.UNAUTHENTICATED to WriteResult.Dropped(BatchProcessor.NON_RETRYABLE),
-        Status.ABORTED to WriteResult.Dropped(BatchProcessor.NON_RETRYABLE),
       )
 
     for ((status, result) in expected) {
@@ -170,14 +176,79 @@ class StorageWriteApiWriterTest {
 
   @Test
   fun write_ioException_isRetryableAndLogged(): Unit = runBlocking {
-    val writer =
-      StorageWriteApiWriter(
-        openStream = { throw IOException("default credentials were not found") }
-      )
+    val writer = StorageWriteApiWriter(openStream = { throw IOException("connection reset") })
 
     val records = logRecordsDuring { assertEquals(WriteResult.Retryable, writer.write(ROWS)) }
 
-    assertTrue(records.any { it.message?.contains("default credentials were not found") == true })
+    assertTrue(records.any { it.message?.contains("connection reset") == true })
+  }
+
+  @Test
+  fun write_credentialsThatCannotBeLoaded_areDroppedAsNonRetryableWithoutLoggingTheMessage(): Unit =
+    runBlocking {
+      val messages =
+        listOf(
+          "Your default credentials were not found. To set up Application Default Credentials " +
+            "for your environment, see the documentation.",
+          "Error reading credential file from environment variable " +
+            "GOOGLE_APPLICATION_CREDENTIALS, value '/keys/sa.json': File does not exist.",
+        )
+      for (message in messages) {
+        val writer = StorageWriteApiWriter(openStream = { throw IOException(message) })
+
+        val records = logRecordsDuring {
+          assertEquals(WriteResult.Dropped(BatchProcessor.NON_RETRYABLE), writer.write(ROWS))
+        }
+
+        assertTrue(records.any { it.message?.contains("IOException") == true })
+        assertFalse(records.any { it.message?.contains(message) == true })
+        assertFalse(records.any { it.message?.contains("sa.json") == true })
+        assertTrue(records.all { it.thrown == null })
+      }
+    }
+
+  @Test
+  fun write_authFailureThatNoRetryFixes_isDroppedAsNonRetryableEvenInsideARetryableStatus(): Unit =
+    runBlocking {
+      val permanent = AuthFailure(canRetry = false)
+      val wrapped = Status.UNAVAILABLE.withCause(permanent).asRuntimeException()
+      for (error in listOf(permanent, wrapped)) {
+        val writer = StorageWriteApiWriter(openStream = { throw error })
+
+        assertEquals(WriteResult.Dropped(BatchProcessor.NON_RETRYABLE), writer.write(ROWS))
+      }
+    }
+
+  @Test
+  fun write_authFailureThatARetryMayFix_isLeftForAnotherAttemptWithoutLoggingItsMessage(): Unit =
+    runBlocking {
+      val transient = AuthFailure(canRetry = true)
+      val errors =
+        listOf(
+          transient,
+          // The message of this wrapper repeats that of its cause.
+          IOException(transient),
+          Status.UNAVAILABLE.withCause(transient).asRuntimeException(),
+        )
+      for (error in errors) {
+        val writer = StorageWriteApiWriter(openStream = { throw error })
+
+        val records = logRecordsDuring { assertEquals(WriteResult.Retryable, writer.write(ROWS)) }
+
+        assertTrue(records.any { it.level == Level.WARNING })
+        assertFalse(records.any { it.message?.contains("token refresh failed") == true })
+        assertTrue(records.all { it.thrown == null })
+      }
+    }
+
+  @Test
+  fun write_ioExceptionWhoseCausesFormACycle_isLeftForAnotherAttempt(): Unit = runBlocking {
+    val first = IOException("connection reset")
+    val second = IOException("broken pipe", first)
+    val unused = first.initCause(second)
+    val writer = StorageWriteApiWriter(openStream = { throw first })
+
+    assertEquals(WriteResult.Retryable, writer.write(ROWS))
   }
 
   @Test
@@ -189,15 +260,15 @@ class StorageWriteApiWriterTest {
   }
 
   @Test
-  fun write_appendThatTimesOut_isDroppedAndItsStreamReplaced(): Unit = runBlocking {
+  fun write_appendThatTimesOut_isLeftForAnotherAttemptOnANewStream(): Unit = runBlocking {
     val future = SettableApiFuture.create<AppendRowsResponse>()
     val streams = listOf(FakeStream { future }, FakeStream())
     var opened = 0
     val writer =
       StorageWriteApiWriter(openStream = { streams[opened++] }, appendTimeout = 50.milliseconds)
 
-    // The stalled stream may still write the rows, so they are not appended again.
-    assertEquals(WriteResult.Dropped(BatchProcessor.RETRY_EXHAUSTED), writer.write(ROWS))
+    // The stalled stream may still write the rows, so the next attempt may write them twice.
+    assertEquals(WriteResult.Retryable, writer.write(ROWS))
     assertTrue(future.isCancelled)
     eventually { streams[0].isClosed }
     assertEquals(WriteResult.Written, writer.write(ROWS))
@@ -260,6 +331,63 @@ class StorageWriteApiWriterTest {
     eventually { streams[0].isClosed }
     assertEquals(WriteResult.Written, writer.write(ROWS))
     assertEquals(2, opened)
+  }
+
+  @Test
+  fun release_closesTheStreamOnTheCloseExecutor(): Unit = runBlocking {
+    val stream = FakeStream()
+    // This executor runs each close at once, on the thread that hands it over.
+    val writer = StorageWriteApiWriter(openStream = { stream }, closeExecutor = { it.run() })
+    assertEquals(WriteResult.Written, writer.write(ROWS))
+
+    writer.release()
+
+    assertSame(Thread.currentThread(), stream.closedBy)
+  }
+
+  @Test
+  fun release_closeThatTheExecutorRejects_isLoggedAndTheNextWriteOpensANewStream(): Unit =
+    runBlocking {
+      val streams = listOf(FakeStream(), FakeStream())
+      var opened = 0
+      val writer =
+        StorageWriteApiWriter(
+          openStream = { streams[opened++] },
+          closeExecutor = { throw RejectedExecutionException("full") },
+        )
+      assertEquals(WriteResult.Written, writer.write(ROWS))
+
+      val records = logRecordsDuring { writer.release() }
+
+      assertTrue(records.any { it.level == Level.WARNING })
+      assertEquals(WriteResult.Written, writer.write(ROWS))
+      assertEquals(listOf(1, 1), streams.map { it.appended.size })
+    }
+
+  @Test
+  fun newCloseExecutor_runsFourClosesOnDaemonThreads_queuesTheNextAndRejectsTheRest() {
+    val executor = newCloseExecutor("test-close")
+    val started = CountDownLatch(4)
+    val release = CountDownLatch(1)
+    val threads = CopyOnWriteArrayList<Thread>()
+    try {
+      repeat(4) {
+        executor.execute {
+          threads += Thread.currentThread()
+          started.countDown()
+          release.await()
+        }
+      }
+      assertTrue(started.await(5, TimeUnit.SECONDS))
+      // Every thread is busy, so these wait in the queue and fill it.
+      repeat(256) { executor.execute {} }
+
+      assertFailsWith<RejectedExecutionException> { executor.execute {} }
+      assertTrue(threads.all { it.isDaemon && it.name == "test-close" })
+    } finally {
+      release.countDown()
+      executor.shutdown()
+    }
   }
 
   @Test
@@ -671,47 +799,72 @@ class StorageWriteApiWriterTest {
   }
 
   @Test
-  fun write_requestThatTimesOut_isDroppedAndTheNextRequestOpensANewStream(): Unit = runBlocking {
-    val stalled = SettableApiFuture.create<AppendRowsResponse>()
-    val answers = ArrayDeque(listOf(accepted(), stalled))
-    val streams = listOf(FakeStream { answers.removeFirst() }, FakeStream())
-    var opened = 0
-    // One row per request.
-    val writer =
-      StorageWriteApiWriter(
-        openStream = { streams[opened++] },
-        appendTimeout = 50.milliseconds,
-        softMaxBatchBytes = 21,
-      )
+  fun write_requestThatTimesOut_leavesItAndTheRequestsAfterItForAnotherAttempt(): Unit =
+    runBlocking {
+      val stalled = SettableApiFuture.create<AppendRowsResponse>()
+      val answers = ArrayDeque(listOf(accepted(), stalled))
+      val streams = listOf(FakeStream { answers.removeFirst() }, FakeStream())
+      var opened = 0
+      // One row per request.
+      val writer =
+        StorageWriteApiWriter(
+          openStream = { streams[opened++] },
+          appendTimeout = 50.milliseconds,
+          softMaxBatchBytes = 21,
+        )
+      val rows = List(3) { row(it) }
 
-    val result = writer.write(List(3) { row(it) })
+      val result = writer.write(rows)
 
-    assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.RETRY_EXHAUSTED to 1)), result)
-    assertEquals(listOf(2, 1), streams.map { it.appended.size })
-  }
+      val partial = assertIs<WriteResult.Partial>(result)
+      assertEquals(emptyMap(), partial.dropped)
+      assertEquals(2, partial.retryRows.size)
+      assertSame(rows[1], partial.retryRows[0])
+      assertSame(rows[2], partial.retryRows[1])
+      // The request after the stalled one is not appended to the stream that stalled.
+      assertEquals(listOf(2, 0), streams.map { it.appended.size })
+      assertEquals(WriteResult.Written, writer.write(partial.retryRows))
+      assertEquals(listOf(2, 2), streams.map { it.appended.size })
+    }
 
   @Test
-  fun write_requestTheTableFails_dropsTheRequestsAfterItWithoutAppendingThem(): Unit = runBlocking {
-    val tableFailures =
-      listOf(
-        Status.PERMISSION_DENIED.asRuntimeException() to BatchProcessor.PERMISSION_DENIED,
-        Status.NOT_FOUND.asRuntimeException() to BatchProcessor.NOT_FOUND,
-        schemaMismatch() to BatchProcessor.NON_RETRYABLE,
-      )
+  fun write_requestThatFailsTheWholeBatch_dropsTheRequestsAfterItWithoutAppendingThem(): Unit =
+    runBlocking {
+      val batchFailures =
+        listOf(
+          Status.PERMISSION_DENIED.asRuntimeException() to BatchProcessor.PERMISSION_DENIED,
+          Status.NOT_FOUND.asRuntimeException() to BatchProcessor.NOT_FOUND,
+          Status.UNAUTHENTICATED.asRuntimeException() to BatchProcessor.NON_RETRYABLE,
+          schemaMismatch() to BatchProcessor.NON_RETRYABLE,
+        )
 
-    for ((error, reason) in tableFailures) {
-      val answers = ArrayDeque(listOf(accepted(), failed(error)))
-      val stream = FakeStream { answers.removeFirst() }
+      for ((error, reason) in batchFailures) {
+        val answers = ArrayDeque(listOf(accepted(), failed(error)))
+        val stream = FakeStream { answers.removeFirst() }
+        // One row per request.
+        val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 21)
+
+        val result = writer.write(List(4) { row(it) })
+
+        val failure = error::class.simpleName + " " + error.status.code
+        assertEquals(WriteResult.Partial(dropped = mapOf(reason to 3)), result, failure)
+        assertEquals(2, stream.appended.size, failure)
+      }
+    }
+
+  @Test
+  fun write_authFailureThatNoRetryFixes_dropsTheRequestsAfterItWithoutAppendingThem(): Unit =
+    runBlocking {
+      val answers = ArrayDeque(listOf(accepted()))
+      val stream = FakeStream { answers.removeFirstOrNull() ?: throw AuthFailure(canRetry = false) }
       // One row per request.
       val writer = StorageWriteApiWriter(openStream = { stream }, softMaxBatchBytes = 21)
 
       val result = writer.write(List(4) { row(it) })
 
-      val failure = error::class.simpleName + " " + error.status.code
-      assertEquals(WriteResult.Partial(dropped = mapOf(reason to 3)), result, failure)
-      assertEquals(2, stream.appended.size, failure)
+      assertEquals(WriteResult.Partial(dropped = mapOf(BatchProcessor.NON_RETRYABLE to 3)), result)
+      assertEquals(2, stream.appended.size)
     }
-  }
 
   @Test
   fun write_unexpectedExceptionAfterAWrittenRequest_dropsOnlyTheRowsNotWritten(): Unit =
@@ -886,6 +1039,7 @@ private class FakeStream(
   val appended = mutableListOf<JsonArray>()
   // The writer may close a stream on its own thread.
   @Volatile override var isClosed = false
+  @Volatile var closedBy: Thread? = null
 
   override fun append(rows: JsonArray): ApiFuture<AppendRowsResponse> {
     appended += rows
@@ -893,6 +1047,15 @@ private class FakeStream(
   }
 
   override fun close() {
+    closedBy = Thread.currentThread()
     isClosed = true
   }
+}
+
+/** A failure to get credentials that says whether another attempt may succeed. */
+private class AuthFailure(private val canRetry: Boolean) :
+  IOException("token refresh failed"), Retryable {
+  override fun isRetryable(): Boolean = canRetry
+
+  override fun getRetryCount(): Int = 0
 }

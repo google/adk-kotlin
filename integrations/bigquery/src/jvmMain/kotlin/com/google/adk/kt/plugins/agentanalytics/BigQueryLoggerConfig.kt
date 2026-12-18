@@ -44,8 +44,8 @@ import kotlin.jvm.JvmStatic
  * @property autoSchemaUpgrade Whether to add missing columns to an existing table, which needs the
  *   `bigquery.tables.update` permission; rows are dropped until the upgrade succeeds. When off, the
  *   table must already have every column.
- * @property createViews Whether to create or replace one view per event type when the first event
- *   is logged.
+ * @property createViews Whether to create or replace one view per event type, in the background
+ *   once the table is ready; rows are written without waiting for the views.
  * @property viewPrefix Prefix of the view names, so `v` gives `v_llm_request`. Views are skipped if
  *   this prefix or the table's project, dataset or name has characters other than letters, digits,
  *   `_` and `-`, apart from the `example.com:` of a domain-scoped project.
@@ -56,7 +56,8 @@ import kotlin.jvm.JvmStatic
  * @property batchFlushInterval Longest the background writer waits for a batch to fill once it has
  *   a row; must be positive.
  * @property shutdownTimeout How long [BigQueryAgentAnalyticsPlugin.close] waits for queued rows to
- *   be written; must be positive. Rows still queued after it are dropped.
+ *   be written, including any setup of the table that they still wait for, and then for views still
+ *   being created; must be positive. Rows still queued after it are dropped.
  * @property queueMaxSize Maximum rows queued in memory, at least 1; rows logged while it is full
  *   are dropped. About 1% of the slots, at least 2 but never all of them, are kept for
  *   `INVOCATION_COMPLETED` and `INVOCATION_ERROR` rows.

@@ -26,6 +26,7 @@ import com.google.api.gax.core.FixedCredentialsProvider
 import com.google.api.gax.rpc.ApiException
 import com.google.api.gax.rpc.FixedHeaderProvider
 import com.google.auth.Credentials
+import com.google.auth.Retryable
 import com.google.cloud.bigquery.storage.v1.AppendRowsResponse
 import com.google.cloud.bigquery.storage.v1.BigQueryWriteClient
 import com.google.cloud.bigquery.storage.v1.BigQueryWriteSettings
@@ -43,7 +44,12 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.UUID
-import kotlin.concurrent.thread
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.max
@@ -69,7 +75,8 @@ internal interface RowStream : AutoCloseable {
  * them into requests of [softMaxBatchBytes] of JSON and dropping a row over [maxRowBytes].
  *
  * [openStream] opens a stream, blocking on network calls, and is called again once a stream closes.
- * [onClose] releases what the streams share, such as their client, and may run more than once.
+ * [onClose] releases what the streams share, such as their client, and may run more than once;
+ * [closeExecutor] runs the closes of released streams, which can block for minutes.
  */
 internal class StorageWriteApiWriter(
   private val openStream: () -> RowStream,
@@ -77,6 +84,7 @@ internal class StorageWriteApiWriter(
   private val appendTimeout: Duration = APPEND_TIMEOUT,
   private val softMaxBatchBytes: Int = SOFT_MAX_BATCH_BYTES,
   private val maxRowBytes: Int = MAX_ROW_BYTES,
+  private val closeExecutor: Executor = STREAM_CLOSE_EXECUTOR,
 ) : RowWriter {
   private val lock = Any()
   // Written by the batch writer and by close.
@@ -156,7 +164,11 @@ internal class StorageWriteApiWriter(
   // Closing waits for any request the stream still holds, which can take minutes.
   override fun release() {
     val idle = takeStream() ?: return
-    thread(name = "bigquery-analytics-stream-close", isDaemon = true) { idle.closeQuietly() }
+    try {
+      closeExecutor.execute { idle.closeQuietly() }
+    } catch (e: RejectedExecutionException) {
+      logger.warn { "Too many BigQuery write streams are closing; left one open." }
+    }
   }
 
   // Blocks, unlike release(), so that callers decide how long to wait for in-flight rows.
@@ -241,13 +253,13 @@ internal class StorageWriteApiWriter(
       outcome.markWritten(rows.size)
       return
     }
-    // The stream still holds the rows and may yet write them, so they are not appended again.
+    // The stalled stream may still write the rows, which the next attempt appends to a new one.
     release()
     logger.warn {
-      "BigQuery append of ${rows.size} row(s) timed out after $appendTimeout; dropped them."
+      "BigQuery append of ${rows.size} row(s) timed out after $appendTimeout; left them for " +
+        "another attempt."
     }
-    // Not retried, so the rows count as retry_exhausted, like those of writes that keep failing.
-    outcome.drop(BatchProcessor.RETRY_EXHAUSTED, rows.size)
+    outcome.end(rows, dropReason = null)
   }
 
   // Handles the failed append of [rows] as [appendRequest] describes, without logging the message.
@@ -286,9 +298,9 @@ internal class StorageWriteApiWriter(
       appendRequest(rows.subList(half, rows.size), allowRowIsolation, outcome)
       return
     }
-    // The table fails the rows not appended yet too, so its failure counts them as dropped.
-    val isTableFailure = isTableFailure(error)
-    val reason = dropReason(error, if (isTableFailure) outcome.unsettled else rows.size)
+    // Such a failure meets the rows not appended yet too, so it counts them as dropped.
+    val isBatchFailure = isBatchFailure(error)
+    val reason = dropReason(error, if (isBatchFailure) outcome.unsettled else rows.size)
     when {
       // The next attempt appends the rest of the batch after these rows, in their order.
       reason == null -> outcome.end(rows, dropReason = null)
@@ -301,7 +313,7 @@ internal class StorageWriteApiWriter(
         }
         outcome.end(rows, reason)
       }
-      isTableFailure -> outcome.end(rows, reason)
+      isBatchFailure -> outcome.end(rows, reason)
       else -> outcome.drop(reason, rows.size)
     }
   }
@@ -363,16 +375,28 @@ internal class StorageWriteApiWriter(
     // Substrings of client and service INVALID_ARGUMENT errors caused by a request over the limit.
     private val OVERSIZED_REQUEST_MARKERS = listOf("too large", "larger than max")
 
-    // Failures of the table, which every request of a batch would meet.
-    private val TABLE_FAILURE_CODES = setOf(Status.Code.PERMISSION_DENIED, Status.Code.NOT_FOUND)
+    // Failures that every request of a batch would meet, such as a missing table or credentials.
+    private val BATCH_FAILURE_CODES =
+      setOf(Status.Code.PERMISSION_DENIED, Status.Code.NOT_FOUND, Status.Code.UNAUTHENTICATED)
 
     private val RETRYABLE_CODES =
       setOf(
+        Status.Code.ABORTED,
         Status.Code.DEADLINE_EXCEEDED,
         Status.Code.INTERNAL,
         Status.Code.UNAVAILABLE,
         Status.Code.RESOURCE_EXHAUSTED,
       )
+
+    // Substrings of the I/O errors raised when no credentials can be loaded, which no retry fixes.
+    private val PERMANENT_CREDENTIAL_MARKERS =
+      listOf("default credentials were not found", "error reading credential file")
+    // Bounds the walk of an error's causes, which may form a cycle.
+    private const val MAX_CAUSE_DEPTH = 16
+
+    // Closes released streams; apart from the closes of writers, so that it cannot hold those up.
+    private val STREAM_CLOSE_EXECUTOR: Executor =
+      newCloseExecutor("bigquery-analytics-stream-close")
 
     private val logger = LoggerFactory.getLogger(StorageWriteApiWriter::class)
 
@@ -400,7 +424,7 @@ internal class StorageWriteApiWriter(
     /**
      * Returns why [error] drops the rows, or null if another attempt may write them; an error that
      * is no failure of a write drops them as unexpected. Logs codes, counts and I/O messages, never
-     * row content.
+     * row content or the message of a credential failure.
      */
     private fun dropReason(error: Throwable, rowCount: Int): String? {
       val code = statusCode(error)
@@ -421,10 +445,27 @@ internal class StorageWriteApiWriter(
         }
         // The next attempt opens a new stream.
         error is Exceptions.StreamWriterClosedException -> null
+        // Checked before the status and the I/O failure that may wrap it.
+        isPermanentAuthFailure(error) -> {
+          // The message may name a credential file, so only the class is logged.
+          logger.error {
+            "BigQuery write failed for credentials that no retry can fix " +
+              "(${error::class.simpleName}); dropped $rowCount row(s)."
+          }
+          BatchProcessor.NON_RETRYABLE
+        }
         code != null -> fromStatus(code, rowCount)
-        // Such as missing credentials, raised when a write client is created.
+        // Such as a connection that fails while a write client is created.
         error is IOException -> {
-          logger.warn { "BigQuery write of $rowCount row(s) failed: $error" }
+          if (hasAuthCause(error)) {
+            // The message may name an account or a credential file, so only the class is logged.
+            logger.warn {
+              "BigQuery write of $rowCount row(s) failed for credentials " +
+                "(${error::class.simpleName}); left them for another attempt."
+            }
+          } else {
+            logger.warn { "BigQuery write of $rowCount row(s) failed: $error" }
+          }
           null
         }
         // Such as a closed writer; the caller logs it, or leaves it to its own caller.
@@ -450,9 +491,29 @@ internal class StorageWriteApiWriter(
       }
     }
 
-    // Whether the table fails the request of [error], as it would the rest of the batch.
-    private fun isTableFailure(error: Throwable): Boolean =
-      error is Exceptions.SchemaMismatchedException || statusCode(error) in TABLE_FAILURE_CODES
+    // Whether the request of [error] fails for a reason that fails the rest of the batch too.
+    private fun isBatchFailure(error: Throwable): Boolean =
+      error is Exceptions.SchemaMismatchedException ||
+        statusCode(error) in BATCH_FAILURE_CODES ||
+        isPermanentAuthFailure(error)
+
+    // Whether [error], or one of its causes, is a failure to get credentials that no retry fixes.
+    private fun isPermanentAuthFailure(error: Throwable): Boolean =
+      causes(error).any(::isPermanentAuthCause)
+
+    // Whether [error], or one of its causes, is a failure that the auth library raised.
+    private fun hasAuthCause(error: Throwable): Boolean = causes(error).any { it is Retryable }
+
+    // Returns [error] and then its causes, as far as MAX_CAUSE_DEPTH.
+    private fun causes(error: Throwable): Sequence<Throwable> =
+      generateSequence(error) { it.cause }.take(MAX_CAUSE_DEPTH)
+
+    private fun isPermanentAuthCause(cause: Throwable): Boolean {
+      if (cause is Retryable && !cause.isRetryable) return true
+      if (cause !is IOException) return false
+      val message = cause.message?.lowercase(Locale.ROOT) ?: return false
+      return PERMANENT_CREDENTIAL_MARKERS.any { it in message }
+    }
 
     private fun toJsonArray(rows: List<SerializedRow>): JsonArray =
       JsonArray(rows.size).apply { for (row in rows) add(row.json) }
@@ -547,6 +608,30 @@ private class JsonRowStream(private val writer: JsonStreamWriter) : RowStream {
   override fun close() {
     writer.close()
   }
+}
+
+private const val CLOSE_THREADS = 4
+private const val CLOSE_QUEUE_SIZE = 256
+private const val CLOSE_THREAD_IDLE_SECONDS = 30L
+
+/**
+ * Returns an executor of daemon threads named [threadName] for closes that can block for minutes.
+ * It runs [CLOSE_THREADS] closes at once and keeps [CLOSE_QUEUE_SIZE] waiting; it rejects the rest.
+ */
+internal fun newCloseExecutor(threadName: String): ExecutorService {
+  val executor =
+    ThreadPoolExecutor(
+      CLOSE_THREADS,
+      CLOSE_THREADS,
+      CLOSE_THREAD_IDLE_SECONDS,
+      TimeUnit.SECONDS,
+      ArrayBlockingQueue(CLOSE_QUEUE_SIZE),
+    ) { task ->
+      Thread(task, threadName).apply { isDaemon = true }
+    }
+  // Idle threads end, so that an executor with nothing to close holds none.
+  executor.allowCoreThreadTimeOut(true)
+  return executor
 }
 
 private suspend fun <T> ApiFuture<T>.await(): T = suspendCancellableCoroutine { continuation ->

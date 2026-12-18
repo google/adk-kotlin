@@ -28,6 +28,10 @@ import com.google.cloud.bigquery.StandardSQLTypeName
 import com.google.cloud.bigquery.StandardTableDefinition
 import com.google.cloud.bigquery.Table
 import java.util.Locale
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 
 /** Utility for managing BigQuery schema upgrades and analytics views. */
 internal object BigQueryUtils {
@@ -42,6 +46,9 @@ internal object BigQueryUtils {
 
   private const val FRAMEWORK_PREFIX = "google-adk-bq-logger-kotlin"
   private const val VERSION = "0.1.0"
+
+  // How many view queries run at once unless the caller says otherwise.
+  private const val MAX_CONCURRENT_VIEW_QUERIES = 4
 
   private val VIEW_COMMON_COLUMNS =
     listOf(
@@ -190,15 +197,26 @@ internal object BigQueryUtils {
 
   private fun isSafeIdentifier(id: String): Boolean = SAFE_IDENTIFIER.matches(id)
 
+  /** The event types that [createAnalyticsViews] creates a view for. */
+  val EVENT_VIEW_TYPES: Set<String> = EVENT_VIEW_DEFS.keys
+
   /**
-   * Creates or replaces one view per event type; a view that fails is logged and skipped.
+   * Creates or replaces one view per event type in [eventTypes], up to [maxConcurrency] at a time
+   * in the caller's context, which must allow blocking calls; a view that fails is logged and
+   * skipped. [onViewCreated] runs for each view that succeeds and may be called concurrently,
+   * including while in-flight queries finish after cancellation.
    *
-   * [throwIfCancelled] runs before each view, so a cancelled caller creates no further views.
+   * A cancelled caller starts no further view.
    */
-  fun createAnalyticsViews(
+  @Suppress(
+    "UnsafeCoroutineCrossing"
+  ) // Shares a thread-safe client, immutable values, and a thread-safe callback.
+  suspend fun createAnalyticsViews(
     bigQuery: BigQuery,
     config: BigQueryLoggerConfig,
-    throwIfCancelled: () -> Unit = {},
+    maxConcurrency: Int = MAX_CONCURRENT_VIEW_QUERIES,
+    eventTypes: Set<String> = EVENT_VIEW_TYPES,
+    onViewCreated: (String) -> Unit = {},
   ) {
     if (
       !SAFE_PROJECT_ID.matches(config.projectId) ||
@@ -212,30 +230,63 @@ internal object BigQueryUtils {
       }
       return
     }
-    for ((eventType, extraCols) in EVENT_VIEW_DEFS) {
-      throwIfCancelled()
-      val viewName = "${config.viewPrefix}_${eventType.lowercase(Locale.ROOT)}"
-      val columns = (VIEW_COMMON_COLUMNS + extraCols).joinToString(",\n  ")
-      val sql =
-        """
-        CREATE OR REPLACE VIEW `${config.projectId}.${config.datasetId}.$viewName` AS
-        SELECT
-          $columns
-        FROM
-          `${config.projectId}.${config.datasetId}.${config.tableName}`
-        WHERE
-          event_type = '$eventType'
-        """
-          .trimIndent()
-
-      try {
-        val queryConfig = QueryJobConfiguration.newBuilder(sql).build()
-        bigQuery.query(queryConfig)
-      } catch (e: BigQueryException) {
-        logger.warn(e) { "Failed to create or update view $viewName" }
-      } catch (e: JobException) {
-        logger.warn(e) { "Failed to create or update view $viewName" }
+    val permits = Semaphore(maxConcurrency)
+    coroutineScope {
+      for ((eventType, extraCols) in EVENT_VIEW_DEFS) {
+        if (eventType !in eventTypes) continue
+        // A free permit is taken without suspending, so a cancelled caller is stopped here.
+        ensureActive()
+        // Taken before the launch, so that the loop waits here, where a cancellation ends it.
+        permits.acquire()
+        try {
+          val view = launch {
+            ensureActive()
+            if (createView(bigQuery, config, eventType, extraCols)) {
+              onViewCreated(eventType)
+            }
+          }
+          // Given back when the view ends: one that the dispatcher rejects never runs its body.
+          view.invokeOnCompletion { permits.release() }
+        } catch (e: Throwable) {
+          // A view that was never launched cannot give its permit back itself.
+          permits.release()
+          throw e
+        }
       }
+    }
+  }
+
+  // Creates or replaces the view of [eventType] and returns whether the query succeeded.
+  private fun createView(
+    bigQuery: BigQuery,
+    config: BigQueryLoggerConfig,
+    eventType: String,
+    extraCols: List<String>,
+  ): Boolean {
+    val viewName = "${config.viewPrefix}_${eventType.lowercase(Locale.ROOT)}"
+    val columns = (VIEW_COMMON_COLUMNS + extraCols).joinToString(",\n  ")
+    val sql =
+      """
+      CREATE OR REPLACE VIEW `${config.projectId}.${config.datasetId}.$viewName` AS
+      SELECT
+        $columns
+      FROM
+        `${config.projectId}.${config.datasetId}.${config.tableName}`
+      WHERE
+        event_type = '$eventType'
+      """
+        .trimIndent()
+
+    return try {
+      val queryConfig = QueryJobConfiguration.newBuilder(sql).build()
+      bigQuery.query(queryConfig)
+      true
+    } catch (e: BigQueryException) {
+      logger.warn(e) { "Failed to create or update view $viewName" }
+      false
+    } catch (e: JobException) {
+      logger.warn(e) { "Failed to create or update view $viewName" }
+      false
     }
   }
 

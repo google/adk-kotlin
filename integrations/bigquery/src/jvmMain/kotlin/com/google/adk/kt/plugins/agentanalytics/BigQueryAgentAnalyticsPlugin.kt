@@ -56,6 +56,13 @@ import java.time.Instant
 import java.util.Collections
 import java.util.UUID
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
@@ -66,13 +73,16 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlin.time.toKotlinDuration
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
 /**
  * An ADK [Plugin] that records agent execution events to a BigQuery table. If the destination table
@@ -91,6 +101,7 @@ internal constructor(
     GcsOffloader.create(config, credentials, ioContext)
   },
   createBigQuery: (BigQueryLoggerConfig) -> BigQuery = Companion::createBigQuery,
+  private val closeExecutor: ExecutorService = WRITER_CLOSE_EXECUTOR,
 ) : Plugin {
 
   override val name: String = "bigquery_agent_analytics"
@@ -101,14 +112,22 @@ internal constructor(
 
   @Volatile private var tableEnsured = false
   private val mutex = Mutex()
-  private var lastCheckTime: TimeMark? = null
+  // Written under the mutex by the table setup, and read without it by the callbacks.
+  @Volatile private var lastCheckTime: TimeMark? = null
+  // The views have a lock of their own, since they are created apart from the table and the rows.
+  private val viewsMutex = Mutex()
+  // Views left to create; cleared once a pass completes, updated as each view succeeds.
+  private val remainingViews: MutableSet<String> =
+    ConcurrentHashMap.newKeySet<String>().apply {
+      if (config.createViews) addAll(BigQueryUtils.EVENT_VIEW_TYPES)
+    }
   private val traceManager = TraceManager()
   // -1 means unlimited.
   private val maxContentLength =
     if (config.maxContentLength == -1) Int.MAX_VALUE else config.maxContentLength
   private val parser = Parser(maxContentLength, config.connectionId, config.gcsPathPrefix)
-  // Shared by every pipeline, so counts outlive a close; seeded, so its keys never change.
-  private val drops = DropCounter().apply { add(SETUP_UNAVAILABLE, count = 0) }
+  // Shared by every pipeline, so counts outlive a close.
+  private val drops = DropCounter()
   private val pipelineLock = Any()
   // Guarded by pipelineLock.
   private var pipeline: Pipeline? = null
@@ -654,7 +673,8 @@ internal constructor(
 
   /**
    * Writes the rows still queued, waiting up to [BigQueryLoggerConfig.shutdownTimeout], and
-   * releases the write client. The next row logged starts a new one.
+   * releases the write client; the next row logged starts a new one. Views still being created get
+   * the rest of that time, and any that are left are created once this plugin logs a row again.
    */
   override fun close() {
     synchronized(closeLock) {
@@ -666,6 +686,7 @@ internal constructor(
           val start = TimeSource.Monotonic.markNow()
           stopping.processor.shutdown(timeout)
           closeWriter(stopping.writer, within = timeout - start.elapsedNow())
+          stopping.views?.let { closeViews(it, within = timeout - start.elapsedNow()) }
         } finally {
           openPlugins.remove(this)
           synchronized(pipelineLock) { pipeline = null }
@@ -682,6 +703,7 @@ internal constructor(
   private fun startPipeline(): Pipeline {
     // Rows are written as the same identity that creates the table.
     val writer = createRowWriter(bigQuery?.options?.scopedCredentials)
+    val views = if (config.createViews) newViewCreation() else null
     val processor =
       BatchProcessor(
         writer = writer,
@@ -691,6 +713,8 @@ internal constructor(
         retryConfig = config.retryConfig,
         context = ioContext,
         drops = drops,
+        // The table is set up by the writer's coroutine, so that no callback waits for it.
+        prepare = { prepareForWrite(views) },
       )
     try {
       registerShutdownHook()
@@ -698,22 +722,62 @@ internal constructor(
       logger.debug { "JVM is shutting down; rows logged now are written only if close runs." }
     }
     openPlugins.add(this)
-    return Pipeline(processor, writer)
+    return Pipeline(processor, writer, views)
   }
 
-  // The client can wait minutes for writes still in flight, so it closes on its own thread.
-  private fun closeWriter(writer: RowWriter, within: Duration) {
-    val closer =
-      thread(name = "bigquery-analytics-writer-close", isDaemon = true) {
-        try {
-          writer.close()
-        } catch (e: Exception) {
-          logger.warn { "Closing the BigQuery write client failed: ${e::class.simpleName}" }
+  // Returns the view creation of a pipeline, which starts it once the table is ready.
+  @Suppress("UnsafeCoroutineCrossing") // It shares immutable state and what viewsMutex guards.
+  private fun newViewCreation(): Job {
+    // Its own job, so that only the close of the pipeline cancels it, whatever job ioContext has.
+    val scope = CoroutineScope(ioContext + Job() + CoroutineName("bigquery-analytics-views"))
+    return scope.launch(start = CoroutineStart.LAZY) { ensureViewsOnce() }
+  }
+
+  // Gives the view creation the time that the close has left, then cancels it.
+  private fun closeViews(views: Job, within: Duration) {
+    try {
+      // One that never started, for want of the table, would never end.
+      if (views.isActive) {
+        val done = CountDownLatch(1)
+        views.invokeOnCompletion { done.countDown() }
+        if (!done.await(within.inWholeNanoseconds, TimeUnit.NANOSECONDS)) {
+          logger.warn {
+            "The close stopped the creation of the BigQuery analytics views; the next row " +
+              "logged starts it again."
+          }
         }
       }
+    } catch (e: InterruptedException) {
+      Thread.currentThread().interrupt()
+    } finally {
+      views.cancel()
+    }
+  }
+
+  // The client can wait minutes for writes still in flight, so it closes on another thread.
+  private fun closeWriter(writer: RowWriter, within: Duration) {
+    val closing =
+      try {
+        closeExecutor.submit(
+          Runnable {
+            try {
+              writer.close()
+            } catch (e: Exception) {
+              logger.warn { "Closing the BigQuery write client failed: ${e::class.simpleName}" }
+            }
+          }
+        )
+      } catch (e: RejectedExecutionException) {
+        logger.warn { "Too many BigQuery write clients are closing; left one open." }
+        return
+      }
     try {
-      // join(0) would wait forever.
-      closer.join(within.inWholeMilliseconds.coerceAtLeast(1))
+      val unused = closing.get(within.inWholeNanoseconds.coerceAtLeast(1), TimeUnit.NANOSECONDS)
+    } catch (e: TimeoutException) {
+      // The close is not cancelled, so that it still ends the writes in flight.
+    } catch (e: ExecutionException) {
+      val failure = e.cause?.let { it::class.simpleName }
+      logger.warn { "Closing the BigQuery write client failed: $failure" }
     } catch (e: InterruptedException) {
       Thread.currentThread().interrupt()
     }
@@ -775,8 +839,9 @@ internal constructor(
     val loggedError =
       if (formatterNote == null) errorMessage else withFormatterNote(errorMessage, formatterNote)
 
-    if (!ensureTableExistsOnce()) {
-      drops.add(SETUP_UNAVAILABLE)
+    // Until a failed setup is tried again, rows are dropped here, before their parts are uploaded.
+    if (isInSetupRetryWindow()) {
+      drops.add(BatchProcessor.SETUP_UNAVAILABLE)
       logger.debug { "Table is not created, skipping event logging" }
       return
     }
@@ -826,14 +891,19 @@ internal constructor(
     getOrStartProcessor().append(row, isTerminal = eventType in TERMINAL_EVENT_TYPES)
   }
 
+  // Whether the table is ready for rows; once it is, the views start, and no row waits for them.
+  private suspend fun prepareForWrite(views: Job?): Boolean {
+    if (!ensureTableExistsOnce()) return false
+    views?.start()
+    return true
+  }
+
   private suspend fun ensureTableExistsOnce(): Boolean {
     if (tableEnsured) return true
 
     mutex.withLock {
       if (tableEnsured) return true
-
-      val elapsed = lastCheckTime?.elapsedNow()
-      if (elapsed != null && elapsed < TABLE_CREATION_RETRY_INTERVAL) return false
+      if (isInSetupRetryWindow()) return false
 
       if (ensureTableExists()) {
         tableEnsured = true
@@ -845,64 +915,88 @@ internal constructor(
     }
   }
 
-  private suspend fun ensureTableExists(): Boolean =
-    withContext(ioContext) {
-      val tableId = TableId.of(config.projectId, config.datasetId, config.tableName)
-      try {
-        val bigQuery = checkNotNull(bigQuery) { "Only a disabled plugin has no BigQuery client." }
-        val table = bigQuery.getTable(tableId)
-        when {
-          table == null -> {
-            logger.info { "Creating BigQuery table: $tableId" }
-            val schema = BigQuerySchema.getEventsSchema()
-            val tableDefinitionBuilder =
-              StandardTableDefinition.newBuilder()
-                .setSchema(schema)
-                .setTimePartitioning(
-                  TimePartitioning.newBuilder(TimePartitioning.Type.DAY)
-                    .setField("timestamp")
-                    .build()
-                )
-            if (config.clusteringFields.isNotEmpty()) {
-              tableDefinitionBuilder.setClustering(
-                Clustering.newBuilder().setFields(config.clusteringFields).build()
+  // Whether the table setup failed so recently that it is not attempted again yet.
+  private fun isInSetupRetryWindow(): Boolean {
+    if (tableEnsured) return false
+    val elapsed = lastCheckTime?.elapsedNow() ?: return false
+    return elapsed < TABLE_CREATION_RETRY_INTERVAL
+  }
+
+  // Stays in the writer's coroutine: under a job of ioContext, a close could not cancel it.
+  private suspend fun ensureTableExists(): Boolean {
+    // The setup lock can be taken without suspending, so a cancelled writer is stopped here.
+    currentCoroutineContext().ensureActive()
+    val tableId = TableId.of(config.projectId, config.datasetId, config.tableName)
+    try {
+      val bigQuery = checkNotNull(bigQuery) { "Only a disabled plugin has no BigQuery client." }
+      val table = bigQuery.getTable(tableId)
+      when {
+        table == null -> {
+          logger.info { "Creating BigQuery table: $tableId" }
+          val schema = BigQuerySchema.getEventsSchema()
+          val tableDefinitionBuilder =
+            StandardTableDefinition.newBuilder()
+              .setSchema(schema)
+              .setTimePartitioning(
+                TimePartitioning.newBuilder(TimePartitioning.Type.DAY).setField("timestamp").build()
               )
-            }
-            val tableInfo =
-              TableInfo.newBuilder(tableId, tableDefinitionBuilder.build())
-                .setLabels(
-                  mapOf(BigQuerySchema.SCHEMA_VERSION_LABEL_KEY to BigQuerySchema.SCHEMA_VERSION)
-                )
-                .build()
-            try {
-              bigQuery.create(tableInfo)
-              logger.info { "Table created: $tableId" }
-            } catch (e: BigQueryException) {
-              if (e.code != 409) throw e
-              logger.info { "Table was created concurrently: $tableId" }
-              if (config.autoSchemaUpgrade) {
-                val existing = bigQuery.getTable(tableId) ?: return@withContext false
-                if (!BigQueryUtils.maybeUpgradeSchema(bigQuery, existing)) return@withContext false
-              }
+          if (config.clusteringFields.isNotEmpty()) {
+            tableDefinitionBuilder.setClustering(
+              Clustering.newBuilder().setFields(config.clusteringFields).build()
+            )
+          }
+          val tableInfo =
+            TableInfo.newBuilder(tableId, tableDefinitionBuilder.build())
+              .setLabels(
+                mapOf(BigQuerySchema.SCHEMA_VERSION_LABEL_KEY to BigQuerySchema.SCHEMA_VERSION)
+              )
+              .build()
+          try {
+            bigQuery.create(tableInfo)
+            logger.info { "Table created: $tableId" }
+          } catch (e: BigQueryException) {
+            if (e.code != 409) throw e
+            logger.info { "Table was created concurrently: $tableId" }
+            if (config.autoSchemaUpgrade) {
+              val existing = bigQuery.getTable(tableId) ?: return false
+              if (!BigQueryUtils.maybeUpgradeSchema(bigQuery, existing)) return false
             }
           }
-          config.autoSchemaUpgrade ->
-            if (!BigQueryUtils.maybeUpgradeSchema(bigQuery, table)) return@withContext false
-          else -> logger.info { "Table already exists: $tableId" }
         }
-        if (config.createViews) {
-          BigQueryUtils.createAnalyticsViews(bigQuery, config) { ensureActive() }
+        config.autoSchemaUpgrade ->
+          if (!BigQueryUtils.maybeUpgradeSchema(bigQuery, table)) return false
+        else -> logger.info { "Table already exists: $tableId" }
+      }
+      return true
+    } catch (e: RuntimeException) {
+      logger.error(e) { "Failed to ensure BigQuery table exists" }
+      return false
+    }
+  }
+
+  // Creates the views not yet created by an earlier pipeline; a pass cut short leaves the rest.
+  private suspend fun ensureViewsOnce() {
+    viewsMutex.withLock {
+      if (remainingViews.isEmpty()) return
+      val pending = remainingViews.toSet()
+      try {
+        val bigQuery = checkNotNull(bigQuery) { "Only a disabled plugin has no BigQuery client." }
+        BigQueryUtils.createAnalyticsViews(
+          bigQuery,
+          config,
+          eventTypes = pending,
+          onViewCreated = { remainingViews.remove(it) },
+        )
+        remainingViews.clear()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        logger.warn {
+          "Failed to create or update the BigQuery analytics views: ${e::class.simpleName}"
         }
-        true
-      } catch (e: BigQueryException) {
-        logger.error(e) { "Failed to ensure BigQuery table exists" }
-        false
-      } catch (e: RuntimeException) {
-        if (e is CancellationException) throw e
-        logger.error(e) { "Failed to ensure BigQuery table exists" }
-        false
       }
     }
+  }
 
   private fun toolOperationId(toolContext: ToolContext): String =
     toolContext.functionCallId?.ifEmpty { null } ?: traceManager.acquireToolCallId(toolContext)
@@ -1099,7 +1193,8 @@ internal constructor(
     if (!functionCallId.isNullOrEmpty()) put("function_call_id", functionCallId)
   }
 
-  private class Pipeline(val processor: BatchProcessor, val writer: RowWriter)
+  // [views] creates the analytics views, once the table is ready; null if none are wanted.
+  private class Pipeline(val processor: BatchProcessor, val writer: RowWriter, val views: Job?)
 
   /**
    * Fluent builder for [BigQueryAgentAnalyticsPlugin], provided primarily for Java callers. Any
@@ -1143,8 +1238,9 @@ internal constructor(
     private const val LLM_REQUEST_KIND = "llm_request"
     private const val TOOL_KIND = "tool"
 
-    // Rows lost because the table could not be created; counted by the plugin.
-    private const val SETUP_UNAVAILABLE = "setup_unavailable"
+    // Closes write clients; apart from the stream closes, so that those cannot hold these up.
+    private val WRITER_CLOSE_EXECUTOR: ExecutorService =
+      newCloseExecutor("bigquery-analytics-writer-close")
 
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
 
