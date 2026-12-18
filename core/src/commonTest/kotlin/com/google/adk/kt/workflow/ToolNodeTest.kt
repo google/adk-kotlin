@@ -1053,9 +1053,7 @@ class ToolNodeTest {
       runner.rewindAsync(userId = "u", sessionId = "s", rewindBeforeInvocationId = toolNodeRun)
     }
 
-    // Assert: an artifact that did not exist at the rewind point becomes an empty placeholder.
-    val report = runner.loadReport()
-    assertNotEquals("v1", report?.text)
-    assertEquals("application/octet-stream", report?.inlineData?.mimeType)
+    // Assert: an artifact that did not exist at the rewind point loads as absent.
+    assertNull(runner.loadReport())
   }
 }

@@ -100,7 +100,7 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     artifact: Part,
   ): VersionedBlob {
     requireNotNull(artifact.inlineData) { "Saveable artifact must have inline data." }
-    requireNotNull(artifact.inlineData.data) { "Saveable artifact data must be non-empty." }
+    requireNotNull(artifact.inlineData.data) { "Saveable artifact inline data must not be null." }
 
     val nextVersion = (listVersionsSync(sessionKey, filename).maxOrNull() ?: -1) + 1
 
@@ -142,7 +142,8 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
         val blob =
           storageClient.get(BlobId.of(bucketName, getBlobName(sessionKey, filename, versionToLoad)))
         if (blob?.exists() != true) return@withContext null
-        Part(inlineData = Blob(data = blob.getContent(), mimeType = blob.contentType))
+        val part = Part(inlineData = Blob(data = blob.getContent(), mimeType = blob.contentType))
+        if (part.isRewindTombstone()) null else part
       } catch (e: StorageException) {
         if (e.code == 404) return@withContext null
         throw IllegalStateException("Failed to load an artifact from GCS", e)

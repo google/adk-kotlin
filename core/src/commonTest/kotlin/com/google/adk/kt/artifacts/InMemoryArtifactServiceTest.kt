@@ -382,6 +382,46 @@ class InMemoryArtifactServiceTest {
     assertEquals(expected[0], delegating.getArtifactVersion(SESSION_KEY, FILENAME, 0))
   }
 
+  @Test
+  fun loadArtifact_rewindTombstone_returnsNullWhileEarlierVersionRemainsReadable(): Unit =
+    runBlocking {
+      val tombstone =
+        Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
+      val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("hello"))
+      val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, tombstone)
+
+      assertNull(service.loadArtifact(SESSION_KEY, FILENAME))
+      assertNull(service.loadArtifact(SESSION_KEY, FILENAME, 1))
+      assertEquals(part("hello"), service.loadArtifact(SESSION_KEY, FILENAME, 0))
+      assertEquals(listOf(0, 1), service.listVersions(SESSION_KEY, FILENAME))
+    }
+
+  @Test
+  fun saveAndLoad_emptyNonTombstoneBlob_roundTrips(): Unit = runBlocking {
+    val empty = Part(inlineData = Blob(mimeType = "text/plain", data = ByteArray(0)))
+
+    assertEquals(0, service.saveArtifact(SESSION_KEY, FILENAME, empty))
+
+    assertEquals(empty, service.loadArtifact(SESSION_KEY, FILENAME))
+  }
+
+  @Test
+  fun saveAndLoad_emptyOctetStreamWithDisplayName_roundTrips(): Unit = runBlocking {
+    val named =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "application/octet-stream",
+            data = ByteArray(0),
+            displayName = "empty.bin",
+          )
+      )
+
+    assertEquals(0, service.saveArtifact(SESSION_KEY, FILENAME, named))
+
+    assertEquals(named, service.loadArtifact(SESSION_KEY, FILENAME))
+  }
+
   private fun part(content: String): Part =
     Part(inlineData = Blob(data = content.toByteArray(), mimeType = "text/plain"))
 

@@ -38,6 +38,7 @@ import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.REWIND_TOMBSTONE
 import com.google.adk.kt.auth.withCompletedSignInResponses
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.runAfterRunCallbacksPipeline
@@ -68,9 +69,7 @@ import com.google.adk.kt.telemetry.currentTelemetryContext
 import com.google.adk.kt.telemetry.trace
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.NodeTool
-import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
-import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.workflow.Node
 import com.google.adk.kt.workflow.NodeRunner
@@ -604,7 +603,7 @@ abstract class AbstractRunner : Runner {
       val artifact =
         if (vt == null) {
           // Artifact did not exist at rewind point. Mark it as inaccessible.
-          Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
+          REWIND_TOMBSTONE
         } else {
           // Load actual data via the artifact service (rather than constructing a `fileData` part)
           // because file-backed services (e.g. GCS) reject `fileData` writes.
@@ -614,7 +613,7 @@ abstract class AbstractRunner : Runner {
               logger.warn {
                 "Artifact version $vt not found during rewind. Replacing with empty data."
               }
-              Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
+              REWIND_TOMBSTONE
             }
         }
       rewindArtifactDelta[filename] = artifactService.saveArtifact(session.key, filename, artifact)

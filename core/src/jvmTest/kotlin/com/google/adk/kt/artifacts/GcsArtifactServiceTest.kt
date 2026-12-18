@@ -500,6 +500,61 @@ class GcsArtifactServiceTest {
   }
 
   @Test
+  fun loadArtifact_rewindTombstone_returnsNull(): Unit = runBlocking {
+    fun stored(version: Int, type: String?, content: ByteArray) {
+      val storedBlob =
+        mock<GcsBlob> {
+          on { exists() } doReturn true
+          on { contentType } doReturn type
+          on { getContent() } doReturn content
+        }
+      storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/$version")) } doReturn storedBlob }
+    }
+    stored(0, "application/octet-stream", ByteArray(0))
+    stored(1, "text/plain", ByteArray(0))
+    stored(2, "application/octet-stream", byteArrayOf(1))
+    stored(3, null, ByteArray(0))
+
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 0)).isNull()
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 1))
+      .isEqualTo(Part(inlineData = Blob(mimeType = "text/plain", data = ByteArray(0))))
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 2))
+      .isEqualTo(
+        Part(inlineData = Blob(mimeType = "application/octet-stream", data = byteArrayOf(1)))
+      )
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 3))
+      .isEqualTo(Part(inlineData = Blob(mimeType = null, data = ByteArray(0))))
+  }
+
+  @Test
+  fun loadArtifact_latestIsRewindTombstone_returnsNullWhileEarlierVersionLoads(): Unit =
+    runBlocking {
+      val v0 =
+        mock<GcsBlob> {
+          on { name } doReturn "$PREFIX/0"
+          on { exists() } doReturn true
+          on { contentType } doReturn "text/plain"
+          on { getContent() } doReturn "hello".toByteArray()
+        }
+      val v1 =
+        mock<GcsBlob> {
+          on { name } doReturn "$PREFIX/1"
+          on { exists() } doReturn true
+          on { contentType } doReturn "application/octet-stream"
+          on { getContent() } doReturn ByteArray(0)
+        }
+      stubList(v0, v1)
+      storage.stub {
+        on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn v0
+        on { get(BlobId.of(bucketName, "$PREFIX/1")) } doReturn v1
+      }
+
+      assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = null)).isNull()
+      assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = 0))
+        .isEqualTo(Part(inlineData = Blob(mimeType = "text/plain", data = "hello".toByteArray())))
+    }
+
+  @Test
   fun rewindAsync_gcsLoadFailure_propagatesAndAppendsNoEvent(): Unit = runBlocking {
     val storageException = StorageException(503, "Service Unavailable")
     val storedBlob =

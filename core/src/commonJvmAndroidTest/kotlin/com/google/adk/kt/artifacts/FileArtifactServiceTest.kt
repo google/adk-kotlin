@@ -16,7 +16,12 @@
 
 package com.google.adk.kt.artifacts
 
+import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.testing.DummyAgent
+import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
 import java.io.File
@@ -164,10 +169,36 @@ class FileArtifactServiceTest {
   }
 
   @Test
-  fun saveArtifact_emptyData_throws() = runTest {
+  fun saveArtifact_nullData_throws(): Unit = runBlocking {
     assertFailsWith<IllegalArgumentException> {
-      service.saveArtifact(SESSION_KEY, FILENAME, Part(inlineData = Blob(data = ByteArray(0))))
+      service.saveArtifact(SESSION_KEY, FILENAME, Part(inlineData = Blob(data = null)))
     }
+  }
+
+  @Test
+  fun saveAndLoad_emptyNonTombstoneBlob_roundTrips(): Unit = runBlocking {
+    val empty = Part(inlineData = Blob(mimeType = "text/plain", data = ByteArray(0)))
+
+    assertEquals(0, service.saveArtifact(SESSION_KEY, FILENAME, empty))
+
+    assertEquals(empty, service.loadArtifact(SESSION_KEY, FILENAME))
+  }
+
+  @Test
+  fun saveAndLoad_emptyOctetStreamWithDisplayName_roundTrips(): Unit = runBlocking {
+    val named =
+      Part(
+        inlineData =
+          Blob(
+            mimeType = "application/octet-stream",
+            data = ByteArray(0),
+            displayName = "empty.bin",
+          )
+      )
+
+    assertEquals(0, service.saveArtifact(SESSION_KEY, FILENAME, named))
+
+    assertEquals(named, service.loadArtifact(SESSION_KEY, FILENAME))
   }
 
   @Test
@@ -811,6 +842,60 @@ class FileArtifactServiceTest {
     assertNull(version.mimeType)
   }
 
+  @Test
+  fun loadArtifact_rewindTombstone_returnsNullWhileEarlierVersionRemainsReadable(): Unit =
+    runBlocking {
+      val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("hello"))
+      val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, TOMBSTONE)
+
+      assertNull(service.loadArtifact(SESSION_KEY, FILENAME))
+      assertNull(service.loadArtifact(SESSION_KEY, FILENAME, 1))
+      assertEquals(part("hello"), service.loadArtifact(SESSION_KEY, FILENAME, 0))
+      assertEquals(listOf(0, 1), service.listVersions(SESSION_KEY, FILENAME))
+      assertEquals(
+        listOf(0, 1),
+        service.listArtifactVersions(SESSION_KEY, FILENAME).map { it.version },
+      )
+    }
+
+  @Test
+  fun rewindAsync_artifactCreatedAfterRewindPoint_succeedsAndLoadsNull(): Unit = runBlocking {
+    val runner = InMemoryRunner(agent = DummyAgent(), appName = APP_NAME, artifactService = service)
+    val session = runner.sessionService.createSession(SESSION_KEY)
+    val f1 = part("f1")
+    val f2 = part("f2")
+    val unusedF1 = service.saveArtifact(SESSION_KEY, "f1", f1)
+    val unused1 =
+      runner.sessionService.appendEvent(
+        session,
+        Event(
+          invocationId = "inv1",
+          author = "agent",
+          content = modelMessage("e1"),
+          actions = EventActions(artifactDelta = mutableMapOf("f1" to 0)),
+        ),
+      )
+    val unusedF2 = service.saveArtifact(SESSION_KEY, "f2", f2)
+    val unused2 =
+      runner.sessionService.appendEvent(
+        session,
+        Event(
+          invocationId = "inv2",
+          author = "agent",
+          content = modelMessage("e2"),
+          actions = EventActions(artifactDelta = mutableMapOf("f2" to 0)),
+        ),
+      )
+
+    runner.rewindAsync(USER_ID, SESSION_ID, rewindBeforeInvocationId = "inv2")
+
+    val rewound = assertNotNull(runner.sessionService.getSession(SESSION_KEY))
+    assertEquals("inv2", rewound.events.last().actions.rewindBeforeInvocationId)
+    assertNull(service.loadArtifact(SESSION_KEY, "f2"))
+    assertEquals(f2, service.loadArtifact(SESSION_KEY, "f2", 0))
+    assertEquals(f1, service.loadArtifact(SESSION_KEY, "f1"))
+  }
+
   private fun versionDir(version: Int): File =
     File(baseDir, "users/$USER_ID/sessions/$SESSION_ID/artifacts/$FILENAME/versions/$version")
 
@@ -828,5 +913,7 @@ class FileArtifactServiceTest {
     private const val SESSION_ID = "test-session"
     private const val FILENAME = "test-file.txt"
     private val SESSION_KEY = SessionKey(appName = APP_NAME, userId = USER_ID, id = SESSION_ID)
+    private val TOMBSTONE =
+      Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
   }
 }

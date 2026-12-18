@@ -16,6 +16,7 @@
 package com.google.adk.kt.artifacts
 
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
 
 /**
@@ -54,7 +55,11 @@ interface ArtifactService {
    * @param sessionKey identifies the user and session the operation is scoped to.
    * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
    * @param version Optional version number. If null, loads the latest version.
-   * @return the artifact, or `null` only if the artifact or version does not exist.
+   * @return the artifact, or `null` if the artifact or version does not exist. Built-in services
+   *   also return `null` for a rewind tombstone (an empty `application/octet-stream` inline blob
+   *   with no `displayName`; `GcsArtifactService` does not store `displayName` and stores a `null`
+   *   `mimeType` as `application/octet-stream`, so any empty `application/octet-stream` or
+   *   `null`-`mimeType` blob loads as `null` there regardless of `displayName`).
    * @throws IllegalStateException if the backing store fails to read the artifact.
    */
   suspend fun loadArtifact(sessionKey: SessionKey, filename: String, version: Int? = null): Part?
@@ -121,3 +126,14 @@ interface ArtifactService {
     }
   }
 }
+
+/**
+ * The part a session rewind saves to mark an artifact absent at the rewind point.
+ *
+ * Built-in artifact services load that version as `null`.
+ */
+internal val REWIND_TOMBSTONE: Part =
+  Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
+
+/** Returns true when [this] is the marker saved as [REWIND_TOMBSTONE]. */
+internal fun Part.isRewindTombstone(): Boolean = this == REWIND_TOMBSTONE

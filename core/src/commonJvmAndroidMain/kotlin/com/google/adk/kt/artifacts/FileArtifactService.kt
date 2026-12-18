@@ -103,8 +103,8 @@ private constructor(
     withContext(Dispatchers.IO) {
       val inlineData =
         requireNotNull(artifact.inlineData) { "Saveable artifact must have inline data." }
-      val data = requireNotNull(inlineData.data) { "Saveable artifact data must be non-empty." }
-      require(data.isNotEmpty()) { "Saveable artifact data must be non-empty." }
+      val data =
+        requireNotNull(inlineData.data) { "Saveable artifact inline data must not be null." }
 
       val scopeRoot = artifactScopeRoot(sessionKey, filename)
       val artifactDir = resolveScopedArtifactDir(scopeRoot, filename)
@@ -172,7 +172,10 @@ private constructor(
     )
   }
 
-  /** Returns `null` if an [IOException] occurs while reading the payload file. */
+  /**
+   * Returns `null` if the artifact or version is missing, holds a rewind tombstone, or fails to
+   * read with an [IOException].
+   */
   @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun loadArtifact(
     sessionKey: SessionKey,
@@ -198,14 +201,16 @@ private constructor(
           logger.warn { "Artifact payload missing for version $versionToLoad." }
           return@withContext null
         }
-        Part(
-          inlineData =
-            Blob(
-              data = payload.readBytes(),
-              mimeType = metadata?.mimeType,
-              displayName = metadata?.displayName,
-            )
-        )
+        val part =
+          Part(
+            inlineData =
+              Blob(
+                data = payload.readBytes(),
+                mimeType = metadata?.mimeType,
+                displayName = metadata?.displayName,
+              )
+          )
+        if (part.isRewindTombstone()) null else part
       } catch (e: IOException) {
         // The payload may be deleted or become unreadable between the existence check and the read
         // (e.g. a concurrent deleteArtifact). Treat that as a cache miss rather than propagating.

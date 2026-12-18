@@ -20,6 +20,7 @@ import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyArtifactService
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testToolContext
+import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.Test
@@ -187,6 +188,21 @@ class ForwardingArtifactServiceTest {
     val error =
       assertFailsWith<IllegalStateException> {
         forwarder.saveAndReloadArtifact(unusedChildSessionKey, callerFilename, Part(text = "y"))
+      }
+    assertThat(error).hasMessageThat().doesNotContain(callerFilename)
+  }
+
+  @Test
+  fun saveAndReloadArtifact_rewindTombstone_throwsIllegalStateException(): Unit = runBlocking {
+    val toolContext =
+      testToolContext(testInvocationContext(artifactService = InMemoryArtifactService()))
+    val forwarder = ForwardingArtifactService(toolContext)
+    val tombstone =
+      Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
+
+    val error =
+      assertFailsWith<IllegalStateException> {
+        forwarder.saveAndReloadArtifact(unusedChildSessionKey, callerFilename, tombstone)
       }
     assertThat(error).hasMessageThat().doesNotContain(callerFilename)
   }

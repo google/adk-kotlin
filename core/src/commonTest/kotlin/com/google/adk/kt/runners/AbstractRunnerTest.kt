@@ -1519,11 +1519,9 @@ class AbstractRunnerTest {
     assertEquals("v1", rewound.state["k1"])
     assertNull(rewound.state["k2"])
     assertEquals(f1v0, artifactService.loadArtifact(rewound.key, "f1"))
-    // f2 did not exist at invocation2; the placeholder empty Part is what's loaded.
-    assertEquals(
-      Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0))),
-      artifactService.loadArtifact(rewound.key, "f2"),
-    )
+    // f2 did not exist at invocation2, so its latest version loads as absent.
+    assertNull(artifactService.loadArtifact(rewound.key, "f2"))
+    assertEquals(f2v0, artifactService.loadArtifact(rewound.key, "f2", version = 0))
   }
 
   @Test
@@ -1883,10 +1881,7 @@ class AbstractRunnerTest {
       val rewound = runner.sessionService.getSession(key)!!
       val rewindEvent = rewound.events.last()
       assertEquals(2, rewindEvent.actions.artifactDelta["f2"])
-      assertEquals(
-        Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0))),
-        artifactService.loadArtifact(rewound.key, "f2", version = 2),
-      )
+      assertNull(artifactService.loadArtifact(rewound.key, "f2", version = 2))
     }
 
   @Test

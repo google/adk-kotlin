@@ -64,20 +64,9 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
     version: Int?,
   ): Part? = mutex.withLock {
     val versions = existingStore(sessionKey, filename)?.get(filename) ?: return@withLock null
-
-    if (versions.isEmpty()) {
-      return@withLock null
-    }
-
-    if (version == null) {
-      return@withLock versions.lastOrNull()?.part
-    }
-
-    if (version >= 0 && version < versions.size) {
-      versions[version].part
-    } else {
-      null
-    }
+    val part =
+      if (version == null) versions.lastOrNull()?.part else versions.getOrNull(version)?.part
+    if (part == null || part.isRewindTombstone()) null else part
   }
 
   override suspend fun listArtifactKeys(sessionKey: SessionKey): List<String> = mutex.withLock {
