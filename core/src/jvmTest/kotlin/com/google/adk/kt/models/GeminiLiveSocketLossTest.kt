@@ -133,7 +133,7 @@ class GeminiLiveSocketLossTest {
   }
 
   private fun gemini(live: ScriptedLive) =
-    Gemini(name = "gemini-live-test", apiKey = "fake-key-for-test").apply { this.live = live }
+    Gemini(name = "gemini-live-2.5-flash", apiKey = "fake-key-for-test").apply { this.live = live }
 
   private fun runner(
     live: ScriptedLive,

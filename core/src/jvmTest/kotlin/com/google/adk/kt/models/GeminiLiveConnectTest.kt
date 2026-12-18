@@ -531,7 +531,7 @@ class GeminiLiveConnectTest {
 
   @Test
   fun connect_requestModelCapabilities_decideTheConnection() = runBlocking {
-    val gemini = gemini()
+    val gemini = gemini(name = "gemini-live-2.5-flash")
     val finalInput =
       object : Model by gemini {
         override val capabilities = gemini.capabilities.copy(liveFinalInputTranscription = true)

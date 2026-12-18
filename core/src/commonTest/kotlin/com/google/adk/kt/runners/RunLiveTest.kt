@@ -567,13 +567,16 @@ class RunLiveTest {
   @Test
   fun runLive_gemini3LiveOrAboveModel_leavesAffectiveDialogAndProactivityUnset(): Unit =
     runBlocking {
-      // Gemini 3.0+ Live refuses a setup that asks for affective dialog; proactivity goes with it.
-      val model = DummyLiveModel(simpleAudioTurn(), "gemini-3.8-live")
+      // Gemini 3.0+ Live (and unnumbered current Live names) refuse affective dialog and
+      // proactivity.
+      for (name in listOf("gemini-3.8-live", "gemini-flash-live-preview")) {
+        val model = DummyLiveModel(simpleAudioTurn(), name)
 
-      val config = liveConnectConfigFor(dialogSettings, model = model)
+        val config = liveConnectConfigFor(dialogSettings, model = model)
 
-      assertThat(config.enableAffectiveDialog).isNull()
-      assertThat(config.proactivity).isNull()
+        assertWithMessage(name).that(config.enableAffectiveDialog).isNull()
+        assertWithMessage(name).that(config.proactivity).isNull()
+      }
     }
 
   @Test

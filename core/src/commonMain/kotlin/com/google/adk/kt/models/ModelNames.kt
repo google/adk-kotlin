@@ -24,39 +24,63 @@ private fun extractModelName(modelName: String): String {
   val lastSegment = modelName.substringAfterLast('/')
   return when {
     pathId != null -> pathId
-    modelName.startsWith("models/") -> modelName.removePrefix("models/")
+    modelName.startsWith("models/") ->
+      if (modelName.indexOf('/', "models/".length) < 0) modelName.removePrefix("models/")
+      else modelName
     // A malformed resource path stays whole, so its last segment is not taken for a Gemini id.
-    modelName.startsWith("projects/") -> modelName
+    modelName.startsWith("projects/") || modelName.startsWith("apigee/") -> modelName
     lastSegment.startsWith("gemini-") -> lastSegment
     else -> modelName
   }
 }
 
-/** Whether [modelName] names a Gemini 3.0 or later Live model; Live Translate models are not. */
+/**
+ * Whether [modelName] names a Gemini 3.0 or later Live model (including unnumbered current Live
+ * names such as `gemini-flash-live-preview`); Live Translate and legacy `gemini-live-<0-2>*` names
+ * are not.
+ */
 internal fun isGemini3LiveOrAbove(modelName: String?): Boolean {
   if (modelName.isNullOrEmpty()) return false
   val id = extractModelName(modelName)
-  val major = geminiMajorVersion(id) ?: return false
-  return major >= 3 && "-live" in id && !isGeminiLiveTranslate(modelName)
+  return isGeminiId3OrNewer(id) && "-live" in id && "-live-translate" !in id
 }
 
 /** Whether [modelName] names a Gemini Live Translate model of any version. */
 internal fun isGeminiLiveTranslate(modelName: String?): Boolean {
   if (modelName.isNullOrEmpty()) return false
   val id = extractModelName(modelName)
-  return id.startsWith("gemini-") && "-live-translate" in id
+  return id.startsWith("gemini-") && '/' !in id && "-live-translate" in id
 }
 
-/** Whether [modelName] names a Gemini model before 3.0, such as `gemini-live-2.5-flash`. */
+/**
+ * Whether [modelName] names a Gemini model before 3.0, such as `gemini-live-2.5-flash` or
+ * `gemini-pro`.
+ */
 internal fun isGeminiBefore3(modelName: String?): Boolean {
   if (modelName.isNullOrEmpty()) return false
   val id = extractModelName(modelName)
-  // Some Live ids put the version after `live`, as in `gemini-live-2.5-flash-native-audio`.
-  val major = geminiMajorVersion(id.replaceFirst(LIVE_PREFIX, "gemini-")) ?: return false
-  return major < 3
+  return id.startsWith("gemini-") && '/' !in id && !isGeminiId3OrNewer(id)
 }
 
-private val LIVE_PREFIX = Regex("^gemini-live-")
+private val GEMINI_WITH_LOWERCASE_LETTER = Regex("""gemini-(?!v\d)[a-z][^/]*""")
+private val PRE_GEMINI_3_UNNUMBERED_NAME =
+  Regex("""gemini-(?:(?:pro|ultra)(?:-vision)?|exp-\d+|robotics-er-1\.5(?:-.*)?)""")
+
+/**
+ * Whether an extracted Gemini id [id] is version 3.0 or later. An unnumbered current Gemini name
+ * such as `gemini-flash-latest` counts as newer than every numbered version; legacy pre-3
+ * unnumbered names do not.
+ */
+private fun isGeminiId3OrNewer(id: String): Boolean {
+  if ('/' in id) return false
+  // Some Live ids put the version after `live`, as in `gemini-live-2.5-flash-native-audio`.
+  val versionId =
+    if (id.startsWith("gemini-live-")) "gemini-${id.removePrefix("gemini-live-")}" else id
+  val version = geminiMajorVersion(versionId)
+  if (version != null) return version >= 3
+  return GEMINI_WITH_LOWERCASE_LETTER.matches(versionId) &&
+    !PRE_GEMINI_3_UNNUMBERED_NAME.matches(id)
+}
 
 /**
  * The major version in the Gemini model id [id], such as 3 for `gemini-3.8-live`, or null when [id]
@@ -83,7 +107,8 @@ internal fun capabilitiesForName(name: String, outputSchemaAndTools: Boolean): L
     liveAffectiveDialogAndProactivity = !gemini3Live,
     liveRealtimeText = gemini3Live,
     liveMediaByMimeType = gemini3Live || liveTranslate,
-    // False only for names known to refuse; endpoints, aliases and unknown names go to the server.
+    // False for pre-3 or malformed Gemini names; endpoints, aliases and unknown names go to the
+    // server.
     liveContextUpdates = !isGeminiBefore3(name) && !liveTranslate,
   )
 }

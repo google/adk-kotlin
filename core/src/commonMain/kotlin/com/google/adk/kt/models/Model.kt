@@ -55,8 +55,8 @@ interface Model {
 
 internal val PATH_PATTERNS =
   listOf(
-    Regex("^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$"),
-    Regex("^apigee/(?:[^/]+/)?(?:[^/]+/)?(.+)$"),
+    Regex("^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/([^/]+)$"),
+    Regex("^apigee/(?:[^/]+/)?(?:[^/]+/)?([^/]+)$"),
   )
 
 /**

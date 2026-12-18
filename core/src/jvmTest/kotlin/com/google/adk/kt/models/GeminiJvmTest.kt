@@ -458,7 +458,7 @@ class GeminiJvmTest {
     // The SDK throws if part metadata reaches its Vertex AI converter.
     runBlocking {
       vertexAiClient().use { client ->
-        val connection = Gemini(client, "gemini-live-test").connect(LlmRequest())
+        val connection = Gemini(client, "gemini-live-2.5-flash").connect(LlmRequest())
         connection.sendContent(content)
         connection.closeSession()
       }
