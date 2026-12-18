@@ -1794,6 +1794,102 @@ class AbstractRunnerTest {
   }
 
   @Test
+  fun rewindAsync_unrecordedArtifactSaveAheadOfSession_recordsSavedVersionOnRestore(): Unit =
+    runBlocking {
+      val runner = InMemoryRunner(agent = DummyAgent())
+      val key = SessionKey("InMemoryRunner", "user", "session")
+      val artifactService = runner.artifactService!!
+
+      val session = runner.sessionService.createSession(key)
+
+      val f1v0 = Part(text = "f1v0")
+      assertEquals(0, artifactService.saveArtifact(session.key, "f1", f1v0))
+      val unused1 =
+        runner.sessionService.appendEvent(
+          session,
+          Event(
+            invocationId = "invocation1",
+            author = "agent",
+            content = modelMessage("e1"),
+            actions = EventActions(artifactDelta = mutableMapOf("f1" to 0)),
+          ),
+        )
+
+      val f1v1 = Part(text = "f1v1")
+      assertEquals(1, artifactService.saveArtifact(session.key, "f1", f1v1))
+      val unused2 =
+        runner.sessionService.appendEvent(
+          session,
+          Event(
+            invocationId = "invocation2",
+            author = "agent",
+            content = modelMessage("e2"),
+            actions = EventActions(artifactDelta = mutableMapOf("f1" to 1)),
+          ),
+        )
+
+      // Advance the artifact store without recording an event in the session.
+      assertEquals(2, artifactService.saveArtifact(session.key, "f1", Part(text = "f1v2")))
+
+      runner.rewindAsync(
+        userId = "user",
+        sessionId = "session",
+        rewindBeforeInvocationId = "invocation2",
+      )
+
+      val rewound = runner.sessionService.getSession(key)!!
+      val rewindEvent = rewound.events.last()
+      assertEquals(3, rewindEvent.actions.artifactDelta["f1"])
+      assertEquals(f1v0, artifactService.loadArtifact(rewound.key, "f1", version = 3))
+    }
+
+  @Test
+  fun rewindAsync_unrecordedArtifactSaveAheadOfSession_recordsSavedVersionOnInaccessible(): Unit =
+    runBlocking {
+      val runner = InMemoryRunner(agent = DummyAgent())
+      val key = SessionKey("InMemoryRunner", "user", "session")
+      val artifactService = runner.artifactService!!
+
+      val session = runner.sessionService.createSession(key)
+
+      val unused1 =
+        runner.sessionService.appendEvent(
+          session,
+          Event(invocationId = "invocation1", author = "agent", content = modelMessage("e1")),
+        )
+
+      val f2v0 = Part(text = "f2v0")
+      assertEquals(0, artifactService.saveArtifact(session.key, "f2", f2v0))
+      val unused2 =
+        runner.sessionService.appendEvent(
+          session,
+          Event(
+            invocationId = "invocation2",
+            author = "agent",
+            content = modelMessage("e2"),
+            actions = EventActions(artifactDelta = mutableMapOf("f2" to 0)),
+          ),
+        )
+
+      // Advance the artifact store without recording an event in the session.
+      assertEquals(1, artifactService.saveArtifact(session.key, "f2", Part(text = "f2v1")))
+
+      runner.rewindAsync(
+        userId = "user",
+        sessionId = "session",
+        rewindBeforeInvocationId = "invocation2",
+      )
+
+      val rewound = runner.sessionService.getSession(key)!!
+      val rewindEvent = rewound.events.last()
+      assertEquals(2, rewindEvent.actions.artifactDelta["f2"])
+      assertEquals(
+        Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0))),
+        artifactService.loadArtifact(rewound.key, "f2", version = 2),
+      )
+    }
+
+  @Test
   fun runAsync_slidingWindowConfigured_compactsAfterInterval() = runTest {
     val summarizer = RecordingSummarizer(returning = compactionEvent(startTs = 0L, endTs = 0L))
     val runner =

@@ -601,7 +601,6 @@ abstract class AbstractRunner : Runner {
       val vt = versionsAtRewindPoint[filename]
       if (vt == vn) continue
 
-      rewindArtifactDelta[filename] = vn + 1
       val artifact =
         if (vt == null) {
           // Artifact did not exist at rewind point. Mark it as inaccessible.
@@ -618,7 +617,7 @@ abstract class AbstractRunner : Runner {
               Part(inlineData = Blob(mimeType = "application/octet-stream", data = ByteArray(0)))
             }
         }
-      val unusedVersion = artifactService.saveArtifact(session.key, filename, artifact)
+      rewindArtifactDelta[filename] = artifactService.saveArtifact(session.key, filename, artifact)
     }
 
     return rewindArtifactDelta
