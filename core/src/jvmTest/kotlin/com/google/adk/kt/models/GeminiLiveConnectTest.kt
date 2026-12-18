@@ -385,7 +385,7 @@ class GeminiLiveConnectTest {
   }
 
   @Test
-  fun connect_resumingOnVertexWithTransparentUnset_asksForTransparentResumption() = runBlocking {
+  fun connect_resumingOnVertexWithTransparentUnset_leavesItUnset() = runBlocking {
     val recorder = RecordingLive()
 
     vertexGemini()
@@ -393,7 +393,7 @@ class GeminiLiveConnectTest {
       .connect(resumeRequest(transparent = null))
       .closeSession()
 
-    assertEquals(true, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+    assertEquals(null, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
   }
 
   @Test
@@ -406,6 +406,18 @@ class GeminiLiveConnectTest {
       .closeSession()
 
     assertEquals(false, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+  }
+
+  @Test
+  fun connect_resumingOnVertexWithTransparentTrue_keepsTheCallersChoice() = runBlocking {
+    val recorder = RecordingLive()
+
+    vertexGemini()
+      .apply { live = recorder }
+      .connect(resumeRequest(transparent = true))
+      .closeSession()
+
+    assertEquals(true, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
   }
 
   @Test
@@ -428,6 +440,34 @@ class GeminiLiveConnectTest {
     vertexGemini().apply { live = recorder }.connect(request).closeSession()
 
     assertEquals(null, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+  }
+
+  @Test
+  fun connect_onVertexWithTransparentFalseAndNoHandle_keepsTheCallersChoice() = runBlocking {
+    val recorder = RecordingLive()
+    val request =
+      LlmRequest(
+        liveConnectConfig =
+          LiveConnectConfig(sessionResumption = SessionResumptionConfig(transparent = false))
+      )
+
+    vertexGemini().apply { live = recorder }.connect(request).closeSession()
+
+    assertEquals(false, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
+  }
+
+  @Test
+  fun connect_onVertexWithTransparentTrueAndNoHandle_keepsTheCallersChoice() = runBlocking {
+    val recorder = RecordingLive()
+    val request =
+      LlmRequest(
+        liveConnectConfig =
+          LiveConnectConfig(sessionResumption = SessionResumptionConfig(transparent = true))
+      )
+
+    vertexGemini().apply { live = recorder }.connect(request).closeSession()
+
+    assertEquals(true, assertNotNull(recorder.connectedWith).sessionResumption?.transparent)
   }
 
   @Test

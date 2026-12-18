@@ -17,7 +17,9 @@
 package com.google.adk.kt.models
 
 import com.google.adk.kt.agents.LiveRequestQueue
+import com.google.adk.kt.agents.LiveRunConfig
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.runners.InMemoryRunner
@@ -27,7 +29,11 @@ import com.google.adk.kt.sessions.SessionService
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.SessionResumptionConfig
+import com.google.auth.oauth2.AccessToken
+import com.google.auth.oauth2.GoogleCredentials
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import com.google.genai.kotlin.types.ActivityEnd as SdkActivityEnd
 import com.google.genai.kotlin.types.ActivityStart as SdkActivityStart
 import com.google.genai.kotlin.types.Blob as SdkBlob
@@ -47,6 +53,9 @@ import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.Date
 import javax.net.ssl.SSLHandshakeException
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
@@ -135,18 +144,35 @@ class GeminiLiveSocketLossTest {
   private fun gemini(live: ScriptedLive) =
     Gemini(name = "gemini-live-2.5-flash", apiKey = "fake-key-for-test").apply { this.live = live }
 
+  private fun vertexGemini(live: ScriptedLive) =
+    Gemini(
+        name = "gemini-live-test",
+        vertexCredentials =
+          VertexCredentials(
+            project = "test-project",
+            location = "us-central1",
+            credentials =
+              GoogleCredentials.newBuilder()
+                .setAccessToken(
+                  AccessToken(
+                    "fake-token",
+                    Date(Instant.now().plus(1, ChronoUnit.DAYS).toEpochMilli()),
+                  )
+                )
+                .build(),
+          ),
+      )
+      .apply { this.live = live }
+
   private fun runner(
     live: ScriptedLive,
     sessionService: SessionService = InMemorySessionService(),
     afterModelCallbacks: List<AfterModelCallback> = emptyList(),
+    model: Gemini = gemini(live),
   ) =
     InMemoryRunner(
       agent =
-        LlmAgent(
-          name = "live_agent",
-          model = gemini(live),
-          afterModelCallbacks = afterModelCallbacks,
-        ),
+        LlmAgent(name = "live_agent", model = model, afterModelCallbacks = afterModelCallbacks),
       sessionService = sessionService,
     )
 
@@ -160,9 +186,13 @@ class GeminiLiveSocketLossTest {
     ScriptedHandle(listOf(SETUP_COMPLETE, modelTurn(ANSWER)), onSendClientContent = onSend)
   }
 
-  private suspend fun awaitTheAnswer(live: ScriptedLive) {
+  private suspend fun awaitTheAnswer(
+    live: ScriptedLive,
+    model: Gemini = gemini(live),
+    config: RunConfig? = null,
+  ) {
     withTimeout(10.seconds) {
-      runner(live).runLive("u", "s", LiveRequestQueue()).first { event ->
+      runner(live, model = model).runLive("u", "s", LiveRequestQueue(), config).first { event ->
         event.content?.parts?.any { it.text == ANSWER } == true
       }
     }
@@ -211,6 +241,29 @@ class GeminiLiveSocketLossTest {
       awaitTheAnswer(live)
 
       assertThat(live.handles).containsExactly(null, "h-1").inOrder()
+    }
+  }
+
+  @Test
+  fun runLive_socketLostOnVertexAi_resumesWithTheCallersTransparentSetting() = runBlocking {
+    val configured =
+      listOf(
+        null,
+        SessionResumptionConfig(),
+        SessionResumptionConfig(transparent = false),
+        SessionResumptionConfig(transparent = true),
+      )
+    for (resumption in configured) {
+      val live = ScriptedLive(droppingAfterAHandle(EOFException()), answering())
+      val config = RunConfig(live = LiveRunConfig(sessionResumption = resumption))
+
+      awaitTheAnswer(live, vertexGemini(live), config)
+
+      assertThat(live.handles).containsExactly(null, "h-1").inOrder()
+      assertWithMessage("resuming with %s", resumption)
+        .that(live.configs.map { it.sessionResumption?.transparent })
+        .containsExactly(resumption?.transparent, resumption?.transparent)
+        .inOrder()
     }
   }
 

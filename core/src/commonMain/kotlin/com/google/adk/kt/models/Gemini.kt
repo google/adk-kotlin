@@ -330,8 +330,7 @@ internal constructor(
    * Opens a live session configured by [LlmRequest.liveConnectConfig] (using `request.model` when
    * set), returning once the server confirms setup and throwing if the server refuses it. If the
    * caller is cancelled while the session opens, the session is closed in the background.
-   * Reconnection is not handled here, though a Vertex AI resume with `transparent` unset asks for
-   * transparent resumption.
+   * Reconnection is not handled here.
    */
   override suspend fun connect(request: LlmRequest): LiveConnection {
     val modelName = request.model?.name ?: name
@@ -341,7 +340,6 @@ internal constructor(
     val config =
       request.liveConnectConfig
         .let { live -> speechConfig?.let { live.copy(speechConfig = it) } ?: live }
-        .let { live -> if (client.enterprise) live.resumingTransparently() else live }
         .carryingAgentConfig(agentConfig)
         .toGenaiSdk()
         .copy(httpOptions = requestHttpOptions.withApiVersion(requestApiVersion))
@@ -772,16 +770,6 @@ internal fun List<Content>.ensureModelResponse(): List<Content> {
           ),
       )
   }
-}
-
-/**
- * On a resume that leaves `transparent` unset, asks Vertex AI for transparent resumption, as ADK
- * Python does, so the server reports the last client message it consumed.
- */
-internal fun LiveConnectConfig.resumingTransparently(): LiveConnectConfig {
-  val resumption = sessionResumption ?: return this
-  if (resumption.handle == null || resumption.transparent != null) return this
-  return copy(sessionResumption = resumption.copy(transparent = true))
 }
 
 /**

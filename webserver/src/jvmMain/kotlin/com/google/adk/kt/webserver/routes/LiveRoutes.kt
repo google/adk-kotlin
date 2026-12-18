@@ -163,7 +163,7 @@ internal fun parseLiveRunParams(
           proactivity =
             flags.getValue(PROACTIVE_AUDIO_PARAM)?.let { ProactivityConfig(proactiveAudio = it) },
           enableAffectiveDialog = flags.getValue(ENABLE_AFFECTIVE_DIALOG_PARAM),
-          // `true` leaves `transparent` for core to add on a Vertex AI resume; `false` pins it off.
+          // `true` leaves `transparent` unset, which both backends accept; `false` pins it off.
           sessionResumption =
             when (flags.getValue(ENABLE_SESSION_RESUMPTION_PARAM)) {
               true -> SessionResumptionConfig()
