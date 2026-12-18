@@ -28,6 +28,8 @@ import com.google.adk.kt.agents.InvocationEventSink
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ToolCallRun
 import com.google.adk.kt.agents.failedLiveCallIds
+import com.google.adk.kt.agents.matchesToolCallCaller
+import com.google.adk.kt.agents.withToolCallRun
 import com.google.adk.kt.agents.withoutLiveRun
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.collections.concurrentMutableMapOf
@@ -93,9 +95,13 @@ private constructor(
     openInterrupts: Set<String> = emptySet(),
     handoffOutputOf: LlmAgent? = null,
     turnBased: Boolean = false,
+    toolCallRun: ToolCallRun? = null,
   ) : this(
     node = node,
-    invocationContext = parent.invocationContext.let { if (turnBased) it.withoutLiveRun() else it },
+    invocationContext =
+      parent.invocationContext
+        .let { if (turnBased) it.withoutLiveRun() else it }
+        .let { if (toolCallRun != null) it.withToolCallRun(toolCallRun) else it },
     eventSink = parent.requireNodeState().eventSink,
     parent = parent,
     runId = runId,
@@ -568,34 +574,64 @@ private constructor(
     /**
      * The run that the tool call [callId] starts, cut off at that call's event, or at the caller's
      * latest event if the call is not stored yet, and nested in the run its caller is in, if any.
+     * When the caller held the call, so the run's events at [runPath] were stored first, the cutoff
+     * is the caller's latest event before the run's first stored one.
      */
-    private fun startToolCallRun(context: InvocationContext, callId: String): ToolCallRun {
+    fun startToolCallRun(
+      context: InvocationContext,
+      callId: String,
+      runPath: String? = null,
+    ): ToolCallRun {
       val frameworkData = context.frameworkData
       // One snapshot, as nodes may add and remove their input events meanwhile.
       val events = context.session.events.toList()
+      // An earlier invocation, or another node, may have used the same call id.
+      val ownInvocation = { event: Event -> event.invocationId == context.invocationId }
+      val callIndex = events.indexOfLast { event ->
+        ownInvocation(event) &&
+          event.nodeInfo?.path.orEmpty() == frameworkData.nodePath.orEmpty() &&
+          event.isolationScope.let { it == null || it == frameworkData.isolationScope } &&
+          event.functionCalls().any { it.id == callId }
+      }
+      val runStart =
+        if (runPath == null) -1
+        else
+          events.indexOfFirst { event ->
+            val path = event.nodeInfo?.path
+            ownInvocation(event) && (path == runPath || path?.startsWith("$runPath/") == true)
+          }
+      val callEvent = events.getOrNull(callIndex)?.takeIf { runStart < 0 || callIndex < runStart }
+      val beforeRun = if (runStart >= 0) events.subList(0, runStart) else events
       // The fallback is the latest event the filter counts as the caller's, so earlier ones stay.
       val cutoff =
-        events.lastOrNull { event -> event.functionCalls().any { it.id == callId } }
-          ?: events.lastOrNull { event ->
-            val path = event.nodeInfo?.path
-            path.isNullOrEmpty() || path == frameworkData.nodePath
+        callEvent
+          ?: beforeRun.lastOrNull {
+            it.matchesToolCallCaller(frameworkData.nodePath, frameworkData.isolationScope)
           }
-      return ToolCallRun(cutoff?.id, frameworkData.nodePath, frameworkData.toolCallRun)
+      return ToolCallRun(
+        cutoff?.id,
+        frameworkData.nodePath,
+        frameworkData.toolCallRun,
+        frameworkData.isolationScope,
+      )
     }
 
     /**
-     * Runs [node] at the top of the invocation, beside the root node that [root] ran, and returns
-     * its context.
+     * Runs [node] at the top of the invocation, beside the root node that [root] ran, as part of
+     * [toolCallRun] if set, and returns its context.
      */
     suspend fun runAtTopLevel(
       node: Node,
       root: Context,
       handoffOutputOf: LlmAgent? = null,
       turnBased: Boolean = false,
+      toolCallRun: ToolCallRun? = null,
     ): Context =
       runTopLevelHop(
         node,
-        root.invocationContext.let { if (turnBased) it.withoutLiveRun() else it },
+        root.invocationContext
+          .let { if (turnBased) it.withoutLiveRun() else it }
+          .let { if (toolCallRun != null) it.withToolCallRun(toolCallRun) else it },
         root.requireNodeState().eventSink,
         input = null,
         handoffOutputOf = handoffOutputOf,

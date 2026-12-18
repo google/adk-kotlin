@@ -1183,7 +1183,7 @@ data class ContextFrameworkData(
    */
   @FrameworkInternalApi val eventSink: InvocationEventSink? = null,
   /**
-   * The node run that a tool call started outside a node activation, so the contents processor
+   * The node run that a tool call started, such as a single-turn agent's, so the contents processor
    * hides from it what its caller recorded after that call; `null` otherwise.
    */
   @FrameworkInternalApi val toolCallRun: ToolCallRun? = null,
@@ -1220,12 +1220,25 @@ data class ContextFrameworkData(
   internal fun nextTopLevelRunId(parentPath: String, name: String): String =
     topLevelRunIds.getOrPut(parentPath) { ChildRunIds() }.next(name)
 
+  /** A copy without [liveRun] that shares the rest of this run's state, for a turn-based part. */
+  internal fun withoutLiveRun(): ContextFrameworkData = copySharingRunState()
+
   /**
-   * A copy without [liveRun] that shares the rest of this run's state, for a turn-based part. A
-   * body property added later must be shared here too, or this copy resets it.
+   * A copy for the node run that the tool call [run] started, sharing all of this invocation's run
+   * state, [liveRun] included.
    */
-  internal fun withoutLiveRun(): ContextFrameworkData =
-    copy().also {
+  internal fun withToolCallRun(run: ToolCallRun): ContextFrameworkData =
+    copySharingRunState(run).also { it.liveRun = liveRun }
+
+  /**
+   * A copy with [toolCallRun] that shares this invocation's run state except [liveRun]. A body
+   * property added later must be shared here too, or such a copy resets it.
+   */
+  @OptIn(FrameworkInternalApi::class)
+  private fun copySharingRunState(
+    toolCallRun: ToolCallRun? = this.toolCallRun
+  ): ContextFrameworkData =
+    copy(toolCallRun = toolCallRun).also {
       it.ownCancelledNodePaths = ownCancelledNodePaths
       it.topLevelRunIds = topLevelRunIds
     }
@@ -1237,6 +1250,14 @@ data class ContextFrameworkData(
  */
 internal fun InvocationContext.withoutLiveRun(): InvocationContext =
   copy(frameworkData = frameworkData.withoutLiveRun())
+
+/**
+ * A copy of this context for the node run that a tool call started as [run]; see
+ * [ContextFrameworkData.withToolCallRun].
+ */
+@JvmSynthetic
+internal fun InvocationContext.withToolCallRun(run: ToolCallRun): InvocationContext =
+  copy(frameworkData = frameworkData.withToolCallRun(run))
 
 /**
  * Returns a copy of this config for a fresh live session, with the resumption handle cleared and
@@ -1306,17 +1327,31 @@ class InvocationEventSink internal constructor(internal val sink: EventSink) {
 }
 
 /**
- * A node run that a tool call started outside a node activation. Its history leaves out the
- * non-compaction events with no node path or at [callerPath] recorded after [cutoffEventId], or all
- * of them if it is `null`, and likewise for each [outer] run. The type is public only because it is
- * a [ContextFrameworkData] property type; its constructor and members are non-public.
+ * A node run that a tool call started, whose history leaves out what its caller recorded after
+ * [cutoffEventId] (or all of it if `null`): the unscoped or [callerScope] events with no node path
+ * or at [callerPath], for each [outer] run too, but not compaction summaries or the user's answers
+ * to the run's own calls. The type is public only because it is a [ContextFrameworkData] property
+ * type; its constructor and members are non-public.
  */
 class ToolCallRun
 internal constructor(
   internal val cutoffEventId: String?,
   internal val callerPath: String?,
   internal val outer: ToolCallRun?,
+  internal val callerScope: String? = null,
 )
+
+/**
+ * Whether a tool call's caller at [callerPath] in [callerScope] recorded this event: it is unscoped
+ * or in that scope, with no node path or that path. A reply to a task the run delegated to sits in
+ * that task's scope, so it is not the caller's.
+ */
+@JvmSynthetic
+internal fun Event.matchesToolCallCaller(callerPath: String?, callerScope: String?): Boolean {
+  val path = nodeInfo?.path
+  val scope = isolationScope
+  return (scope == null || scope == callerScope) && (path.isNullOrEmpty() || path == callerPath)
+}
 
 /** The mode override set for [agent], or null when none is. */
 @OptIn(FrameworkInternalApi::class)

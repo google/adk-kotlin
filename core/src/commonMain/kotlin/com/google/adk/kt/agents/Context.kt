@@ -853,7 +853,7 @@ open class Context(
   /**
    * Runs [node] without the caller-policy checks of [runNode]: the caller need not set
    * [Node.rerunOnResume], and [runId] may be all digits. [node]'s name and [runId] are still
-   * validated for path safety.
+   * validated for path safety. [toolCall] is the tool call that runs [node], if any.
    */
   @CanIgnoreReturnValue
   internal suspend fun runNodeUnchecked(
@@ -865,6 +865,7 @@ open class Context(
     overrideBranch: String? = null,
     overrideIsolationScope: String? = null,
     raiseOnWait: Boolean = false,
+    toolCall: ToolContext? = null,
   ): Any? {
     val ns = requireNodeState()
     // A workflow takes its output from its terminal node, so it never claims a child's.
@@ -883,6 +884,7 @@ open class Context(
           useSubBranch = useSubBranch,
           overrideBranch = overrideBranch,
           overrideIsolationScope = overrideIsolationScope,
+          toolCall = toolCall,
         )
       } catch (e: Exception) {
         if (delegatesOutput) ns.releaseOutputDelegation()
@@ -924,6 +926,7 @@ open class Context(
     useSubBranch: Boolean = false,
     overrideBranch: String? = null,
     overrideIsolationScope: String? = null,
+    toolCall: ToolContext? = null,
   ): Context {
     // A dispatched child is not in the static graph that Workflow validates, so check it here.
     validateNodeName(node.name)
@@ -950,6 +953,12 @@ open class Context(
       }
     }
     try {
+      // The path [node] runs at lets a resumed run find its own events before a held call event.
+      val toolCallRun =
+        toolCall?.functionCallId?.let { callId ->
+          val runPath = buildNodePath(nodePath, node.name, id)
+          NodeRunner.startToolCallRun(toolCall.invocationContext, callId, runPath)
+        }
       val first =
         runDispatchedChild(
           node,
@@ -959,6 +968,7 @@ open class Context(
           useSubBranch,
           overrideBranch,
           overrideIsolationScope,
+          toolCallRun = toolCallRun,
         )
       val childContext =
         followTransfers(
@@ -968,6 +978,7 @@ open class Context(
           useSubBranch,
           overrideBranch,
           overrideIsolationScope,
+          toolCallRun,
         )
       if (!currentCoroutineContext().isActive) {
         // The child swallowed this node's cancellation and did not finish, so waiters run it.
@@ -1035,8 +1046,10 @@ open class Context(
 
   /**
    * Follows the `transfer_to_agent` handoffs that [first], a run of [node] under this activation,
-   * requests, and returns the context of the agent that ends the loop.
+   * requests, and returns the context of the agent that ends the loop. The agents it hands off to
+   * stay in [toolCallRun], or else in the run this node is in, if any.
    */
+  @OptIn(FrameworkInternalApi::class)
   private suspend fun followTransfers(
     node: Node,
     first: Context,
@@ -1044,6 +1057,7 @@ open class Context(
     useSubBranch: Boolean,
     overrideBranch: String?,
     overrideIsolationScope: String?,
+    toolCallRun: ToolCallRun? = null,
   ): Context {
     // A single-turn node's targets reply for it, as ADK Python runs them inline in its turn.
     val singleTurn = asSingleTurnAgent(node)
@@ -1053,6 +1067,8 @@ open class Context(
     val turnBased =
       root.invocationContext.liveRun != null &&
         (singleTurn != null || invocationContext.liveRun == null)
+    // A hop from a node inside a tool call's run stays in that run, even if its parent is not.
+    val hopRun = toolCallRun ?: invocationContext.frameworkData.toolCallRun
     return followHandoffs(node, first, parent = this) { agent, parent ->
       if (parent == null && root.requireNodeState().eventSink.isStandaloneRun) {
         // As ADK Python caps a handoff at the tool that ran the node, it can't leave this run.
@@ -1063,7 +1079,13 @@ open class Context(
       }
       if (parent == null) {
         // The top-level run checks the name as the root loop does, so a dotted root may run.
-        NodeRunner.runAtTopLevel(agent, root, handoffOutputOf = singleTurn, turnBased = turnBased)
+        NodeRunner.runAtTopLevel(
+          agent,
+          root,
+          handoffOutputOf = singleTurn,
+          turnBased = turnBased,
+          toolCallRun = hopRun,
+        )
       } else {
         validateNodeName(agent.name)
         parent.runDispatchedChild(
@@ -1080,6 +1102,7 @@ open class Context(
           overrideIsolationScope = overrideIsolationScope,
           handoffOutputOf = singleTurn,
           turnBased = turnBased,
+          toolCallRun = hopRun,
         )
       }
     }
@@ -1099,6 +1122,7 @@ open class Context(
     overrideIsolationScope: String?,
     handoffOutputOf: LlmAgent? = null,
     turnBased: Boolean = false,
+    toolCallRun: ToolCallRun? = null,
   ): Context {
     val childKey = BranchPath.segment(node.name, id)
     val recovered = recoveredChildren[childKey]
@@ -1132,6 +1156,7 @@ open class Context(
           validateInput = false,
           handoffOutputOf = handoffOutputOf,
           turnBased = turnBased,
+          toolCallRun = toolCallRun,
         )
       }
     // The step ends here, before any handoff it requests; a cancelled step throws past this.
@@ -1156,6 +1181,7 @@ open class Context(
     validateInput: Boolean,
     handoffOutputOf: LlmAgent? = null,
     turnBased: Boolean = false,
+    toolCallRun: ToolCallRun? = null,
   ): Context =
     NodeRunner(
         node = node,
@@ -1168,6 +1194,7 @@ open class Context(
         openInterrupts = openInterrupts,
         handoffOutputOf = handoffOutputOf,
         turnBased = turnBased,
+        toolCallRun = toolCallRun,
         // A task agent works in a scope of its own unless the caller picks one.
         overrideIsolationScope =
           overrideIsolationScope

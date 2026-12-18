@@ -1667,10 +1667,11 @@ class LlmAgentModeTest {
     // Arrange: the helper pauses inside its parent's tool call, with and without resumability.
     for (resumable in listOf(false, true)) {
       val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+      val helperModel = ModeScriptedModel(call("approve", emptyMap()), text("approved"))
       val helper =
         LlmAgent(
           "helper",
-          ModeScriptedModel(call("approve", emptyMap()), text("approved")),
+          helperModel,
           description = "A helper.",
           tools = listOf(approve),
           mode = AgentMode.SINGLE_TURN,
@@ -1706,8 +1707,61 @@ class LlmAgentModeTest {
         "resumable=$resumable",
       )
       assertEquals("all done", second.contentful().last().content?.parts?.single()?.text)
+      // The answer comes after the parent's call, and the resumed helper still reads it.
+      val parts = helperModel.requests.last().contents.flatMap { it.parts }
+      assertTrue(parts.any { it.functionResponse?.name == "approve" }, "resumable=$resumable")
     }
   }
+
+  @Test
+  fun singleTurnTool_helperPausedBesideItsParentsLongRunningCall_readsOnlyItsOwnAnswer() =
+    runBlocking {
+      // Arrange: one turn calls the helper, which reads the full history and pauses on an
+      // approval, and the parent's own long-running `confirm`; one reply answers both.
+      val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+      val confirm = DummyTool("confirm", isLongRunning = true, onRun = { _, _ -> Unit })
+      val helperModel = ModeScriptedModel(call("approve", emptyMap()), text("approved"))
+      val helper =
+        LlmAgent(
+          "helper",
+          helperModel,
+          description = "A helper.",
+          tools = listOf(approve),
+          mode = AgentMode.SINGLE_TURN,
+          includeContents = LlmAgent.IncludeContents.DEFAULT,
+        )
+      val bothCalls =
+        Content(
+          Role.MODEL,
+          listOf(
+            Part(functionCall = FunctionCall("helper", mapOf("request" to "hi"))),
+            Part(functionCall = FunctionCall("confirm", emptyMap())),
+          ),
+        )
+      val rootModel = ModeScriptedModel(bothCalls, text("all done"))
+      val runner = runnerFor(coordinator(rootModel, listOf(helper), tools = listOf(confirm)))
+      val calls = runner.send("go").flatMap { it.functionCalls() }
+      val reply =
+        Content(
+          Role.USER,
+          listOf("approve", "confirm").map { name ->
+            val id = calls.single { it.name == name }.id
+            Part(functionResponse = FunctionResponse(id = id, name = name, response = emptyMap()))
+          },
+        )
+
+      // Act
+      val unused = runner.runAsync("u", "s", newMessage = reply).toList()
+
+      // Assert
+      val answered =
+        helperModel.requests
+          .last()
+          .contents
+          .flatMap { it.parts }
+          .mapNotNull { it.functionResponse?.name }
+      assertEquals(listOf("approve"), answered)
+    }
 
   @Test
   fun singleTurnTool_helperPausedBesideAToolCall_answersBothCallsOnResume() = runBlocking {

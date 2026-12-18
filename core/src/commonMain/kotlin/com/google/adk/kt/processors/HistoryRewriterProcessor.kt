@@ -17,6 +17,7 @@ package com.google.adk.kt.processors
 
 import com.google.adk.kt.agents.LlmAgent.IncludeContents
 import com.google.adk.kt.agents.ToolCallRun
+import com.google.adk.kt.agents.matchesToolCallCaller
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.isAdkLiveArtifact
 import com.google.adk.kt.events.Event
@@ -845,25 +846,49 @@ internal class HistoryRewriterProcessor {
   /**
    * Drops what the caller of [run], and of each run it is nested in, recorded after that run's
    * call. A live agent keeps talking while its tool runs a node, and neither the user's words nor
-   * the agent's speech are that node's turn. A compaction summary stays, as it replaces history.
+   * the agent's speech are that node's turn. A compaction summary stays, and so do the user's
+   * answers to the calls the run itself made, posted back when a paused run resumes.
    */
   private fun withoutCallerEventsAfterCall(events: List<Event>, run: ToolCallRun?): List<Event> {
-    // Each run's cutoff index in [events] and its caller's path; -1 when it started on no events.
+    // Each run's cutoff index in [events] and the run itself; -1 when it started on no events.
     val cutoffs =
       generateSequence(run) { it.outer }
         .mapNotNull { toolRun ->
-          val id = toolRun.cutoffEventId ?: return@mapNotNull -1 to toolRun.callerPath
-          events.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { it to toolRun.callerPath }
+          val id = toolRun.cutoffEventId ?: return@mapNotNull -1 to toolRun
+          events.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { it to toolRun }
         }
         .toList()
     if (cutoffs.isEmpty()) return events
-    return events.filterIndexed { i, event ->
-      val path = event.nodeInfo?.path
-      event.actions.compaction != null ||
-        cutoffs.none { (cutoff, callerPath) ->
-          i > cutoff && (path.isNullOrEmpty() || path == callerPath)
-        }
+    fun isCallerEvent(i: Int, event: Event): Boolean = cutoffs.any { (cutoff, toolRun) ->
+      i > cutoff && event.matchesToolCallCaller(toolRun.callerPath, toolRun.callerScope)
     }
+    // Where each call id was last made by other than a caller, so far; a caller's call replaces it.
+    val lastRunCall = mutableMapOf<String, Int>()
+    return events.mapIndexedNotNull { i, event ->
+      val callerEvent = isCallerEvent(i, event)
+      for (id in event.functionCalls().mapNotNull { it.id }) {
+        if (callerEvent) lastRunCall.remove(id) else lastRunCall[id] = i
+      }
+      when {
+        event.actions.compaction != null || !callerEvent -> event
+        event.author != Role.USER -> null
+        else -> {
+          // A run's calls follow the latest cutoff before this reply.
+          val cutoff = cutoffs.filter { it.first < i }.maxOf { it.first }
+          event.withOnlyAnswersTo { id -> (lastRunCall[id] ?: -1) > cutoff }
+        }
+      }
+    }
+  }
+
+  /**
+   * This event with only its answers to the calls [isRunCall] accepts, or `null` if it has none.
+   * One reply may also answer the caller's own calls, which stay hidden.
+   */
+  private fun Event.withOnlyAnswersTo(isRunCall: (String) -> Boolean): Event? {
+    val parts =
+      content?.parts.orEmpty().filter { part -> part.functionResponse?.id?.let(isRunCall) == true }
+    return if (parts.isEmpty()) null else copy(content = content?.copy(parts = parts))
   }
 
   /**

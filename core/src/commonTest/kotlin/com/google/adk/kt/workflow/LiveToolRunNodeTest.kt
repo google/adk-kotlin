@@ -1707,6 +1707,172 @@ class LiveToolRunNodeTest {
 
   private fun runner(root: Node) = InMemoryRunner(App(appName = "live_app", rootNode = root))
 
+  /**
+   * A single-turn agent `helper` on [model] that looks up an order with [lookup], with
+   * [includeContents] if set.
+   */
+  private fun singleTurnHelper(
+    model: Model,
+    lookup: BaseTool,
+    includeContents: LlmAgent.IncludeContents? = null,
+  ) =
+    LlmAgent(
+      name = "helper",
+      model = model,
+      tools = listOf(lookup),
+      mode = AgentMode.SINGLE_TURN,
+      includeContents = includeContents,
+      inputSchema = ORDER_SCHEMA,
+    )
+
+  /** A model that records its [requests], calls `slow_lookup` and then answers. */
+  private fun lookupModel(name: String, requests: MutableList<LlmRequest>) =
+    DummyModel(name) { request ->
+      requests += request
+      if (requests.size == 1) flowOf(modelFunctionCallResponse("slow_lookup", id = "${name}_t"))
+      else flowOf(LlmResponse(content = modelMessage("ETA Thursday")))
+    }
+
+  /**
+   * Runs, live, a workflow step whose model calls its single-turn sub-agent `helper` on order
+   * `4417` as `fc_1`, with the sub-agents that [subAgents] builds around a `slow_lookup` tool. The
+   * caller types [CALLER_WORDS] while that tool runs, and the tool returns once they are stored.
+   */
+  private fun runStepTypingDuringLookup(subAgents: (BaseTool) -> List<LlmAgent>): Unit =
+    runBlocking {
+      val lookupStarted = CompletableDeferred<Unit>()
+      val stored = CompletableDeferred<Unit>()
+      val slowLookup =
+        DummyTool(name = "slow_lookup") { _, _ ->
+          lookupStarted.complete(Unit)
+          stored.await()
+          mapOf("eta" to "Thursday")
+        }
+      val queue = LiveRequestQueue()
+      // A typed turn is stored before the model is sent it.
+      val model =
+        liveModel(
+          onSend = { if (it.parts.any { part -> part.text == CALLER_WORDS }) stored.complete(Unit) }
+        ) {
+          emit(modelFunctionCallResponse("helper", mapOf("order_id" to "4417"), id = "fc_1"))
+          lookupStarted.await()
+          queue.sendContent(Content(role = Role.USER, parts = listOf(Part(text = CALLER_WORDS))))
+          awaitCancellation()
+        }
+      val step =
+        LlmAgent(
+          name = "agent",
+          model = model,
+          subAgents = subAgents(slowLookup),
+          mode = AgentMode.CHAT,
+        )
+      val runner = runner(Workflow(name = "wf", edges = listOf(Edge(Start, step))))
+      withTimeout(10.seconds) {
+        runner.runLive("u", "s", queue).first { event ->
+          event.functionResponses().any { it.id == "fc_1" }
+        }
+      }
+    }
+
+  @Test
+  fun singleTurnSubAgent_ofLiveWorkflowStep_callerTypesWhileItsToolRuns_subAgentKeepsItsTurn() {
+    // Arrange
+    val helperRequests = concurrentMutableListOf<LlmRequest>()
+
+    // Act
+    runStepTypingDuringLookup { lookup ->
+      listOf(singleTurnHelper(lookupModel("helper", helperRequests), lookup))
+    }
+
+    // Assert
+    assertEquals(2, helperRequests.size)
+    assertKeepsItsTurn(helperRequests.last())
+  }
+
+  @Test
+  fun singleTurnSubAgent_ofLiveWorkflowStep_handsOffToASibling_callerTypes_siblingKeepsItsTurn() {
+    // Arrange: `helper` hands off to `peer`, which replies for it and reads only its own turn.
+    val peerRequests = concurrentMutableListOf<LlmRequest>()
+    val handoff =
+      modelFunctionCallResponse("transfer_to_agent", mapOf("agent_name" to "peer"), "t1")
+    val helperModel = DummyModel("helper") { _ -> flowOf(handoff) }
+
+    // Act
+    runStepTypingDuringLookup { lookup ->
+      listOf(
+        singleTurnHelper(helperModel, lookup),
+        LlmAgent(
+          name = "peer",
+          model = lookupModel("peer", peerRequests),
+          tools = listOf(lookup),
+          includeContents = LlmAgent.IncludeContents.NONE,
+        ),
+      )
+    }
+
+    // Assert
+    assertEquals(2, peerRequests.size)
+    assertKeepsItsTurn(peerRequests.last())
+  }
+
+  @Test
+  fun singleTurnSubAgent_inAToolRunNode_explicitDefaultContents_doesNotSeeSpeechAfterRootsCall() =
+    runBlocking {
+      // Arrange: the caller speaks between the root's call and the step's call to `helper`, which
+      // reads the full history; only the root's run hides those words, so helper's must nest in it.
+      val stepStarted = CompletableDeferred<Unit>()
+      val heardStored = CompletableDeferred<Unit>()
+      val lookup = DummyTool(name = "slow_lookup") { _, _ -> "Thursday" }
+      val helperRequests = concurrentMutableListOf<LlmRequest>()
+      val helperModel = lookupModel("helper", helperRequests)
+      val helper = singleTurnHelper(helperModel, lookup, LlmAgent.IncludeContents.DEFAULT)
+      var stepCalls = 0
+      val stepModel =
+        DummyModel("step") { _ ->
+          stepCalls += 1
+          if (stepCalls > 1) return@DummyModel flowOf(LlmResponse(content = modelMessage("done")))
+          flow {
+            stepStarted.complete(Unit)
+            heardStored.await()
+            emit(modelFunctionCallResponse(helper.name, mapOf("order_id" to "4417"), id = "s1"))
+          }
+        }
+      val step =
+        LlmAgent(
+          name = "step",
+          model = stepModel,
+          subAgents = listOf(helper),
+          mode = AgentMode.SINGLE_TURN,
+        )
+      val tool =
+        NodeTool(
+          Workflow(
+            name = "order_status",
+            edges = listOf(Edge(Start, step)),
+            inputSchema = ORDER_SCHEMA,
+          )
+        )
+      val model = liveModel {
+        emit(modelFunctionCallResponse(tool.name, mapOf("order_id" to "4417"), id = "fc_1"))
+        stepStarted.await()
+        emit(LlmResponse(inputTranscription = Transcription(CALLER_WORDS, true)))
+        awaitCancellation()
+      }
+      val runner = runner(liveAgent(model, tool))
+
+      // Act
+      withTimeout(10.seconds) {
+        runner.runLive("u", "s", LiveRequestQueue()).first { event ->
+          if (event.inputTranscription?.finished == true) heardStored.complete(Unit)
+          event.functionResponses().any { it.id == "fc_1" }
+        }
+      }
+
+      // Assert: the words came after the root's call, so the sub-agent's history leaves them out.
+      assertEquals(2, helperRequests.size)
+      assertKeepsItsTurn(helperRequests.last())
+    }
+
   @Test
   fun nodeTool_withLiveSettings_isDeclaredAndAnsweredWithThem(): Unit = runBlocking {
     // Arrange

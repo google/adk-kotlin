@@ -17,10 +17,17 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.Context
+import com.google.adk.kt.agents.InvocationContext
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.testing.DummyAgent
+import com.google.adk.kt.testing.modelFunctionCall
+import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.testInvocationContext
+import com.google.adk.kt.testing.testSession
+import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -584,5 +591,124 @@ class NodeRunnerTest {
       RequestInput.FUNCTION_CALL_NAME,
       request.content?.parts?.single()?.functionCall?.name,
     )
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun startToolCallRun_runStoredBeforeItsHeldCall_keepsItsFirstCutoffOnResume() {
+    // Arrange: the step held its call while the run at [RUN_PATH] started, and the caller typed
+    // after the run's first stored event and before the held call was stored.
+    val session = testSession()
+    session.events.add(userEvent("input", "order 4417"))
+    session.events.add(runEvent())
+    session.events.add(userEvent("typed", "typed"))
+    session.events.add(stepCallEvent())
+
+    // Act
+    val run = NodeRunner.startToolCallRun(stepContext(session), "fc_1", RUN_PATH)
+
+    // Assert
+    assertEquals("input", run.cutoffEventId)
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun startToolCallRun_callIdUsedInAnEarlierInvocation_ignoresThatInvocation() {
+    // Arrange: an earlier invocation ran the same call id to the end.
+    val session = testSession()
+    session.events.add(stepCallEvent(invocationId = "inv-0"))
+    session.events.add(runEvent(invocationId = "inv-0"))
+    session.events.add(userEvent("next", "next turn"))
+
+    // Act: before and after this invocation's call is stored.
+    val beforeCall = NodeRunner.startToolCallRun(stepContext(session), "fc_1", RUN_PATH)
+    session.events.add(stepCallEvent(id = "call"))
+    val afterCall = NodeRunner.startToolCallRun(stepContext(session), "fc_1", RUN_PATH)
+
+    // Assert
+    assertEquals("next", beforeCall.cutoffEventId)
+    assertEquals("call", afterCall.cutoffEventId)
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun startToolCallRun_anotherNodeUsedTheCallId_cutsAtTheCallersOwnCall() {
+    // Arrange: a sub-node's call reused the step's call id after the user typed.
+    val session = testSession()
+    session.events.add(stepCallEvent(id = "call"))
+    session.events.add(userEvent("typed", "typed"))
+    session.events.add(
+      Event(
+        invocationId = INVOCATION_ID,
+        author = "helper",
+        content = modelFunctionCall("lookup", id = "fc_1"),
+        nodeInfo = NodeInfo(RUN_PATH),
+      )
+    )
+
+    // Act
+    val run = NodeRunner.startToolCallRun(stepContext(session), "fc_1")
+
+    // Assert
+    assertEquals("call", run.cutoffEventId)
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun startToolCallRun_scopedCallerNotStoredYet_cutsAtItsLatestEventOutsideOtherScopes() {
+    // Arrange: the caller runs in scope `t1`, and a task in scope `t2` stored the latest event.
+    val session = testSession()
+    session.events.add(
+      Event(id = "mine", invocationId = INVOCATION_ID, author = "user", isolationScope = "t1")
+    )
+    session.events.add(
+      Event(id = "task", invocationId = INVOCATION_ID, author = "user", isolationScope = "t2")
+    )
+    val context = stepContext(session)
+    val scoped = context.copy(frameworkData = context.frameworkData.copy(isolationScope = "t1"))
+
+    // Act
+    val run = NodeRunner.startToolCallRun(scoped, "fc_1", RUN_PATH)
+
+    // Assert
+    assertEquals("mine", run.cutoffEventId)
+    assertEquals("t1", run.callerScope)
+    // The caller's own call may be unscoped, as a live root stores it, and words may follow it.
+    session.events.add(stepCallEvent(id = "call"))
+    session.events.add(userEvent("later", "later").copy(isolationScope = "t1"))
+    assertEquals("call", NodeRunner.startToolCallRun(scoped, "fc_1", RUN_PATH).cutoffEventId)
+  }
+
+  private fun userEvent(id: String, text: String) =
+    Event(id = id, invocationId = INVOCATION_ID, author = "user", content = userMessage(text))
+
+  private fun runEvent(invocationId: String = INVOCATION_ID) =
+    Event(
+      invocationId = invocationId,
+      author = "helper",
+      content = modelMessage("hi"),
+      nodeInfo = NodeInfo(RUN_PATH),
+    )
+
+  private fun stepCallEvent(invocationId: String = INVOCATION_ID, id: String = "c-$invocationId") =
+    Event(
+      id = id,
+      invocationId = invocationId,
+      author = "step",
+      content = modelFunctionCall("helper", id = "fc_1"),
+      nodeInfo = NodeInfo(STEP_PATH),
+    )
+
+  /** A context of the step at [STEP_PATH] in invocation [INVOCATION_ID] on [session]. */
+  @OptIn(FrameworkInternalApi::class)
+  private fun stepContext(session: Session): InvocationContext {
+    val context = testInvocationContext(session = session, invocationId = INVOCATION_ID)
+    return context.copy(frameworkData = context.frameworkData.copy(nodePath = STEP_PATH))
+  }
+
+  private companion object {
+    const val INVOCATION_ID = "inv-1"
+    const val STEP_PATH = "wf@1/step@1"
+    const val RUN_PATH = "$STEP_PATH/helper@fc_1"
   }
 }

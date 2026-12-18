@@ -43,6 +43,7 @@ import com.google.adk.kt.workflow.NodeInfo
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -2349,6 +2350,151 @@ class HistoryRewriterProcessorTest {
 
     // Assert
     assertTrue("between" !in names)
+  }
+
+  @Test
+  fun rewrite_toolCallRun_keepsOnlyTheAnswersToTheRunsOwnCallsFromACallersReply() {
+    // Arrange: the caller called `confirm` before the run's call, and one reply, with text, answers
+    // both it and the run's own `approve`.
+    val answers =
+      listOf("approve" to "a1", "confirm" to "c1").map { (name, id) ->
+        Part(functionResponse = FunctionResponse(id = id, name = name, response = emptyMap()))
+      }
+    val reply = Content(Role.USER, answers + Part(text = "thanks"))
+    val events =
+      listOf(
+        Event(author = "agent", content = modelFunctionCall("confirm", id = "c1")),
+        callEvent(),
+        runInput("input"),
+        Event(
+          author = "step",
+          content = modelFunctionCall("approve", id = "a1"),
+          nodeInfo = NodeInfo(RUN_PATH),
+        ),
+        Event(author = "user", content = reply),
+      )
+
+    // Act
+    val names =
+      partNames(rewriteInRun(events, ToolCallRun("call", callerPath = null, outer = null)))
+
+    // Assert: `approve` keeps its call and answer; `confirm` loses its answer, and so its call.
+    assertEquals(2, names.count { it == "approve" })
+    assertEquals(0, names.count { it == "confirm" })
+    assertFalse("thanks" in names)
+  }
+
+  @Test
+  fun rewrite_toolCallRunOfAScopedCaller_dropsTheCallersScopedWordsAfterTheCall() {
+    // Arrange: the caller runs in scope `t1`, and its user typed in that scope after the call.
+    val events =
+      listOf(
+        Event(
+          id = "call",
+          author = "agent",
+          content = modelFunctionCall("order_status", id = "fc_1"),
+          isolationScope = "t1",
+        ),
+        Event(author = "user", content = userMessage("caller words"), isolationScope = "t1"),
+      )
+    val run = ToolCallRun("call", callerPath = null, outer = null, callerScope = "t1")
+
+    // Act
+    val contents =
+      HistoryRewriterProcessor()
+        .rewrite(
+          events,
+          agentName = "step",
+          currentBranch = null,
+          includeContents = IncludeContents.DEFAULT,
+          nodePath = RUN_PATH,
+          isolationScope = "t1",
+          toolCallRun = run,
+        )
+
+    // Assert
+    assertFalse("caller words" in partNames(contents))
+  }
+
+  @Test
+  fun rewrite_toolCallRun_callersCallReusesARunCallId_dropsTheUsersAnswerToIt() {
+    // Arrange: the caller reused the id of the run's earlier `lookup` for its own `confirm`.
+    val events =
+      listOf(
+        callEvent(),
+        runInput("input"),
+        Event(
+          author = "step",
+          content = modelFunctionCall("lookup", id = "1"),
+          nodeInfo = NodeInfo(RUN_PATH),
+        ),
+        Event(author = "agent", content = modelFunctionCall("confirm", id = "1")),
+        Event(author = "user", content = userFunctionResponse("confirm", id = "1")),
+      )
+
+    // Act
+    val names =
+      partNames(rewriteInRun(events, ToolCallRun("call", callerPath = null, outer = null)))
+
+    // Assert
+    assertEquals(0, names.count { it == "confirm" })
+  }
+
+  @Test
+  fun rewrite_toolCallRun_keepsAUserReplyInATasksScope() {
+    // Arrange: a task the run delegated to, in scope `w1`, asked the user something.
+    val events =
+      listOf(
+        callEvent(),
+        Event(author = "step", content = modelMessage("which one?"), isolationScope = "w1"),
+        Event(author = "user", content = userMessage("the second one"), isolationScope = "w1"),
+      )
+
+    // Act: the task reads its history in its scope.
+    val contents =
+      HistoryRewriterProcessor()
+        .rewrite(
+          events,
+          agentName = "step",
+          currentBranch = null,
+          includeContents = IncludeContents.DEFAULT,
+          nodePath = RUN_PATH,
+          isolationScope = "w1",
+          toolCallRun = ToolCallRun("call", callerPath = null, outer = null),
+        )
+
+    // Assert
+    assertTrue("the second one" in partNames(contents))
+  }
+
+  @Test
+  fun rewrite_nestedToolCallRun_keepsTheUsersAnswerToTheOuterRunsCallBeforeItsOwn() {
+    // Arrange: the step paused on `approve` and resumed with its answer before it called `inner`.
+    val events =
+      listOf(
+        callEvent(),
+        runInput("input"),
+        Event(
+          author = "step",
+          content = modelFunctionCall("approve", id = "a1"),
+          nodeInfo = NodeInfo(RUN_PATH),
+        ),
+        Event(author = "user", content = userFunctionResponse("approve", id = "a1")),
+        Event(
+          id = "inner",
+          author = "step",
+          content = modelFunctionCall("inner", id = "i1"),
+          nodeInfo = NodeInfo(RUN_PATH),
+        ),
+      )
+    val outer = ToolCallRun("call", callerPath = null, outer = null)
+
+    // Act: the step's sub-agent runs nested in both runs.
+    val run = ToolCallRun("inner", RUN_PATH, outer)
+    val names = partNames(rewriteInRun(events, run))
+
+    // Assert
+    assertEquals(2, names.count { it == "approve" })
   }
 
   @Test

@@ -243,6 +243,8 @@ internal class SingleTurnAgentTool(private val agent: BaseAgent) :
         nodeInput = nodeInput,
         runId = context.functionCallId,
         useSubBranch = true,
+        // The sub-agent does not read what its parent records after this call.
+        toolCall = context,
       ) ?: mapOf(BaseTool.RESULT_KEY to null)
     } catch (e: CancellationException) {
       throw e

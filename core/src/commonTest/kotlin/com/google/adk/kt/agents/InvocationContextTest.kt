@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterToolCallback
 import com.google.adk.kt.callbacks.BeforeToolCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -2052,6 +2053,26 @@ class InvocationContextTest {
     assertNull(context.node)
     assertEquals("root.other", copied.branch)
     assertEquals("inv-1", copied.invocationId)
+  }
+
+  @Test
+  @OptIn(FrameworkInternalApi::class)
+  fun withToolCallRun_keepsTheLiveRunAndSharesRunState() {
+    val context = testInvocationContext()
+    LiveRequestQueue().use { queue ->
+      val liveRun = context.openLiveRun(queue)
+      val run = ToolCallRun(cutoffEventId = null, callerPath = null, outer = null)
+
+      val copy = context.withToolCallRun(run)
+      copy.frameworkData.cancelledNodePaths["wf@1/target@1"] = Unit
+      val first = context.frameworkData.nextTopLevelRunId("", "agent")
+      val second = copy.frameworkData.nextTopLevelRunId("", "agent")
+
+      assertSame(run, copy.frameworkData.toolCallRun)
+      assertSame(liveRun, copy.liveRun)
+      assertTrue("wf@1/target@1" in context.frameworkData.cancelledNodePaths)
+      assertEquals(listOf("1", "2"), listOf(first, second))
+    }
   }
 
   @Test
