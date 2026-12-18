@@ -302,8 +302,9 @@ class GeminiLiveSendTest {
   }
 
   @Test
-  fun sendContent_functionResponseBesideText_goesAsAToolResponseThenOneTurn(): Unit = runBlocking {
-    // Gemini Live ignores a function response inside client content, so it gets its own frame.
+  fun sendContent_functionResponseBesideTextWithoutRealtimeText_goesAsAnOpenTurnThenAToolResponse():
+    Unit = runBlocking {
+    // The tool response starts the reply, so completing the turn after it would draw a second.
     val (connection, session) = connectionOn(MODEL)
     val answer = FunctionResponse(name = "GetWeather", id = "call-1")
 
@@ -314,12 +315,54 @@ class GeminiLiveSendTest {
     )
 
     assertThat(session.calls)
-      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+      .containsExactly("clientContent(turnComplete=false)", "toolResponse(GetWeather#call-1)")
       .inOrder()
     assertThat(session.sentTurns.single().single().parts?.map { it.text })
       .containsExactly("first", "second")
       .inOrder()
     assertThat(session.sentTurns.single().single().role).isEqualTo("user")
+  }
+
+  @Test
+  fun sendContent_functionResponseBesideTwoTextsOnRealtimeTextModel_goesAsToolResponseThenOneTurn():
+    Unit = runBlocking {
+    val (connection, session) = connectionOn(MODEL, LlmCapabilities(liveRealtimeText = true))
+    val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+
+    connection.sendContent(
+      Content(
+        parts = listOf(Part(functionResponse = answer), Part(text = "one"), Part(text = "two"))
+      )
+    )
+
+    assertThat(session.calls)
+      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+      .inOrder()
+    assertThat(session.sentTurns.single().single().parts?.map { it.text })
+      .containsExactly("one", "two")
+      .inOrder()
+    assertThat(session.sentTurns.single().single().role).isEqualTo("user")
+  }
+
+  @Test
+  fun sendContent_silentFunctionResponseBesideTextWithoutRealtimeText_goesAsToolResponseThenOneTurn():
+    Unit = runBlocking {
+    // A silent answer starts no reply, so the turn after it completes to be answered.
+    val (connection, session) = connectionOn(MODEL)
+    val answer =
+      FunctionResponse(
+        name = "GetWeather",
+        id = "call-1",
+        scheduling = FunctionResponseScheduling.SILENT,
+      )
+
+    connection.sendContent(
+      Content(parts = listOf(Part(functionResponse = answer), Part(text = "hello")))
+    )
+
+    assertThat(session.calls)
+      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+      .inOrder()
   }
 
   @Test
@@ -335,6 +378,35 @@ class GeminiLiveSendTest {
     assertThat(session.calls)
       .containsExactly("toolResponse(GetWeather#call-1)", "realtimeText(hello)")
       .inOrder()
+  }
+
+  @Test
+  fun sendsAnswersLast_onlyWithoutRealtimeTextAndForAnswersThatStartAReply() {
+    // The replay buffer keeps mixed content in this order, so it must match what sendContent does.
+    fun mixed(scheduling: FunctionResponseScheduling?) =
+      Content(
+        parts =
+          listOf(
+            Part(functionResponse = FunctionResponse(name = "GetWeather", scheduling = scheduling)),
+            Part(text = "hello"),
+          )
+      )
+    val (withoutRealtimeText, _) = connectionOn(MODEL)
+    val (realtimeText, _) = connectionOn(MODEL, LlmCapabilities(liveRealtimeText = true))
+
+    assertThat(withoutRealtimeText.sendsAnswersLast(mixed(scheduling = null))).isTrue()
+    assertThat(withoutRealtimeText.sendsAnswersLast(mixed(FunctionResponseScheduling.WHEN_IDLE)))
+      .isTrue()
+    assertThat(withoutRealtimeText.sendsAnswersLast(mixed(FunctionResponseScheduling.SILENT)))
+      .isFalse()
+    val silentAndNot =
+      mixed(FunctionResponseScheduling.SILENT).let {
+        it.copy(
+          parts = listOf(Part(functionResponse = FunctionResponse(name = "Other"))) + it.parts
+        )
+      }
+    assertThat(withoutRealtimeText.sendsAnswersLast(silentAndNot)).isTrue()
+    assertThat(realtimeText.sendsAnswersLast(mixed(scheduling = null))).isFalse()
   }
 
   @Test

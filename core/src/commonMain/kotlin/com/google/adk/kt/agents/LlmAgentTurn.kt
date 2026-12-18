@@ -2722,9 +2722,16 @@ internal class LlmAgentTurn(
     // A connection that drops the input, such as media the model refuses, sent no message.
     if (counter != null && counter.sentMessages == sentBefore) return
     val stored = pendingRequest.load()?.storedTurn == true
-    // Kept per message, so a handle covering only the answers re-sends the unstored rest.
-    for ((index, message) in input.messages().withIndex()) {
-      unconsumed.keep(message, storedTurn = stored && index == 0)
+    // Kept per message, so a handle covering only the first re-sends the second.
+    val answersLast =
+      input is ContentInput &&
+        input.mixesAnswers &&
+        counter?.sendsAnswersLast(input.content) == true
+    val messages = input.messages(answersLast)
+    for (message in messages) {
+      // Of mixed content, the session stores only the function responses.
+      val storedPart = messages.size == 1 || (message as? ContentInput)?.answersCallsOnly == true
+      unconsumed.keep(message, storedTurn = stored && storedPart)
     }
   }
 
@@ -4038,15 +4045,19 @@ private class UnconsumedInput {
 
 /**
  * This input as the messages a connection sends for it: content that mixes function responses with
- * other parts goes as the responses, then the rest as a user turn.
+ * other parts goes as the responses and the rest as a user turn, the turn first and left open when
+ * [answersLast].
  */
-private fun LiveInput.messages(): List<LiveInput> {
+private fun LiveInput.messages(answersLast: Boolean): List<LiveInput> {
   if (this !is ContentInput || !mixesAnswers) return listOf(this)
   val (answers, rest) = content.parts.partition { it.functionResponse != null }
-  return listOf(
-    ContentInput(content.copy(parts = answers)),
-    ContentInput(content.copy(role = content.role ?: Role.USER, parts = rest)),
-  )
+  val answersInput = ContentInput(content.copy(parts = answers))
+  val turn =
+    ContentInput(
+      content.copy(role = content.role ?: Role.USER, parts = rest),
+      partial = answersLast,
+    )
+  return if (answersLast) listOf(turn, answersInput) else listOf(answersInput, turn)
 }
 
 /** Sends [input] as it was written before, without screening or storing it again. */

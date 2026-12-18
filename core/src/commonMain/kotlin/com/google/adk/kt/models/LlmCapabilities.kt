@@ -35,7 +35,8 @@ import kotlin.jvm.JvmStatic
  *   passes them through.
  * @property liveRealtimeText Whether the model takes typed user text as realtime input. When true,
  *   ADK's Gemini live connections send a complete single-text message that way instead of as client
- *   content, since such a model takes client content only as context.
+ *   content, since such a model takes client content only as context. When false, they send the
+ *   parts beside non-silent function responses first, as an open turn the tool response answers.
  * @property liveMediaByMimeType Whether the model takes audio only as audio and images only as
  *   video. When true, ADK's Gemini live connections route realtime media by MIME type and drop
  *   other media with a warning; when false, each input goes on the audio or video field it was sent

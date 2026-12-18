@@ -52,8 +52,8 @@ interface LiveConnection : AutoCloseable {
    *
    * Implementations reject [content] that breaks [ContentInput]'s rules with
    * [IllegalArgumentException]. An implementation may send the function responses and the other
-   * parts as separate messages, so a retry after a failure between them can send the function
-   * responses again.
+   * parts as separate messages, in either order, so a retry after a failure between them can send
+   * the first message again.
    */
   suspend fun sendContent(content: Content, partial: Boolean = false)
 
