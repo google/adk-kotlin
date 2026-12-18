@@ -30,6 +30,7 @@ import com.google.cloud.storage.StorageException
 import kotlin.time.toKotlinInstant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * An artifact service implementation using Google Cloud Storage (GCS).
@@ -71,8 +72,21 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     "${getBlobPrefix(sessionKey, filename)}$version"
 
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
+    saveArtifact(sessionKey, filename, artifact, emptyMap())
+
+  /**
+   * Stores [customMetadata] as blob metadata, which holds only strings, so a string value is kept
+   * as is and any other value is written as JSON; every value reads back as a string. Keys that ADK
+   * artifact services reserve for their own use, such as `adkDisplayName`, are dropped.
+   */
+  override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int =
     withContext(Dispatchers.IO) {
-      saveArtifactAndReturnBlob(sessionKey, filename, artifact).version
+      saveArtifactAndReturnBlob(sessionKey, filename, artifact, customMetadata).version
     }
 
   override suspend fun saveAndReloadArtifact(
@@ -81,7 +95,7 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     artifact: Part,
   ): Part =
     withContext(Dispatchers.IO) {
-      val savedBlob = saveArtifactAndReturnBlob(sessionKey, filename, artifact).blob
+      val savedBlob = saveArtifactAndReturnBlob(sessionKey, filename, artifact, emptyMap()).blob
       Part(
         fileData =
           FileData(
@@ -98,14 +112,21 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     sessionKey: SessionKey,
     filename: String,
     artifact: Part,
+    customMetadata: Map<String, Any?>,
   ): VersionedBlob {
     requireNotNull(artifact.inlineData) { "Saveable artifact must have inline data." }
     requireNotNull(artifact.inlineData.data) { "Saveable artifact inline data must not be null." }
+    // Converted before any request, so a value with no JSON form costs no round trip.
+    val blobMetadata = toBlobMetadata(customMetadata)
 
     val nextVersion = (listVersionsSync(sessionKey, filename).maxOrNull() ?: -1) + 1
 
     val blobId = BlobId.of(bucketName, getBlobName(sessionKey, filename, nextVersion))
-    val blobInfo = BlobInfo.newBuilder(blobId).setContentType(artifact.inlineData.mimeType).build()
+    val blobInfo =
+      BlobInfo.newBuilder(blobId)
+        .setContentType(artifact.inlineData.mimeType)
+        .setMetadata(blobMetadata)
+        .build()
 
     try {
       return VersionedBlob(
@@ -246,6 +267,14 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
   private fun parseVersion(blobName: String, prefix: String): Int? =
     parseVersionNumber(blobName.removePrefix(prefix))
 
+  /** Returns null rather than an empty map, so a save without metadata sets none on the blob. */
+  private fun toBlobMetadata(customMetadata: Map<String, Any?>): Map<String, String>? =
+    customMetadataToJson(customMetadata.filterKeys { it !in RESERVED_METADATA_KEYS })
+      .mapValues { (_, json) ->
+        if (json is JsonPrimitive && json.isString) json.content else "$json"
+      }
+      .ifEmpty { null }
+
   private fun parseVersionNumber(segment: String): Int? =
     segment.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()
 
@@ -258,6 +287,7 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
           .toInstant()
           .toKotlinInstant(),
       mimeType = contentType,
+      customMetadata = metadata.orEmpty().filterKeys { it !in RESERVED_METADATA_KEYS },
     )
 
   private fun listVersionsSync(sessionKey: SessionKey, filename: String): List<Int> =
@@ -281,3 +311,9 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     }
   }
 }
+
+/**
+ * Blob metadata keys that ADK artifact services write for their own use, not as custom metadata.
+ */
+private val RESERVED_METADATA_KEYS =
+  setOf("adkDisplayName", "adkIsText", "adkFileUri", "adkFileMimeType", "file_uri")
