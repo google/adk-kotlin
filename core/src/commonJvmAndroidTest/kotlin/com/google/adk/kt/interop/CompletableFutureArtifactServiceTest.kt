@@ -221,6 +221,9 @@ class CompletableFutureArtifactServiceTest {
     CompletableFutureArtifactService.of(recorder).use { recorded ->
       CallerTrace.CONTEXT.makeCurrent().use {
         recorded.saveArtifact(key, "report.txt", draft, name).get(5, SECONDS)
+        recorded
+          .saveArtifact(key, "report.txt", draft, mapOf("stage" to "draft"), name)
+          .get(5, SECONDS)
         recorded.saveAndReloadArtifact(key, "report.txt", draft, name).get(5, SECONDS)
         recorded.loadArtifact(key, "report.txt", null, name).get(5, SECONDS)
         recorded.listArtifactKeys(key, name).get(5, SECONDS)
@@ -231,7 +234,7 @@ class CompletableFutureArtifactServiceTest {
       }
     }
 
-    assertThat(recorder.seen).containsExactlyElementsIn(List(8) { "caller/call" })
+    assertThat(recorder.seen).containsExactlyElementsIn(List(9) { "caller/call" })
   }
 
   /** Records the trace value and coroutine name of each call as `trace/name`. */
@@ -251,6 +254,16 @@ class CompletableFutureArtifactServiceTest {
     ): Int {
       record()
       return delegate.saveArtifact(sessionKey, filename, artifact)
+    }
+
+    override suspend fun saveArtifact(
+      sessionKey: SessionKey,
+      filename: String,
+      artifact: Part,
+      customMetadata: Map<String, Any?>,
+    ): Int {
+      record()
+      return delegate.saveArtifact(sessionKey, filename, artifact, customMetadata)
     }
 
     override suspend fun saveAndReloadArtifact(

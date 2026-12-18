@@ -40,6 +40,27 @@ interface ArtifactService {
   suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int
 
   /**
+   * Saves an artifact with [customMetadata], which [listArtifactVersions] reports back as
+   * [ArtifactVersion.customMetadata].
+   *
+   * The default ignores [customMetadata] and saves through the three-argument overload; override it
+   * to store the metadata. A wrapper that delegates with `by` must override both overloads to see
+   * every save.
+   *
+   * @param sessionKey identifies the user and session the operation is scoped to.
+   * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
+   * @param artifact the artifact
+   * @param customMetadata JSON-native values (strings, numbers, booleans, null, lists and maps).
+   * @return the revision ID (version) of the saved artifact.
+   */
+  suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int = saveArtifact(sessionKey, filename, artifact)
+
+  /**
    * Saves an artifact and returns it with fileData if available.
    *
    * @param sessionKey identifies the user and session the operation is scoped to.
