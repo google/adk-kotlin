@@ -1,5 +1,46 @@
 # Changelog
 
+## [2.2.0](https://github.com/google/adk-kotlin/compare/v2.1.0...v2.2.0) (2026-12-18)
+
+
+### Features
+
+* **core:** report artifact version metadata in file and GCS services ([4dbf8ea](https://github.com/google/adk-kotlin/commit/4dbf8eab67c10bce5cd718869ef4f2b1d4c3d8a5))
+* **interop:** expose artifact version metadata to Java ([165ff20](https://github.com/google/adk-kotlin/commit/165ff20e81802f6d722e61e769ba27bb09df6346))
+* **live:** accept text beside a function response on the live queue ([0d670ef](https://github.com/google/adk-kotlin/commit/0d670ef57ace53e343df56ee262c535c74ace344))
+* **live:** expose LiveRequestQueue.isClosed and InvocationContext.liveRequestQueue ([01647af](https://github.com/google/adk-kotlin/commit/01647af3770940be9396cd31617d826e9516eca0))
+* move media a tool returns into function-response parts ([ada6585](https://github.com/google/adk-kotlin/commit/ada658577d9f0ff81ab0e2b7614b0745c2634759))
+* **plugins:** add Plugin.onAgentError ([82bc729](https://github.com/google/adk-kotlin/commit/82bc7294354a216f2949551aa0651e39d2a2bf08))
+* **runners:** limit the session events a run loads with RunConfig.sessionLoadConfig ([2531905](https://github.com/google/adk-kotlin/commit/2531905ffc493af6bfa01596aed4345fcde33dab))
+* send function-response media to Firebase, Spring AI, and LiteRT-LM models ([9547805](https://github.com/google/adk-kotlin/commit/9547805caedd3447bd65e7328c3cded567e8ba1f))
+* **webserver:** add PATCH to update a session's state ([647e30f](https://github.com/google/adk-kotlin/commit/647e30f02242ee58187d1fc9c529e3ffa3262614))
+* **webserver:** serve artifact version metadata ([21dc93d](https://github.com/google/adk-kotlin/commit/21dc93d13cdec353b3fedb1dda645c2db526b583))
+
+
+### Bug Fixes
+
+* **agents:** keep a single-turn agent tool's turn while its caller talks ([608cd68](https://github.com/google/adk-kotlin/commit/608cd68d0244242cd387d4fe336dbd2d3cdb177b))
+* **core:** keep nested artifacts separate in FileArtifactService ([a14aef8](https://github.com/google/adk-kotlin/commit/a14aef8dd589e0c5330f0bde32998d239c186564))
+* **core:** record saveArtifact's returned version during rewind ([c01f77f](https://github.com/google/adk-kotlin/commit/c01f77f5480247e5568a71e94ebc57d64668781f))
+* **core:** support rewind tombstones across artifact services ([86e31b9](https://github.com/google/adk-kotlin/commit/86e31b990cdec68fbad88ae2450bbc11037ded23))
+* **core:** throw on non-404 GCS failures in GcsArtifactService.loadArtifact ([ecdd16c](https://github.com/google/adk-kotlin/commit/ecdd16ce5aedd46d6a08bef0a03713b1844a73f8))
+* **live:** apply GlobalInstructionPlugin to live connections ([2947364](https://github.com/google/adk-kotlin/commit/29473645877b9bbe277c9c12b2b226b3db1ac1dc))
+* **live:** stop defaulting transparent session resumption on Vertex AI reconnects ([352bf96](https://github.com/google/adk-kotlin/commit/352bf96b1fc10af54afafbd1fb15db66212646cf))
+* **live:** treat Gemini names without a version number as current models ([87bee18](https://github.com/google/adk-kotlin/commit/87bee18345ebf0400fa50abf6be84be8dc0c328c))
+* **processor:** handle nested collections and warn on deep Parts ([55584f5](https://github.com/google/adk-kotlin/commit/55584f5054ff0790382b50f1f156acb46d9a92df))
+* **sessions:** reject negative numRecentEvents in GetSessionConfig ([d1525d7](https://github.com/google/adk-kotlin/commit/d1525d7331611a9bc5c497a948f30992189fb304))
+* **webserver:** accept null stateDelta values on /run and /run_sse ([5e7ac49](https://github.com/google/adk-kotlin/commit/5e7ac49f8bbc22af7df954afe0673d4f53b30ab9))
+
+
+### Performance Improvements
+
+* **models:** join streamed string arguments once ([0c6a6ee](https://github.com/google/adk-kotlin/commit/0c6a6eee9e7fb3187336f3232662acc14b4d2318))
+
+
+### Documentation
+
+* **examples:** add android-on-device and live-workflow-java-interop demos ([f7450cd](https://github.com/google/adk-kotlin/commit/f7450cdb5a69b4646a2f42f02efa7528afd668e1))
+
 ## [2.1.0](https://github.com/google/adk-kotlin/compare/v2.0.0...v2.1.0) (2026-12-14)
 
 
