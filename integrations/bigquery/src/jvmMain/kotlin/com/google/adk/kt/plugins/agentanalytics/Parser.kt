@@ -16,6 +16,8 @@
 
 package com.google.adk.kt.plugins.agentanalytics
 
+import com.fasterxml.jackson.core.JsonProcessingException
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -33,11 +35,11 @@ import com.google.adk.kt.plugins.agentanalytics.JsonFormatter.truncate
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import com.google.cloud.storage.StorageException
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.HexFormat
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
@@ -302,12 +304,16 @@ internal class Parser(
 
     val fc = part.functionCall
     if (fc != null) {
-      val partAttributes = mapper.createObjectNode()
-      partAttributes.put("function_name", fc.name)
+      val res = serializePartModel("name" to fc.name, "args" to fc.args, "id" to fc.id)
+      val name = res.node.path("name").asText().ifEmpty { UNKNOWN }
+      val attributes = mapper.createObjectNode()
+      // The name stays beside the call, for readers of rows that hold only the name.
+      attributes.put("function_name", name)
+      attributes.set<JsonNode>("function_call", res.node)
       partNode.put("mime_type", "application/json")
-      partNode.put("text", "Function: ${fc.name}")
-      partNode.put("part_attributes", partAttributes.toString())
-      return ProcessedPart(partNode, summary = null, isTruncated = false)
+      partNode.put("text", "Function: $name")
+      partNode.put("part_attributes", attributes.toString())
+      return ProcessedPart(partNode, summary = null, isTruncated = res.isTruncated)
     }
 
     val functionResponse = part.functionResponse
@@ -492,7 +498,7 @@ internal class Parser(
    *
    * A URI with userinfo is replaced whole. Otherwise key-named path segments and the segment after
    * them, sensitive query values, and credentials that [sanitizeText] finds in any component are
-   * redacted, with percent-escapes decoded once before the key checks.
+   * redacted, with percent-escapes decoded before the key checks.
    */
   private fun sanitizeExternalUri(uri: String): SanitizedText {
     val groups =
@@ -535,21 +541,45 @@ internal class Parser(
     }
   }
 
+  // Splits only on `&` so a `;` inside a value stays with its parameter.
   private fun sanitizeUriQuery(query: String): String =
-    query.split('&').joinToString("&") { pair ->
-      val separator = pair.indexOf('=')
-      val rawKey = if (separator < 0) pair else pair.substring(0, separator)
-      val key = percentDecode(rawKey)
-      if (isSensitiveKey(key)) return@joinToString "$rawKey=$ENCODED_REDACTED"
-      val value = if (separator < 0) "" else percentDecode(pair.substring(separator + 1))
-      val safeKey = redactUriComponent(key)
-      val safeValue = redactUriComponent(value)
-      if (safeKey == key && safeValue == value) {
-        pair
-      } else {
-        "${URLEncoder.encode(safeKey, UTF_8)}=${URLEncoder.encode(safeValue, UTF_8)}"
+    query.split('&').joinToString("&", transform = ::sanitizeQueryParameter)
+
+  // A sensitive name hides its whole value; every key is still scrubbed for inline credentials.
+  private fun sanitizeQueryParameter(parameter: String): String {
+    val separator = parameter.indexOf('=')
+    val rawKey = if (separator < 0) parameter else parameter.substring(0, separator)
+    val safeKey = redactQueryComponent(rawKey)
+    if (separator < 0) return safeKey ?: parameter
+    if (isSensitiveQueryKey(rawKey)) return "${safeKey ?: rawKey}=$ENCODED_REDACTED"
+    val rawValue = parameter.substring(separator + 1)
+    val safeValue = redactQueryComponent(rawValue)
+    // A parameter without a credential keeps its spelling, such as a literal `+`.
+    if (safeKey == null && safeValue == null) return parameter
+    return "${safeKey ?: rawKey}=${safeValue ?: rawValue}"
+  }
+
+  // Returns [raw] redacted and percent-encoded again, or null if it holds no credential.
+  private fun redactQueryComponent(raw: String): String? {
+    val literal = percentDecode(raw)
+    val safeLiteral = redactUriComponent(literal)
+    if ('+' !in raw) return safeLiteral.takeIf { it != literal }?.let(::percentEncode)
+    val form = percentDecode(raw.replace('+', ' '))
+    val safeForm = redactUriComponent(form)
+    val literalChanged = safeLiteral != literal
+    val formChanged = safeForm != form
+    // Keep one reading when only it redacts or both agree; fail closed when they disagree.
+    val chosen =
+      when {
+        !literalChanged && !formChanged -> return null
+        literalChanged && !formChanged -> safeLiteral
+        !literalChanged -> safeForm
+        safeLiteral == safeForm -> safeLiteral
+        isFormEncodedJson(literal, form) -> safeForm
+        else -> REDACTED_TEXT_MESSAGE
       }
-    }
+    return percentEncode(chosen)
+  }
 
   companion object {
     private const val BINARY_DATA_MESSAGE = "[BINARY DATA]"
@@ -563,6 +593,7 @@ internal class Parser(
     private const val NO_SPAN = "no_span"
     private const val UNKNOWN = "unknown"
     private const val REDACTED_URI = "[REDACTED_SENSITIVE_URI]"
+    private const val REDACTED_TEXT_MESSAGE = "[REDACTED_SENSITIVE_TEXT]"
     private const val ENCODED_REDACTED = "%5BREDACTED%5D"
 
     // Text longer than this many UTF-8 bytes is uploaded to Cloud Storage instead of inline.
@@ -592,6 +623,12 @@ internal class Parser(
     private const val QUERY_GROUP = 7
     private const val FRAGMENT_GROUP = 9
 
+    // Parses a run of `%XX` escapes into its bytes.
+    private val PERCENT_ESCAPES: HexFormat = HexFormat.of().withPrefix("%")
+
+    // Reads strict single-document JSON with no trailing tokens.
+    private val JSON_READER = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+
     private fun pathSegment(id: String, fallback: String): String =
       id.replace(UNSAFE_PATH_CHARS, "_").ifEmpty { fallback }
 
@@ -602,13 +639,61 @@ internal class Parser(
       return truncateUtf8Prefix(segment, maxBytes - hash.length) + hash
     }
 
-    // Form decoding, so `+` is a space; a malformed escape leaves the text as it was.
-    private fun percentDecode(text: String): String =
-      try {
-        URLDecoder.decode(text, UTF_8)
-      } catch (_: IllegalArgumentException) {
-        text
+    // Whether a query parameter is named like a credential, however its name is escaped or padded.
+    private fun isSensitiveQueryKey(rawKey: String): Boolean {
+      fun matches(candidate: String): Boolean =
+        isSensitiveKey(
+          decodeAsciiEscapes(percentDecode(candidate)).trim { it.isWhitespace() || it == '\uFEFF' }
+        )
+      return matches(rawKey) || ('+' in rawKey && matches(rawKey.replace('+', ' ')))
+    }
+
+    // Decodes each run of %XX escapes as UTF-8; a `+` and a malformed escape stay as they are.
+    private fun percentDecode(text: String): String {
+      if ('%' !in text) return text
+      return buildString(text.length) {
+        var i = 0
+        while (i < text.length) {
+          var end = i
+          while (isPercentEscape(text, end)) end += 3
+          if (end == i) {
+            append(text[i++])
+          } else {
+            append(PERCENT_ESCAPES.parseHex(text, i, end).toString(UTF_8))
+            i = end
+          }
+        }
       }
+    }
+
+    private fun isPercentEscape(text: String, at: Int): Boolean =
+      at + 2 < text.length &&
+        text[at] == '%' &&
+        HexFormat.isHexDigit(text[at + 1].code) &&
+        HexFormat.isHexDigit(text[at + 2].code)
+
+    // Whether every `+` decoded to a space lies outside JSON strings and [form] parses as JSON.
+    private fun isFormEncodedJson(literal: String, form: String): Boolean {
+      val trimmed = form.trimStart()
+      if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false
+      var inString = false
+      var escaped = false
+      for (i in form.indices) {
+        val c = form[i]
+        if (inString && literal[i] != c) return false
+        when {
+          escaped -> escaped = false
+          inString && c == '\\' -> escaped = true
+          c == '"' -> inString = !inString
+        }
+      }
+      return try {
+        JSON_READER.readTree(form)
+        true
+      } catch (_: JsonProcessingException) {
+        false
+      }
+    }
 
     // Leaves only RFC 3986 unreserved characters literal.
     private fun percentEncode(text: String): String =

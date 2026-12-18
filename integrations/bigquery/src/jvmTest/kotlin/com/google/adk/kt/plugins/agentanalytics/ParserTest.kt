@@ -100,6 +100,12 @@ class ParserTest {
   private fun partAttributes(part: JsonNode): JsonNode =
     JsonFormatter.mapper.readTree(part.get("part_attributes").asText())
 
+  private fun jsonOf(text: String): JsonNode = JsonFormatter.mapper.readTree(text)
+
+  /** Returns the query that a file URI with [query] is logged with. */
+  private fun loggedQuery(query: String): String =
+    fileUriPart("https://example.com/f?$query").get("uri").asText().substringAfter('?')
+
   /** Returns the records the parser logs while [block] runs. */
   private fun logRecordsDuring(block: () -> Unit): List<LogRecord> {
     val records = mutableListOf<LogRecord>()
@@ -218,6 +224,154 @@ class ParserTest {
   }
 
   @Test
+  fun fileUri_semicolonsInQuery_doNotSplitSensitiveValuesAndStillScrubEmbeddedKeys() {
+    val cleanUri = "https://example.com/search?q=foo;bar"
+    val cleanParsed = parse(Part(fileData = FileData(fileUri = cleanUri, mimeType = "text/plain")))
+    assertEquals(cleanUri, cleanParsed.parts.single().get("uri").asText())
+    assertFalse(cleanParsed.isTruncated)
+
+    assertEquals("token=%5BREDACTED%5D", loggedQuery("token=abc;def"))
+    assertEquals("token=%5BREDACTED%5D", loggedQuery("token=secret;api_key=other"))
+    assertEquals("q=api_key%3D%22%5BREDACTED%5D%22", loggedQuery("q=api_key%3D%22abc;def%22"))
+    assertEquals(
+      "foo=1%3Btoken%3D%5BREDACTED%5D&bar=2%3BX-Goog-Signature%3D%5BREDACTED%5D",
+      loggedQuery("foo=1;token=secret&bar=2;X-Goog-Signature=abc"),
+    )
+    assertEquals("foo=1%3BBearer%20%5BREDACTED%5D", loggedQuery("foo=1;Bearer%20secret"))
+    assertEquals("a=1&&b=2%3B%3Btoken%3D%5BREDACTED%5D%3B", loggedQuery("a=1&&b=2;;token=secret;"))
+  }
+
+  @Test
+  fun fileUri_plusInAQueryWithoutCredentials_isKeptAndNotFlagged() {
+    val uri = "https://example.com/search?q=c++&expr=1+2"
+
+    val parsed = parse(Part(fileData = FileData(fileUri = uri, mimeType = "text/html")))
+
+    assertEquals(uri, parsed.parts.single().get("uri").asText())
+    assertFalse(parsed.isTruncated)
+  }
+
+  @Test
+  fun fileUri_redactedQueryValue_isEncodedAgainAsRfc3986() {
+    assertEquals(
+      "q=a%20b%2Ac~d%20Bearer%20%5BREDACTED%5D",
+      loggedQuery("q=a%20b*c~d%20Bearer%20fake-token"),
+    )
+  }
+
+  @Test
+  fun fileUri_escapedOrPaddedSensitiveQueryKey_isRedacted() {
+    for (key in
+      listOf(
+        "access%255Ftoken",
+        "%20token",
+        "+token",
+        "token%20",
+        "token+",
+        "%C2%A0token",
+        "%EF%BB%BFtoken",
+        "token%EF%BB%BF",
+      )) {
+      assertEquals("$key=%5BREDACTED%5D&page=2", loggedQuery("$key=secret&page=2"), key)
+    }
+    assertEquals(
+      "%20temp%3ABearer%20%5BREDACTED%5D=%5BREDACTED%5D",
+      loggedQuery("%20temp:Bearer%20secret=1"),
+    )
+    assertEquals(
+      "%20temp%3ABearer%20%5BREDACTED%5D=%5BREDACTED%5D",
+      loggedQuery("+temp:Bearer+secret=1"),
+    )
+    // Inline credentials inside non-sensitive query keys are still redacted.
+    assertEquals("Bearer%20%5BREDACTED%5D=1", loggedQuery("Bearer%20secret=1"))
+    // Non-sensitive compound keys keep their values unchanged.
+    for (query in
+      listOf("page.token=1", "q.sig=1", "foo+token=1", "foo-token=1", "filter[token]=1")) {
+      assertEquals(query, loggedQuery(query), query)
+    }
+  }
+
+  @Test
+  fun fileUri_plusInQueryValueWithCredentials_redactsOrFailsClosed() {
+    // Only form reading redacts (`+` acts as a space).
+    assertEquals("q=Bearer%20%5BREDACTED%5D", loggedQuery("q=Bearer+fake-token"))
+    assertEquals("q=Bearer%20%5BREDACTED%5D", loggedQuery("q=Bearer+abc%2Bdef"))
+    // Only literal reading redacts (`+` keeps the Base64 Basic credential intact).
+    assertEquals("q=Basic%20%5BREDACTED%5D", loggedQuery("q=Basic%20YWI+OmFi"))
+    // Both readings redact to the exact same text.
+    assertEquals("q=Authorization%3A%20%5BREDACTED%5D", loggedQuery("q=Authorization%3A%20abc+def"))
+    // Both readings redact differently, so the component fails closed.
+    for (query in
+      listOf(
+        "q=Bearer%20abc+def",
+        "q=1+1%20Bearer%20fake-token",
+        "q=%22api_key%22%3A%22x%22+Bearer+s",
+        "q=Bearer%20abc+def%20Bearer+xyz",
+        "q=Bearer%20abc+def%201%2B1%20Bearer+xyz",
+        "q=Bearer%20tok1+Bearer%20secret",
+        "q=Bearer%20tok1+api_key%3A%20fake",
+        "q=%7B%22note%22%3A+%22Bearer%20abc+def%22%7D",
+        "q=%7B%22a%22%3A+%22b%5C%22%20Bearer%20abc+def%22%7D",
+        "q=%7B%22token%22%3A+%22x%22%7D+Bearer+secret",
+      )) {
+      assertEquals("q=%5BREDACTED_SENSITIVE_TEXT%5D", loggedQuery(query), query)
+    }
+    // Form-encoded JSON array with `+` only in structural whitespace keeps structured redaction.
+    assertEquals(
+      "q=%5B%7B%22token%22%3A%22%5BREDACTED%5D%22%7D%5D",
+      loggedQuery("q=%5B%7B%22token%22%3A+%22ya29.X%22%7D%5D"),
+    )
+  }
+
+  @Test
+  fun fileUri_invalidUtf8EscapesInAQuery_areKeptOrRedactedWithoutError() {
+    val cleanUri = "https://example.com/f?q=%FF%FE"
+    val parsed = parse(Part(fileData = FileData(fileUri = cleanUri, mimeType = "text/plain")))
+    assertEquals(cleanUri, parsed.parts.single().get("uri").asText())
+    assertFalse(parsed.isTruncated)
+
+    assertEquals(
+      "q=%EF%BF%BD%EF%BF%BD%20Bearer%20%5BREDACTED%5D",
+      loggedQuery("q=%FF%FE%20Bearer%20secret"),
+    )
+  }
+
+  @Test
+  fun fileUri_malformedEscapeInAQuery_isKeptWhileTheOthersAreDecoded() {
+    assertEquals(
+      "q=100%GG&p=Bearer%20%5BREDACTED%5D",
+      loggedQuery("q=100%GG&p=Bearer%20fake-token"),
+    )
+    assertEquals(
+      "q=100%25ZZ%20Bearer%20%5BREDACTED%5D",
+      loggedQuery("q=100%ZZ%20Bearer%20fake-token"),
+    )
+    assertEquals("q=Bearer%20%5BREDACTED%5D%20100%25", loggedQuery("q=Bearer%20fake-token%20100%"))
+    assertEquals("q=Bearer%20%5BREDACTED%5D%20%252", loggedQuery("q=Bearer%20fake-token%20%2"))
+  }
+
+  @Test
+  fun fileUri_valuelessQueryParameters_gainNoEqualsSign() {
+    assertEquals("Bearer%20%5BREDACTED%5D&page=2", loggedQuery("Bearer%20fake-token&page=2"))
+    assertEquals("token%3D%5BREDACTED%5D", loggedQuery("token%3Dsecret"))
+    assertEquals("%20temp%3ABearer%20%5BREDACTED%5D", loggedQuery("%20temp:Bearer%20secret"))
+    for (query in listOf("what+is+a+token", "top%20secret", "a+token", "search+the+password")) {
+      val uri = "https://example.com/f?$query"
+      val parsed = parse(Part(fileData = FileData(fileUri = uri, mimeType = "text/plain")))
+      assertEquals(uri, parsed.parts.single().get("uri").asText(), query)
+      assertFalse(parsed.isTruncated, query)
+    }
+  }
+
+  @Test
+  fun fileUri_multibyteEscapesInARedactedQueryValue_areKept() {
+    assertEquals(
+      "q=caf%C3%A9%20%E4%B8%96%20Bearer%20%5BREDACTED%5D",
+      loggedQuery("q=caf%C3%A9%20%E4%B8%96%20Bearer%20fake-token"),
+    )
+  }
+
+  @Test
   fun textPart_overBudget_isTruncatedAndFlagged() {
     val parsed = parse(Part(text = "a".repeat(50)), maxLength = 20)
 
@@ -251,17 +405,82 @@ class ParserTest {
   }
 
   @Test
-  fun functionCallPart_recordsTheFunctionName() {
-    val part =
+  fun functionCallPart_recordsTheFunctionNameAndTheCall() {
+    val parsed =
       parse(
-          Part(functionCall = FunctionCall(name = "get_weather", args = mapOf("city" to "Paris")))
-        )
-        .parts
-        .single()
+        Part(functionCall = FunctionCall(name = "get_weather", args = mapOf("city" to "Paris")))
+      )
 
+    val part = parsed.parts.single()
     assertEquals("Function: get_weather", part.get("text").asText())
     assertEquals("application/json", part.get("mime_type").asText())
-    assertEquals("get_weather", partAttributes(part).get("function_name").asText())
+    assertEquals(
+      jsonOf(
+        """{"function_name":"get_weather",""" +
+          """"function_call":{"name":"get_weather","args":{"city":"Paris"}}}"""
+      ),
+      partAttributes(part),
+    )
+    assertEquals("", parsed.content.get("text_summary").asText())
+    assertFalse(parsed.isTruncated)
+  }
+
+  @Test
+  fun functionCallPart_withAnId_recordsIt() {
+    val part =
+      parse(Part(functionCall = FunctionCall(name = "get_weather", id = "call-1"))).parts.single()
+
+    assertEquals(
+      jsonOf("""{"name":"get_weather","args":{},"id":"call-1"}"""),
+      partAttributes(part).get("function_call"),
+    )
+  }
+
+  @Test
+  fun functionCallPart_sensitiveKeyInArguments_isRedactedWithoutSettingTruncated() {
+    val args = mapOf("city" to "Paris", "api_key" to "k-123")
+
+    val parsed = parse(Part(functionCall = FunctionCall(name = "lookup", args = args)))
+
+    assertEquals(
+      jsonOf("""{"city":"Paris","api_key":"[REDACTED]"}"""),
+      partAttributes(parsed.parts.single()).at("/function_call/args"),
+    )
+    assertFalse(parsed.isTruncated)
+  }
+
+  @Test
+  fun functionCallPart_inlineCredentialsInArguments_areRedactedAndFlagged() {
+    val args = mapOf("city" to "Paris", "note" to "access%5Ftoken=ya29.SECRET")
+
+    val parsed = parse(Part(functionCall = FunctionCall(name = "lookup", args = args)))
+
+    assertEquals(
+      jsonOf("""{"city":"Paris","note":"[REDACTED_SENSITIVE_TEXT]"}"""),
+      partAttributes(parsed.parts.single()).at("/function_call/args"),
+    )
+    assertTrue(parsed.isTruncated)
+  }
+
+  @Test
+  fun functionCallPart_overBudgetArgument_isTruncatedAndFlagged() {
+    val call = FunctionCall(name = "echo", args = mapOf("text" to "a".repeat(50)))
+
+    val parsed = parse(Part(functionCall = call), maxLength = 20)
+
+    assertEquals(
+      "aaaaaa...[TRUNCATED]",
+      partAttributes(parsed.parts.single()).at("/function_call/args/text").asText(),
+    )
+    assertTrue(parsed.isTruncated)
+  }
+
+  @Test
+  fun functionCallPart_withoutAName_isLoggedAsUnknown() {
+    val part = parse(Part(functionCall = FunctionCall(name = ""))).parts.single()
+
+    assertEquals("Function: unknown", part.get("text").asText())
+    assertEquals("unknown", partAttributes(part).get("function_name").asText())
   }
 
   @Test

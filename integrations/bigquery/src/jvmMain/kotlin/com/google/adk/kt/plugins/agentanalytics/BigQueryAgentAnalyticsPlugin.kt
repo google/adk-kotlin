@@ -219,11 +219,7 @@ internal constructor(
     guarded("beforeRun") {
       val job = currentCoroutineContext()[Job]
       traceManager.openInvocation(invocationContext, job)
-      logEvent(
-        EventType.INVOCATION_STARTING,
-        invocationContext,
-        mapOf("message" to "Invocation started"),
-      )
+      logEvent(EventType.INVOCATION_STARTING, invocationContext)
     }
     return CallbackChoice.Continue(Unit)
   }
@@ -356,7 +352,6 @@ internal constructor(
         logEvent(
           eventType = EventType.INVOCATION_COMPLETED,
           invocationContext = invocationContext,
-          content = mapOf("message" to "Invocation completed"),
           eventData = closeSpan(invocationContext, TraceManager.INVOCATION_KIND),
         )
       }

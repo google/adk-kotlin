@@ -170,6 +170,7 @@ class BigQueryAgentAnalyticsPluginTest {
     assertEquals("test_user_id", row["user_id"])
     assertEquals("test-invocation-id", row["invocation_id"])
     assertEquals("OK", row["status"])
+    assertNull(row["content"])
   }
 
   @Test
@@ -211,6 +212,7 @@ class BigQueryAgentAnalyticsPluginTest {
     assertEquals("test_agent", row["agent"])
     assertEquals("test_user_id", row["user_id"])
     assertEquals("test-invocation-id", row["invocation_id"])
+    assertNull(row["content"])
   }
 
   @Test
@@ -259,6 +261,33 @@ class BigQueryAgentAnalyticsPluginTest {
     assertEquals(emptyList<Any>(), response["content_parts"])
     assertEquals(30, contentOf(response).at("/usage/total").asInt())
     assertEquals(request["span_id"], response["span_id"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun beforeModel_logsStructuredFunctionCallArgumentsInContentParts(): Unit = runBlocking {
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    val call = FunctionCall(name = "get_weather", args = mapOf("city" to "Paris"), id = "call-1")
+    val earlierReply =
+      Content(role = "model", parts = listOf(Part(text = "One moment."), Part(functionCall = call)))
+    val llmRequest = LlmRequest(contents = listOf(userText("Weather in Paris?"), earlierReply))
+
+    plugin.beforeModel(callbackContext, llmRequest)
+
+    val request = capturedRows().ofType("LLM_REQUEST")
+    fun tree(json: String): JsonNode = JsonFormatter.mapper.readTree(json)
+    @Suppress("UNCHECKED_CAST") val parts = request["content_parts"] as List<Map<String, Any?>>
+    assertEquals(
+      listOf(
+        tree("{}"),
+        tree("{}"),
+        tree(
+          """{"function_name":"get_weather","function_call":""" +
+            """{"name":"get_weather","args":{"city":"Paris"},"id":"call-1"}}"""
+        ),
+      ),
+      parts.map { tree(it["part_attributes"] as String) },
+    )
   }
 
   @Test
