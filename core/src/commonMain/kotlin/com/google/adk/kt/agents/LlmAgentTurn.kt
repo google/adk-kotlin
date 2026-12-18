@@ -75,6 +75,7 @@ import com.google.adk.kt.tools.createGoogleSearchAgent
 import com.google.adk.kt.tools.createVertexAiSearchAgent
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -3180,27 +3181,13 @@ internal class LlmAgentTurn(
     val hasHandover = calls.any { it.name in tools && it.name in TURN_STEERING_TOOL_NAMES }
     val (background, functionCalls) =
       calls.partition { liveTools != null && runsInBackground(tools[it.name], hasHandover) }
+    // A stop and the background calls after it start once the turn's streams exist, in order.
+    val firstStop = background.indexOfFirst { it.name in STOP_STREAMING_ARGS }
+    val deferred =
+      if (firstStop < 0 || functionCalls.isEmpty()) emptyList() else background.drop(firstStop)
     val liveSessionId = actionEvent.liveSessionId
     val sequential = context.runConfig?.toolExecutionMode == ToolExecutionMode.SEQUENTIAL
-    if (liveTools != null && background.isNotEmpty()) {
-      for (call in background) {
-        val tool = tools.getValue(call.name)
-        val errorEvent = createModelResponseEvent().copy(liveSessionId = liveSessionId)
-        // Every live call has an id: the turn fills in a missing one before any tool runs.
-        val callId = checkNotNull(call.id) { "A live tool call has no id." }
-        turnCallIds.mutate { ids -> ids + callId }
-        liveTools.runInBackground(
-          tool,
-          callId,
-          errorEvent,
-          sequential = sequential && !isNonBlocking(tool),
-        ) {
-          context
-            .executeSingleFunctionCall(call, tools, toolRunner = liveTools::run)
-            ?.copy(liveSessionId = liveSessionId)
-        }
-      }
-    }
+    launchInBackground(background.dropLast(deferred.size), tools, liveSessionId, sequential)
     val functionResponseEvent =
       functionCalls
         .takeIf { it.isNotEmpty() }
@@ -3224,6 +3211,8 @@ internal class LlmAgentTurn(
             )
           } finally {
             runningTurnCalls = false
+            // Started even if a turn call throws, pauses or is cancelled, as they were before.
+            launchInBackground(deferred, tools, liveSessionId, sequential)
           }
         }
         // A live answer names the session its call came from, as in ADK Python.
@@ -3251,6 +3240,33 @@ internal class LlmAgentTurn(
       }
     }
     return functionResponseEvent
+  }
+
+  /** Starts [calls] in the background of a live run; their answers name [liveSessionId]. */
+  private fun launchInBackground(
+    calls: List<FunctionCall>,
+    tools: Map<String, BaseTool>,
+    liveSessionId: String?,
+    sequential: Boolean,
+  ) {
+    val liveTools = liveTools ?: return
+    for (call in calls) {
+      val tool = tools.getValue(call.name)
+      val errorEvent = createModelResponseEvent().copy(liveSessionId = liveSessionId)
+      // Every live call has an id: the turn fills in a missing one before any tool runs.
+      val callId = checkNotNull(call.id) { "A live tool call has no id." }
+      turnCallIds.mutate { ids -> ids + callId }
+      liveTools.runInBackground(
+        tool,
+        callId,
+        errorEvent,
+        sequential = sequential && !isNonBlocking(tool),
+      ) {
+        context
+          .executeSingleFunctionCall(call, tools, toolRunner = liveTools::run)
+          ?.copy(liveSessionId = liveSessionId)
+      }
+    }
   }
 
   // Pauses while any long-running call remains unanswered, mirroring Python decide_resume.
