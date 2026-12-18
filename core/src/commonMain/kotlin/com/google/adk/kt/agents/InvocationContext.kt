@@ -56,6 +56,7 @@ import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.EventSink
 import com.google.adk.kt.workflow.Node
 import kotlin.concurrent.atomics.AtomicInt
@@ -386,10 +387,10 @@ data class InvocationContext(
    * session service each step, matching Python, Java, and Go ADK.
    *
    * @param currentInvocation Whether to filter the events by the current invocation.
-   * @param currentBranch Whether to filter the events by the current branch. The rule is
-   *   author-asymmetric: a user event matches this branch, a descendant sub-branch, or no branch,
-   *   and one carrying function responses must also answer a call issued on this branch or below,
-   *   while every other event must sit on exactly this branch.
+   * @param currentBranch Whether to filter the events by the current branch. User events match this
+   *   branch, a descendant sub-branch, or no branch; one carrying function responses must answer a
+   *   call on this branch or below, and may then sit on an ancestor branch too. Every other event
+   *   must sit on exactly this branch.
    * @return A list of events from the current session.
    */
   // suspend kept for the ReadonlyContext.getEvents contract; the read never suspends.
@@ -420,9 +421,9 @@ data class InvocationContext(
    * Returns whether [event] belongs to the branch this invocation is running on.
    *
    * A user event matches this branch, a descendant sub-branch, or no branch at all; one carrying
-   * function responses must additionally answer a call issued on this branch or below, which is
-   * what stops a reply leaking in from a parallel tree. Any other event must sit on exactly this
-   * branch, so a descendant's own events stay hidden.
+   * function responses must additionally answer a call issued on this branch or below, which stops
+   * a reply leaking in from a parallel tree, and may then sit on an ancestor branch too. Any other
+   * event must sit on exactly this branch, so a descendant's own events stay hidden.
    */
   private fun isOnCurrentBranch(
     event: Event,
@@ -435,8 +436,10 @@ data class InvocationContext(
     }
     if (!scopeBranch.isNullOrEmpty()) {
       val responseIds = event.functionResponses().mapNotNull { it.id }.toSet()
-      if (responseIds.isNotEmpty() && responseIds.none { it in branchCallIds }) {
-        return false
+      if (responseIds.isNotEmpty()) {
+        if (responseIds.none { it in branchCallIds }) return false
+        // A reply takes its first answer's branch, which may be a caller's above this one.
+        if (!eventBranch.isNullOrEmpty() && scopeBranch.startsWith("$eventBranch.")) return true
       }
     }
     return eventBranch == null ||
@@ -495,32 +498,53 @@ data class InvocationContext(
   }
 
   /**
-   * Returns whether any long-running call this invocation paused on remains unanswered, scanning
-   * all events in the current invocation and branch including the last. Including the last event is
-   * intentional and load-bearing: it lets a resume catch a last-event long-running call before the
-   * replay path would re-run it, and keeps partially answered parallel calls waiting while a fully
-   * answered set resumes.
+   * Returns whether this branch's pausing events still wait on a long-running call, or on a call
+   * whose tool still waits below this branch, scanning the current invocation including the last.
+   * Including the last event is deliberate: it lets a resume catch a last-event long-running call
+   * before the replay path would re-run it, and keeps partially answered parallel calls waiting
+   * while a fully answered set resumes.
    */
   internal suspend fun hasUnansweredPausedCall(): Boolean {
     val events = getEvents(currentInvocation = true, currentBranch = true)
-    if (events.isEmpty()) return false
+    val pauses = events.filter { shouldPauseInvocation(it) }
+    if (pauses.isEmpty()) return false
+    val invocationEvents = getEvents(currentInvocation = true)
+    val answered = answeredCallIds(events)
+    // A tool below this branch that still waits on a long-running call keeps its own call open.
+    val waitingCallIds =
+      runIdsBelow(
+        invocationEvents.filter { event -> event.longRunningToolIds.any { it !in answered } }
+      )
     val awaited = mutableSetOf<String>()
-    for (event in events) {
-      if (!shouldPauseInvocation(event)) continue
-      for (call in event.functionCalls()) {
-        call.id?.let { awaited.add(it) }
-      }
+    for (event in pauses) {
       awaited.addAll(event.longRunningToolIds)
-    }
-    if (awaited.isEmpty()) return false
-    val answered = mutableSetOf<String>()
-    for (event in events) {
-      for (response in event.functionResponses()) {
-        response.id?.let { answered.add(it) }
+      // Of the other calls, wait only for those whose tool still waits; the rest run again.
+      event.functionCalls().mapNotNullTo(awaited) { call ->
+        call.id?.takeIf { it in waitingCallIds }
       }
     }
     return !answered.containsAll(awaited)
   }
+
+  /**
+   * Returns the ids of the calls whose sub-branches below this one hold a call that [answeredIds]
+   * answer. A sub-branch is named after the call that opened it, so replaying that call resumes its
+   * tool with those answers.
+   */
+  internal suspend fun toolCallsWithAnswersBelow(answeredIds: Set<String>): Set<String> {
+    if (answeredIds.isEmpty()) return emptySet()
+    return runIdsBelow(
+      getEvents(currentInvocation = true).filter { event ->
+        event.functionCalls().any { it.id in answeredIds }
+      }
+    )
+  }
+
+  /** Returns the run ids of the branches below this one that [events] sit on. */
+  private fun runIdsBelow(events: List<Event>): Set<String> =
+    events.flatMapTo(mutableSetOf()) { event ->
+      BranchPath.segmentsBelow(event.branch, branch).flatMap { BranchPath.runIds(it) }
+    }
 
   /**
    * Processes a list of function calls by executing them efficiently and safely.

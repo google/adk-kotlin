@@ -81,6 +81,9 @@ private class ModeScriptedModel(
       .orEmpty()
       .flatMap { it.functionDeclarations.orEmpty() }
       .map { it.name }
+
+  fun lastResponseNames(): List<String> =
+    requests.last().contents.flatMap { it.parts }.mapNotNull { it.functionResponse?.name }
 }
 
 /** Records the input it receives and emits it back as its output. */
@@ -1810,6 +1813,338 @@ class LlmAgentModeTest {
         .flatMap { it.parts }
         .mapNotNull { it.functionResponse?.name }
     assertTrue("lookup" in answered && "helper" in answered, "$answered")
+  }
+
+  @Test
+  fun singleTurnTool_helperPausedBesideItsParentsLongRunningCall_resumesOnceBothAreAnswered() =
+    runBlocking {
+      // Arrange: one turn calls `lookup`, the helper, which pauses on an approval, and the parent's
+      // own long-running `confirm`. The replies answer both, in either order or one at a time.
+      val cases =
+        listOf(
+          false to listOf(listOf("approve", "confirm")),
+          false to listOf(listOf("confirm", "approve")),
+          true to listOf(listOf("approve", "confirm")),
+          true to listOf(listOf("confirm", "approve")),
+          true to listOf(listOf("approve"), listOf("confirm")),
+          true to listOf(listOf("confirm"), listOf("approve")),
+        )
+      for ((resumable, replies) in cases) {
+        val lookup = DummyTool("lookup", onRun = { _, _ -> mapOf("ok" to true) })
+        val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+        val confirm = DummyTool("confirm", isLongRunning = true, onRun = { _, _ -> Unit })
+        val helperModel = ModeScriptedModel(call("approve", emptyMap()), text("approved"))
+        val helper =
+          LlmAgent(
+            "helper",
+            helperModel,
+            description = "A helper.",
+            tools = listOf(approve),
+            mode = AgentMode.SINGLE_TURN,
+          )
+        val allCalls =
+          calls(
+            "lookup" to emptyMap(),
+            "helper" to mapOf("request" to "hi"),
+            "confirm" to emptyMap(),
+          )
+        val rootModel = ModeScriptedModel(allCalls, text("all done"))
+        val runner =
+          runnerFor(
+            coordinator(rootModel, listOf(helper), tools = listOf(lookup, confirm)),
+            resumable = resumable,
+          )
+        val callIds =
+          runner.send("go").flatMap { it.functionCalls() }.associate { it.name to it.id }
+
+        // Act
+        for ((index, names) in replies.withIndex()) {
+          val answers = names.map { name ->
+            Part(functionResponse = FunctionResponse(id = callIds[name], name = name))
+          }
+          val unused = runner.runAsync("u", "s", newMessage = Content(Role.USER, answers)).toList()
+          // Until both calls have answers, the helper and its parent keep waiting.
+          if (index < replies.lastIndex) {
+            val requests = listOf(helperModel.requests.size, rootModel.requests.size)
+            assertEquals(listOf(1, 1), requests, "$resumable $names")
+          }
+        }
+
+        // Assert: the helper resumes with its answer, and its parent reads every result.
+        val case = "resumable=$resumable replies=$replies"
+        val helperAnswers = helperModel.lastResponseNames()
+        assertEquals(listOf("approve"), helperAnswers, case)
+        val rootAnswers = rootModel.lastResponseNames()
+        assertEquals(setOf("lookup", "helper", "confirm"), rootAnswers.toSet(), case)
+      }
+    }
+
+  @Test
+  fun singleTurnTool_helperPausedOnTwoApprovals_waitsForBothBeforeResuming() = runBlocking {
+    // Arrange: the helper pauses on two approvals beside `lookup` and the parent's own `confirm`.
+    var lookupRuns = 0
+    val lookup = DummyTool("lookup", onRun = { _, _ -> mapOf("runs" to ++lookupRuns) })
+    val approvals = listOf("approve", "approve2")
+    val approveTools = approvals.map {
+      DummyTool(it, isLongRunning = true, onRun = { _, _ -> Unit })
+    }
+    val confirm = DummyTool("confirm", isLongRunning = true, onRun = { _, _ -> Unit })
+    val helperModel =
+      ModeScriptedModel(calls("approve" to emptyMap(), "approve2" to emptyMap()), text("approved"))
+    val helper =
+      LlmAgent(
+        "helper",
+        helperModel,
+        description = "A helper.",
+        tools = approveTools,
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val rootModel =
+      ModeScriptedModel(
+        calls(
+          "lookup" to emptyMap(),
+          "helper" to mapOf("request" to "hi"),
+          "confirm" to emptyMap(),
+        ),
+        text("all done"),
+      )
+    val runner =
+      runnerFor(
+        coordinator(rootModel, listOf(helper), tools = listOf(lookup, confirm)),
+        resumable = true,
+      )
+    val callIds = runner.send("go").flatMap { it.functionCalls() }.associate { it.name to it.id }
+    val runsWhilePaused = lookupRuns
+    suspend fun reply(vararg names: String) {
+      val answers = names.map { name ->
+        Part(functionResponse = FunctionResponse(id = callIds[name], name = name))
+      }
+      val unused = runner.runAsync("u", "s", newMessage = Content(Role.USER, answers)).toList()
+    }
+
+    // Act
+    reply("confirm", "approve")
+    val runsAfterFirstReply = lookupRuns
+    val requestsAfterFirstReply = listOf(helperModel.requests.size, rootModel.requests.size)
+    reply("approve2")
+
+    // Assert: one open approval keeps everything paused; the second resumes the helper.
+    assertEquals(runsWhilePaused, runsAfterFirstReply)
+    assertEquals(listOf(1, 1), requestsAfterFirstReply)
+    val helperAnswers = helperModel.lastResponseNames()
+    assertEquals(approvals.toSet(), helperAnswers.toSet())
+    val rootAnswers = rootModel.lastResponseNames()
+    assertEquals(setOf("lookup", "helper", "confirm"), rootAnswers.toSet())
+  }
+
+  @Test
+  fun singleTurnTool_helperWithAnApprovalLeft_keepsItsResumableParentWaiting() = runBlocking {
+    // Arrange: the helper pauses on two approvals; its parent has no long-running call of its own.
+    val approvals = listOf("approve", "approve2")
+    val helperModel =
+      ModeScriptedModel(calls("approve" to emptyMap(), "approve2" to emptyMap()), text("approved"))
+    val helper =
+      LlmAgent(
+        "helper",
+        helperModel,
+        description = "A helper.",
+        tools = approvals.map { DummyTool(it, isLongRunning = true, onRun = { _, _ -> Unit }) },
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val rootModel = ModeScriptedModel(call("helper", mapOf("request" to "hi")), text("all done"))
+    val runner = runnerFor(coordinator(rootModel, listOf(helper)), resumable = true)
+    val callIds = runner.send("go").flatMap { it.functionCalls() }.associate { it.name to it.id }
+    val answer =
+      Part(functionResponse = FunctionResponse(id = callIds["approve"], name = "approve"))
+
+    // Act
+    val unused = runner.runAsync("u", "s", newMessage = Content(Role.USER, listOf(answer))).toList()
+
+    // Assert: the parent does not answer while its helper still waits for `approve2`.
+    assertEquals(1, rootModel.requests.size)
+  }
+
+  @Test
+  fun singleTurnTool_helperThatFinished_isNotReplayedByALaterReply() = runBlocking {
+    // Arrange: the helper pauses, resumes and finishes; the parent then pauses on `confirm`.
+    val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+    val confirm = DummyTool("confirm", isLongRunning = true, onRun = { _, _ -> Unit })
+    val helperModel = ModeScriptedModel(call("approve", emptyMap()), text("approved"))
+    val helper =
+      LlmAgent(
+        "helper",
+        helperModel,
+        description = "A helper.",
+        tools = listOf(approve),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val rootModel =
+      ModeScriptedModel(
+        call("helper", mapOf("request" to "hi")),
+        call("confirm", emptyMap()),
+        text("all done"),
+      )
+    val runner =
+      runnerFor(coordinator(rootModel, listOf(helper), tools = listOf(confirm)), resumable = true)
+    suspend fun answer(events: List<Event>, name: String): List<Event> {
+      val id = events.flatMap { it.functionCalls() }.single { it.name == name }.id
+      val part = Part(functionResponse = FunctionResponse(id = id, name = name))
+      return runner.runAsync("u", "s", newMessage = Content(Role.USER, listOf(part))).toList()
+    }
+    val afterApproval = answer(runner.send("go"), "approve")
+    val helperRequests = helperModel.requests.size
+
+    // Act
+    val unused = answer(afterApproval, "confirm")
+
+    // Assert: the finished helper's call keeps its answer, so the helper does not run again.
+    assertEquals(2, helperRequests)
+    assertEquals(helperRequests, helperModel.requests.size)
+    assertEquals(3, rootModel.requests.size)
+  }
+
+  @Test
+  fun singleTurnTool_finishedHelperCutOffByAPausedSibling_runsAgainOnResume() = runBlocking {
+    // Arrange: `quick` finishes but loses its result when `helper` pauses beside `confirm`.
+    val quickModel = ModeScriptedModel(text("quick done"))
+    val quick =
+      LlmAgent("quick", quickModel, description = "A quick helper.", mode = AgentMode.SINGLE_TURN)
+    val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+    val confirm = DummyTool("confirm", isLongRunning = true, onRun = { _, _ -> Unit })
+    val helperModel = ModeScriptedModel(call("approve", emptyMap()), text("approved"))
+    val helper =
+      LlmAgent(
+        "helper",
+        helperModel,
+        description = "A helper.",
+        tools = listOf(approve),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val rootModel =
+      ModeScriptedModel(
+        calls(
+          "quick" to mapOf("request" to "hi"),
+          "helper" to mapOf("request" to "hi"),
+          "confirm" to emptyMap(),
+        ),
+        text("all done"),
+      )
+    val runner =
+      runnerFor(
+        coordinator(rootModel, listOf(quick, helper), tools = listOf(confirm)),
+        resumable = true,
+      )
+    val callIds = runner.send("go").flatMap { it.functionCalls() }.associate { it.name to it.id }
+    val answers =
+      listOf("approve", "confirm").map { name ->
+        Part(functionResponse = FunctionResponse(id = callIds[name], name = name))
+      }
+
+    // Act
+    val unused = runner.runAsync("u", "s", newMessage = Content(Role.USER, answers)).toList()
+
+    // Assert: the parent does not wait on `quick`, whose sub-branch needs no answer.
+    val rootAnswers = rootModel.lastResponseNames()
+    assertEquals(setOf("quick", "helper", "confirm"), rootAnswers.toSet())
+  }
+
+  @Test
+  fun singleTurnTool_helperWithAnApprovalLeft_isNotReplayedByItsParentsOwnAnswer() = runBlocking {
+    // Arrange: without resumability, `approve` replays the helper, which then pauses on `approve2`.
+    val tools =
+      listOf("approve", "approve2", "confirm").associateWith {
+        DummyTool(it, isLongRunning = true, onRun = { _, _ -> Unit })
+      }
+    val helperModel =
+      ModeScriptedModel(call("approve", emptyMap()), call("approve2", emptyMap()), text("done"))
+    val helper =
+      LlmAgent(
+        "helper",
+        helperModel,
+        description = "A helper.",
+        tools = listOf(tools.getValue("approve"), tools.getValue("approve2")),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val rootModel =
+      ModeScriptedModel(
+        calls("helper" to mapOf("request" to "hi"), "confirm" to emptyMap()),
+        text("all done"),
+      )
+    val runner =
+      runnerFor(
+        coordinator(rootModel, listOf(helper), tools = listOf(tools.getValue("confirm"))),
+        resumable = false,
+      )
+    val issued = runner.send("go").flatMap { it.functionCalls() }.associate { it.name to it.id }
+    suspend fun reply(name: String) {
+      val part = Part(functionResponse = FunctionResponse(id = issued[name], name = name))
+      val unused = runner.runAsync("u", "s", newMessage = Content(Role.USER, listOf(part))).toList()
+    }
+    reply("approve")
+    val helperRequests = helperModel.requests.size
+
+    // Act
+    reply("confirm")
+
+    // Assert: an earlier answer below the helper does not replay it while `approve2` is open.
+    assertEquals(2, helperRequests)
+    assertEquals(helperRequests, helperModel.requests.size)
+  }
+
+  @Test
+  fun singleTurnTool_helperPausedInsideASingleTurnCaller_resumesWithItsAnswer() = runBlocking {
+    // Arrange: the root calls `outer`, which calls the helper and its own long-running `confirm`;
+    // the helper pauses on an approval. One reply answers both, in either order.
+    for (resumable in listOf(false, true)) {
+      for (order in listOf(listOf("confirm", "approve"), listOf("approve", "confirm"))) {
+        val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+        val confirm = DummyTool("confirm", isLongRunning = true, onRun = { _, _ -> Unit })
+        val helper =
+          LlmAgent(
+            "helper",
+            ModeScriptedModel(call("approve", emptyMap()), text("approved")),
+            description = "A helper.",
+            tools = listOf(approve),
+            mode = AgentMode.SINGLE_TURN,
+          )
+        val outerModel =
+          ModeScriptedModel(
+            calls("helper" to mapOf("request" to "hi"), "confirm" to emptyMap()),
+            text("outer done"),
+          )
+        val outer =
+          LlmAgent(
+            "outer",
+            outerModel,
+            description = "An outer agent.",
+            tools = listOf(confirm),
+            subAgents = listOf(helper),
+            mode = AgentMode.SINGLE_TURN,
+          )
+        val rootModel = ModeScriptedModel(call("outer", mapOf("request" to "go")), text("all done"))
+        val runner = runnerFor(coordinator(rootModel, listOf(outer)), resumable = resumable)
+        val callIds =
+          runner.send("go").flatMap { it.functionCalls() }.associate { it.name to it.id }
+        val answers = order.map { name ->
+          Part(functionResponse = FunctionResponse(id = callIds[name], name = name))
+        }
+
+        // Act
+        val unused = runner.runAsync("u", "s", newMessage = Content(Role.USER, answers)).toList()
+
+        // Assert: `outer` gets the helper's real result and keeps its own `confirm` answer.
+        val case = "resumable=$resumable order=$order"
+        val outerAnswers =
+          outerModel.requests
+            .last()
+            .contents
+            .flatMap { it.parts }
+            .mapNotNull { it.functionResponse }
+        assertEquals(setOf("helper", "confirm"), outerAnswers.map { it.name }.toSet(), case)
+        val helperResult = outerAnswers.firstOrNull { it.name == "helper" }?.response
+        assertEquals(mapOf("result" to "approved"), helperResult, case)
+      }
+    }
   }
 
   @Test

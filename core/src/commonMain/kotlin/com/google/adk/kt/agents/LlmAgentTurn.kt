@@ -81,7 +81,6 @@ import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
 import com.google.adk.kt.types.VoiceActivityType
-import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.errorprone.annotations.CanIgnoreReturnValue
 import com.google.genai.kotlin.GenAiApiException
@@ -361,8 +360,8 @@ internal class LlmAgentTurn(
     // user-injected resume) does not pause; the model summarizes it instead.
     val events = context.getEvents(currentInvocation = true, currentBranch = true)
     val lastEvent = events.lastOrNull()
-    // A user's answer on a paused single-turn tool's sub-branch replays its call, as in Python.
-    val subBranchCall = lastEvent?.let { callThatOpenedBranchOf(it, events) }
+    // An answer below a paused single-turn tool's branch replays the tool's call.
+    val subBranchCall = lastEvent?.let { pausedToolCallToReplay(it, events) }
     if (subBranchCall != null) {
       emitAll(handleActions(subBranchCall, getToolMap(request)))
       return@flow
@@ -377,24 +376,28 @@ internal class LlmAgentTurn(
   }
 
   /**
-   * Returns the call event to replay when [answer] resumes a single-turn tool that paused, else
-   * null. For example, with this history:
+   * Returns the call event to replay when the answers so far resume a single-turn tool that paused,
+   * else null. For example, with this history:
    * ```
    * author       branch                 event
-   * coordinator  (none)                 calls helper (id c1) and lookup (id c2)
-   * coordinator  (none)                 lookup answers
+   * coordinator  coordinator            calls helper (id c1) and lookup (id c2)
+   * coordinator  coordinator            lookup answers
    * helper       coordinator.helper@c1  calls the long-running approve (id a1); the turn pauses
    * user         coordinator.helper@c1  answers approve
    * ```
    *
-   * the answer's branch names `c1`, so this returns the coordinator's call event with only the
-   * helper call, since lookup already has a response. Python replays every unanswered call too.
+   * a1 was called below the branch `c1` opened, so this returns the coordinator's call event with
+   * only the helper call, since lookup already has a response. Python replays every unanswered call
+   * too.
    */
-  private fun callThatOpenedBranchOf(answer: Event, events: List<Event>): Event? {
+  private suspend fun pausedToolCallToReplay(answer: Event, events: List<Event>): Event? {
     // Only a user's function response resumes a paused tool.
     if (answer.author != Role.USER || answer.functionResponses().isEmpty()) return null
-    // A tool's sub-branch ends in `<tool>@<call id>`, so its run ids name the calls that opened it.
-    val runIds = BranchPath.runIds(answer.branch)
+    val answeredIds = answeredCallIds(events)
+    // A resumable run gathers answers across replies; otherwise this reply's answers decide.
+    val triggerIds = if (context.isResumable) answeredIds else answeredCallIds(listOf(answer))
+    // By id, not by the reply's branch, since one reply can also answer the agent's own calls.
+    val runIds = context.toolCallsWithAnswersBelow(triggerIds) - answeredIds
     if (runIds.isEmpty()) return null
     val callIndex = events.indexOfLast { event ->
       event.author == agent.name && event.functionCalls().any { it.id in runIds }
@@ -403,13 +406,9 @@ internal class LlmAgentTurn(
     val callEvent = events[callIndex]
     val content = callEvent.content ?: return null
     // Calls answered after the call event are done; the rest run again.
-    val answeredIds =
-      events
-        .drop(callIndex + 1)
-        .flatMap { it.functionResponses() }
-        .mapNotNullTo(mutableSetOf()) { it.id }
+    val answeredAfter = answeredCallIds(events.drop(callIndex + 1))
     val parts =
-      content.parts.filter { it.functionCall == null || it.functionCall.id !in answeredIds }
+      content.parts.filter { it.functionCall == null || it.functionCall.id !in answeredAfter }
     return callEvent.copy(content = content.copy(parts = parts))
   }
 
@@ -3253,7 +3252,7 @@ internal class LlmAgentTurn(
     return functionResponseEvent
   }
 
-  // Pauses while any long-running call remains unanswered, mirroring Python decide_resume.
+  // Pauses while a long-running call, or a call whose tool still waits below, is unanswered.
   private suspend fun InvocationContext.shouldPause(): Boolean = hasUnansweredPausedCall()
 }
 

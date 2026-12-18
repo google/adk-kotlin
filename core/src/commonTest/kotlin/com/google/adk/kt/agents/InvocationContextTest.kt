@@ -1944,6 +1944,44 @@ class InvocationContextTest {
   }
 
   @Test
+  fun getEvents_currentBranch_keepsUserResponseOnAncestorBranchToCallHere() = runBlocking {
+    // A reply that answers its caller's call first takes the caller's branch, above this one.
+    val callHere = callEventOn("outer.helper@c1", "fc_1")
+    val reply = userResponseEventOn("outer", "fc_1")
+
+    assertEquals(
+      listOf(callHere, reply),
+      contextOn("outer.helper@c1", callHere, reply).currentBranchEvents(),
+    )
+  }
+
+  @Test
+  fun getEvents_currentBranch_dropsUserResponseOnAncestorBranchToCallThere() = runBlocking {
+    val callAbove = callEventOn("outer", "fc_1")
+    val reply = userResponseEventOn("outer", "fc_1")
+
+    assertEquals(
+      emptyList<Event>(),
+      contextOn("outer.helper@c1", callAbove, reply).currentBranchEvents(),
+    )
+  }
+
+  @Test
+  fun getEvents_currentBranch_dropsUserResponseToCallHereFromSiblingOrLookalike() = runBlocking {
+    // Only an ancestor's branch may carry an answer here; a sibling or a name prefix may not.
+    val callHere = callEventOn("outer.helper@c1", "fc_1")
+    for (replyBranch in listOf("outer.other@c2", "out")) {
+      val reply = userResponseEventOn(replyBranch, "fc_1")
+
+      assertEquals(
+        replyBranch,
+        listOf(callHere),
+        contextOn("outer.helper@c1", callHere, reply).currentBranchEvents(),
+      )
+    }
+  }
+
+  @Test
   fun getEvents_currentBranch_emptyBranchAndDotPrefixedEvent_isExcluded() = runBlocking {
     // Pins the empty-branch guard: without it the prefix test would admit a dot-prefixed branch.
     val dotPrefixed = userEventOn(".x")
