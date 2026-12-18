@@ -1763,6 +1763,120 @@ class StreamingResponseAggregatorTest {
     assertEquals(mapOf("tags" to listOf("a", "b")), args)
   }
 
+  @Test
+  fun streamedScalarAfterStringChunksOnSamePath_replacesThem() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.value", "12")),
+        listOf(arg("$.value", "34")),
+        listOf(PartialArg(jsonPath = "$.value", value = PartialArgValue.NumberValue(99.0))),
+      )
+
+    // Assert
+    assertEquals(mapOf("value" to 99.0), args)
+  }
+
+  @Test
+  fun streamedStringAfterScalarOnSamePath_replacesTheScalar() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.x", "old")),
+        listOf(PartialArg(jsonPath = "$.x", value = PartialArgValue.NumberValue(42.0))),
+        listOf(arg("$.x", "new")),
+      )
+
+    // Assert
+    assertEquals(mapOf("x" to "new"), args)
+  }
+
+  @Test
+  fun streamedValuelessArgAfterStringChunks_keepsTheString() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(listOf(arg("$.a", "hello")), listOf(PartialArg(jsonPath = "$.a")))
+
+    // Assert
+    assertEquals(mapOf("a" to "hello"), args)
+  }
+
+  @Test
+  fun streamedStringChunksUnderTwoSpellingsOfOnePath_joinIntoOneValue() = runBlocking {
+    // Act
+    val args = aggregateStreamedArgs(listOf(arg("$.a", "hello")), listOf(arg("$['a']", " world")))
+
+    // Assert
+    assertEquals(mapOf("a" to "hello world"), args)
+  }
+
+  @Test
+  fun streamedNullOnListElementAfterStringChunksUnderIt_keepsTheNull() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.items[0].name", "alice")),
+        listOf(PartialArg(jsonPath = "$.items[0]", value = PartialArgValue.NullValue)),
+      )
+
+    // Assert
+    assertEquals(mapOf("items" to listOf(null)), args)
+  }
+
+  @Test
+  fun streamedRootPathScalarAfterStringChunks_keepsTheStrings() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.a", "hello")),
+        listOf(PartialArg(jsonPath = "$", value = PartialArgValue.NullValue)),
+      )
+
+    // Assert
+    assertEquals(mapOf("a" to "hello"), args)
+  }
+
+  @Test
+  fun streamedInterleavedArgs_keepTheirArrivalOrder() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.a", "hello")),
+        listOf(PartialArg(jsonPath = "$.b", value = PartialArgValue.NumberValue(7.0))),
+        listOf(arg("$.a", " world")),
+      )
+
+    // Assert: map equality ignores order, so compare the entries as a list.
+    assertEquals(listOf("a" to "hello world", "b" to 7.0), args.toList())
+  }
+
+  @Test
+  fun streamedScalarUnderAStringPath_isIgnoredAndKeepsTheString() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.a", "x")),
+        listOf(PartialArg(jsonPath = "$.a.b", value = PartialArgValue.NumberValue(1.0))),
+      )
+
+    // Assert
+    assertEquals(mapOf("a" to "x"), args)
+  }
+
+  @Test
+  fun streamedScalarOnOnePath_keepsTheSiblingString() = runBlocking {
+    // Act
+    val args =
+      aggregateStreamedArgs(
+        listOf(arg("$.o.x", "1")),
+        listOf(arg("$.o.y", "2")),
+        listOf(PartialArg(jsonPath = "$.o.x", value = PartialArgValue.NumberValue(5.0))),
+      )
+
+    // Assert
+    assertEquals(mapOf("o" to mapOf("x" to 5.0, "y" to "2")), args)
+  }
+
   /** Streams one `my_tool` call whose chunks carry [chunks] and returns its aggregated args. */
   private suspend fun aggregateStreamedArgs(vararg chunks: List<PartialArg>): Map<String, Any?> {
     val aggregator = StreamingResponseAggregator()

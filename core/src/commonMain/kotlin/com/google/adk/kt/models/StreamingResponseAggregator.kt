@@ -73,6 +73,8 @@ internal constructor(private val dedupByModelId: Boolean, private val logger: Lo
 
   private var currentFcName: String? = null
   private val currentFcArgs = mutableMapOf<String, Any?>()
+  // String chunks per parsed path, joined once on flush; joining on every chunk is quadratic.
+  private val currentFcArgBuffers = mutableMapOf<List<Any>, StringBuilder>()
   private var currentFcId: String? = null
   private var currentThoughtSignature: ByteArray? = null
   // Where the call started in partsSequence, so parts that arrive later stay after it.
@@ -258,9 +260,25 @@ internal constructor(private val dedupByModelId: Boolean, private val logger: Lo
     for (partialArg in fc.partialArgs.orEmpty()) {
       val jsonPath = partialArg.jsonPath ?: continue
       val pathKeys = jsonPath.toJsonPathKeys()
-      val parsed = parsePartialArg(partialArg, pathKeys)
-      if (parsed != null) {
-        setValueByPath(pathKeys, parsed.value)
+      if (pathKeys.isEmpty()) continue
+      val chunk = partialArg.stringValue
+      if (chunk != null) {
+        var buffer = currentFcArgBuffers[pathKeys]
+        if (buffer == null) {
+          // A string at this path always has a live buffer, so a new buffer starts empty.
+          buffer = StringBuilder()
+          currentFcArgBuffers[pathKeys] = buffer
+          // Reserves the key, so the joined value keeps the order its path first arrived in.
+          setValueByPath(pathKeys, "")
+        }
+        buffer.append(chunk)
+        continue
+      }
+      val parsed = parsePartialArg(partialArg) ?: continue
+      setValueByPath(pathKeys, parsed.value)
+      // The value replaces the path and everything under it, so their buffers must not come back.
+      currentFcArgBuffers.keys.removeAll {
+        it.size >= pathKeys.size && it.subList(0, pathKeys.size) == pathKeys
       }
     }
 
@@ -273,6 +291,9 @@ internal constructor(private val dedupByModelId: Boolean, private val logger: Lo
   private fun flushFunctionCallToSequence() {
     val name = currentFcName
     if (name != null) {
+      for ((pathKeys, buffer) in currentFcArgBuffers) {
+        setValueByPath(pathKeys, buffer.toString())
+      }
       partsSequence.add(
         currentFcIndex,
         Part(
@@ -285,6 +306,7 @@ internal constructor(private val dedupByModelId: Boolean, private val logger: Lo
     // A call that never got a name is dropped, but its args must not leak into the next one.
     currentFcName = null
     currentFcArgs.clear()
+    currentFcArgBuffers.clear()
     currentFcId = null
     currentThoughtSignature = null
     currentFcIndex = -1
@@ -329,23 +351,12 @@ internal constructor(private val dedupByModelId: Boolean, private val logger: Lo
       }
     }
 
-  private fun parsePartialArg(partialArg: PartialArg, pathKeys: List<Any>): ParsedArg? {
+  private fun parsePartialArg(partialArg: PartialArg): ParsedArg? {
     return when {
-      partialArg.stringValue != null -> {
-        val chunk = partialArg.stringValue
-        val existing = getValueByPathKeys(pathKeys) as? String
-        ParsedArg(if (existing != null) existing + chunk else chunk)
-      }
       partialArg.numberValue != null -> ParsedArg(partialArg.numberValue)
       partialArg.boolValue != null -> ParsedArg(partialArg.boolValue)
       partialArg.nullValue == true -> ParsedArg(null)
       else -> null
-    }
-  }
-
-  private fun getValueByPathKeys(pathKeys: List<Any>): Any? {
-    return pathKeys.fold(currentFcArgs as Any?) { current, key ->
-      if (key is Int) (current as? List<*>)?.getOrNull(key) else (current as? Map<*, *>)?.get(key)
     }
   }
 
