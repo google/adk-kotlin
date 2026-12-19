@@ -1060,6 +1060,72 @@ class ParallelWorkerTest {
   }
 
   @Test
+  fun parallelNode_workflowItemsWithoutAnOutput_outputNullForEach() {
+    // Arrange: each item runs a workflow that outputs nothing and does not wait for an output.
+    val silent =
+      object : Node {
+        override val name = "silent"
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {}
+      }
+    val inner = Workflow(name = "inner", edges = listOf(Edge(Start, silent)))
+    val source = Emitter("source", listOf(1L, 2L))
+    val worker = parallelNode(inner, maxParallelWorkers = 1)
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, source), Edge(source, worker)))
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert: both items ran, and neither keeps the parallel node waiting.
+    assertEquals(listOf(null, null), events.last().output)
+  }
+
+  @Test
+  fun parallelNode_blockWaitingForOutputThatReturnsNull_outputsNoListAndRunsNoNextNode() {
+    // Arrange: item 2 returns null, which is no output, so it is still waiting for one.
+    val worker =
+      parallelNode<Long, String?>("worker", waitForOutput = true) { _, item ->
+        if (item == 2L) null else "done-$item"
+      }
+    val source = Emitter("source", listOf(1L, 2L))
+    val next = CaptureInput("next")
+    val workflow =
+      Workflow(
+        name = "wf",
+        edges = listOf(Edge(Start, source), Edge(source, worker), Edge(worker, next)),
+      )
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert: only the source and item 1 output anything.
+    assertEquals(listOf(listOf(1L, 2L), "done-1"), events.mapNotNull { it.output })
+  }
+
+  @Test
+  fun parallelNode_itemWaitingForOutputThatOnlyRoutes_outputsNullForIt() {
+    // Arrange: a route counts as the result a waitForOutput node waits for.
+    val router =
+      object : Node {
+        override val name = "router"
+        override val waitForOutput = true
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          context.routes = listOf(yes())
+        }
+      }
+    val source = Emitter("source", listOf(1L))
+    val worker = parallelNode(router)
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, source), Edge(source, worker)))
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(listOf(null), events.last().output)
+  }
+
+  @Test
   fun parallelNode_textContentWithJsonList_fansOutOverItsElements() {
     // Arrange: a message, such as the user's, carries the list as JSON text.
     val source = Emitter("source", Content(parts = listOf(Part(text = "[1, 2, 3]"))))

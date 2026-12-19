@@ -2112,6 +2112,22 @@ class DynamicDispatchTest {
   }
 
   @Test
+  fun runNode_fromToolCallParallelNodeWithAnItemStillWaiting_returnsNull() {
+    // Arrange: item 2 returns null, which is no output, so it is still waiting for one.
+    val worker =
+      parallelNode<Long, String?>("worker", waitForOutput = true) { _, item ->
+        if (item == 2L) null else "done-$item"
+      }
+    val tool = childRunningTool { context -> context.runNode(worker, listOf(1L, 2L)) }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert: as for an item run on its own, the call gets no output instead of failing.
+    assertEquals(mapOf("result" to null), session.singleFunctionResponse())
+  }
+
+  @Test
   fun runNode_fromToolCallAfterTheToolEndsTheInvocation_skipsTheChildAgent() {
     // Arrange: as in ADK Python and in a node activation, the child keeps the caller's end flag.
     var childModelCalls = 0

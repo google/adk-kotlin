@@ -3172,6 +3172,110 @@ class WorkflowLiveTest {
   }
 
   @Test
+  fun taskNode_inAParallelNode_callerHangsUpBeforeItFinishes_runsNoNextNode() = runBlocking {
+    val model = LiveNodeModel("writer", listOf(listOf(modelMessage("Which topic?"))))
+    val writer = parallelNode(LlmAgent(name = "writer", model = model, mode = AgentMode.TASK))
+    val items = node<Any?, List<String>>("items") { _, _ -> listOf("a") }
+    val queue = LiveRequestQueue()
+
+    // Act: the caller hangs up on the item's question.
+    val events =
+      runLiveWorkflow(
+        Workflow(
+          "wf",
+          listOf(Edge(Start, items), Edge(items, writer), Edge(writer, CaptureInput("capture"))),
+        ),
+        queue,
+      ) { event ->
+        if (event.contentText() == "Which topic?") queue.close()
+      }
+
+    // Assert: the item still waits, so no list is output and the next node never ran.
+    assertEquals(listOf(listOf("a")), events.mapNotNull { it.output })
+    assertTrue(model.connections.single().closed)
+  }
+
+  @Test
+  fun taskNode_inAParallelNode_nextResumableRunAfterAHangUp_runsTheNextNodeOnce() = runBlocking {
+    // Arrange: the caller hangs up on the item's question, then calls again on the same session.
+    val model =
+      LiveNodeModel(
+        "writer",
+        listOf(listOf(modelMessage("Which topic?")), listOf(finishTask("result" to "cats"))),
+      )
+    val writer = parallelNode(LlmAgent(name = "writer", model = model, mode = AgentMode.TASK))
+    val items = node<Any?, List<String>>("items") { _, _ -> listOf("a") }
+    val workflow =
+      Workflow(
+        "wf",
+        listOf(Edge(Start, items), Edge(items, writer), Edge(writer, CaptureInput("capture"))),
+      )
+    val sessions = InMemorySessionService()
+    val firstCall = LiveRequestQueue()
+    val firstEvents =
+      runLiveWorkflow(workflow, firstCall, resumable = true, sessionService = sessions) { event ->
+        if (event.contentText() == "Which topic?") firstCall.close()
+      }
+    val secondCall = LiveRequestQueue()
+    secondCall.sendContent(userMessage("cats"))
+
+    val events = runLiveWorkflow(workflow, secondCall, resumable = true, sessionService = sessions)
+
+    // Assert: only the call where the item finishes outputs the list and runs the next node.
+    assertEquals(listOf(listOf("a")), firstEvents.mapNotNull { it.output })
+    val cats = mapOf("result" to "cats")
+    assertEquals(
+      listOf(listOf("a"), cats, listOf(cats), mapOf("received" to listOf(cats))),
+      events.mapNotNull { it.output },
+    )
+  }
+
+  @Test
+  fun taskNode_inAParallelNodeWithOneWorker_hangUpOnItemB_nextRunRunsTheNextNodeOnce() =
+    runBlocking {
+      // Arrange: item a finishes, then the caller hangs up on item b's question.
+      val model =
+        LiveNodeModel(
+          "writer",
+          listOf(
+            listOf(finishTask("result" to "A")),
+            listOf(modelMessage("Which topic?")),
+            listOf(finishTask("result" to "A")),
+            listOf(finishTask("result" to "B")),
+          ),
+        )
+      val task = LlmAgent(name = "writer", model = model, mode = AgentMode.TASK)
+      val writer = parallelNode(task, maxParallelWorkers = 1)
+      val items = node<Any?, List<String>>("items") { _, _ -> listOf("a", "b") }
+      val workflow =
+        Workflow(
+          "wf",
+          listOf(Edge(Start, items), Edge(items, writer), Edge(writer, CaptureInput("capture"))),
+        )
+      val sessions = InMemorySessionService()
+      val firstCall = LiveRequestQueue()
+      val firstEvents =
+        runLiveWorkflow(workflow, firstCall, resumable = true, sessionService = sessions) { event ->
+          if (event.contentText() == "Which topic?") firstCall.close()
+        }
+      val (a, b) = listOf(mapOf("result" to "A"), mapOf("result" to "B"))
+      val secondCall = LiveRequestQueue()
+
+      // Act: the new call runs item a again, then the caller answers item b's question.
+      val events =
+        runLiveWorkflow(workflow, secondCall, resumable = true, sessionService = sessions) {
+          if (it.output == a) secondCall.sendContent(userMessage("dogs"))
+        }
+
+      // Assert: the first call outputs only item a's result; the second outputs the list once.
+      assertEquals(listOf(listOf("a", "b"), a), firstEvents.mapNotNull { it.output })
+      assertEquals(
+        listOf(listOf("a", "b"), a, b, listOf(a, b), mapOf("received" to listOf(a, b))),
+        events.mapNotNull { it.output },
+      )
+    }
+
+  @Test
   fun taskNodes_aroundARouter_routeOnTheFirstTasksCheckedOutput() = runBlocking {
     // Arrange: confirm first finishes without its answer, hears the error, and answers again.
     val log = mutableListOf<String>()

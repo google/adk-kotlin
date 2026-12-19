@@ -607,10 +607,11 @@ private constructor(
  * If an invocation is cancelled after an emitted event was stored but before the body returned,
  * resuming that invocation without a new user message reruns the body only if the node is the app's
  * root node, a `parallelOf` or `parallelNode` item, or a child run through `runNode`, and sets
- * neither `rerunOnResume` nor `waitForOutput`. Otherwise the body does not run on that resume: a
- * `waitForOutput` node waits for a new user message as a workflow or root node (or as a `runNode`
- * child with `raiseOnWait`), and any other node counts as finished without an output, so its
- * successors, its `runNode` caller, or its parallel output slot get `null`.
+ * neither `rerunOnResume` nor `waitForOutput`. Otherwise the body does not run on that resume. A
+ * `waitForOutput` node waits for a new user message as a workflow or root node, as a `parallelOf`
+ * or `parallelNode` item (keeping the fan-out waiting too), or as a `runNode` child with
+ * `raiseOnWait`. Any other node counts as finished without an output, so its successors, its
+ * `runNode` caller, or its parallel output slot get `null`.
  */
 @AdkJavaInteropApi
 fun interface NodeBody<I, O> {
