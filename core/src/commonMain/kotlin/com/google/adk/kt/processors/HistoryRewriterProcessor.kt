@@ -76,7 +76,11 @@ internal class HistoryRewriterProcessor {
         }
     // A tool's own messages sit on a `<tool>@<call id>` branch named by a recorded call id.
     val toolCallIds = events.functionCallIds()
-    val visibleEvents = withoutCallerEventsAfterCall(events, toolCallRun)
+    val visibleEvents =
+      withoutCallerEventsAfterCall(
+        withOwnAnswersOnThisBranch(events, agentName, currentBranch, toolCallIds),
+        toolCallRun,
+      )
     val workingEvents =
       when (includeContents) {
         IncludeContents.DEFAULT -> visibleEvents
@@ -1079,6 +1083,38 @@ internal class HistoryRewriterProcessor {
     return event.content?.parts?.any { part ->
       part.functionCall?.name == functionName || part.functionResponse?.name == functionName
     } ?: false
+  }
+
+  /**
+   * Moves to [currentBranch] the answers to [agentName]'s own calls in each user reply that sits on
+   * a tool's sub-branch. A reply takes its first answer's branch, so without this the agent would
+   * lose its own answers and send the model calls with no response.
+   */
+  private fun withOwnAnswersOnThisBranch(
+    events: List<Event>,
+    agentName: String,
+    currentBranch: String?,
+    toolCallIds: Set<String>,
+  ): List<Event> {
+    val ownCallIds =
+      events
+        .filter { it.author == agentName && it.branch.orEmpty() == currentBranch.orEmpty() }
+        .functionCallIds()
+    return events.map { event ->
+      val answersOwnCall =
+        event.author == Role.USER && event.functionResponses().any { it.id in ownCallIds }
+      val content = event.content
+      if (
+        answersOwnCall &&
+          content != null &&
+          isToolSubBranchEvent(currentBranch, event, agentName, toolCallIds)
+      ) {
+        val ownParts = content.parts.filter { it.functionResponse?.id in ownCallIds }
+        event.copy(branch = currentBranch, content = content.copy(parts = ownParts))
+      } else {
+        event
+      }
+    }
   }
 
   /**
