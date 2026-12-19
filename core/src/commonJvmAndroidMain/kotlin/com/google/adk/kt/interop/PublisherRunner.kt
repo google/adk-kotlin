@@ -64,7 +64,8 @@ class PublisherRunner private constructor(private val delegate: Runner) : AutoCl
    * the OpenTelemetry context current at this call, with [coroutineContext] added: pass
    * `MDCContext()` from kotlinx-coroutines-slf4j to carry the caller's MDC, or a dispatcher to use
    * instead of IO. A `Job` in [coroutineContext] has no effect, so cancel the run through its
-   * subscription.
+   * subscription. A canceled run stores `INVOCATION_ABORTED` responses as [Runner.runAsync]
+   * describes, but `Subscription.cancel()` returns before they are stored.
    */
   @JvmOverloads
   // Not Unconfined (blocking tools take turns) or Default (blocking holds a CPU thread).
