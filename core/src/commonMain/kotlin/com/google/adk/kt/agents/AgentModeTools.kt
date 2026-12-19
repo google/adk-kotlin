@@ -40,7 +40,10 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
+import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.DynamicNodeFailedException
+import com.google.adk.kt.workflow.Node
+import com.google.adk.kt.workflow.ResumeScan
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -427,14 +430,54 @@ internal fun taskWaitsInAnotherInvocation(
   invocationId: String,
 ): Boolean {
   val callId = call.id ?: return false
-  // An out-of-turn answer can follow the task's finish_task answer, so it is skipped.
-  val latest =
-    liveEvents.lastOrNull {
-      it.isolationScope == callId && it.customMetadata?.get(OUT_OF_TURN_ANSWER_KEY) != true
-    } ?: return false
+  val latest = latestTaskEvent(liveEvents, callId) ?: return false
   // A finished task replays its output even if its answer was never recorded.
   return latest.invocationId != invocationId && !FinishTaskTool.isTerminalResponse(latest)
 }
+
+/**
+ * Returns the recorded output of the task [call] started on [task] when it finished in an
+ * invocation other than [invocationId] without its caller storing the answer, so the next run does
+ * not run it twice. Returns null when the task must run: it lives in this invocation, did not
+ * produce an output, failed, handed off, or left an open interrupt.
+ */
+internal fun finishedTaskOutput(
+  liveEvents: List<Event>,
+  call: FunctionCall,
+  task: Node,
+  invocationId: String,
+): Any? {
+  val callId = call.id ?: return null
+  val latest = latestTaskEvent(liveEvents, callId) ?: return null
+  // A task in this invocation already replays from its own history.
+  val finishedIn = latest.invocationId?.takeIf { it != invocationId } ?: return null
+  val finish =
+    liveEvents.lastOrNull {
+      it.invocationId == finishedIn &&
+        it.isolationScope == callId &&
+        FinishTaskTool.isTerminalResponse(it)
+    } ?: return null
+  // The task ran as `name@callId` under its delegating node, whose path may differ by invocation.
+  val segment = BranchPath.segment(task.name, callId)
+  val path = finish.nodeInfo?.path?.split('/') ?: return null
+  val at = path.indexOf(segment).takeIf { it >= 0 } ?: return null
+  val recovered =
+    ResumeScan.scan(liveEvents, path.take(at).joinToString("/"), finishedIn)[segment] ?: return null
+  return ResumeScan.intercept(task, recovered, dynamic = true)
+    .takeIf {
+      !it.shouldRun && it.output != null && it.interrupts.isEmpty() && it.transferToAgent == null
+    }
+    ?.output
+}
+
+/**
+ * Latest in-turn event recorded in [callId]'s task scope. Out-of-turn answers can follow a task's
+ * `finish_task` answer and are skipped.
+ */
+private fun latestTaskEvent(liveEvents: List<Event>, callId: String): Event? =
+  liveEvents.lastOrNull {
+    it.isolationScope == callId && it.customMetadata?.get(OUT_OF_TURN_ANSWER_KEY) != true
+  }
 
 /**
  * Builds the user-authored function response that answers a task delegation [call] with the task's
