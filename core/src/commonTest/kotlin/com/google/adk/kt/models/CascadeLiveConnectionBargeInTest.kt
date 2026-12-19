@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 /**
  * Covers barge-in on [CascadeLiveConnection]: speech onset during a turn cancels the synthesis
@@ -1244,6 +1245,259 @@ class CascadeLiveConnectionBargeInTest {
     }
 
   @Test
+  fun typedTurnQueuedBeforeAWordlessBargeIn_startsAfterTheUtterance() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(modelText(THOUGHT_OVER)), listOf(modelText(ANSWER))))
+      val connection = connect(reasoner, StepStt(), tts)
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(5.seconds) { tts.speaking.await() }
+      connection.sendContent(user(FOLLOW_UP))
+      // The user heard the reply; a wordless barge-in drops the turn queued for the typed text.
+      clock.value += 1.seconds
+      connection.sendRealtime(audio(StepStt.ONSET))
+      connection.settle()
+      val requestsMidUtterance = reasoner.requests.size
+      connection.sendRealtime(audio(StepStt.END))
+      waitBriefly { reasoner.requests.size == 2 }
+
+      assertThat(received.any { it.interrupted }).isTrue()
+      assertThat(requestsMidUtterance).isEqualTo(1)
+      assertThat(reasoner.requests[1].replayed().takeLast(2))
+        .containsExactly("model:$THOUGHT_OVER", "user:$FOLLOW_UP")
+        .inOrder()
+
+      tts.release.complete(Unit)
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun userTurnCutUnheardByALongUtterance_waitsPastTheCapForItsEnd() =
+    runBlocking<Unit> {
+      val reasoner = GatedReasoner(listOf(modelText(THOUGHT_OVER)), listOf(modelText(ANSWER)))
+      val connection = connect(reasoner, StepStt(), FakeTts())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      waitUntil { received.any { it.turnComplete == true } }
+      connection.sendContent(user(FOLLOW_UP))
+      withTimeout(5.seconds) { reasoner.thinking.await() }
+      connection.sendRealtime(audio(StepStt.ONSET))
+      // The user keeps talking past the cap, so the cut turn waits for the final transcript.
+      for (step in 1..5) {
+        connection.advance(4.seconds)
+        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
+        connection.settle()
+      }
+      val requestsMidUtterance = reasoner.requests.size
+      connection.sendRealtime(audio(UTTERANCE))
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(requestsMidUtterance).isEqualTo(2)
+      assertThat(reasoner.requests[2].replayed().takeLast(2))
+        .containsExactly("user:$FOLLOW_UP", "user:$UTTERANCE")
+        .inOrder()
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun userTurnRestartedAfterAWordlessBargeIn_waitsPastTheCapWhenCutAgain() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(modelText(THOUGHT_OVER)), listOf(modelText(THOUGHT_OVER))))
+      val connection = connect(reasoner, StepStt(), tts)
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(5.seconds) { tts.speaking.await() }
+      // A wordless barge-in cuts the reply unheard, and the utterance's end restarts the turn.
+      connection.sendRealtime(audio(StepStt.ONSET))
+      connection.settle()
+      connection.sendRealtime(audio(StepStt.END))
+      waitBriefly { reasoner.requests.size == 2 }
+      connection.settle()
+      // Another onset cuts the restarted reply unheard, and the user talks past the cap.
+      connection.sendRealtime(audio(StepStt.ONSET))
+      for (step in 1..5) {
+        connection.advance(4.seconds)
+        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
+        connection.settle()
+      }
+      val requestsMidUtterance = reasoner.requests.size
+      connection.sendRealtime(audio(FOLLOW_UP))
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(requestsMidUtterance).isEqualTo(2)
+      assertThat(reasoner.requests[2].replayed().takeLast(2))
+        .containsExactly("user:$UTTERANCE", "user:$FOLLOW_UP")
+        .inOrder()
+
+      tts.release.complete(Unit)
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun answerDeferredBeforeAUserTurnIsCut_waitsPastTheCapWithIt() =
+    runBlocking<Unit> {
+      val reasoner = GatedReasoner(listOf(call(TOOL, emptyMap())), listOf(modelText(ANSWER)))
+      val connection = connect(reasoner, StepStt(), FakeTts(), nonBlockingRequest())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      waitUntil { received.any { it.turnComplete == true } }
+      connection.sendContent(user(FOLLOW_UP))
+      withTimeout(5.seconds) { reasoner.thinking.await() }
+      // The answer is deferred mid-utterance, then an onset cuts the typed turn unheard.
+      connection.sendRealtime(audio(StepStt.PARTIAL + "uh"))
+      connection.settle()
+      connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
+      connection.settle()
+      connection.sendRealtime(audio(StepStt.ONSET))
+      for (step in 1..5) {
+        connection.advance(4.seconds)
+        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
+        connection.settle()
+      }
+      val requestsMidUtterance = reasoner.requests.size
+      connection.sendRealtime(audio(UTTERANCE))
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(requestsMidUtterance).isEqualTo(2)
+      assertThat(reasoner.requests[2].replayed().takeLast(3))
+        .containsExactly("user:$FOLLOW_UP", "response:$TOOL", "user:$UTTERANCE")
+        .inOrder()
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun answerSharingAUserTurnCutWhileThinking_startsAfterTheBargeIn() =
+    runBlocking<Unit> {
+      val reasoner = GatedReasoner(listOf(call(TOOL, emptyMap())), listOf(modelText(ANSWER)))
+      val connection = connect(reasoner, StepStt(), FakeTts(), nonBlockingRequest())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      waitUntil { received.any { it.turnComplete == true } }
+      connection.sendRealtime(audio(StepStt.PARTIAL + "and"))
+      connection.settle()
+      // The answer waits for the final transcript, whose turn then answers both.
+      connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
+      connection.sendRealtime(audio(FOLLOW_UP))
+      withTimeout(5.seconds) { reasoner.thinking.await() }
+      // A wordless onset cuts that turn before it speaks.
+      connection.sendRealtime(audio(StepStt.ONSET))
+      connection.settle()
+      connection.sendRealtime(audio(StepStt.END))
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(reasoner.canceled).isTrue()
+      assertThat(reasoner.requests[2].replayed().takeLast(2))
+        .containsExactly("response:$TOOL", "user:$FOLLOW_UP")
+        .inOrder()
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun answerTurnQueuedBehindAReply_waitsForAPartialThatArrivesBeforeItStarts() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call(TOOL, emptyMap())),
+            listOf(modelText(THOUGHT_OVER)),
+            listOf(modelText(ANSWER)),
+          )
+        )
+      val connection = connect(reasoner, StepStt(), tts, nonBlockingRequest())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      waitUntil { received.any { it.turnComplete == true } }
+      connection.sendContent(user(FOLLOW_UP))
+      withTimeout(5.seconds) { tts.speaking.await() }
+      val replyTurn = connection.currentTurn()
+      connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
+      // The yield lets the reply end, so the partial lands just before the answer's turn starts.
+      clock.value += 1.seconds
+      tts.release.complete(Unit)
+      yield()
+      connection.sendRealtime(audio(StepStt.PARTIAL + "wait"))
+      waitUntil { received.count { it.turnComplete == true } >= 2 }
+      connection.settle()
+      val requestsMidUtterance = reasoner.requests.size
+      // The answer's turn was launched before the partial was read.
+      assertThat(connection.currentTurn()).isNotSameInstanceAs(replyTurn)
+      connection.sendRealtime(audio(UTTERANCE))
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(requestsMidUtterance).isEqualTo(2)
+      assertThat(reasoner.requests[2].replayed().takeLast(2))
+        .containsExactly("response:$TOOL", "user:$UTTERANCE")
+        .inOrder()
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun typedTurnJoiningAnAnswerTurnBeforeItStarts_waitsPastTheCapWhenCut() =
+    runBlocking<Unit> {
+      val reasoner = GatedReasoner(listOf(call(TOOL, emptyMap())), listOf(modelText(ANSWER)))
+      val connection = connect(reasoner, StepStt(), FakeTts(), nonBlockingRequest())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      waitUntil { received.any { it.turnComplete == true } }
+      val callTurn = connection.currentTurn()
+      connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
+      // The yield launches the answer's turn, so the typed text joins it before it starts.
+      yield()
+      assertThat(connection.currentTurn()).isNotSameInstanceAs(callTurn)
+      assertThat(reasoner.requests).hasSize(1)
+      connection.sendContent(user(FOLLOW_UP))
+      withTimeout(5.seconds) { reasoner.thinking.await() }
+      connection.sendRealtime(audio(StepStt.ONSET))
+      // The user keeps talking past the cap, so the cut turn waits for the final transcript.
+      for (step in 1..5) {
+        connection.advance(4.seconds)
+        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
+        connection.settle()
+      }
+      val requestsMidUtterance = reasoner.requests.size
+      connection.sendRealtime(audio(UTTERANCE))
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(reasoner.requests[1].replayed().takeLast(2))
+        .containsExactly("response:$TOOL", "user:$FOLLOW_UP")
+        .inOrder()
+      assertThat(reasoner.canceled).isTrue()
+      assertThat(requestsMidUtterance).isEqualTo(2)
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
   fun answerLongAfterANoisyOnset_startsATurnAtOnce() =
     runBlocking<Unit> {
       val reasoner =
@@ -2297,6 +2551,11 @@ class CascadeLiveConnectionBargeInTest {
   ) : Model {
     override val name = "gated"
     val requests = mutableListOf<LlmRequest>()
+
+    // Replays histories the way Gemini takes them, as ScriptedReasoner does.
+    override val capabilities: LlmCapabilities
+      get() = super.capabilities.copy(deferredFunctionResponses = true)
+
     val thinking = CompletableDeferred<Unit>()
     val release = CompletableDeferred<Unit>()
     var canceled = false
