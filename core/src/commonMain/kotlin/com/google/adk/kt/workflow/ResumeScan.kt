@@ -502,23 +502,33 @@ internal object ResumeScan {
   }
 
   /**
-   * Determines whether [node] should run or replay from [recovered]. With no recorded output or
-   * route, a node [cancelledMidRun] in this turn reruns, and a [Node.rerunOnResume] or
-   * [Node.waitForOutput] node reruns until it finishes its turn, the latter again after a new user
-   * message or a reply to a task it delegated. Otherwise a [dynamic] node reruns while a static one
-   * does not. A recorded message is read as the output of [outputOf]: [node] itself, or the
-   * single-turn node a transfer target replies for.
+   * Determines whether [node] should run or replay from [recovered]. A [dynamic] node that
+   * [failedThisTurn] reruns even with unresolved interrupts (keeping them open for [LlmAgent]),
+   * while a static one reruns once its interrupts are resolved; without an output or route, a node
+   * [cancelledMidRun] reruns, and a [Node.rerunOnResume] or [Node.waitForOutput] node reruns until
+   * it finishes its turn (the latter again on a new user message or nested-task reply). Otherwise a
+   * [dynamic] node reruns while a static one does not, and a recorded message is read as the output
+   * of [outputOf] ([node] itself, or the single-turn node a transfer target replies for).
    */
   fun intercept(
     node: Node,
     recovered: RecoveredNode?,
     dynamic: Boolean = false,
     cancelledMidRun: Boolean = false,
+    failedThisTurn: Boolean = false,
     outputOf: Node = node,
   ): Interception {
     if (recovered == null) return Interception(shouldRun = true)
     if (node is Workflow) {
       return Interception(shouldRun = true, resumeInputs = recovered.resolvedResponses)
+    }
+    if (dynamic && failedThisTurn) {
+      val open = if (node is LlmAgent) recovered.unresolved else emptySet()
+      return Interception(
+        shouldRun = true,
+        interrupts = open,
+        resumeInputs = recovered.resolvedResponses,
+      )
     }
     val resolved = recovered.resolvedResponses
     val transfer = recovered.transferToAgent
@@ -547,8 +557,8 @@ internal object ResumeScan {
       )
     }
 
-    if (recovered.errorCode != null) {
-      return Interception(shouldRun = true, resumeInputs = resolved, transferToAgent = transfer)
+    if (recovered.errorCode != null || failedThisTurn) {
+      return Interception(shouldRun = true, resumeInputs = resolved)
     }
 
     val output = recovered.output

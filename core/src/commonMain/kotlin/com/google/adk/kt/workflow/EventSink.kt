@@ -28,6 +28,9 @@ internal fun interface EventSink {
   suspend fun send(event: Event, nodeFailure: Exception?)
 
   suspend fun send(event: Event) = send(event, nodeFailure = null)
+
+  /** Suspends until every event already enqueued into this sink has been processed. */
+  suspend fun drain() {}
 }
 
 /**

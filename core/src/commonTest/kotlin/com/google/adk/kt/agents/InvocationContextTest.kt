@@ -2081,10 +2081,12 @@ class InvocationContextTest {
     val copy = data.withoutLiveRun()
 
     copy.cancelledNodePaths["wf@1/target@1"] = Unit
+    copy.failedNodePaths["wf@1/failed@1"] = Unit
     val first = data.nextTopLevelRunId("", "agent")
     val second = copy.nextTopLevelRunId("", "agent")
 
     assertTrue("wf@1/target@1" in data.cancelledNodePaths)
+    assertTrue("wf@1/failed@1" in data.failedNodePaths)
     assertEquals(listOf("1", "2"), listOf(first, second))
   }
 

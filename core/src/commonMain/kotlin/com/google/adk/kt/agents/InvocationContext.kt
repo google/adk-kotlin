@@ -1211,6 +1211,17 @@ data class ContextFrameworkData(
   private var ownCancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
 
   /**
+   * Paths of workflow nodes that failed in this turn. A node adopting a child's failure emits no
+   * error event of its own, so a retry checks this set to rerun it. Copies of the holder share them
+   * through [eventSink]; a [copy] without one starts with none.
+   */
+  @OptIn(FrameworkInternalApi::class)
+  internal val failedNodePaths: MutableMap<String, Unit>
+    get() = eventSink?.failedNodePaths ?: ownFailedNodePaths
+
+  private var ownFailedNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
+
+  /**
    * Run IDs of the nodes that run without a parent activation, by the path of their ancestor agents
    * (empty for the root), so every top-level handoff of the invocation draws from one counter.
    */
@@ -1240,6 +1251,7 @@ data class ContextFrameworkData(
   ): ContextFrameworkData =
     copy(toolCallRun = toolCallRun).also {
       it.ownCancelledNodePaths = ownCancelledNodePaths
+      it.ownFailedNodePaths = ownFailedNodePaths
       it.topLevelRunIds = topLevelRunIds
     }
 }
@@ -1324,6 +1336,9 @@ internal constructor(internal val agent: BaseAgent, internal val mode: AgentMode
 class InvocationEventSink internal constructor(internal val sink: EventSink) {
   /** The invocation's [ContextFrameworkData.cancelledNodePaths], shared by every holder copy. */
   internal val cancelledNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
+
+  /** The invocation's [ContextFrameworkData.failedNodePaths], shared by every holder copy. */
+  internal val failedNodePaths: MutableMap<String, Unit> = concurrentMutableMapOf()
 }
 
 /**

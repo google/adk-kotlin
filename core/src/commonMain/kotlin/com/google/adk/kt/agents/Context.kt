@@ -745,17 +745,18 @@ open class Context(
    * Child events are recorded under `<callerNodePath>/<node.name>@<runId>`. A tool of an agent run
    * live as `App(rootNode = agent)` has no node path, so its child is recorded at the top level, or
    * under its ancestor agents if [node] is a sub-agent. If [node] fails, this call throws
-   * [DynamicNodeFailedException], which fails a calling node unless caught. If [node] pauses for
-   * input in a node activation, this call throws an internal [Throwable] that is not an
-   * [Exception], so the runtime can mark this node as waiting; do not catch it with `runCatching`
-   * or `catch (t: Throwable)`. Outside a node activation, as from a tool a model calls, a pause
-   * fails the call instead: a request for input, such as a long-running tool call, throws
-   * [DynamicNodeFailedException] whose `error` is an [IllegalStateException], and a child left
-   * waiting, such as a task agent that asks the user something, throws [IllegalStateException]. A
-   * [Workflow] child whose task step waits on the user still returns, without an output, until
-   * tools can pause. A tool that a tool node runs is in that node's activation. Outside a node
-   * activation, [node] runs turn-based even in a live run, since the run's live input has one
-   * reader.
+   * [DynamicNodeFailedException], which retries a calling node per its retry policy (matched
+   * against the child's unwrapped [DynamicNodeFailedException.error]) or fails it unless caught. If
+   * [node] pauses for input in a node activation, this call throws an internal [Throwable] that is
+   * not an [Exception], so the runtime can mark this node as waiting; do not catch it with
+   * `runCatching` or `catch (t: Throwable)`. Outside a node activation, as from a tool a model
+   * calls, a pause fails the call instead: a request for input, such as a long-running tool call,
+   * throws [DynamicNodeFailedException] whose `error` is an [IllegalStateException], and a child
+   * left waiting, such as a task agent that asks the user something, throws
+   * [IllegalStateException]. A [Workflow] child whose task step waits on the user still returns,
+   * without an output, until tools can pause. A tool that a tool node runs is in that node's
+   * activation. Outside a node activation, [node] runs turn-based even in a live run, since the
+   * run's live input has one reader.
    *
    * Java callers use `InteropContextView.of(context).runNode`, which returns a `CompletableFuture`,
    * or `runNodeBlocking` in a Java `FunctionNode` body.
@@ -767,10 +768,12 @@ open class Context(
    *   attempt, or an earlier turn, returns it without running again; one that finished without an
    *   output may run again. On resume, a replayed child returns only after the sibling children
    *   that first finished or paused before it. When `null` or empty, the child gets the next number
-   *   for its name, which follows call order, so concurrent children need explicit IDs. Outside a
-   *   node activation, any path-safe ID is allowed, the default is `"1"`, and only finished steps
-   *   inside a [Workflow] child are replayed. When a confirmation or credential request runs the
-   *   tool again, [node] runs again.
+   *   for its name, which follows call order, so concurrent children need explicit IDs. A retry
+   *   after an uncaught [DynamicNodeFailedException] rewinds auto-generated IDs to the start of the
+   *   failed attempt so finished children replay; a retry after any other exception keeps counting.
+   *   Outside a node activation, any path-safe ID is allowed, the default is `"1"`, and only
+   *   finished steps inside a [Workflow] child are replayed. When a confirmation or credential
+   *   request runs the tool again, [node] runs again.
    * @param useAsOutput When `true`, delegates this node's output to [node]. The first output this
    *   node produces afterwards (such as returning [node]'s result) is dropped, even if [node]
    *   produces none. A second output fails this node. The claim is released only if [node] fails
@@ -1132,6 +1135,7 @@ open class Context(
         recovered,
         dynamic = true,
         cancelledMidRun = isCancelledMidRun(childKey),
+        failedThisTurn = hasFailedThisTurn(childKey),
         outputOf = handoffOutputOf ?: node,
       )
     val childContext =
@@ -1222,6 +1226,10 @@ open class Context(
   internal fun isCancelledMidRun(childKey: String): Boolean =
     BranchPath.childNodePath(nodePath, childKey) in
       invocationContext.frameworkData.cancelledNodePaths
+
+  /** Whether this activation's child [childKey] (`name@runId`) failed in this turn. */
+  internal fun hasFailedThisTurn(childKey: String): Boolean =
+    BranchPath.childNodePath(nodePath, childKey) in invocationContext.frameworkData.failedNodePaths
 
   /**
    * Returns the order this node's replayed children are released in, kept across its attempts. A
@@ -1682,4 +1690,12 @@ internal class ChildRunIds {
 
   /** Returns the run ID [next] would return for [name], without taking it. */
   fun peek(name: String): String = ((counters.load()[name] ?: 0) + 1).toString()
+
+  /** Returns the current counters so a failed attempt can rewind to them on retry. */
+  fun snapshot(): Map<String, Int> = counters.load()
+
+  /** Replaces the counters with [snapshot], taken when the retried attempt began. */
+  fun restore(snapshot: Map<String, Int>) {
+    counters.store(snapshot)
+  }
 }

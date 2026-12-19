@@ -286,15 +286,21 @@ class InteropContextViewTest {
   }
 
   @Test
-  fun runNode_fromJavaToolOfRetriedToolNode_childFailsUnderGet_failsWithoutRetry() {
-    // Arrange: `get()` wraps the child's failure, which must still skip the node's retry.
+  fun runNode_fromJavaToolOfRetriedToolNode_childFailsUnderGet_retriesWithUnwrappedError() {
+    // Arrange: `get()` wraps the child's failure; unwrapping lets retry match the child's error.
     var childRuns = 0
     val child =
       ThrowingNode("broken") {
         childRuns++
         TestNodeException("downstream 500")
       }
-    val retry = RetryConfig(maxAttempts = 3, initialDelay = 0.milliseconds, jitter = 0.0)
+    val retry =
+      RetryConfig(
+        maxAttempts = 3,
+        initialDelay = 0.milliseconds,
+        jitter = 0.0,
+        exceptions = listOf("TestNodeException"),
+      )
     val source = Emitter("source", null)
     val toolNode = BlockingJavaChildRunningTool(child).asNode(config = NodeConfig(retry))
     val workflow =
@@ -303,9 +309,11 @@ class InteropContextViewTest {
     // Act
     val run = runWorkflowAsAppCatching(workflow)
 
-    // Assert
-    assertEquals(1, childRuns)
+    // Assert: retries 3 times under one child path, with no error event on the tool node itself.
+    assertEquals(3, childRuns)
     assertIs<TestNodeException>(run.failure)
+    val errorPaths = run.session.events.filter { it.errorCode != null }.map { it.nodeInfo?.path }
+    assertEquals(List(3) { "wf@1/${toolNode.name}@1/broken@1" }, errorPaths)
   }
 
   @Test
