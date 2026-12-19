@@ -75,8 +75,10 @@ import kotlin.time.Duration.Companion.seconds
  * @property toolFinishTimeout How long a live run ending normally waits for running background tool
  *   calls to answer before stopping them, 10 seconds by default. [Duration.ZERO] skips the wait and
  *   stops them immediately; must not be negative.
- * @property handoverDelay How long to keep the old live connection open unread after writing a
+ * @property handoverDelay How long to keep the old live connection open after writing a
  *   `transfer_to_agent` or `task_completed` response before closing, 100 milliseconds by default.
+ *   The model's speech transcription is still stored meanwhile, unless a background call or a
+ *   transfer to the agent itself asked for the handover, or the model is a `CascadeLive`.
  *   [Duration.ZERO] closes immediately once written, closing the queue ends the pause early, and
  *   workflow handoffs and server go-away drains skip it. Must be finite and not negative; raising
  *   it gives the backend extra time before transport close, while lowering it reduces handover

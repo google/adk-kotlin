@@ -1012,6 +1012,74 @@ class GeminiLiveToolCallTest {
   }
 
   @Test
+  fun runLive_speechAfterATransferCall_isStoredBeforeTheHandover(): Unit = runBlocking {
+    val router =
+      LlmAgent(
+        name = "router",
+        model =
+          ScriptedLiveModel(
+            listOf(
+              outputFrame("One moment"),
+              callFrame(TRANSFER_TO_AGENT_TOOL_NAME, mapOf("agent_name" to "helper")),
+              outputFrame(" please.", finished = true),
+            )
+          ),
+        subAgents = listOf(helper),
+      )
+
+    val runner = runLiveAndStore(router)
+
+    assertThat(storedTimeline(runner))
+      .containsExactly(
+        "router said:One moment",
+        "call:transfer_to_agent",
+        "answer:transfer_to_agent",
+        "router said: please.",
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun runLive_unfinishedSpeechAfterTaskCompleted_isStoredBeforeTheNextStep(): Unit = runBlocking {
+    // The server never finishes the speech after the call, so the run finishes it at the handover.
+    val step1 =
+      LlmAgent(
+        name = "step1",
+        description = "s",
+        model =
+          ScriptedLiveModel(
+            listOf(
+              outputFrame("All done"),
+              callFrame(TASK_COMPLETED_TOOL_NAME),
+              outputFrame(", thanks."),
+            )
+          ),
+      )
+    val step2 =
+      LlmAgent(
+        name = "step2",
+        description = "s",
+        model = ScriptedLiveModel(listOf(outputFrame("Next."), turnCompleteFrame())),
+      )
+
+    val runner =
+      runLiveAndStore(
+        SequentialAgent("sequence", subAgents = listOf(step1, step2)),
+        endOnTurnComplete = true,
+      )
+
+    assertThat(storedTimeline(runner))
+      .containsExactly(
+        "step1 said:All done",
+        "call:task_completed",
+        "answer:task_completed",
+        "step1 said:, thanks.",
+        "step2 said:Next.",
+      )
+      .inOrder()
+  }
+
+  @Test
   fun runLive_speechAroundAnOrdinaryToolCall_isStoredInTwoPartsInSpokenOrder(): Unit = runBlocking {
     // Answers once the speech after its call is in, since a live run reads on while a call runs.
     val spokeAgain = CompletableDeferred<Unit>()
@@ -1146,34 +1214,55 @@ class GeminiLiveToolCallTest {
   @Test
   fun runLive_speechBeforeATransfer_leavesTheRequestFirstForAnIncludeContentsNoneTarget(): Unit =
     runBlocking {
-      val targetModel = DummyLiveModel(listOf(DummyLiveStep.EndStream))
-      val target =
-        LlmAgent(
-          name = "target",
-          description = "Helps.",
-          model = targetModel,
-          includeContents = LlmAgent.IncludeContents.NONE,
-        )
-      val router =
-        LlmAgent(
-          name = "router",
-          model =
-            ScriptedLiveModel(
-              listOf(
-                inputFrame("I need help with my booking."),
-                outputFrame("One moment."),
-                callFrame(TRANSFER_TO_AGENT_TOOL_NAME, mapOf("agent_name" to "target")),
-              )
-            ),
-          subAgents = listOf(target),
+      val firstSent =
+        firstTextsSentToAnIncludeContentsNoneTarget(
+          outputFrame("One moment."),
+          callFrame(TRANSFER_TO_AGENT_TOOL_NAME, mapOf("agent_name" to "target")),
         )
 
-      val unused = runLiveAndStore(router)
-
-      val history = targetModel.connections.first().sent.first { it is List<*> } as List<*>
-      assertThat(history.filterIsInstance<Content>().first().parts.map { it.text })
-        .containsExactly("I need help with my booking.")
+      assertThat(firstSent).containsExactly("I need help with my booking.")
     }
+
+  @Test
+  fun runLive_speechAfterATransfer_leavesTheRequestFirstForAnIncludeContentsNoneTarget(): Unit =
+    runBlocking {
+      val firstSent =
+        firstTextsSentToAnIncludeContentsNoneTarget(
+          outputFrame("One moment"),
+          callFrame(TRANSFER_TO_AGENT_TOOL_NAME, mapOf("agent_name" to "target")),
+          outputFrame(" please.", finished = true),
+        )
+
+      assertThat(firstSent).containsExactly("I need help with my booking.")
+    }
+
+  /**
+   * Runs a router that hears "I need help with my booking." and then [frames], which transfer to a
+   * target with `includeContents = NONE`, and returns the texts of the first content sent to it.
+   */
+  private suspend fun firstTextsSentToAnIncludeContentsNoneTarget(
+    vararg frames: SdkLiveServerMessage
+  ): List<String?> {
+    val targetModel = DummyLiveModel(listOf(DummyLiveStep.EndStream))
+    val target =
+      LlmAgent(
+        name = "target",
+        description = "Helps.",
+        model = targetModel,
+        includeContents = LlmAgent.IncludeContents.NONE,
+      )
+    val router =
+      LlmAgent(
+        name = "router",
+        model = ScriptedLiveModel(listOf(inputFrame("I need help with my booking.")) + frames),
+        subAgents = listOf(target),
+      )
+
+    val unused = runLiveAndStore(router)
+
+    val history = targetModel.connections.first().sent.first { it is List<*> } as List<*>
+    return history.filterIsInstance<Content>().first().parts.map { it.text }
+  }
 
   @Test
   fun runLive_speechBeforeFinishTaskInATaskNode_isStoredBeforeTheCall(): Unit = runBlocking {
