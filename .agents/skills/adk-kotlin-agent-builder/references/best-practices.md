@@ -28,6 +28,8 @@ They are readable by later agents in the same invocation, then stripped from the
 
 `Instruction("Write about {topic}")` fails the turn when `topic` is not in state. Use `{topic?}` for optional keys, or seed the key with `stateDelta`.
 
+`${...}` and `\{...}` are kept as literal text and are not resolved from state.
+
 ## `Unit` from a long-running tool means "not yet"
 
 For an `isLongRunning` tool, returning `Unit` emits no response and ends the run; the client continues later by sending the response in a new `runAsync`. Returning any value, even an empty map, completes the call.
