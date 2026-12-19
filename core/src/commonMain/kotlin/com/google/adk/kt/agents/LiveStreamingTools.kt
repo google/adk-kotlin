@@ -71,7 +71,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * `stop_streaming(function_name)` and `stopStreaming(functionName)`, the camelCase name a Kotlin
  * `@Tool` function declares by default.
  */
-private val STOP_STREAMING_ARGS =
+@get:JvmSynthetic
+internal val STOP_STREAMING_ARGS =
   mapOf("stop_streaming" to "function_name", "stopStreaming" to "functionName")
 
 private const val ERROR_KEY = "error"

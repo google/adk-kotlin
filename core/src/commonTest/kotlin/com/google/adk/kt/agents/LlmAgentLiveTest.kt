@@ -1468,6 +1468,91 @@ class LlmAgentLiveTest {
   }
 
   @Test
+  fun runLive_stopStreamingAfterAStreamInTheSameResponse_stopsThatStream() {
+    runBlocking { assertStopStreamingStopsTheStreamItArrivesWith(stopFirst = false) }
+  }
+
+  @Test
+  fun runLive_stopStreamingBeforeAStreamInTheSameResponse_stopsThatStream() {
+    runBlocking { assertStopStreamingStopsTheStreamItArrivesWith(stopFirst = true) }
+  }
+
+  /** Runs one model response that calls a streaming tool and `stop_streaming` on it. */
+  private suspend fun assertStopStreamingStopsTheStreamItArrivesWith(stopFirst: Boolean) {
+    val monitor = FunctionCall("monitor", id = "m1")
+    val stop = FunctionCall("stop_streaming", mapOf("function_name" to "monitor"), id = "s1")
+    val calls = if (stopFirst) listOf(stop, monitor) else listOf(monitor, stop)
+    val stopped = mapOf("status" to "Successfully stopped streaming function monitor")
+    val model =
+      DummyLiveModel(
+        listOf(
+          Respond(modelParallelFunctionCallsResponse(*calls.toTypedArray())),
+          AwaitSent("the stop answer", answers("s1", stopped)),
+          turnCompleteStep(),
+        )
+      )
+    val runner =
+      agentRunner(
+        model,
+        DeclaredTool("monitor", isStreaming = true) { flow<String> { awaitCancellation() } },
+        DummyTool(name = "stop_streaming", declares = true),
+      )
+
+    val unused = runUntilTurnsComplete(runner, LiveRequestQueue())
+
+    model.connections.single().assertAllWaitsMet()
+    // Only the pending and stop answers are stored; the run's end adds no stopped answer.
+    assertThat(
+        runner.storedEvents().flatMap { it.functionResponses() }.map { it.id to it.response }
+      )
+      .containsExactly("m1" to pendingAnswer, "s1" to stopped)
+  }
+
+  @Test
+  fun runLive_sequentialCallsAroundAStopInTheSameResponse_answerInOrder() {
+    runBlocking {
+      val release = CompletableDeferred<Unit>()
+      val stopped = mapOf("status" to "Successfully stopped streaming function monitor")
+      val calls =
+        modelParallelFunctionCallsResponse(
+          FunctionCall("early", id = "e1"),
+          FunctionCall("monitor", id = "m1"),
+          FunctionCall("stop_streaming", mapOf("function_name" to "monitor"), id = "s1"),
+          FunctionCall("slow", id = "b1"),
+        )
+      val script =
+        listOf(
+          Respond(calls),
+          AwaitSent("early's answer", answers("e1", done)),
+          AwaitSent("the stop answer", answers("s1", stopped)),
+          AwaitSent("slow's answer", answers("b1", done)),
+          turnCompleteStep(),
+        )
+      // slow answers only once the model hears the stop, so a stop queued behind slow hangs.
+      val model =
+        DummyLiveModel.perConnection(listOf(script)) { _, msg ->
+          if (answers("s1", stopped)(msg)) release.complete(Unit)
+        }
+      val runner =
+        agentRunner(
+          model,
+          DeclaredTool("early"),
+          DeclaredTool("monitor", isStreaming = true) { flow<String> { awaitCancellation() } },
+          DeclaredTool("slow") {
+            release.await()
+            "done"
+          },
+          DummyTool(name = "stop_streaming", declares = true),
+        )
+      val mode = RunConfig(toolExecutionMode = ToolExecutionMode.SEQUENTIAL)
+
+      val unused = runUntilTurnsComplete(runner, LiveRequestQueue(), mode)
+
+      model.connections.single().assertAllWaitsMet()
+    }
+  }
+
+  @Test
   fun runLive_twoOrdinaryCalls_runTogetherAndAnswerSeparately() {
     runBlocking {
       // a answers only once b has started, so a run that awaits a before starting b hangs.
