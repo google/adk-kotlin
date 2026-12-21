@@ -89,6 +89,10 @@ enum class ToolExecutionMode {
  *   hold the whole in-progress invocation, the latest compaction event and any active rewind
  *   target. Compaction and [Context.addSessionToMemory] see only the loaded events, and with
  *   [com.google.adk.kt.sessions.BufferedSessionService] a non-null value bypasses its cache.
+ * @property dollarEscapedPlaceholders Whether an instruction placeholder right after `$` or `\`,
+ *   such as `${key}` or `\{key}`, is left as written instead of being resolved, as adk-python does.
+ *   The default, false, resolves it and keeps the character before it, so `${key}` with `key` set
+ *   to `9.99` becomes `$9.99`.
  */
 data class RunConfig
 @JvmOverloads
@@ -99,6 +103,7 @@ constructor(
   val live: LiveRunConfig = LiveRunConfig(),
   val toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL,
   val sessionLoadConfig: GetSessionConfig? = null,
+  val dollarEscapedPlaceholders: Boolean = false,
 ) {
   init {
     require(maxLlmCalls != Int.MAX_VALUE) { "maxLlmCalls should be less than Int.MAX_VALUE." }
@@ -123,6 +128,7 @@ constructor(
       .live(live)
       .toolExecutionMode(toolExecutionMode)
       .sessionLoadConfig(sessionLoadConfig)
+      .dollarEscapedPlaceholders(dollarEscapedPlaceholders)
 
   /**
    * Fluent builder for [RunConfig], provided primarily for Java callers. Any property left unset
@@ -137,6 +143,7 @@ constructor(
     private var live: LiveRunConfig = LiveRunConfig()
     private var toolExecutionMode: ToolExecutionMode = ToolExecutionMode.PARALLEL
     private var sessionLoadConfig: GetSessionConfig? = null
+    private var dollarEscapedPlaceholders: Boolean = false
 
     fun streamingMode(streamingMode: StreamingMode): Builder = apply {
       this.streamingMode = streamingMode
@@ -158,6 +165,10 @@ constructor(
       this.sessionLoadConfig = sessionLoadConfig
     }
 
+    fun dollarEscapedPlaceholders(dollarEscapedPlaceholders: Boolean): Builder = apply {
+      this.dollarEscapedPlaceholders = dollarEscapedPlaceholders
+    }
+
     fun build(): RunConfig =
       RunConfig(
         streamingMode = streamingMode,
@@ -166,6 +177,7 @@ constructor(
         live = live,
         toolExecutionMode = toolExecutionMode,
         sessionLoadConfig = sessionLoadConfig,
+        dollarEscapedPlaceholders = dollarEscapedPlaceholders,
       )
   }
 

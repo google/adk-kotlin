@@ -16,6 +16,7 @@
 package com.google.adk.kt.processors
 
 import com.google.adk.kt.agents.CallbackContext
+import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.toCallbackContext
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.serialization.Json
@@ -40,9 +41,16 @@ class InstructionStateInjectorTest {
   private fun createFakeContext(
     session: Session? = null,
     artifactService: ArtifactService? = null,
+    runConfig: RunConfig? = RunConfig(),
   ): CallbackContext =
-    testInvocationContext(session = session ?: testSession(), artifactService = artifactService)
+    testInvocationContext(
+        session = session ?: testSession(),
+        artifactService = artifactService,
+        runConfig = runConfig,
+      )
       .toCallbackContext()
+
+  private val keepEscaped = RunConfig(dollarEscapedPlaceholders = true)
 
   @Test
   fun injectSessionState_nullTemplate_returnsEmptyString() = runTest {
@@ -87,6 +95,193 @@ class InstructionStateInjectorTest {
     val result = InstructionStateInjector.injectSessionState(context = context, template = template)
 
     assertEquals("Hello Alice, welcome back!", result)
+  }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_dollarBraceExpressions_areLeftUntouched() =
+    runBlocking {
+      val context = createFakeContext(session = testSession(), runConfig = keepEscaped)
+      val template = "JavaScript: `Hello ${'$'}{name}`; shell: echo ${'$'}{HOME}"
+
+      val result =
+        InstructionStateInjector.injectSessionState(context = context, template = template)
+
+      assertEquals(template, result)
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_escapedPlaceholder_isLeftUntouched() =
+    runBlocking {
+      val context =
+        createFakeContext(
+          session =
+            Session(
+              key = SessionKey(appName = "app", userId = "user", id = "sess"),
+              state = State().apply { this["name"] = "Alice" },
+            ),
+          runConfig = keepEscaped,
+        )
+      val template = "Escaped: \\{name}; valid: {name}"
+
+      val result =
+        InstructionStateInjector.injectSessionState(context = context, template = template)
+
+      assertEquals("Escaped: \\{name}; valid: Alice", result)
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_dollarBraceWithExistingVariable_isLeftUntouched() =
+    runBlocking {
+      val context =
+        createFakeContext(
+          session =
+            Session(
+              key = SessionKey(appName = "app", userId = "user", id = "sess"),
+              state = State().apply { this["name"] = "Alice" },
+            ),
+          runConfig = keepEscaped,
+        )
+      val template =
+        "JavaScript: `Hello ${'$'}{name}`; artifact: ${'$'}{artifact.doc}; valid: {name}"
+
+      val result =
+        InstructionStateInjector.injectSessionState(context = context, template = template)
+
+      assertEquals(
+        "JavaScript: `Hello ${'$'}{name}`; artifact: ${'$'}{artifact.doc}; valid: Alice",
+        result,
+      )
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_escapedMissingVariable_doesNotThrow() =
+    runBlocking {
+      val context = createFakeContext(session = testSession(), runConfig = keepEscaped)
+      val template = "Escaped: \\{missing_var}"
+
+      val result =
+        InstructionStateInjector.injectSessionState(context = context, template = template)
+
+      assertEquals(template, result)
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_doubleBracePlaceholder_isStillResolved() =
+    runBlocking {
+      val context =
+        createFakeContext(
+          session =
+            Session(
+              key = SessionKey(appName = "app", userId = "user", id = "sess"),
+              state = State().apply { this["name"] = "Alice" },
+            ),
+          runConfig = keepEscaped,
+        )
+      val template = "Resolved: {{name}}; dollar: ${'$'}{{name}}"
+
+      val result =
+        InstructionStateInjector.injectSessionState(context = context, template = template)
+
+      assertEquals("Resolved: Alice; dollar: ${'$'}{{name}}", result)
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_handlesPlaceholdersAtTemplateStart() =
+    runBlocking {
+      val context =
+        createFakeContext(
+          session =
+            Session(
+              key = SessionKey(appName = "app", userId = "user", id = "sess"),
+              state = State().apply { this["name"] = "Alice" },
+            ),
+          runConfig = keepEscaped,
+        )
+      val literal = "${'$'}{name}"
+
+      assertEquals("Alice", InstructionStateInjector.injectSessionState(context, "{name}"))
+      assertEquals(literal, InstructionStateInjector.injectSessionState(context, literal))
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_resolvesPlaceholderAfterDollarBrace() =
+    runBlocking {
+      val context =
+        createFakeContext(
+          session =
+            Session(
+              key = SessionKey(appName = "app", userId = "user", id = "sess"),
+              state =
+                State().apply {
+                  this["a"] = "A"
+                  this["b"] = "B"
+                },
+            ),
+          runConfig = keepEscaped,
+        )
+      val result = InstructionStateInjector.injectSessionState(context, "${'$'}{a}{b}")
+
+      assertEquals("${'$'}{a}B", result)
+    }
+
+  @Test
+  fun injectSessionState_dollarEscapedPlaceholders_optionalAndDoubleBraceForms_areLeftUntouched() =
+    runBlocking {
+      val context = createFakeContext(session = testSession(), runConfig = keepEscaped)
+      val template = "optional: ${'$'}{missing?}; escaped: \\{{name}}"
+
+      assertEquals(template, InstructionStateInjector.injectSessionState(context, template))
+    }
+
+  @Test
+  fun injectSessionState_byDefault_resolvesPlaceholderAfterDollarOrBackslash() = runBlocking {
+    val context =
+      createFakeContext(
+        session =
+          Session(
+            key = SessionKey(appName = "app", userId = "user", id = "sess"),
+            state =
+              State().apply {
+                this["price"] = "9.99"
+                this["name"] = "Alice"
+              },
+          )
+      )
+    val template = "Price: ${'$'}{price}; escaped: \\{name}; optional: A ${'$'}{missing?} B"
+
+    val result = InstructionStateInjector.injectSessionState(context, template)
+
+    assertEquals("Price: ${'$'}9.99; escaped: \\Alice; optional: A ${'$'} B", result)
+  }
+
+  @Test
+  fun injectSessionState_withoutRunConfig_resolvesPlaceholderAfterDollar() = runBlocking {
+    val context =
+      createFakeContext(
+        session =
+          Session(
+            key = SessionKey(appName = "app", userId = "user", id = "sess"),
+            state = State().apply { this["price"] = "9.99" },
+          ),
+        runConfig = null,
+      )
+
+    assertEquals(
+      "${'$'}9.99",
+      InstructionStateInjector.injectSessionState(context, "${'$'}{price}"),
+    )
+  }
+
+  @Test
+  fun injectSessionState_byDefault_dollarBraceWithMissingVariable_throwsException() = runBlocking {
+    val context = createFakeContext(session = testSession())
+
+    val exception =
+      assertFailsWith<IllegalArgumentException> {
+        InstructionStateInjector.injectSessionState(context, "echo ${'$'}{HOME}")
+      }
+
+    assertEquals("Context variable not found: `HOME`.", exception.message)
   }
 
   @Test

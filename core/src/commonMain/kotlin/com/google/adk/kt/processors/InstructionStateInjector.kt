@@ -35,6 +35,7 @@ internal object InstructionStateInjector {
   suspend fun injectSessionState(context: CallbackContext, template: String?): String {
     if (template.isNullOrEmpty()) return ""
 
+    val keepEscaped = context.runConfig?.dollarEscapedPlaceholders == true
     return buildString {
       var lastMatchEnd = 0
 
@@ -42,8 +43,13 @@ internal object InstructionStateInjector {
         // 1. Append the text before the match
         append(template, lastMatchEnd, match.range.first)
 
-        // 2. Resolve and append the dynamic value
-        append(resolveMatch(context, match.value))
+        // 2. RunConfig.dollarEscapedPlaceholders keeps a match right after '$' or '\' as written.
+        val before = template.getOrNull(match.range.first - 1)
+        if (keepEscaped && (before == '$' || before == '\\')) {
+          append(match.value)
+        } else {
+          append(resolveMatch(context, match.value))
+        }
 
         lastMatchEnd = match.range.last + 1
       }

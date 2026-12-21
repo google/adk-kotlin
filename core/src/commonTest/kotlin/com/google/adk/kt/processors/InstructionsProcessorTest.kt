@@ -19,7 +19,9 @@ package com.google.adk.kt.processors
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.models.LlmRequest
+import com.google.adk.kt.sessions.State
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.testSession
 import com.google.adk.kt.testing.userMessage
@@ -89,6 +91,31 @@ class InstructionsProcessorTest {
     val systemInstruction = request.config.systemInstruction
     assertNotNull(systemInstruction)
     assertEquals("hello", systemInstruction.parts.firstOrNull()?.text)
+  }
+
+  @Test
+  fun run_dollarEscapedPlaceholders_keepsDollarBraceLiteralOnlyWhenSet() = runBlocking {
+    val agent =
+      LlmAgent(
+        name = "test",
+        model = DummyModel("gemini"),
+        instruction = Instruction("Price: ${'$'}{price}"),
+      )
+    val session = testSession().copy(state = State(mapOf("price" to "9.99")))
+    suspend fun render(runConfig: RunConfig?): String? =
+      InstructionsProcessor()
+        .process(
+          InvocationContext(session = session, runConfig = runConfig, agent = agent),
+          LlmRequest(),
+        )
+        .config
+        .systemInstruction
+        ?.parts
+        ?.firstOrNull()
+        ?.text
+
+    assertEquals("Price: ${'$'}9.99", render(runConfig = null))
+    assertEquals("Price: ${'$'}{price}", render(RunConfig(dollarEscapedPlaceholders = true)))
   }
 
   @Test

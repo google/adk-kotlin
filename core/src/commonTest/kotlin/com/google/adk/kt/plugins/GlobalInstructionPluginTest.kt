@@ -22,6 +22,7 @@ import com.google.adk.kt.agents.LiveRequest
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ReadonlyContext
+import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.toCallbackContext
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
@@ -151,6 +152,19 @@ class GlobalInstructionPluginTest {
         .prepare(LlmRequest(), session)
 
     assertEquals("Address Alice by name.", request.config.systemInstruction?.text())
+  }
+
+  @Test
+  fun beforeModel_dollarEscapedPlaceholders_keepsDollarBraceLiteralOnlyWhenSet() = runBlocking {
+    val session = sessionWithState("price" to "9.99")
+    val plugin = GlobalInstructionPlugin("Price: ${'$'}{price}")
+
+    val byDefault = plugin.prepare(LlmRequest(), session)
+    val keepEscaped =
+      plugin.prepare(LlmRequest(), session, RunConfig(dollarEscapedPlaceholders = true))
+
+    assertEquals("Price: ${'$'}9.99", byDefault.config.systemInstruction?.text())
+    assertEquals("Price: ${'$'}{price}", keepEscaped.config.systemInstruction?.text())
   }
 
   @Test
@@ -495,8 +509,10 @@ class GlobalInstructionPluginTest {
   private suspend fun GlobalInstructionPlugin.prepare(
     request: LlmRequest,
     session: Session = testSession(),
+    runConfig: RunConfig? = RunConfig(),
   ): LlmRequest {
-    val context = testInvocationContext(session = session).toCallbackContext()
+    val context =
+      testInvocationContext(session = session, runConfig = runConfig).toCallbackContext()
     return when (val choice = beforeModel(context, request)) {
       is CallbackChoice.Continue -> choice.value
       is CallbackChoice.Break -> fail("Expected the plugin to let the model call proceed.")

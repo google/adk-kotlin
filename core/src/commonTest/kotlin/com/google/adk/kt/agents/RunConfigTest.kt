@@ -36,6 +36,7 @@ class RunConfigTest {
     assertEquals(LiveRunConfig(), config.live)
     assertEquals(ToolExecutionMode.PARALLEL, config.toolExecutionMode)
     assertEquals(null, config.sessionLoadConfig)
+    assertEquals(false, config.dollarEscapedPlaceholders)
   }
 
   @Test
@@ -73,6 +74,7 @@ class RunConfigTest {
         live = LiveRunConfig(saveLiveBlob = true),
         toolExecutionMode = ToolExecutionMode.SEQUENTIAL,
         sessionLoadConfig = GetSessionConfig(numRecentEvents = 3),
+        dollarEscapedPlaceholders = true,
       )
 
     val rebuilt = config.toBuilder().build()
@@ -91,7 +93,8 @@ class RunConfigTest {
     // A tripwire for new RunConfig properties; the nested live text is derived.
     assertEquals(
       "RunConfig(streamingMode=NONE, maxLlmCalls=500, customMetadata=null, " +
-        "live=${LiveRunConfig()}, toolExecutionMode=PARALLEL, sessionLoadConfig=null)",
+        "live=${LiveRunConfig()}, toolExecutionMode=PARALLEL, sessionLoadConfig=null, " +
+        "dollarEscapedPlaceholders=false)",
       RunConfig().toString(),
     )
   }
@@ -117,6 +120,7 @@ class RunConfigTest {
         .live(live)
         .toolExecutionMode(ToolExecutionMode.SEQUENTIAL)
         .sessionLoadConfig(sessionLoadConfig)
+        .dollarEscapedPlaceholders(true)
         .build()
 
     assertEquals(
@@ -127,6 +131,7 @@ class RunConfigTest {
         live = live,
         toolExecutionMode = ToolExecutionMode.SEQUENTIAL,
         sessionLoadConfig = sessionLoadConfig,
+        dollarEscapedPlaceholders = true,
       ),
       built,
     )
