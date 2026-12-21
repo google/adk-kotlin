@@ -62,6 +62,7 @@ import com.google.adk.kt.workflow.isStandaloneRun
 import com.google.adk.kt.workflow.requireJsonForm
 import com.google.adk.kt.workflow.scheduledInvocationContext
 import com.google.adk.kt.workflow.schemaForm
+import com.google.adk.kt.workflow.unwrapParallel
 import com.google.adk.kt.workflow.validateInput
 import com.google.adk.kt.workflow.validateNodeName
 import com.google.adk.kt.workflow.validateRunId
@@ -1303,12 +1304,13 @@ open class Context(
       )
     }
     val leftWaiting = leftWaiting(node, childContext)
-    // A workflow marks a task node that ends without an output as waiting on the user. A task
-    // skipped because the caller ended the invocation is not waiting.
+    // A workflow marks a task node, or a parallel node of tasks, that ends without an output as
+    // waiting on the user. A task skipped because the caller ended the invocation is not waiting.
     val taskWaits =
       leftWaiting &&
         !invocationContext.isEndOfInvocation &&
-        (node as? LlmAgent)?.nodeMode(childContext.invocationContext) == AgentMode.TASK
+        (node.unwrapParallel() as? LlmAgent)?.nodeMode(childContext.invocationContext) ==
+          AgentMode.TASK
     // A request for input failed the child above; a child left waiting fails this call.
     if (childState.isPaused || taskWaits || (raiseOnWait && leftWaiting)) {
       throw UnsupportedWorkflowException(

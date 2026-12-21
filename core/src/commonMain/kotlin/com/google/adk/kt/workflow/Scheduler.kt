@@ -415,9 +415,12 @@ internal class Scheduler(
       )
   }
 
-  /** Whether a task agent node is waiting, which for a task means waiting on the user. */
+  /**
+   * Whether a task agent node, or a parallel node of tasks, is waiting, which for a task means
+   * waiting on the user.
+   */
   private fun hasWaitingTaskNode(): Boolean = nodeStates.any { (name, state) ->
-    state.status == NodeStatus.WAITING && (graph.node(name) as? LlmAgent)?.mode == AgentMode.TASK
+    state.status == NodeStatus.WAITING && graph.node(name).runsTaskAgent()
   }
 
   /** A task agent's isolation scope: its own node path, which keeps its conversation apart. */

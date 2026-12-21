@@ -851,6 +851,36 @@ class DynamicDispatchTest {
   }
 
   @Test
+  fun runNode_raiseOnWaitAndParallelNodeOfATaskThatAsks_abortsDispatcher() {
+    // Arrange: the item's task asks the user instead of finishing.
+    val task =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "task_model",
+            listOf(LlmResponse(content = modelMessage("Which one?"))),
+          ),
+        mode = AgentMode.TASK,
+      )
+    val dispatcher =
+      Dispatcher(
+        "dispatcher",
+        parallelNode(task),
+        childInput = listOf("a"),
+        raiseOnWait = true,
+        ownOutput = "AFTER_WAIT",
+      )
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(0, events.count { it.output == "AFTER_WAIT" })
+  }
+
+  @Test
   fun runNode_waitingChildWithoutRaiseOnWait_returnsNullAndCarriesOn() {
     // Arrange
     val dispatcher = Dispatcher("dispatcher", WaitingChild("child"), ownOutput = "AFTER_WAIT")
@@ -864,6 +894,41 @@ class DynamicDispatchTest {
       it.nodeInfo?.path == "wf@1/dispatcher@1" && it.output != null
     }
     assertEquals("AFTER_WAIT", outputEvent.output)
+  }
+
+  @Test
+  fun runNode_parallelNodeOfATaskThatAsksWithoutRaiseOnWait_returnsNullAndCarriesOn() {
+    // Arrange: the item's task asks the user instead of finishing.
+    val task =
+      LlmAgent(
+        name = "child",
+        model =
+          DummyModel.createSequential(
+            "task_model",
+            listOf(LlmResponse(content = modelMessage("Which one?"))),
+          ),
+        mode = AgentMode.TASK,
+      )
+    var result: Any? = "unset"
+    val dispatcher =
+      object : Node {
+        override val name = "dispatcher"
+        override val rerunOnResume = true
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          result = context.runNode(parallelNode(task), listOf("a"))
+          emit("AFTER_WAIT")
+        }
+      }
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertTrue(events.any { it.content?.text() == "Which one?" })
+    assertNull(result)
+    assertTrue(events.any { it.output == "AFTER_WAIT" })
   }
 
   @Test
@@ -2109,6 +2174,45 @@ class DynamicDispatchTest {
     // Assert
     assertEquals(mapOf("result" to "ended"), session.singleFunctionResponse())
     assertTrue(session.events.any { it.content?.text() == "Done." })
+  }
+
+  @Test
+  fun runNode_fromToolCallParallelNodeWithAnItemWithoutOutput_returnsNullForIt() {
+    // Arrange: item 2 returns null, which is no output.
+    val worker =
+      parallelNode<Long, String?>("worker", waitForOutput = true) { _, item ->
+        if (item == 2L) null else "done-$item"
+      }
+    val tool = childRunningTool { context -> context.runNode(worker, listOf(1L, 2L)) }
+
+    // Act
+    val session = runNodeAsApp(toolCallingAgent(tool, "fc_1"))
+
+    // Assert
+    assertEquals(mapOf("result" to listOf("done-1", null)), session.singleFunctionResponse())
+  }
+
+  @Test
+  fun runNode_fromToolCallParallelNodeOfATaskThatAsks_failsTheRun() {
+    // Arrange
+    val task =
+      LlmAgent(
+        name = "worker",
+        model =
+          DummyModel.createSequential(
+            "task_model",
+            listOf(LlmResponse(content = modelMessage("Which one?"))),
+          ),
+        mode = AgentMode.TASK,
+      )
+    val tool = childRunningTool { context -> context.runNode(parallelNode(task)) }
+
+    // Act
+    val error =
+      assertFailsWith<IllegalStateException> { runNodeAsApp(toolCallingAgent(tool, "fc_1")) }
+
+    // Assert: as for the task run on its own.
+    assertContains(error.message!!, "cannot pause yet")
   }
 
   @Test

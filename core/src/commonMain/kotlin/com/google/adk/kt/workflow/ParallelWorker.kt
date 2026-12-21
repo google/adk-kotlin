@@ -21,7 +21,9 @@ package com.google.adk.kt.workflow
 
 import com.google.adk.kt.SchemaUtils
 import com.google.adk.kt.ValueCoercer
+import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.Context
+import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Schema
@@ -50,7 +52,10 @@ import kotlinx.coroutines.sync.Semaphore
  *
  * The returned node takes [node]'s name, description, [Node.stateSchema] and
  * [Node.requiresAllPredecessors], and declares no input or output schema. [node]'s [Node.config]
- * and schemas apply to each item; the fan-out itself has a default [NodeConfig].
+ * and schemas apply to each item; the fan-out itself has a default [NodeConfig]. Over a task agent,
+ * also through nested `parallelNode` calls, it outputs nothing while an item has no output, such as
+ * a task whose caller hung up; over any other node, such as a [Workflow] or a node calling
+ * [Context.runNode], that item gets a `null` slot.
  *
  * @param node Single-item node to execute for each list element.
  * @param maxParallelWorkers Maximum number of items to run concurrently; `null` means no limit.
@@ -82,6 +87,9 @@ internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: I
   override val rerunOnResume: Boolean = true
   override val stateSchema: Schema? = node.stateSchema
 
+  // Only task items wait; any other item without an output, such as a chat agent, gets a null slot.
+  override val waitForOutput: Boolean = node.runsTaskAgent()
+
   override val requiresAllPredecessors: Boolean
     get() = node.requiresAllPredecessors
 
@@ -90,16 +98,32 @@ internal class ParallelWorkerNode(internal val node: Node, maxParallelWorkers: I
   }
 }
 
+/** This node, or the node a [parallelNode] runs per item, looking through nested wrappers. */
+internal fun Node.unwrapParallel(): Node =
+  if (this is ParallelWorkerNode) node.unwrapParallel() else this
+
+/** Whether this node is a task agent, or a [parallelNode] of one. */
+internal fun Node.runsTaskAgent(): Boolean = (unwrapParallel() as? LlmAgent)?.mode == AgentMode.TASK
+
 /** Executes [worker] concurrently for each item in a list input and collects outputs in order. */
 internal class ParallelWorker(private val worker: Node, private val maxParallelWorkers: Int?) {
+  private val workerIsTaskAgent = worker.runsTaskAgent()
 
-  /** Maps [worker] over [nodeInput]: a list, a text-only [Content] read as JSON, or one item. */
-  suspend fun mapOverItems(context: Context, nodeInput: Any?): List<Any?> {
+  /**
+   * Maps [worker] over [nodeInput]: a list, a text-only [Content] read as JSON, or one item.
+   * Returns `null`, no output, while a task item still waits for its output, so the caller waits.
+   */
+  suspend fun mapOverItems(context: Context, nodeInput: Any?): List<Any?>? {
     val input = if (nodeInput is Content) unwrapContent(nodeInput) else nodeInput
     val items = if (input is List<*>) input else listOf(input)
     if (items.isEmpty()) return emptyList()
-    return FanOut(context, items).run().map { it.output }
+    val itemContexts = FanOut(context, items).run()
+    return if (itemContexts.any(::stillWaits)) null else itemContexts.map { it.output }
   }
+
+  /** Whether [item], a task's run, ended without the output or route it waits for. */
+  private fun stillWaits(item: Context): Boolean =
+    workerIsTaskAgent && !item.hasProducedOutput && item.routes == null
 
   /**
    * Reads a text-only [content], such as a user message, as JSON so a JSON list fans out, unless
@@ -122,7 +146,7 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
 
   /**
    * One fan-out over [items]. An item that fails or cancels itself cancels the others; after an
-   * interrupt, items waiting for a slot don't start and running ones finish.
+   * interrupt or a waiting item, items waiting for a slot don't start and running ones finish.
    */
   // The item coroutines share tasks, finished, firstStopped and interrupted, all within run()'s
   // coroutineScope: tasks is complete before any item starts (LAZY), and the others are atomics.
@@ -159,8 +183,8 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
       val state = ctx.requireNodeState()
       if (state.failure != null) {
         stopOthers(index)
-      } else if (state.interruptIds.isNotEmpty()) {
-        // Queued items no longer start; running ones finish so their interrupt ids merge.
+      } else if (state.interruptIds.isNotEmpty() || stillWaits(ctx)) {
+        // Queued items no longer start; running ones finish so their outcomes merge.
         interrupted.store(true)
       }
       return ctx
@@ -181,7 +205,7 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
           limit.acquire()
           task.invokeOnCompletion { limit.release() }
         }
-        // An interrupt stops only items that had to wait for a slot.
+        // An interrupt or a waiting item stops only items that had to wait for a slot.
         val queued = maxParallelWorkers != null && index >= maxParallelWorkers
         if (firstStopped.load() == -1 && !(queued && interrupted.load())) task.start()
         else task.cancel()
@@ -204,7 +228,7 @@ internal class ParallelWorker(private val worker: Node, private val maxParallelW
               return@mapNotNull it
             }
             // Only an item that cancelled itself propagates its cancellation, not a queued item
-            // cancelled after an interrupt or a failure.
+            // cancelled after an interrupt, a waiting item or a failure.
             if (firstStopped.load() == index && ownCancellation == null) ownCancellation = e
             null
           }

@@ -1060,6 +1060,62 @@ class ParallelWorkerTest {
   }
 
   @Test
+  fun parallelNode_nodeWaitingForOutputEndsWithoutOne_outputsNullForIt() {
+    // Arrange: item 2 ends without the output it waits for, which only a task item waits on.
+    val waiter =
+      object : Node {
+        override val name = "worker"
+        override val waitForOutput = true
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          if (nodeInput != 2L) emit("done-$nodeInput")
+        }
+      }
+    val worker = parallelNode(waiter)
+    val source = Emitter("source", listOf(1L, 2L))
+    val workflow =
+      Workflow(
+        name = "wf",
+        edges =
+          listOf(Edge(Start, source), Edge(source, worker), Edge(worker, CaptureInput("next"))),
+      )
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(
+      mapOf("received" to listOf("done-1", null)),
+      events.mapNotNull { it.output }.last(),
+    )
+  }
+
+  @Test
+  fun parallelNode_blockWaitingForOutputThatReturnsNull_outputsNullForIt() {
+    // Arrange: item 2 returns null, which is no output.
+    val worker =
+      parallelNode<Long, String?>("worker", waitForOutput = true) { _, item ->
+        if (item == 2L) null else "done-$item"
+      }
+    val source = Emitter("source", listOf(1L, 2L))
+    val workflow =
+      Workflow(
+        name = "wf",
+        edges =
+          listOf(Edge(Start, source), Edge(source, worker), Edge(worker, CaptureInput("next"))),
+      )
+
+    // Act
+    val events = runWorkflow(workflow)
+
+    // Assert
+    assertEquals(
+      mapOf("received" to listOf("done-1", null)),
+      events.mapNotNull { it.output }.last(),
+    )
+  }
+
+  @Test
   fun parallelNode_textContentWithJsonList_fansOutOverItsElements() {
     // Arrange: a message, such as the user's, carries the list as JSON text.
     val source = Emitter("source", Content(parts = listOf(Part(text = "[1, 2, 3]"))))
