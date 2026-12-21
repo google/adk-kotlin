@@ -466,6 +466,28 @@ private suspend fun runLiveWorkflow(
   }
 }
 
+/**
+ * Runs [workflow] live on [queue] and [sessions] until the caller stops at the first event that
+ * carries [author]'s output.
+ */
+private suspend fun runLiveUntilTheOutputOf(
+  author: String,
+  workflow: Workflow,
+  queue: LiveRequestQueue,
+  sessions: SessionService,
+) {
+  val runner =
+    InMemoryRunner(
+      app = App(appName = "app", rootNode = workflow),
+      sessionService = sessions,
+      artifactService = InMemoryArtifactService(),
+    )
+  val unused =
+    withTimeout(30.seconds) {
+      runner.runLive("user", "live", queue).first { it.author == author && it.output != null }
+    }
+}
+
 /** A single-turn helper whose long-running `approve` call pauses it, and so its caller's node. */
 private fun pausingHelper() =
   LlmAgent(
@@ -5056,6 +5078,345 @@ class WorkflowLiveTest {
       events.flatMap { it.functionResponses() }.map { it.name }.filter { it != "finish_task" },
     )
   }
+
+  @Test
+  fun chatNode_nextRunAfterAStopAtTheTasksOutput_answersWithItWithoutRunningTheTask() =
+    runBlocking {
+      // Arrange: the chat delegates the booking, and the task finishes.
+      val log = mutableListOf<String>()
+      val taskModel =
+        LiveNodeModel(
+          "booker",
+          listOf(listOf(finishTask("result" to "booked")), listOf(finishTask("result" to "again"))),
+          log = log,
+        )
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(
+            listOf(modelFunctionCall("booker", mapOf("request" to "book a trip"))),
+            listOf(modelMessage("Booked.")),
+          ),
+          log = log,
+        )
+      val workflow = Workflow("wf", listOf(Edge(Start, planner(chatModel, booker(taskModel)))))
+      val sessions = InMemorySessionService()
+      val firstQueue = LiveRequestQueue()
+      firstQueue.sendContent(userMessage("plan a trip"))
+
+      // Act: the caller stops at the task's output, before the chat stores the task's answer.
+      runLiveUntilTheOutputOf("booker", workflow, firstQueue, sessions)
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(listOf("finish_task"), stored.flatMap { it.functionResponses() }.map { it.name })
+      log.clear()
+      val secondQueue = LiveRequestQueue()
+      secondQueue.sendContent(userMessage("hello?"))
+      val unused =
+        runLiveWorkflow(workflow, secondQueue, sessionService = sessions) { event ->
+          if (event.contentText() == "Booked.") secondQueue.close()
+        }
+
+      // Assert: the chat hears the stored output, and the finished task does not run again.
+      assertEquals(listOf("planner connect", "planner close"), log)
+      assertEquals(
+        listOf(mapOf("result" to "booked")),
+        chatModel.connections[1]
+          .receivedResponses()
+          .filter { it.name == "booker" }
+          .map { it.response },
+      )
+    }
+
+  @Test
+  fun chatNode_newDelegationAfterAReplayedTask_runsTheTaskAgain() = runBlocking {
+    // Arrange: the chat delegates the booking twice, the second time in the next run.
+    val log = mutableListOf<String>()
+    val taskModel =
+      LiveNodeModel(
+        "booker",
+        listOf(listOf(finishTask("result" to "booked")), listOf(finishTask("result" to "again"))),
+        log = log,
+      )
+    val delegation = modelFunctionCall("booker", mapOf("request" to "book a trip"))
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        listOf(listOf(delegation), listOf(delegation), listOf(modelMessage("Booked twice."))),
+        log = log,
+      )
+    val workflow = Workflow("wf", listOf(Edge(Start, planner(chatModel, booker(taskModel)))))
+    val sessions = InMemorySessionService()
+    val firstQueue = LiveRequestQueue()
+    firstQueue.sendContent(userMessage("plan a trip"))
+    runLiveUntilTheOutputOf("booker", workflow, firstQueue, sessions)
+    log.clear()
+
+    // Act: the next run replays the finished task, and the chat delegates the booking again.
+    val secondQueue = LiveRequestQueue()
+    secondQueue.sendContent(userMessage("book another"))
+    val unused =
+      runLiveWorkflow(workflow, secondQueue, sessionService = sessions) { event ->
+        if (event.contentText() == "Booked twice.") secondQueue.close()
+      }
+
+    // Assert: only the new delegation runs the task, and the chat hears both outputs.
+    assertEquals(
+      listOf(
+        "planner connect",
+        "planner close",
+        "booker connect",
+        "booker close",
+        "planner connect",
+        "planner close",
+      ),
+      log,
+    )
+    assertEquals(
+      listOf(mapOf("result" to "booked"), mapOf("result" to "again")),
+      chatModel.connections[2]
+        .receivedResponses()
+        .filter { it.name == "booker" }
+        .map { it.response },
+    )
+  }
+
+  @Test
+  fun chatNode_nextRunAfterRewindingAFinishedTask_runsTheTaskAgain() = runBlocking {
+    // Arrange: run 1 delegates and hangs up mid-task; run 2 finishes the task, then stops before
+    // the chat stores the answer.
+    val log = mutableListOf<String>()
+    val taskModel =
+      LiveNodeModel(
+        "booker",
+        listOf(
+          listOf(modelMessage("Which date?")),
+          listOf(finishTask("result" to "friday")),
+          listOf(finishTask("result" to "saturday")),
+        ),
+        log = log,
+      )
+    val chatModel =
+      LiveNodeModel(
+        "planner",
+        listOf(
+          listOf(modelFunctionCall("booker", mapOf("request" to "book a trip"))),
+          listOf(modelMessage("Booked Saturday.")),
+        ),
+        log = log,
+      )
+    val workflow = Workflow("wf", listOf(Edge(Start, planner(chatModel, booker(taskModel)))))
+    val sessions = InMemorySessionService()
+    val firstQueue = LiveRequestQueue()
+    firstQueue.sendContent(userMessage("plan a trip"))
+    val unusedFirst =
+      runLiveWorkflow(workflow, firstQueue, sessionService = sessions) { event ->
+        if (event.contentText() == "Which date?") firstQueue.close()
+      }
+    val secondQueue = LiveRequestQueue()
+    secondQueue.sendContent(userMessage("Friday"))
+    runLiveUntilTheOutputOf("booker", workflow, secondQueue, sessions)
+    val finishedInvocation =
+      checkNotNull(
+        checkNotNull(sessions.getSession(SessionKey("app", "user", "live")))
+          .events
+          .last { it.author == "booker" && it.output != null }
+          .invocationId
+      )
+    val runner =
+      InMemoryRunner(app = App(appName = "app", rootNode = workflow), sessionService = sessions)
+    runner.rewindAsync("user", "live", finishedInvocation)
+    log.clear()
+
+    // Act: the next run arrives after the finish was rewound.
+    val thirdQueue = LiveRequestQueue()
+    thirdQueue.sendContent(userMessage("Saturday"))
+    val unusedThird =
+      runLiveWorkflow(workflow, thirdQueue, sessionService = sessions) { event ->
+        if (event.contentText() == "Booked Saturday.") thirdQueue.close()
+      }
+
+    // Assert: the rewound output is ignored and the task runs again.
+    assertEquals(listOf("booker connect", "booker close", "planner connect", "planner close"), log)
+    assertEquals(
+      listOf(mapOf("result" to "saturday")),
+      chatModel.connections[1]
+        .receivedResponses()
+        .filter { it.name == "booker" }
+        .map { it.response },
+    )
+  }
+
+  @Test
+  fun chatNode_nextRunAfterSiblingFailsDuringTasksRoundEndSave_replaysTaskAndRunsSibling() =
+    runBlocking {
+      // Arrange: the chat delegates to booker, which speaks audio and finishes; a parallel sibling
+      // node fails during booker's round-end audio save on run 1, before the chat stores the
+      // answer, and succeeds on run 2.
+      val log = mutableListOf<String>()
+      val taskModel =
+        LiveNodeModel(
+          "booker",
+          listOf(
+            listOf(audio(), finishTask("result" to "booked")),
+            listOf(finishTask("result" to "again")),
+          ),
+          log = log,
+          completesTurns = false,
+        )
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(
+            listOf(modelFunctionCall("booker", mapOf("request" to "book a trip"))),
+            listOf(modelMessage("Booked.")),
+          ),
+          log = log,
+        )
+      val saving = CompletableDeferred<Unit>()
+      val slowStore = SaveHookArtifactService {
+        saving.complete(Unit)
+        delay(500)
+      }
+      var siblingRuns = 0
+      val sibling =
+        node<Any?, String>("sibling") { _, _ ->
+          siblingRuns++
+          if (siblingRuns == 1) {
+            saving.await()
+            error("sibling failed")
+          }
+          "sibling ok"
+        }
+      val workflow =
+        Workflow(
+          "wf",
+          listOf(Edge(Start, planner(chatModel, booker(taskModel))), Edge(Start, sibling)),
+        )
+      val sessions = InMemorySessionService()
+      val firstQueue = LiveRequestQueue()
+      firstQueue.sendContent(userMessage("plan a trip"))
+
+      // Act: run 1 fails in the sibling while booker's round-end save runs, then run 2 starts.
+      val unusedFailure =
+        assertFailsWith<IllegalStateException> {
+          runLiveWorkflow(
+            workflow,
+            firstQueue,
+            runConfig = RunConfig(live = LiveRunConfig(saveLiveBlob = true)),
+            sessionService = sessions,
+            artifactService = slowStore,
+          ) { event ->
+            if (event.author == "booker" && event.hasAudio()) {
+              firstQueue.sendContent(userMessage("go on"))
+            }
+          }
+        }
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(listOf("finish_task"), stored.flatMap { it.functionResponses() }.map { it.name })
+      assertTrue(stored.any { it.errorCode != null })
+      log.clear()
+      val secondQueue = LiveRequestQueue()
+      secondQueue.sendContent(userMessage("hello?"))
+      val secondEvents =
+        runLiveWorkflow(workflow, secondQueue, sessionService = sessions) { event ->
+          if (event.contentText() == "Booked.") secondQueue.close()
+        }
+
+      // Assert: run 2 replays booker's output without connecting it again and runs the sibling.
+      assertEquals(listOf("planner connect", "planner close"), log)
+      assertEquals(2, siblingRuns)
+      assertTrue(secondEvents.any { it.output == "sibling ok" })
+      assertEquals(
+        listOf(mapOf("result" to "booked")),
+        chatModel.connections[1]
+          .receivedResponses()
+          .filter { it.name == "booker" }
+          .map { it.response },
+      )
+    }
+
+  @Test
+  fun taskNode_nextRunAfterStoppingAtNestedSubTasksOutput_replaysSubTaskWithoutRunningIt() =
+    runBlocking {
+      // Arrange: planner delegates to booker, which delegates to payer; the caller stops at
+      // payer's output so payer's path sits under booker's segment rather than planner's.
+      val log = mutableListOf<String>()
+      val payerModel =
+        LiveNodeModel(
+          "payer",
+          listOf(listOf(finishTask("result" to "paid")), listOf(finishTask("result" to "twice"))),
+          log = log,
+        )
+      val payer =
+        LlmAgent(
+          name = "payer",
+          model = payerModel,
+          description = "Takes payments.",
+          mode = AgentMode.TASK,
+        )
+      val bookerModel =
+        LiveNodeModel(
+          "booker",
+          listOf(
+            listOf(modelFunctionCall("payer", mapOf("request" to "charge"))),
+            listOf(finishTask("result" to "booked")),
+          ),
+          log = log,
+        )
+      val booker =
+        LlmAgent(
+          name = "booker",
+          model = bookerModel,
+          description = "Books trips.",
+          subAgents = listOf(payer),
+          mode = AgentMode.TASK,
+        )
+      val chatModel =
+        LiveNodeModel(
+          "planner",
+          listOf(
+            listOf(modelFunctionCall("booker", mapOf("request" to "book a trip"))),
+            listOf(modelMessage("Booked and paid.")),
+          ),
+          log = log,
+        )
+      val workflow = Workflow("wf", listOf(Edge(Start, planner(chatModel, booker))))
+      val sessions = InMemorySessionService()
+      val firstQueue = LiveRequestQueue()
+      firstQueue.sendContent(userMessage("plan a trip"))
+
+      // Act: stop at payer's output, before booker stores payer's answer, then run live again.
+      runLiveUntilTheOutputOf("payer", workflow, firstQueue, sessions)
+      val stored = checkNotNull(sessions.getSession(SessionKey("app", "user", "live"))).events
+      assertEquals(listOf("finish_task"), stored.flatMap { it.functionResponses() }.map { it.name })
+      log.clear()
+      val secondQueue = LiveRequestQueue()
+      secondQueue.sendContent(userMessage("hello?"))
+      val unused =
+        runLiveWorkflow(workflow, secondQueue, sessionService = sessions) { event ->
+          if (event.contentText() == "Booked and paid.") secondQueue.close()
+        }
+
+      // Assert: booker resumes and hears payer's stored output without payer connecting again.
+      assertEquals(
+        listOf("booker connect", "booker close", "planner connect", "planner close"),
+        log,
+      )
+      assertEquals(
+        listOf(mapOf("result" to "paid")),
+        bookerModel.connections[1]
+          .receivedResponses()
+          .filter { it.name == "payer" }
+          .map { it.response },
+      )
+      assertEquals(
+        listOf(mapOf("result" to "booked")),
+        chatModel.connections[1]
+          .receivedResponses()
+          .filter { it.name == "booker" }
+          .map { it.response },
+      )
+    }
 
   @Test
   fun chatNode_liveTurnMixingToolAndTask_keepsTheToolAnswerOutOfTheQueue() = runBlocking {

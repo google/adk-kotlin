@@ -1553,9 +1553,10 @@ class LlmAgent(
   }
 
   /**
-   * Answers the delegations an earlier turn left unanswered; a task resumes only its own. Pauses
-   * this run while one of those tasks waits in another invocation; a live run, which always starts
-   * a new invocation, resumes such a task itself. Returns whether any task was answered.
+   * Answers the delegations an earlier turn left unanswered, replaying a task that already finished
+   * in another invocation instead of running it again; a task resumes only its own. Pauses a
+   * turn-based run while a task waits in another invocation, whereas a live run starts a new
+   * invocation and resumes it itself. Returns whether any task was answered.
    */
   private suspend fun FlowCollector<Any?>.answerPendingDelegations(
     context: Context,
@@ -1571,7 +1572,14 @@ class LlmAgent(
       unresolvedTaskDelegations(events, name, toolsByName, scope).partition {
         !live && taskWaitsInAnotherInvocation(liveEvents, it, invocationId)
       }
-    for (call in runnable) emitTaskResponse(context, call)
+    for (call in runnable) {
+      val finished = finishedTaskOutput(liveEvents, call, invocationId)
+      if (finished == null) {
+        emitTaskResponse(context, call)
+      } else {
+        emitAuthored(context, taskResponseEvent(call, finished.value))
+      }
+    }
     if (waiting.isNotEmpty()) throw NodeInterruptedException()
     return runnable.isNotEmpty()
   }

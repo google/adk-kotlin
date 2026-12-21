@@ -24,13 +24,16 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ReadonlyContext
 import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.SequentialAgent
+import com.google.adk.kt.agents.finishedTaskOutput
 import com.google.adk.kt.agents.unresolvedTaskDelegations
 import com.google.adk.kt.agents.waitedCallIds
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
+import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyTool
@@ -53,6 +56,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
@@ -646,6 +650,199 @@ class LlmAgentModeTest {
     assertTrue(parts.any { it.functionResponse?.name == "helper" })
     assertTrue(parts.mapNotNull { it.text }.none { "helper says hi" in it })
   }
+
+  @Test
+  fun chatMode_nextTurnAfterStoppingAtDelegatedTasksOutput_replaysWithoutRunningTheTask() =
+    runBlocking {
+      // Arrange: a chat delegates to a task that finishes, and the caller stops at its output.
+      val bookerModel = ModeScriptedModel(call("finish_task", mapOf("result" to "booked")))
+      val chatModel = ModeScriptedModel(call("booker", mapOf("request" to "book")), text("Booked."))
+      val runner = runnerFor(coordinator(chatModel, listOf(taskAgent("booker", bookerModel))))
+      val unused =
+        runner
+          .runAsync("u", "s", newMessage = Content(Role.USER, listOf(Part(text = "plan"))))
+          .first { it.author == "booker" && it.output != null }
+
+      // Act: the next turn-based invocation answers the unanswered delegation.
+      val reply = runner.send("hello")
+
+      // Assert: the task does not run again, and the chat sees its stored output.
+      assertEquals(1, bookerModel.requests.size)
+      assertEquals(
+        listOf("Booked."),
+        reply.filter { it.author == "root_agent" }.mapNotNull { it.content?.text() },
+      )
+      val responses =
+        chatModel.requests
+          .last()
+          .contents
+          .flatMap { it.parts }
+          .mapNotNull { it.functionResponse }
+          .filter { it.name == "booker" }
+      assertEquals(listOf(mapOf("result" to "booked")), responses.map { it.response })
+    }
+
+  @Test
+  fun chatMode_nextTurnAfterStoppingAtANullTaskOutput_replaysItWithoutRunningTheTask() =
+    runBlocking {
+      // Arrange: the task's nullable output schema lets it finish with a null result, and the
+      // caller stops at that finish.
+      val bookerModel = ModeScriptedModel(call("finish_task", mapOf("result" to null)))
+      val chatModel = ModeScriptedModel(call("booker", mapOf("request" to "book")), text("Done."))
+      val nullable = Schema(type = Type.STRING, nullable = true)
+      val runner =
+        runnerFor(coordinator(chatModel, listOf(taskAgent("booker", bookerModel, nullable))))
+      val unused =
+        runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "plan")).first {
+          FinishTaskTool.isTerminalResponse(it)
+        }
+
+      // Act
+      val unusedReply = runner.send("hello")
+
+      // Assert: the task runs once, and the chat hears its null output.
+      assertEquals(1, bookerModel.requests.size)
+      val responses =
+        chatModel.requests
+          .last()
+          .contents
+          .flatMap { it.parts }
+          .mapNotNull { it.functionResponse }
+          .filter { it.name == "booker" }
+      assertEquals(listOf(mapOf("output" to null)), responses.map { it.response })
+    }
+
+  @Test
+  fun finishedTaskOutput_fromAnotherInvocation_replaysOutput() {
+    // Arrange
+    val call = FunctionCall("booker", id = "c1")
+    val finish =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+
+    // Act
+    val replayed = finishedTaskOutput(listOf(finish), call, invocationId = "inv2")
+
+    // Assert
+    assertEquals(mapOf("result" to "booked"), replayed?.value)
+  }
+
+  @Test
+  fun finishedTaskOutput_withTrailingOutOfTurnAnswer_skipsItAndReplaysOutput() {
+    // Arrange
+    val call = FunctionCall("booker", id = "c1")
+    val finish =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+    val outOfTurn =
+      Event(
+        invocationId = "inv2",
+        author = "booker",
+        isolationScope = "c1",
+        nodeInfo = NodeInfo(path = "coord@1/booker@c1"),
+        customMetadata = mapOf(OUT_OF_TURN_ANSWER_KEY to true),
+      )
+
+    // Act
+    val replayed = finishedTaskOutput(listOf(finish, outOfTurn), call, invocationId = "inv3")
+
+    // Assert
+    assertEquals(mapOf("result" to "booked"), replayed?.value)
+  }
+
+  @Test
+  fun finishedTaskOutput_fromSameInvocation_returnsNull() {
+    // Arrange
+    val call = FunctionCall("booker", id = "c1")
+    val finish =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+
+    // Act & Assert
+    assertNull(finishedTaskOutput(listOf(finish), call, invocationId = "inv1"))
+  }
+
+  @Test
+  fun finishedTaskOutput_withOpenInterrupt_returnsNull() {
+    // Arrange
+    val call = FunctionCall("booker", id = "c1")
+    val interrupt =
+      Event(
+        invocationId = "inv1",
+        author = "booker",
+        isolationScope = "c1",
+        nodeInfo = NodeInfo(path = "coord@1/booker@c1"),
+        longRunningToolIds = setOf("lr1"),
+      )
+    val finish =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+
+    // Act & Assert
+    assertNull(finishedTaskOutput(listOf(interrupt, finish), call, invocationId = "inv2"))
+  }
+
+  @Test
+  fun finishedTaskOutput_withTransfer_returnsNull() {
+    // Arrange
+    val call = FunctionCall("booker", id = "c1")
+    val transfer =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+        .copy(actions = EventActions(transferToAgent = "other"))
+
+    // Act & Assert
+    assertNull(finishedTaskOutput(listOf(transfer), call, invocationId = "inv2"))
+  }
+
+  @Test
+  fun finishedTaskOutput_whenLatestEventIsNotTheFinish_returnsNull() {
+    // Arrange
+    val call = FunctionCall("booker", id = "c1")
+    val finish =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+    val trailing =
+      Event(
+        invocationId = "inv1",
+        author = "booker",
+        isolationScope = "c1",
+        nodeInfo = NodeInfo(path = "coord@1/booker@c1"),
+        content = text("follow-up after finish"),
+      )
+
+    // Act & Assert
+    assertNull(finishedTaskOutput(listOf(finish, trailing), call, invocationId = "inv2"))
+  }
+
+  @Test
+  fun finishedTaskOutput_whenFinishCameFromDescendant_returnsNull() {
+    // Arrange: a child node sharing the task's scope ended on a finish_task response.
+    val call = FunctionCall("booker", id = "c1")
+    val childFinish =
+      finishEvent(invocationId = "inv1", callId = "c1", output = mapOf("result" to "booked"))
+        .copy(nodeInfo = NodeInfo(path = "coord@1/booker@c1/helper@h1"))
+
+    // Act & Assert
+    assertNull(finishedTaskOutput(listOf(childFinish), call, invocationId = "inv2"))
+  }
+
+  /** Builds a terminal `finish_task` response event in [callId]'s scope. */
+  private fun finishEvent(invocationId: String, callId: String, output: Any?): Event =
+    Event(
+      invocationId = invocationId,
+      author = "booker",
+      isolationScope = callId,
+      nodeInfo = NodeInfo(path = "coord@1/booker@$callId"),
+      content =
+        Content(
+          Role.USER,
+          listOf(
+            Part(
+              functionResponse =
+                FunctionResponse(
+                  name = FinishTaskTool.NAME,
+                  response = mapOf("result" to FinishTaskTool.SUCCESS_RESULT),
+                )
+            )
+          ),
+        ),
+      output = output,
+    )
 
   @Test
   fun unresolvedTaskDelegations_withScope_ignoresCallsFromOtherScopes() {
