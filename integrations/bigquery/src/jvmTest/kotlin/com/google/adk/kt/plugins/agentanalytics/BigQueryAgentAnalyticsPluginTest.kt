@@ -21,18 +21,22 @@ import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
+import com.google.adk.kt.agents.TypedData
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.apps.App
+import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.OnModelErrorCallback
 import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.events.EventCompaction
 import com.google.adk.kt.models.CacheMetadata
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
+import com.google.adk.kt.plugins.Plugin
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.DummyTool
@@ -67,6 +71,7 @@ import com.google.cloud.bigquery.TableInfo
 import com.google.cloud.bigquery.TableResult
 import com.google.cloud.bigquery.TimePartitioning
 import java.io.IOException
+import java.math.BigDecimal
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
@@ -1177,10 +1182,10 @@ class BigQueryAgentAnalyticsPluginTest {
       releaseViews.countDown()
     }
 
-    // The cancelled creation finished its first four views; the next creates only the remaining 15.
-    eventually { createdViews.size == 19 }
-    assertEquals(19, createdViews.toSet().size)
-    verifyViewQueries(count = 19)
+    // The cancelled creation finished its first four views; the next creates only the remaining 19.
+    eventually { createdViews.size == 23 }
+    assertEquals(23, createdViews.toSet().size)
+    verifyViewQueries(count = 23)
     verify(mockBigQuery, times(1)).getTable(any<TableId>())
     assertEquals(emptyMap(), testPlugin.getDropStats().nonZero())
     assertTrue(callerJob.isActive)
@@ -1224,7 +1229,7 @@ class BigQueryAgentAnalyticsPluginTest {
     }
     eventually { !closing.isAlive }
 
-    verifyViewQueries(count = 19)
+    verifyViewQueries(count = 23)
     assertEquals(emptyMap(), testPlugin.getDropStats().nonZero())
   }
 
@@ -1312,7 +1317,7 @@ class BigQueryAgentAnalyticsPluginTest {
 
     assertEquals(2, capturedRows(viewsPlugin).size)
     verify(mockBigQuery, times(1)).getTable(any<TableId>())
-    verifyViewQueries(count = 19)
+    verifyViewQueries(count = 23)
   }
 
   @Test
@@ -1341,7 +1346,7 @@ class BigQueryAgentAnalyticsPluginTest {
     // Neither row waited for the views, which the second pipeline creates.
     assertEquals(2, capturedRows(viewsPlugin).size)
     assertEquals(emptyMap(), viewsPlugin.getDropStats().nonZero())
-    verifyViewQueries(count = 19)
+    verifyViewQueries(count = 23)
   }
 
   @Test
@@ -1350,12 +1355,12 @@ class BigQueryAgentAnalyticsPluginTest {
     val viewsConfig = config.copy(createViews = true, shutdownTimeout = Duration.ofMillis(200))
     val viewsPlugin = newPlugin(viewsConfig, ioContext = Dispatchers.IO)
     whenever(mockBigQuery.getTable(any<TableId>())).thenReturn(mockTable)
-    val trailingViews = setOf("v_a2a_interaction", "v_agent_response", "v_hitl_input_request")
+    val trailingViews = setOf("v_agent_transfer", "v_event_compaction", "v_agent_state_checkpoint")
     val createdInLaunch1 = CopyOnWriteArrayList<String>()
     val createdInLaunch2 = CopyOnWriteArrayList<String>()
     val activeBucket = AtomicReference(createdInLaunch1)
     val blockTrailing = AtomicBoolean(true)
-    val nonTrailingDone = CountDownLatch(19 - trailingViews.size)
+    val nonTrailingDone = CountDownLatch(23 - trailingViews.size)
     val trailingStarted = CountDownLatch(trailingViews.size)
     val releaseTrailing = CountDownLatch(1)
     stubViewQueriesWithSql { sql ->
@@ -1372,7 +1377,7 @@ class BigQueryAgentAnalyticsPluginTest {
     }
 
     try {
-      // Launch 1 finishes 16 views, then blocks on the trailing 3 until close() cancels views.
+      // Launch 1 finishes 20 views, then blocks on the trailing 3 until close() cancels views.
       viewsPlugin.beforeRun(invocationContext)
       eventually { nonTrailingDone.count == 0L }
       eventually { trailingStarted.count == 0L }
@@ -1382,9 +1387,9 @@ class BigQueryAgentAnalyticsPluginTest {
       releaseTrailing.countDown()
     }
 
-    assertEquals(16, createdInLaunch1.size)
+    assertEquals(20, createdInLaunch1.size)
 
-    // Launch 2 resumes only the remaining 3 views and finishes all 19.
+    // Launch 2 resumes only the remaining 3 views and finishes all 23.
     activeBucket.set(createdInLaunch2)
     viewsPlugin.beforeRun(invocationContext)
     viewsPlugin.flush()
@@ -1393,7 +1398,7 @@ class BigQueryAgentAnalyticsPluginTest {
 
     assertEquals(trailingViews, createdInLaunch2.toSet())
     assertEquals(3, createdInLaunch2.size)
-    assertEquals(19, (createdInLaunch1 + createdInLaunch2).toSet().size)
+    assertEquals(23, (createdInLaunch1 + createdInLaunch2).toSet().size)
 
     // Launch 3 runs no further view queries because every view is already created.
     clearInvocations(mockBigQuery)
@@ -1512,7 +1517,7 @@ class BigQueryAgentAnalyticsPluginTest {
       // The writer and the view creation run in jobs of their own, which the cancelled one spares.
       assertEquals(1, capturedRows(testPlugin, writer).size)
       assertEquals(emptyMap(), testPlugin.getDropStats().nonZero())
-      verifyViewQueries(count = 19)
+      verifyViewQueries(count = 23)
     }
 
   @Test
@@ -1956,7 +1961,7 @@ class BigQueryAgentAnalyticsPluginTest {
     assertEquals(1, capturedRows(viewsPlugin).size)
     verify(mockBigQuery, times(2)).getTable(tableId)
     verify(mockBigQuery).update(any<TableInfo>())
-    verifyViewQueries(count = 19)
+    verifyViewQueries(count = 23)
   }
 
   @Test
@@ -2535,6 +2540,7 @@ class BigQueryAgentAnalyticsPluginTest {
     disabledPlugin.use {
       it.beforeRun(invocationContext)
       it.onUserMessage(invocationContext, userText("hi"))
+      it.onAgentError(CallbackContext(invocationContext = invocationContext), RuntimeException("x"))
       it.afterRun(invocationContext)
       assertEquals(emptyMap(), it.getDropStats().nonZero())
     }
@@ -3416,6 +3422,916 @@ class BigQueryAgentAnalyticsPluginTest {
       assertTrue(totalMs - firstTokenMs >= 40, "first token after $firstTokenMs of $totalMs ms")
       assertCompletionsCloseTheirStartingSpans(rows)
     }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onAgentError_logsAnErrorRowThatClosesTheAgentSpanAndTheSpansLeftAboveIt(): Unit =
+    runBlocking {
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+      plugin.beforeRun(invocationContext)
+      plugin.beforeAgent(callbackContext)
+      // Calls that the failure leaves open.
+      plugin.beforeModel(callbackContext, LlmRequest())
+      plugin.beforeTool(toolContext, DummyTool("my_tool"), emptyMap())
+
+      plugin.onAgentError(callbackContext, RuntimeException("Agent crashed"))
+      plugin.onRunError(invocationContext, RuntimeException("Agent crashed"))
+
+      val rows = capturedRows()
+      val invocationSpan = rows.ofType("INVOCATION_STARTING")["span_id"]
+      val error = rows.ofType("AGENT_ERROR")
+      assertEquals("test_agent", error["agent"])
+      assertEquals("ERROR", error["status"])
+      assertEquals("Agent crashed", error["error_message"])
+      assertEquals(rows.ofType("AGENT_STARTING")["span_id"], error["span_id"])
+      assertEquals(invocationSpan, error["parent_span_id"])
+      assertTrue(latencyMs(error, "total_ms") >= 0)
+      val traceback = contentOf(error).get("error_traceback").asText()
+      assertTrue(traceback.startsWith("java.lang.RuntimeException: Agent crashed\n"))
+      val invocationError = rows.ofType("INVOCATION_ERROR")
+      assertEquals(invocationSpan, invocationError["span_id"])
+      assertTrue(latencyMs(invocationError, "total_ms") >= 0)
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onAgentError_ofAnAgentWithoutASpanOfItsOwn_leavesTheEnclosingSpansOpen(): Unit = runBlocking {
+    val outer = CallbackContext(invocationContext = invocationContext)
+    // An inner agent whose span a failing earlier callback never let this plugin push.
+    val inner =
+      CallbackContext(invocationContext = invocationContext.copy(agent = DummyAgent("inner")))
+    val tool = DummyTool("outer_tool")
+    val toolContext = ToolContext(invocationContext = invocationContext, functionCallId = "c1")
+    val failure = RuntimeException("inner before-agent callback failed")
+    plugin.beforeRun(invocationContext)
+    plugin.beforeAgent(outer)
+    plugin.beforeTool(toolContext, tool, mapOf("q" to "x"))
+
+    plugin.onAgentError(inner, failure)
+    plugin.onToolError(toolContext, tool, mapOf("q" to "x"), failure)
+    plugin.onAgentError(outer, failure)
+    plugin.onRunError(invocationContext, failure)
+
+    val rows = capturedRows()
+    val invocationSpan = rows.ofType("INVOCATION_STARTING")["span_id"]
+    val agentSpan = rows.ofType("AGENT_STARTING")["span_id"]
+    val toolStarting = rows.ofType("TOOL_STARTING")
+    val errors = rows.filter { it["event_type"] == "AGENT_ERROR" }
+    assertEquals(listOf<Any?>("inner", "test_agent"), errors.map { it["agent"] })
+    val (innerError, outerError) = errors
+    // The inner agent's row goes on the open tool call, which stays open for its own row.
+    assertEquals(toolStarting["span_id"], innerError["span_id"])
+    assertEquals(agentSpan, innerError["parent_span_id"])
+    assertNull(innerError["latency_ms"])
+    assertClosesItsCall(starting = toolStarting, closing = rows.ofType("TOOL_ERROR"))
+    assertEquals(agentSpan, outerError["span_id"])
+    assertEquals(invocationSpan, outerError["parent_span_id"])
+    assertTrue(latencyMs(outerError, "total_ms") >= 0)
+    assertEquals(invocationSpan, rows.ofType("INVOCATION_ERROR")["span_id"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onAgentError_ofAnInnerRunOfTheSameAgentThatPushedNoSpan_closesNoOtherSpan(): Unit =
+    runBlocking {
+      val outer = CallbackContext(invocationContext = invocationContext)
+      // An inner run of the same agent, as a recursive agent has, that pushed no span.
+      val inner = CallbackContext(invocationContext = invocationContext.copy())
+      val failure = IllegalStateException("inner before-agent callback failed")
+      plugin.beforeRun(invocationContext)
+      plugin.beforeAgent(outer)
+
+      plugin.onAgentError(inner, failure)
+      plugin.onAgentError(outer, failure)
+
+      val rows = capturedRows()
+      val outerSpan = rows.ofType("AGENT_STARTING")["span_id"]
+      val (innerError, outerError) = rows.filter { it["event_type"] == "AGENT_ERROR" }
+      assertEquals(outerSpan, innerError["span_id"])
+      assertNull(innerError["latency_ms"])
+      assertEquals(outerSpan, outerError["span_id"])
+      assertEquals(rows.ofType("INVOCATION_STARTING")["span_id"], outerError["parent_span_id"])
+      assertTrue(latencyMs(outerError, "total_ms") >= 0)
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onAgentError_ofAnInnerRunOfTheSameAgentWhoseSpanIsClosed_closesNoOtherSpan(): Unit =
+    runBlocking {
+      val outer = CallbackContext(invocationContext = invocationContext)
+      val inner = CallbackContext(invocationContext = invocationContext.copy())
+      val failure = IllegalStateException("after-agent callback failed")
+      plugin.beforeRun(invocationContext)
+      plugin.beforeAgent(outer)
+      plugin.beforeAgent(inner)
+      plugin.afterAgent(inner)
+
+      // A callback that runs after this plugin's fails the inner run.
+      plugin.onAgentError(inner, failure)
+      plugin.onAgentError(outer, failure)
+
+      val rows = capturedRows()
+      val (outerStarting, innerStarting) = rows.filter { it["event_type"] == "AGENT_STARTING" }
+      val completed = rows.ofType("AGENT_COMPLETED")
+      assertEquals(innerStarting["span_id"], completed["span_id"])
+      assertEquals(outerStarting["span_id"], completed["parent_span_id"])
+      val (innerError, outerError) = rows.filter { it["event_type"] == "AGENT_ERROR" }
+      assertEquals(outerStarting["span_id"], innerError["span_id"])
+      assertNull(innerError["latency_ms"])
+      assertEquals(outerStarting["span_id"], outerError["span_id"])
+      assertTrue(latencyMs(outerError, "total_ms") >= 0)
+    }
+
+  @Test
+  fun onAgentError_redactsCredentialsInTheMessageAndTheTraceback(): Unit = runBlocking {
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+
+    plugin.onAgentError(callbackContext, IllegalStateException("upstream rejected Bearer ya29.x"))
+    // Only the traceback, which also prints the cause, holds this credential.
+    plugin.onAgentError(
+      callbackContext,
+      IllegalStateException("failed", RuntimeException("token=t")),
+    )
+
+    val (messageError, causeError) = capturedRows()
+    assertEquals("upstream rejected Bearer [REDACTED]", messageError["error_message"])
+    val messageTraceback = contentOf(messageError).get("error_traceback").asText()
+    assertTrue(messageTraceback.startsWith("java.lang.IllegalStateException: upstream rejected"))
+    assertFalse("ya29.x" in messageError["content"] as String)
+    assertEquals(true, messageError["is_truncated"])
+    assertEquals("failed", causeError["error_message"])
+    val causeTraceback = contentOf(causeError).get("error_traceback").asText()
+    assertTrue("Caused by: java.lang.RuntimeException: token=[REDACTED]" in causeTraceback)
+    assertEquals(true, causeError["is_truncated"])
+  }
+
+  @Test
+  fun onAgentError_boundsALongTracebackUnlessContentIsUnlimited(): Unit = runBlocking {
+    val boundedPlugin = newPlugin(config.copy(maxContentLength = 64))
+    val unlimitedWriter = RecordingRowWriter()
+    val unlimitedPlugin = newPlugin(config.copy(maxContentLength = -1), unlimitedWriter)
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    val error = RuntimeException("x".repeat(2_000))
+
+    boundedPlugin.onAgentError(callbackContext, error)
+    unlimitedPlugin.onAgentError(callbackContext, error)
+
+    val bounded = capturedRows(boundedPlugin).single()
+    val boundedTraceback = contentOf(bounded).get("error_traceback").asText()
+    assertEquals(64, boundedTraceback.length)
+    assertTrue(boundedTraceback.endsWith(JsonFormatter.TRUNCATION_SUFFIX))
+    assertEquals(true, bounded["is_truncated"])
+    val unlimited = capturedRows(unlimitedPlugin, unlimitedWriter).single()
+    val unlimitedTraceback = contentOf(unlimited).get("error_traceback").asText()
+    assertTrue("x".repeat(2_000) in unlimitedTraceback)
+    assertFalse(unlimitedTraceback.contains(JsonFormatter.TRUNCATION_SUFFIX))
+  }
+
+  @Test
+  fun onAgentError_errorWithoutAMessage_isNamedByItsClass(): Unit = runBlocking {
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+
+    plugin.onAgentError(callbackContext, NullPointerException())
+    plugin.onAgentError(callbackContext, IllegalArgumentException(""))
+
+    assertEquals(
+      listOf<Any?>("NullPointerException", "IllegalArgumentException"),
+      capturedRows().map { it["error_message"] },
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onAgentError_errorWhoseMessageThrows_isLoggedUnderItsClassNameAndClosesTheSpan(): Unit =
+    runBlocking {
+      class UnreadableException : RuntimeException() {
+        override val message: String
+          get() = throw IllegalStateException("broken getter")
+      }
+      val callbackContext = CallbackContext(invocationContext = invocationContext)
+      plugin.beforeRun(invocationContext)
+      plugin.beforeAgent(callbackContext)
+
+      plugin.onAgentError(callbackContext, UnreadableException())
+
+      val rows = capturedRows()
+      val error = rows.ofType("AGENT_ERROR")
+      assertEquals("UnreadableException", error["error_message"])
+      assertEquals("UnreadableException", contentOf(error).get("error_traceback").asText())
+      assertEquals(rows.ofType("AGENT_STARTING")["span_id"], error["span_id"])
+      assertEquals(rows.ofType("INVOCATION_STARTING")["span_id"], error["parent_span_id"])
+      assertTrue(latencyMs(error, "total_ms") >= 0)
+    }
+
+  @Test
+  fun onAgentError_tracebackThatOpensLikeJson_isLoggedAsItIs(): Unit = runBlocking {
+    val bracketed =
+      object : RuntimeException("timeout") {
+        override fun toString(): String = "[ERR-503] timeout"
+      }
+    val braced =
+      object : RuntimeException("failed") {
+        override fun toString(): String = "{code=500} failed"
+      }
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+
+    plugin.onAgentError(callbackContext, bracketed)
+    plugin.onAgentError(callbackContext, braced)
+
+    val rows = capturedRows()
+    val tracebacks = rows.map { contentOf(it).get("error_traceback").asText() }
+    assertTrue(tracebacks[0].startsWith("[ERR-503] timeout\n\tat "))
+    assertTrue(tracebacks[1].startsWith("{code=500} failed\n\tat "))
+    assertEquals(listOf<Any?>(false, false), rows.map { it["is_truncated"] })
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onAgentError_rowThatTheDenylistLeavesOut_stillClosesTheAgentSpan(): Unit = runBlocking {
+    val filteringPlugin = newPlugin(config.copy(eventDenylist = setOf("AGENT_ERROR")))
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    val stateChange = EventActions(stateDelta = mutableMapOf("key" to "value"))
+    filteringPlugin.beforeRun(invocationContext)
+    filteringPlugin.beforeAgent(callbackContext)
+
+    filteringPlugin.onAgentError(callbackContext, RuntimeException("failed"))
+    filteringPlugin.onEvent(invocationContext, Event(author = "test_agent", actions = stateChange))
+
+    val rows = capturedRows(filteringPlugin)
+    assertEquals(
+      listOf<Any?>("INVOCATION_STARTING", "AGENT_STARTING", "STATE_DELTA"),
+      rows.map { it["event_type"] },
+    )
+    // A row after the failure goes on the invocation span, not on the failed agent's.
+    assertEquals(rows[0]["span_id"], rows[2]["span_id"])
+  }
+
+  @Test
+  fun failingSubAgent_logsAnAgentErrorForItAndForEachEnclosingAgent(): Unit = runBlocking {
+    val child =
+      DummyAgent(
+        "child",
+        onRunAsync = { throw IllegalStateException("child rejected Bearer ya29.secret") },
+      )
+    val parent =
+      DummyAgent(
+        "parent",
+        subAgents = listOf(child),
+        onRunAsync = { context -> child.runAsync(context).collect { emit(it) } },
+      )
+
+    InMemoryRunner(parent, plugins = listOf(plugin)).use { runner ->
+      assertFailsWith<IllegalStateException> {
+        runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+      }
+    }
+
+    val rows = capturedRows()
+    assertEquals(
+      listOf<Any?>(
+        "USER_MESSAGE_RECEIVED",
+        "INVOCATION_STARTING",
+        "AGENT_STARTING",
+        "AGENT_STARTING",
+        "AGENT_ERROR",
+        "AGENT_ERROR",
+        "INVOCATION_ERROR",
+      ),
+      rows.map { it["event_type"] },
+    )
+    val invocationSpan = rows.ofType("INVOCATION_STARTING")["span_id"]
+    val (parentStarting, childStarting) = rows.filter { it["event_type"] == "AGENT_STARTING" }
+    val (childError, parentError) = rows.filter { it["event_type"] == "AGENT_ERROR" }
+    assertEquals(listOf<Any?>("child", "parent"), listOf(childError["agent"], parentError["agent"]))
+    assertEquals(childStarting["span_id"], childError["span_id"])
+    assertEquals(parentStarting["span_id"], childError["parent_span_id"])
+    assertEquals(parentStarting["span_id"], parentError["span_id"])
+    assertEquals(invocationSpan, parentError["parent_span_id"])
+    for (error in listOf(childError, parentError)) {
+      assertEquals("ERROR", error["status"])
+      assertEquals("child rejected Bearer [REDACTED]", error["error_message"])
+      assertTrue(latencyMs(error, "total_ms") >= 0)
+      assertFalse("ya29.secret" in error["content"] as String)
+    }
+    assertEquals(invocationSpan, rows.ofType("INVOCATION_ERROR")["span_id"])
+    assertEquals(1, rows.map { it["trace_id"] }.toSet().size)
+  }
+
+  @Test
+  fun recursiveAgentWhoseInnerRunAnEarlierPluginFails_closesOnlyTheOuterRunsSpan(): Unit =
+    runBlocking {
+      val beforeAgentCalls = AtomicInteger()
+      // Runs before the analytics plugin, so it fails the inner run before that pushes a span.
+      val failingPlugin =
+        object : Plugin {
+          override val name = "failing_before_agent"
+
+          override suspend fun beforeAgent(
+            context: CallbackContext
+          ): CallbackChoice<EventActions, Content> {
+            if (beforeAgentCalls.incrementAndGet() == 2) error("inner run rejected")
+            return CallbackChoice.Continue(EventActions())
+          }
+        }
+      lateinit var worker: DummyAgent
+      worker =
+        DummyAgent(
+          "worker",
+          onRunAsync = { context -> worker.runAsync(context).collect { emit(it) } },
+        )
+
+      InMemoryRunner(worker, plugins = listOf(failingPlugin, plugin)).use { runner ->
+        assertFailsWith<IllegalStateException> {
+          runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+        }
+      }
+
+      val rows = capturedRows()
+      val invocationSpan = rows.ofType("INVOCATION_STARTING")["span_id"]
+      val outerSpan = rows.ofType("AGENT_STARTING")["span_id"]
+      val (innerError, outerError) = rows.filter { it["event_type"] == "AGENT_ERROR" }
+      // The inner run's row goes on the outer run's span, which it leaves open.
+      assertEquals(outerSpan, innerError["span_id"])
+      assertNull(innerError["latency_ms"])
+      assertEquals(outerSpan, outerError["span_id"])
+      assertEquals(invocationSpan, outerError["parent_span_id"])
+      assertTrue(latencyMs(outerError, "total_ms") >= 0)
+      assertEquals(invocationSpan, rows.ofType("INVOCATION_ERROR")["span_id"])
+    }
+
+  @Test
+  fun recursiveAgentWhoseInnerAfterAgentCallbackFails_closesOnlyTheOuterRunsSpan(): Unit =
+    runBlocking {
+      val runs = AtomicInteger()
+      // Runs after the analytics plugin's callback, which has closed the inner run's span.
+      val failingAfterAgent = AfterAgentCallback { error("after-agent callback failed") }
+      lateinit var worker: DummyAgent
+      worker =
+        DummyAgent(
+          "worker",
+          afterAgentCallbacks = listOf(failingAfterAgent),
+          onRunAsync = { context ->
+            if (runs.getAndIncrement() == 0) worker.runAsync(context).collect { emit(it) }
+          },
+        )
+
+      InMemoryRunner(worker, plugins = listOf(plugin)).use { runner ->
+        assertFailsWith<IllegalStateException> {
+          runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+        }
+      }
+
+      val rows = capturedRows()
+      val (outerStarting, innerStarting) = rows.filter { it["event_type"] == "AGENT_STARTING" }
+      assertEquals(innerStarting["span_id"], rows.ofType("AGENT_COMPLETED")["span_id"])
+      val (innerError, outerError) = rows.filter { it["event_type"] == "AGENT_ERROR" }
+      assertEquals(outerStarting["span_id"], innerError["span_id"])
+      assertNull(innerError["latency_ms"])
+      assertEquals(outerStarting["span_id"], outerError["span_id"])
+      assertTrue(latencyMs(outerError, "total_ms") >= 0)
+      val invocationError = rows.ofType("INVOCATION_ERROR")
+      assertEquals(rows.ofType("INVOCATION_STARTING")["span_id"], invocationError["span_id"])
+    }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_transferToAgent_logsAnAgentTransferFromItsAuthor(): Unit = runBlocking {
+    val event =
+      Event(
+        author = "root_agent",
+        branch = "root_agent",
+        actions = EventActions(transferToAgent = "specialist_agent"),
+      )
+
+    plugin.onEvent(invocationContext, event)
+
+    val row = capturedRows().single()
+    assertEquals("AGENT_TRANSFER", row["event_type"])
+    assertEquals("""{"from_agent":"root_agent","to_agent":"specialist_agent"}""", row["content"])
+    assertEquals(false, row["is_truncated"])
+    val adk = attributesOf(row).get(BigQuerySchema.ADK_ATTRIBUTE_KEY)
+    assertEquals(event.id, adk.get("source_event_id").asText())
+    assertEquals("root_agent", adk.get("branch").asText())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_withoutATransferTargetCompactionOrState_logsNoRowForThem(): Unit = runBlocking {
+    plugin.onEvent(invocationContext, Event(author = "a", actions = EventActions()))
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(transferToAgent = "")),
+    )
+
+    assertTrue(capturedRows().isEmpty())
+  }
+
+  @Test
+  fun llmAgentTransfer_logsAnAgentTransferFromTheAgentToItsSubAgent(): Unit = runBlocking {
+    val helper =
+      LlmAgent(
+        name = "helper",
+        model = ScriptedModel("helper-model", modelResponse(modelText("helper answer"))),
+      )
+    val transfer =
+      FunctionCall(name = "transfer_to_agent", args = mapOf("agent_name" to "helper"), id = "t1")
+    val router =
+      LlmAgent(
+        name = "router",
+        model =
+          ScriptedModel(
+            "router-model",
+            modelResponse(Content(role = "model", parts = listOf(Part(functionCall = transfer)))),
+          ),
+        subAgents = listOf(helper),
+      )
+
+    InMemoryRunner(router, plugins = listOf(plugin)).use { runner ->
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+    }
+
+    val rows = capturedRows()
+    val transferRow = rows.ofType("AGENT_TRANSFER")
+    assertEquals(
+      mapOf("from_agent" to "router", "to_agent" to "helper"),
+      JsonFormatter.toKotlinObject(contentOf(transferRow)),
+    )
+    assertTrue(attributesOf(transferRow).at("/adk/source_event_id").asText().isNotEmpty())
+    val helperStart = rows.indexOfFirst {
+      it["event_type"] == "AGENT_STARTING" && it["agent"] == "helper"
+    }
+    assertTrue(rows.indexOf(transferRow) in 0 until helperStart)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_compaction_logsItsWindowInEpochSecondsAndItsFormattedContent(): Unit = runBlocking {
+    val lookup = FunctionCall(name = "lookup", id = "c1")
+    val summary =
+      Content(role = "model", parts = listOf(Part(text = "summary"), Part(functionCall = lookup)))
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = summary,
+      )
+    val event = Event(author = "test_agent", actions = EventActions(compaction = compaction))
+
+    plugin.onEvent(invocationContext, event)
+
+    val row = capturedRows().single()
+    assertEquals("EVENT_COMPACTION", row["event_type"])
+    assertEquals(
+      """{"start_timestamp":1700000000.125,"end_timestamp":1700000003.875,""" +
+        """"compacted_content":"text: 'summary' | call: lookup"}""",
+      row["content"],
+    )
+    assertEquals(false, row["is_truncated"])
+    assertEquals(event.id, attributesOf(row).at("/adk/source_event_id").asText())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_compactionOnWholeSeconds_logsItsWindowAsPlainNumbers(): Unit = runBlocking {
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_000,
+        endTimestamp = 1_700_000_060_000,
+        compactedContent = modelText("summary"),
+      )
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(compaction = compaction)),
+    )
+
+    // Not 1.7E+9, as a decimal whose trailing zeros are stripped is written.
+    assertEquals(
+      """{"start_timestamp":1700000000.000,"end_timestamp":1700000060.000,""" +
+        """"compacted_content":"text: 'summary'"}""",
+      capturedRows().single()["content"],
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_compactionAroundTheEpoch_logsItsWindowAsPlainNumbers(): Unit = runBlocking {
+    val compaction =
+      EventCompaction(
+        startTimestamp = -1,
+        endTimestamp = 0,
+        compactedContent = modelText("summary"),
+      )
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(compaction = compaction)),
+    )
+
+    assertEquals(
+      """{"start_timestamp":-0.001,"end_timestamp":0.000,""" +
+        """"compacted_content":"text: 'summary'"}""",
+      capturedRows().single()["content"],
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_compactionWithACredential_redactsItAndFlagsTheRow(): Unit = runBlocking {
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = modelText("api_key=secret-123"),
+      )
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(compaction = compaction)),
+    )
+
+    val row = capturedRows().single()
+    assertEquals("text: 'api_key=[REDACTED]'", contentOf(row).get("compacted_content").asText())
+    assertFalse("secret-123" in row["content"] as String)
+    assertEquals(true, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_longCompaction_isTruncatedToTheBudgetAndFlagged(): Unit = runBlocking {
+    val boundedPlugin = newPlugin(config.copy(maxContentLength = 64))
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = modelText("s".repeat(1_000)),
+      )
+
+    val event = Event(author = "a", actions = EventActions(compaction = compaction))
+    boundedPlugin.onEvent(invocationContext, event)
+
+    val row = capturedRows(boundedPlugin).single()
+    val compacted = contentOf(row).get("compacted_content").asText()
+    assertEquals(64, compacted.length)
+    assertTrue(compacted.endsWith(JsonFormatter.TRUNCATION_SUFFIX))
+    assertEquals(true, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_compactionWithoutParts_logsNoneAsItsContent(): Unit = runBlocking {
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = Content(role = "model", parts = emptyList()),
+      )
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(compaction = compaction)),
+    )
+
+    val row = capturedRows().single()
+    assertEquals("None", contentOf(row).get("compacted_content").asText())
+    assertEquals(false, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_agentState_logsACheckpointWithThePlainState(): Unit = runBlocking {
+    val state =
+      TypedData.MapValue(
+        mapOf("step" to TypedData.IntValue(3), "ctx" to TypedData.StringValue("abc"))
+      )
+    val event = Event(author = "test_agent", actions = EventActions(agentState = state))
+
+    plugin.onEvent(invocationContext, event)
+
+    val row = capturedRows().single()
+    assertEquals("AGENT_STATE_CHECKPOINT", row["event_type"])
+    assertEquals("""{"agent_state":{"step":3,"ctx":"abc"},"end_of_agent":false}""", row["content"])
+    assertEquals(false, row["is_truncated"])
+    assertEquals(event.id, attributesOf(row).at("/adk/source_event_id").asText())
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_endOfAgentOrANullState_logsACheckpointWithANullState(): Unit = runBlocking {
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(endOfAgent = true)),
+    )
+    val nullState = EventActions(agentState = TypedData.NullValue)
+    plugin.onEvent(invocationContext, Event(author = "a", actions = nullState))
+
+    assertEquals(
+      listOf<Any?>(
+        """{"agent_state":null,"end_of_agent":true}""",
+        """{"agent_state":null,"end_of_agent":false}""",
+      ),
+      capturedRows().map { it["content"] },
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_agentStateOfEveryKind_keepsTheTypeOfEachValue(): Unit = runBlocking {
+    val state =
+      TypedData.MapValue(
+        mapOf(
+          "int" to TypedData.IntValue(7),
+          "long" to TypedData.LongValue(9_000_000_000),
+          "double" to TypedData.DoubleValue(2.5),
+          "flag" to TypedData.BooleanValue(true),
+          "text" to TypedData.StringValue("hi"),
+          "list" to TypedData.ListValue(listOf(TypedData.IntValue(1), TypedData.NullValue)),
+          "nested" to TypedData.MapValue(mapOf("inner" to TypedData.StringValue("x"))),
+          "none" to TypedData.NullValue,
+          // JSON has no such numbers, so they are written as strings.
+          "nan" to TypedData.DoubleValue(Double.NaN),
+          "infinity" to TypedData.DoubleValue(Double.POSITIVE_INFINITY),
+          "negative_infinity" to TypedData.DoubleValue(Double.NEGATIVE_INFINITY),
+        )
+      )
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(agentState = state)),
+    )
+
+    assertEquals(
+      """{"agent_state":{"int":7,"long":9000000000,"double":2.5,"flag":true,"text":"hi",""" +
+        """"list":[1,null],"nested":{"inner":"x"},"none":null,"nan":"NaN",""" +
+        """"infinity":"Infinity","negative_infinity":"-Infinity"},"end_of_agent":false}""",
+      capturedRows().single()["content"],
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_agentStateWithCredentials_redactsThem(): Unit = runBlocking {
+    val state =
+      TypedData.MapValue(
+        mapOf(
+          "api_key" to TypedData.StringValue("secret-123"),
+          "note" to TypedData.StringValue("retry with token=abc"),
+          "nested" to TypedData.MapValue(mapOf("password" to TypedData.IntValue(1234))),
+        )
+      )
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(agentState = state)),
+    )
+
+    val content = capturedRows().single()["content"] as String
+    assertEquals(
+      """{"agent_state":{"api_key":"[REDACTED]","note":"retry with token=[REDACTED]",""" +
+        """"nested":{"password":"[REDACTED]"}},"end_of_agent":false}""",
+      content,
+    )
+    assertFalse("secret-123" in content)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_longAgentState_isTruncatedToTheBudgetAndFlagged(): Unit = runBlocking {
+    val boundedPlugin = newPlugin(config.copy(maxContentLength = 32))
+    val state = TypedData.MapValue(mapOf("notes" to TypedData.StringValue("n".repeat(1_000))))
+
+    boundedPlugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(agentState = state)),
+    )
+
+    val row = capturedRows(boundedPlugin).single()
+    val notes = contentOf(row).at("/agent_state/notes").asText()
+    assertEquals(32, notes.length)
+    assertTrue(notes.endsWith(JsonFormatter.TRUNCATION_SUFFIX))
+    assertEquals(true, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_deeplyNestedAgentState_isCutOffAtTheDepthLimitAndFlagged(): Unit = runBlocking {
+    // Too deep to convert one level per stack frame.
+    val state =
+      (1..100_000).fold<Int, TypedData>(TypedData.StringValue("leaf")) { child, _ ->
+        TypedData.MapValue(mapOf("child" to child))
+      }
+
+    plugin.onEvent(
+      invocationContext,
+      Event(author = "a", actions = EventActions(agentState = state)),
+    )
+
+    val row = capturedRows().single()
+    var node = contentOf(row).get("agent_state")
+    var depth = 0
+    while (node.isObject) {
+      node = node.get("child")
+      depth++
+    }
+    assertEquals(200, depth)
+    assertEquals("[MAX_DEPTH_EXCEEDED]", node.asText())
+    assertEquals(true, row["is_truncated"])
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun onEvent_eventWithSeveralActions_logsARowForEachInOrder(): Unit = runBlocking {
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = modelText("summary"),
+      )
+    val finalEvent =
+      Event(
+        author = "test_agent",
+        content = modelText("done"),
+        customMetadata = mapOf(BigQueryUtils.A2A_RESPONSE_KEY to mapOf("status" to "completed")),
+        actions =
+          EventActions(
+            stateDelta = mutableMapOf("key" to "value"),
+            transferToAgent = "specialist_agent",
+            endOfAgent = true,
+            agentState = TypedData.MapValue(mapOf("step" to TypedData.IntValue(3))),
+            compaction = compaction,
+          ),
+      )
+    val confirmation = FunctionCall(name = "adk_request_confirmation", id = "c1")
+    val pausingEvent =
+      Event(
+        author = "test_agent",
+        content = Content(role = "model", parts = listOf(Part(functionCall = confirmation))),
+        longRunningToolIds = setOf("c1"),
+        actions = EventActions(transferToAgent = "specialist_agent"),
+      )
+
+    plugin.onEvent(invocationContext, finalEvent)
+    plugin.onEvent(invocationContext, pausingEvent)
+
+    val rows = capturedRows()
+    assertEquals(
+      listOf<Any?>(
+        "STATE_DELTA",
+        "AGENT_TRANSFER",
+        "EVENT_COMPACTION",
+        "AGENT_STATE_CHECKPOINT",
+        "A2A_INTERACTION",
+        "AGENT_RESPONSE",
+        "AGENT_TRANSFER",
+        "HITL_CONFIRMATION_REQUEST",
+        "TOOL_PAUSED",
+      ),
+      rows.map { it["event_type"] },
+    )
+    assertEquals(
+      List(6) { finalEvent.id } + List(3) { pausingEvent.id },
+      rows.map { attributesOf(it).at("/adk/source_event_id").asText() },
+    )
+  }
+
+  @Test
+  fun agentEventsThroughARunner_areLoggedOnTheAgentSpan(): Unit = runBlocking {
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = modelText("summary"),
+      )
+    val agent =
+      DummyAgent(
+        "test_agent",
+        onRunAsync = { context ->
+          val actions =
+            EventActions(
+              compaction = compaction,
+              agentState = TypedData.MapValue(mapOf("step" to TypedData.IntValue(3))),
+              endOfAgent = true,
+            )
+          emit(Event(invocationId = context.invocationId, author = "test_agent", actions = actions))
+        },
+      )
+
+    InMemoryRunner(agent, plugins = listOf(plugin)).use { runner ->
+      runner.runAsync(userId = "u", sessionId = "s", newMessage = userText("hi")).toList()
+    }
+
+    val rows = capturedRows()
+    assertEquals(
+      listOf<Any?>(
+        "USER_MESSAGE_RECEIVED",
+        "INVOCATION_STARTING",
+        "AGENT_STARTING",
+        "EVENT_COMPACTION",
+        "AGENT_STATE_CHECKPOINT",
+        "AGENT_COMPLETED",
+        "INVOCATION_COMPLETED",
+      ),
+      rows.map { it["event_type"] },
+    )
+    val agentSpan = rows.ofType("AGENT_STARTING")["span_id"]
+    for (eventType in listOf("EVENT_COMPACTION", "AGENT_STATE_CHECKPOINT")) {
+      assertEquals(agentSpan, rows.ofType(eventType)["span_id"], eventType)
+    }
+    assertEquals(
+      """{"agent_state":{"step":3},"end_of_agent":true}""",
+      rows.ofType("AGENT_STATE_CHECKPOINT")["content"],
+    )
+    assertCompletionsCloseTheirStartingSpans(rows)
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun config_eventAllowlistAndDenylist_filterTheAgentEventRows(): Unit = runBlocking {
+    val filteredPlugin =
+      newPlugin(
+        config.copy(
+          eventAllowlist =
+            setOf("AGENT_ERROR", "AGENT_TRANSFER", "EVENT_COMPACTION", "AGENT_STATE_CHECKPOINT"),
+          eventDenylist = setOf("AGENT_ERROR", "EVENT_COMPACTION"),
+        )
+      )
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = modelText("summary"),
+      )
+    val actions =
+      EventActions(
+        stateDelta = mutableMapOf("key" to "value"),
+        transferToAgent = "helper",
+        endOfAgent = true,
+        compaction = compaction,
+      )
+
+    filteredPlugin.onEvent(invocationContext, Event(author = "a", actions = actions))
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    filteredPlugin.onAgentError(callbackContext, RuntimeException("failed"))
+
+    assertEquals(
+      listOf<Any?>("AGENT_TRANSFER", "AGENT_STATE_CHECKPOINT"),
+      capturedRows(filteredPlugin).map { it["event_type"] },
+    )
+  }
+
+  @Test
+  @Suppress("CheckReturnValue")
+  fun contentFormatter_getsPlainValuesForTheAgentEventRowsAndReplacesThem(): Unit = runBlocking {
+    val formatted = mutableMapOf<String, Any>()
+    val formattingPlugin =
+      newPlugin(
+        config.copy(
+          contentFormatter = { content, eventType ->
+            formatted[eventType] = content
+            if (eventType == EventType.AGENT_TRANSFER) mapOf("to_agent" to "hidden") else content
+          }
+        )
+      )
+    val compaction =
+      EventCompaction(
+        startTimestamp = 1_700_000_000_125,
+        endTimestamp = 1_700_000_003_875,
+        compactedContent = modelText("summary"),
+      )
+    val actions =
+      EventActions(
+        transferToAgent = "helper",
+        agentState = TypedData.MapValue(mapOf("step" to TypedData.IntValue(3))),
+        compaction = compaction,
+      )
+
+    formattingPlugin.onEvent(invocationContext, Event(author = "root_agent", actions = actions))
+    val callbackContext = CallbackContext(invocationContext = invocationContext)
+    formattingPlugin.onAgentError(callbackContext, RuntimeException("Agent crashed"))
+
+    assertEquals(
+      mapOf("from_agent" to "root_agent", "to_agent" to "helper"),
+      formatted["AGENT_TRANSFER"],
+    )
+    assertEquals(
+      mapOf(
+        "start_timestamp" to BigDecimal("1700000000.125"),
+        "end_timestamp" to BigDecimal("1700000003.875"),
+        "compacted_content" to "text: 'summary'",
+      ),
+      formatted["EVENT_COMPACTION"],
+    )
+    assertEquals(
+      mapOf("agent_state" to mapOf("step" to 3), "end_of_agent" to false),
+      formatted["AGENT_STATE_CHECKPOINT"],
+    )
+    val agentError = formatted.getValue("AGENT_ERROR") as Map<*, *>
+    val traceback = agentError["error_traceback"] as String
+    assertTrue(traceback.startsWith("java.lang.RuntimeException: Agent crashed"))
+    val rows = capturedRows(formattingPlugin)
+    assertEquals("""{"to_agent":"hidden"}""", rows.ofType("AGENT_TRANSFER")["content"])
+  }
 
   /** Returns a plugin whose writers come from [createRowWriter], by default [writer]. */
   private fun newPlugin(

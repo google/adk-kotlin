@@ -146,6 +146,11 @@ internal object BigQueryUtils {
         ),
       EventType.AGENT_COMPLETED to
         listOf("CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms"),
+      EventType.AGENT_ERROR to
+        listOf(
+          "CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms",
+          "JSON_VALUE(content, '$.error_traceback') AS error_traceback",
+        ),
       EventType.INVOCATION_STARTING to emptyList(),
       EventType.INVOCATION_COMPLETED to emptyList(),
       EventType.INVOCATION_ERROR to
@@ -180,6 +185,30 @@ internal object BigQueryUtils {
           "JSON_VALUE(attributes, '$.source_event_id') AS source_event_id",
           "JSON_VALUE(attributes, '$.source_event_author') AS source_event_author",
           "JSON_VALUE(attributes, '$.source_event_branch') AS source_event_branch",
+        ),
+      EventType.AGENT_TRANSFER to
+        listOf(
+          "JSON_VALUE(content, '$.from_agent') AS from_agent",
+          "JSON_VALUE(content, '$.to_agent') AS to_agent",
+          "JSON_VALUE(attributes, '$.adk.source_event_id') AS source_event_id",
+        ),
+      EventType.EVENT_COMPACTION to
+        listOf(
+          "CAST(JSON_VALUE(content, '$.start_timestamp') AS FLOAT64) AS start_seconds",
+          "CAST(JSON_VALUE(content, '$.end_timestamp') AS FLOAT64) AS end_seconds",
+          "TIMESTAMP_MICROS(CAST(CAST(JSON_VALUE(content, '$.start_timestamp') AS FLOAT64)" +
+            " * 1000000 AS INT64)) AS window_start",
+          "TIMESTAMP_MICROS(CAST(CAST(JSON_VALUE(content, '$.end_timestamp') AS FLOAT64)" +
+            " * 1000000 AS INT64)) AS window_end",
+          "JSON_QUERY(content, '$.compacted_content') AS compacted_content",
+        ),
+      EventType.AGENT_STATE_CHECKPOINT to
+        listOf(
+          "JSON_QUERY(content, '$.agent_state') AS agent_state",
+          // 'null' for a null state, which JSON_QUERY returns as JSON null rather than SQL NULL.
+          "JSON_TYPE(JSON_QUERY(content, '$.agent_state')) AS agent_state_type",
+          "SAFE_CAST(JSON_VALUE(content, '$.end_of_agent') AS BOOL) AS end_of_agent",
+          "JSON_VALUE(attributes, '$.adk.source_event_id') AS source_event_id",
         ),
     )
 
