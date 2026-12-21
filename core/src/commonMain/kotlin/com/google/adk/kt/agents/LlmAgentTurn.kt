@@ -265,6 +265,12 @@ internal class LlmAgentTurn(
    */
   @Volatile private var spoken = ""
 
+  /**
+   * The model's words in this reply that passed the callbacks and reached the caller; a cut reply
+   * keeps them.
+   */
+  @Volatile private var deliveredSpoken = ""
+
   /** The user's speech in this turn that the connection has not yet marked finished. */
   @Volatile private var unfinishedInput = ""
 
@@ -283,6 +289,21 @@ internal class LlmAgentTurn(
    * first, so it is not reading responses.
    */
   @Volatile private var runningTurnCalls = false
+
+  /**
+   * Whether the model is speaking a reply on a connection other than CascadeLive's: set by its
+   * audio, cleared by its turn end, a bare interruption (or the words after a cut-off), a call, a
+   * block, a go-away or a cut. A background handover lets that reply end.
+   */
+  @Volatile private var replying = false
+
+  /** Whether the model is speaking a reply that a go-away's drain lets finish. */
+  @Volatile private var replyingInDrain = false
+
+  /**
+   * Whether a barge-in cut the reply off before the connection sent the finished copy of its words.
+   */
+  @Volatile private var awaitsCutOffWords = false
 
   /** The background calls of the model's current turn, which a handover in it waits for. */
   private val turnCallIds = AtomicReference<Set<String>>(emptySet())
@@ -1165,18 +1186,27 @@ internal class LlmAgentTurn(
         // A transport drop the sender saw, kept so it surfaces after the saves finish instead of
         // cancelling the scope and its in-flight saves; read once the sender has joined below.
         var sendDrop: Throwable? = null
+        // Set once the receiver stops reading, before a drop's cut reply and saves.
+        val readingEnded = AtomicBoolean(false)
         val receiver = async {
           try {
             receiveTurns(request, connection, queue, result, drain) { event ->
-              val delivery = Delivery(event)
+              val delivery = Delivery(event, keptWords = keptWordsAfter(event))
               answerTaken.store(delivery.taken)
               // Read while the caller holds another event, so a typed turn must not wait on it.
               if (emittingOther.load()) delivery.taken.complete(Unit)
               val cascade = cascadeConnection
-              if (cascade == null) handOver(delivery)
-              else cascade.handOverRead(delivery::claim) { handOver(delivery) }
+              if (cascade == null) {
+                send(delivery)
+                // Only the emitter claims it, so the caller has these words once it is sent.
+                delivery.keptWords?.let { deliveredSpoken = it }
+                delivery.handled.await()
+              } else {
+                cascade.handOverRead(delivery::claim) { handOver(delivery) }
+              }
             }
           } catch (e: Throwable) {
+            readingEnded.store(true)
             if (e !is CancellationException) {
               // Background task_completed calls stop later, after its pause or in applyHandover.
               val pending = pendingHandover.load()
@@ -1185,6 +1215,10 @@ internal class LlmAgentTurn(
                   keepAnswersTo = pending.backgroundCallIds,
                   keepUnfinished = true,
                 )
+              }
+              // A drop still hands over, so a reply the handover waited for keeps its words.
+              if (e.isRecoverableDrop(opening = false)) {
+                emitCutReply(request, queue, result, drain, deliver)
               }
               // A drop or error cancels this scope; finish running saves first.
               if (!saves.finish(saveWaitLeft())) storeTimedOut = true
@@ -1196,6 +1230,8 @@ internal class LlmAgentTurn(
               }
             }
             throw e
+          } finally {
+            readingEnded.store(true)
           }
         }
         suspend fun awaitAnswerBeforeStore(toStore: PendingSend) {
@@ -1214,6 +1250,10 @@ internal class LlmAgentTurn(
             }
             throw e
           }
+        }
+        // A reading that already ended finishes a drop's cut reply first; CascadeLive cuts its own.
+        fun stopReading() {
+          if (cascadeConnection != null || !readingEnded.load()) receiver.cancel()
         }
         /**
          * Runs [write]; on a [LiveWriteFailure] it records the error when the pending turn, or a
@@ -1245,7 +1285,7 @@ internal class LlmAgentTurn(
             if (e is CancellationException || !e.isLiveTransportDrop()) throw e
             val unused = result.writeFailed.complete(Unit)
             sendDrop = e
-            receiver.cancel()
+            stopReading()
             return false
           }
         }
@@ -1321,18 +1361,25 @@ internal class LlmAgentTurn(
                 val handover = pendingHandover.load()
                 if (handover?.event === next.event) {
                   if (handover.isDue) {
-                    receiver.cancel()
+                    stopReading()
                   } else {
                     // A blocking call can keep the reader from reading either end; bound the wait.
-                    withTimeoutOrNull(maxOf(SPEECH_WAIT_TIMEOUT, SPOKEN_REPLY_WAIT_TIMEOUT)) {
-                      select {
-                        receiver.onJoin {}
-                        handover.replyEndQueued.onAwait {}
+                    val finished =
+                      withTimeoutOrNull(
+                        if (cascadeConnection == null) SPOKEN_REPLY_WAIT_TIMEOUT
+                        else maxOf(SPEECH_WAIT_TIMEOUT, SPOKEN_REPLY_WAIT_TIMEOUT)
+                      ) {
+                        select {
+                          receiver.onJoin {}
+                          handover.replyEndQueued.onAwait {}
+                        }
+                        // With only the reply end left, a reader running calls is cut below.
+                        if (!handover.speechEnd.isCompleted || !runningTurnCalls) receiver.join()
+                        true
                       }
-                      // With only the reply end left, a reader running calls is cut below.
-                      if (!handover.speechEnd.isCompleted || !runningTurnCalls) receiver.join()
-                    }
+                    // Other connections' replies are cut at the bound; CascadeLive cuts its own.
                     if (runningTurnCalls) receiver.cancel()
+                    else if (finished == null && cascadeConnection == null) stopReading()
                   }
                   break
                 }
@@ -1350,7 +1397,7 @@ internal class LlmAgentTurn(
           }
           // Closing ends the reading normally, once it has handled what was already read; a close
           // that timed out or failed may never end it, so the reading is stopped too.
-          if (!close()) receiver.cancel()
+          if (!close()) stopReading()
         }
 
         // Whether the connection ended, or a go-away retired it, so no write to it is worth a wait.
@@ -1365,6 +1412,8 @@ internal class LlmAgentTurn(
             releaseHeldOutput(request, queue, deliver)
             false
           }
+        // The reading stopped, so a reply a background handover cut keeps its words.
+        emitCutReply(request, queue, result, drain, deliver)
         deadline.cancel()
         // A close before now may hold input (an empty one closes on connect); one after hangs up.
         val closedBefore = queue.isClosed
@@ -1457,6 +1506,8 @@ internal class LlmAgentTurn(
           }
           // Frees a waiting typed turn before the store, so a slow store does not hold it.
           val unused = delivery.taken.complete(Unit)
+          // Taken now, so the caller has these words even if the reading stops before it is done.
+          delivery.keptWords?.let { deliveredSpoken = it }
           try {
             emit(delivery.event)
           } finally {
@@ -1485,6 +1536,10 @@ internal class LlmAgentTurn(
     emitEvent: suspend (Event) -> Unit,
   ) {
     spoken = ""
+    deliveredSpoken = ""
+    replying = false
+    replyingInDrain = false
+    awaitsCutOffWords = false
     unfinishedInput = ""
     storedInput = null
     heldOutput.clear()
@@ -1515,6 +1570,17 @@ internal class LlmAgentTurn(
           // A go-away warns of a close; it is not an event.
           val goAway = response.goAway
           if (goAway != null) {
+            // Cleared before the check, so a handover recorded meanwhile does not wait either.
+            val wasReplying = replying
+            replying = false
+            // A handover already waiting goes now; restoring the flag keeps the words it heard.
+            val waiting = pendingHandover.load()?.takeIf { wasReplying && it.waitsForReply }
+            if (cascadeConnection == null && waiting != null) {
+              replying = wasReplying
+              waiting.replyEnd.complete(Unit)
+              end = waiting.end
+              return@takeWhile false
+            }
             val drainFor = goAway.timeLeft?.minus(GO_AWAY_CLOSE_MARGIN)?.takeIf { it.isPositive() }
             // With no time to spare or no turn to finish, stop and let the loop reconnect.
             if (drainFor == null || !modelTurnOpen) {
@@ -1524,6 +1590,7 @@ internal class LlmAgentTurn(
             }
             // Set now, so a close or a drop before the turn ends still counts as the go-away.
             result.end = LiveTurnsEnd.GO_AWAY
+            if (!drain.isDraining) replyingInDrain = wasReplying
             drain.start(drainFor)
             return@takeWhile true
           }
@@ -1577,13 +1644,40 @@ internal class LlmAgentTurn(
     if (endsReply) pending?.replyEnd?.complete(Unit)
     // A background answer's handover stops reading once the user's speech and the reply end.
     if (pending?.inBackground == true && pending.isDue) return pending.end
+    if (cascade == null) {
+      // Cut-off audio or grounding comes before the finished copy of the words, so the reply waits.
+      val cutOff =
+        replying &&
+          received.interrupted &&
+          received.turnComplete != true &&
+          received.outputTranscription?.finished != true &&
+          !received.isBareInterruption() &&
+          spoken.isNotEmpty()
+      replying =
+        when {
+          drain.isDraining -> false
+          cutOff -> true
+          awaitsCutOffWords && replying -> !received.endsCutOffReply()
+          else -> received.continuesReply(replying)
+        }
+      awaitsCutOffWords = cutOff || (awaitsCutOffWords && replying)
+    }
+    // Read again, so a handover recorded while the reply went on also drops this response's calls.
+    val waiting = if (cascade == null) pending ?: pendingHandover.load() else pending
+    if (waiting !== pending && waiting?.inBackground == true && waiting.isDue) {
+      // This response never reaches the caller, so it starts no reply to cut.
+      replying = false
+      return waiting.end
+    }
+    if (cascade == null && drain.isDraining) {
+      replyingInDrain = received.continuesReply(replyingInDrain)
+    }
     // CascadeLive: speech signals store nothing; a handover drops output once its reply ends.
     val response =
       when {
         cascade?.isSpeechSignal(received) == true || endsReply -> LlmResponse()
         // The reply a background handover lets finish keeps its words but runs no more tools.
-        cascade != null && pending != null && !pending.replyEnd.isCompleted ->
-          received.withoutFunctionCalls()
+        waiting != null && !waiting.replyEnd.isCompleted -> received.withoutFunctionCalls()
         cascade != null && pending != null -> received.withoutModelOutput()
         else -> received
       }
@@ -1677,6 +1771,8 @@ internal class LlmAgentTurn(
         emitEvent,
         holdTransfer,
       )
+    // A cut-off frame resets the words before their finished copy, so a cut keeps the words sent.
+    if (blocked) deliveredSpoken = "" else if (!awaitsCutOffWords) deliveredSpoken = spoken
     // With no before-model callback nothing can block the speech, so it goes out now.
     val unscreenable = heldTransfer != null && !screensUserInput()
     if (!blocked && unscreenable && unfinishedInput.isNotEmpty()) {
@@ -1692,6 +1788,8 @@ internal class LlmAgentTurn(
       val released = releaseHeldTransfer()
       if (released != null) emitEvent(released.event)
     }
+    // This response ended the reply, so a background handover may go now.
+    if (cascade == null && !replying) pendingHandover.load()?.replyEnd?.complete(Unit)
     // A handover while the user is speaking waits for the speech, unless a block ends the turn.
     val handover = pendingHandover.load()?.takeIf { it.isDue || (blocked && !releasedHeldSpeech) }
     if (handover != null) {
@@ -1755,7 +1853,70 @@ internal class LlmAgentTurn(
     emitEvent: suspend (Event) -> Unit,
   ) {
     while (heldOutput.isNotEmpty()) {
-      val unused = handleLiveResponse(request, heldOutput.removeAt(0), null, queue, emitEvent)
+      val held = heldOutput.removeAt(0)
+      val unused = handleLiveResponse(request, held, null, queue, emitEvent)
+      // The caller now has these finished words, so a cut reply does not repeat them.
+      if (held.outputTranscription?.finished == true) deliveredSpoken = ""
+    }
+  }
+
+  /**
+   * Once the reading stopped before the end of the reply a background handover waited for, or cut
+   * during a go-away's [drain], emits the words the caller got so far as finished, then an
+   * interruption, as a barge-in does. Nothing is emitted when the caller hung up or a tool paused
+   * the run, since no handover follows.
+   */
+  private suspend fun emitCutReply(
+    request: LlmRequest,
+    queue: LiveRequestQueue,
+    result: LiveAttemptResult,
+    drain: GoAwayDrain,
+    emitEvent: suspend (Event) -> Unit,
+  ) {
+    // As in runLiveSession, a go-away still hands over with input queued before a close.
+    val goAway = result.end == LiveTurnsEnd.GO_AWAY
+    val handsOver =
+      !result.closedByCaller && (goAway || !queue.isClosed) && liveTools?.isPaused != true
+    val pending = pendingHandover.load()
+    // A drain bounds the reply itself, so its handover goes at once and keeps the words sent.
+    val cutsReply =
+      if (drain.isDraining) replyingInDrain && pending?.inBackground == true
+      else replying && pending?.waitsForReply == true
+    val cut = cutsReply && handsOver && cascadeConnection == null
+    // The cut-off frame already told the caller of the interruption.
+    val interruptionSent = awaitsCutOffWords
+    replying = false
+    replyingInDrain = false
+    awaitsCutOffWords = false
+    if (!cut) return
+    val words = deliveredSpoken
+    spoken = ""
+    deliveredSpoken = ""
+    if (words.isNotEmpty()) {
+      val finished = Transcription(text = words, finished = true)
+      val unused =
+        handleLiveResponse(
+          request,
+          LlmResponse(outputTranscription = finished),
+          null,
+          queue,
+          emitEvent,
+        )
+    }
+    if (interruptionSent) return
+    val unused =
+      handleLiveResponse(request, LlmResponse(interrupted = true), null, queue, emitEvent)
+  }
+
+  /** The words a cut reply keeps once the caller has [event], or null if it changes none. */
+  private fun keptWordsAfter(event: Event): String? {
+    val words = event.outputTranscription?.takeIf { event.partial || it.finished == true }
+    return when {
+      words == null || cascadeConnection != null -> null
+      words.finished == true -> ""
+      // A cut-off frame reset [spoken], so later chunks add to the words sent.
+      awaitsCutOffWords -> deliveredSpoken + words.text.orEmpty()
+      else -> spoken
     }
   }
 
@@ -1811,14 +1972,16 @@ internal class LlmAgentTurn(
     val cascade = cascadeConnection
     // Ready at once unless the user is speaking; the receiver may read it before the gate is set.
     if (cascade == null || !cascade.speechPending) handover.speechEnd.complete(Unit)
-    // A model-made handover comes after its own turn's reply; without a TTS no reply is spoken.
-    val awaitsReply = cascade?.speaks == true && handover.inBackground
-    if (!awaitsReply) {
-      handover.replyEndQueued.complete(Unit)
-      handover.replyEnd.complete(Unit)
-    }
+    // A background handover waits for a reply being spoken; a model-made one follows its reply.
+    val awaitsReply = handover.inBackground && if (cascade != null) cascade.speaks else replying
+    // Other connections end a reply on the connection itself; only CascadeLive queues an end.
+    if (!awaitsReply || cascade == null) handover.replyEndQueued.complete(Unit)
+    if (!awaitsReply) handover.replyEnd.complete(Unit)
+    handover.waitsForReply = awaitsReply
     if (!pendingHandover.compareAndSet(null, handover)) return false
     cascade?.startHandover(handover.speechEnd, if (awaitsReply) handover.replyEndQueued else null)
+    // A reply that ended meanwhile was read before this handover was recorded.
+    if (cascade == null && !replying) handover.replyEnd.complete(Unit)
     return true
   }
 
@@ -1978,6 +2141,10 @@ internal class LlmAgentTurn(
    * records: then it is held for [emitBlockedTurn], so it follows the turn's recordings.
    */
   private suspend fun emitOrHoldBlockedTurn(blocked: Event, emitEvent: suspend (Event) -> Unit) {
+    // The block ends any reply, so a cut during this emit keeps none of its words.
+    replying = false
+    replyingInDrain = false
+    deliveredSpoken = ""
     if (audioCache == null) emitEvent(blocked) else pendingBlockedTurns.mutate { it + blocked }
   }
 
@@ -3407,6 +3574,8 @@ private class Delivery(
   val event: Event,
   val handled: CompletableDeferred<Unit> = CompletableDeferred(),
   val toolEvent: LiveStreamingTools.ToolEvent? = null,
+  /** The model's words a cut reply keeps once the emitter takes [event], if it changes them. */
+  val keptWords: String? = null,
 ) {
   constructor(
     toolEvent: LiveStreamingTools.ToolEvent
@@ -3500,6 +3669,22 @@ private fun LlmResponse.leavesModelTurnOpen(wasOpen: Boolean): Boolean =
     interrupted || content?.hasFunctionCall() == true || endsModelTurn() -> false
     turnComplete == true || hasModelOutput() -> true
     else -> wasOpen
+  }
+
+/**
+ * Whether the model is still speaking after this response, given whether it was before: its audio
+ * starts a reply, and its turn's end, an interruption or a call ends one. A transcript starts none,
+ * since it can follow the model's call.
+ */
+private fun LlmResponse.continuesReply(wasReplying: Boolean): Boolean =
+  when {
+    interrupted || turnComplete == true || content?.hasFunctionCall() == true -> false
+    content
+      ?.takeIf { !it.hasUserRole() }
+      ?.parts
+      .orEmpty()
+      .any { part -> part.inlineData?.mimeType?.startsWith("audio/") == true } -> true
+    else -> wasReplying
   }
 
 /**
@@ -3769,8 +3954,14 @@ private class PendingHandover(
    */
   val replyEndQueued = CompletableDeferred<Unit>()
 
-  /** Completes once the live flow has read the end that [replyEndQueued] reports queued. */
+  /**
+   * Completes once the live flow has read the end that [replyEndQueued] reports queued, or on other
+   * connections the end of the reply the model was streaming at a background handover.
+   */
   val replyEnd = CompletableDeferred<Unit>()
+
+  /** Whether this background handover waited for a reply being spoken when it was recorded. */
+  @Volatile var waitsForReply = false
 
   /** Whether the handover no longer waits for the user's speech or the agent's reply. */
   val isDue: Boolean
@@ -3817,7 +4008,7 @@ private class PendingHandover(
  */
 private val TRANSFER_ANSWER_TIMEOUT = 5.seconds
 
-/** This response, or none of it if it carries calls, which CascadeLive sends separately. */
+/** This response, or none of it if it carries calls, which live connections send separately. */
 private fun LlmResponse.withoutFunctionCalls(): LlmResponse =
   if (content?.parts?.any { it.functionCall != null } == true) withoutModelOutput() else this
 
@@ -3850,6 +4041,15 @@ private fun LlmResponse.finishedInputAfter(speech: String): String? {
 /** Whether this response is an interruption with no cut-off audio or grounding on it. */
 private fun LlmResponse.isBareInterruption(): Boolean =
   interrupted && content == null && groundingMetadata == null
+
+/**
+ * Whether this response ends a reply a barge-in cut off: its finished words, its end, or a call.
+ */
+private fun LlmResponse.endsCutOffReply(): Boolean =
+  outputTranscription?.finished == true ||
+    isBareInterruption() ||
+    turnComplete == true ||
+    content?.hasFunctionCall() == true
 
 /** The user's [speech] as a finished transcription on a response of its own, from this session. */
 private fun LlmResponse.asFinishedInput(speech: String): LlmResponse =

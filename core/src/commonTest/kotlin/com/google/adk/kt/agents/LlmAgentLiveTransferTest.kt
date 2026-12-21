@@ -47,10 +47,13 @@ import com.google.adk.kt.models.modelText
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
+import com.google.adk.kt.testing.DummyLiveStep
 import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
 import com.google.adk.kt.testing.DummyLiveStep.EndStream
+import com.google.adk.kt.testing.DummyLiveStep.Fail
 import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyTool
+import com.google.adk.kt.testing.audioFrame
 import com.google.adk.kt.testing.awaitToolResponse
 import com.google.adk.kt.testing.connectionDrop
 import com.google.adk.kt.testing.goAway
@@ -59,14 +62,18 @@ import com.google.adk.kt.testing.modelFunctionCallResponse
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.modelTransferToAgentResponse
 import com.google.adk.kt.testing.nonBlockingTool
+import com.google.adk.kt.testing.outputTranscriptionStep
 import com.google.adk.kt.testing.storedEvents
+import com.google.adk.kt.testing.turnCompleteStep
 import com.google.adk.kt.testing.wholeText
+import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.TaskCompletedTool.Companion.TASK_COMPLETED_TOOL_NAME
 import com.google.adk.kt.tools.TransferToAgentTool.Companion.TRANSFER_TO_AGENT_TOOL_NAME
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
@@ -1487,6 +1494,523 @@ class LlmAgentLiveTransferTest {
   }
 
   @Test
+  fun runLive_backgroundTransferWhileTheModelSpeaks_handsOverOnceTheReplyEnds() {
+    runTest {
+      val run = backgroundAnswerMidReply(rest = replyEnd())
+
+      run.assertReplyKeptBeforeTheHandover("Rain on both days.", cut = false)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTaskCompletedWhileTheModelSpeaks_endsTheStepOnceTheReplyEnds() {
+    runTest {
+      val run = backgroundAnswerMidReply(rest = replyEnd(), taskCompleted = true)
+
+      run.assertReplyKeptBeforeTheHandover("Rain on both days.", cut = false)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferBeforeTheModelSpeaks_handsOverAtOnce() {
+    runTest {
+      val run = backgroundAnswerMidReply(rest = replyEnd(), spokenFirst = false)
+
+      // No reply had started, so nothing holds the handover and nothing is cut.
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+      val router = run.events.filter { it.author == "router" }
+      assertThat(router.mapNotNull { it.outputTranscription }).isEmpty()
+      assertThat(router.filter { it.interrupted }).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhileTheReplyOutlastsTheBound_cutsTheReplyAtTheBound() {
+    runTest {
+      // The reply never ends, so only the bound ends the wait.
+      val run = backgroundAnswerMidReply(rest = emptyList())
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      assertThat(run.handedOverAt - run.answeredAt)
+        .isAtLeast(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
+      assertThat(run.handedOverAt - run.answeredAt)
+        .isLessThan((SPOKEN_REPLY_WAIT_TIMEOUT + 1.seconds).inWholeMilliseconds)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenTheUserBargesInMidReply_handsOverAtTheBargeIn() {
+    runTest {
+      val bargeIn =
+        listOf(
+          outputTranscriptionStep("Rain on", finished = true),
+          Respond(LlmResponse(interrupted = true)),
+        )
+      val run = backgroundAnswerMidReply(rest = bargeIn)
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenABargeInCutsAudioOff_keepsTheWordsThatFollowIt() {
+    runTest {
+      // The connection sends the cut-off audio with the interruption, then the finished words.
+      val rest = listOf(Respond(cutOffAudio()), outputTranscriptionStep("Rain on", finished = true))
+      val run = backgroundAnswerMidReply(rest = rest)
+
+      val words = { e: Event ->
+        e.author == "router" &&
+          e.outputTranscription?.let { it.finished == true && it.text == "Rain on" } == true
+      }
+      assertThat(run.events.count(words)).isEqualTo(1)
+      assertThat(run.runner.storedEvents().count(words)).isEqualTo(1)
+      assertThat(run.events.count { it.author == "router" && it.interrupted }).isEqualTo(1)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenTheWordsAfterACutOffNeverCome_keepsTheWordsSent() {
+    runTest {
+      // The finished copy never follows the cut-off audio, so the bound ends the wait.
+      val run = backgroundAnswerMidReply(rest = listOf(Respond(cutOffAudio())))
+
+      val words = { e: Event ->
+        e.author == "router" &&
+          e.outputTranscription?.let { it.finished == true && it.text == "Rain on" } == true
+      }
+      assertThat(run.runner.storedEvents().count(words)).isEqualTo(1)
+      assertThat(run.events.count { it.author == "router" && it.interrupted }).isEqualTo(1)
+      assertThat(run.handedOverAt - run.answeredAt)
+        .isAtLeast(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferCutAfterACutOffAndALateChunk_keepsAllWordsSent() {
+    runTest {
+      // A chunk follows the cut-off audio; the caller is still handling it at the bound.
+      val late = outputTranscriptionStep(" both", finished = false)
+      val run =
+        backgroundAnswerMidReply(
+          rest = listOf(Respond(cutOffAudio()), late),
+          slowOn = { it.outputTranscription?.text == " both" },
+        )
+
+      val words = { e: Event ->
+        e.author == "router" &&
+          e.outputTranscription?.let { it.finished == true && it.text == "Rain on both" } == true
+      }
+      assertThat(run.runner.storedEvents().count(words)).isEqualTo(1)
+      assertThat(run.events.count { it.author == "router" && it.interrupted }).isEqualTo(1)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenACutOffReplyEndsAtOnce_handsOverAtOnce() {
+    runTest {
+      val finished = Transcription("Rain on", finished = true)
+      val rests =
+        listOf(
+          listOf(Respond(cutOffAudio()), Respond(LlmResponse(interrupted = true))),
+          listOf(Respond(cutOffAudio()), turnCompleteStep()),
+          listOf(Respond(cutOffAudio()), Respond(modelFunctionCallResponse("lookup", id = "l1"))),
+          // The cut-off audio carries its finished words, so none follow it.
+          listOf(Respond(cutOffAudio().copy(outputTranscription = finished))),
+        )
+      for ((i, rest) in rests.withIndex()) {
+        val run = backgroundAnswerMidReply(rest = rest)
+
+        assertWithMessage("case $i").that(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+      }
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenTheConnectionDropsMidReply_keepsTheWordsAndHandsOver() {
+    runTest {
+      val run = backgroundAnswerMidReply(rest = listOf(Fail(connectionDrop())))
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferCutByADropAsTheBoundPasses_keepsTheInterruption() {
+    runTest {
+      val run =
+        backgroundAnswerMidReply(
+          rest = listOf(Fail(connectionDrop())),
+          slowOn = { it.outputTranscription?.finished == true },
+        )
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenAGoAwayArrivesMidReply_handsOverAtTheGoAway() {
+    runTest {
+      val run = backgroundAnswerMidReply(rest = listOf(Respond(goAway(timeLeft = 5.seconds))))
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferCutWhileACallbackScreensTheReply_storesOnlyScreenedWords() {
+    runTest {
+      // The callback is still screening the second chunk when the bound cuts the reply.
+      val slow = AfterModelCallback { _, response ->
+        if (response.outputTranscription?.text?.contains("both") == true) delay(1.hours)
+        response
+      }
+      val rest = listOf(audioFrame(), outputTranscriptionStep(" both days.", finished = false))
+      val run = backgroundAnswerMidReply(rest = rest, afterModel = slow)
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      val stored = run.runner.storedEvents()
+      assertThat(stored.filter { it.outputTranscription?.text?.contains("both") == true }).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferCutWhileTheCallerHandlesFinishedWords_keepsThemOnce() {
+    runTest {
+      // The caller is still handling the finished words when the bound cuts the reply.
+      val run =
+        backgroundAnswerMidReply(
+          rest = listOf(outputTranscriptionStep("Rain on", finished = true)),
+          slowOn = { it.outputTranscription?.finished == true },
+        )
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferCutWhileFinishedWordsWaitForTheUser_keepsThemOnce() {
+    runTest {
+      // The user's unfinished speech holds the finished words until the bound cuts the reply.
+      val rest =
+        listOf(
+          Respond(inputTranscription("When", finished = false)),
+          outputTranscriptionStep("Rain on", finished = true),
+        )
+      val run = backgroundAnswerMidReply(rest = rest)
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferDuringATextReply_handsOverAtOnce() {
+    runTest {
+      // Only a spoken reply holds the handover, so this one never ending does not delay it.
+      val run = backgroundAnswerMidReply(rest = emptyList(), textReply = true)
+
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+      assertThat(run.events.filter { it.author == "router" && it.interrupted }).isEmpty()
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferRightAfterAGoAwayMidReply_handsOverWithoutWaiting() {
+    runTest {
+      // The go-away's drain bounds the reply, so the handover cuts it at once.
+      val run =
+        backgroundAnswerMidReply(
+          rest = emptyList(),
+          beforeAnswer = listOf(Respond(goAway(timeLeft = 5.seconds))),
+          answerAfter = 100.milliseconds,
+        )
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferDuringAGoAwayDrainMidReply_handsOverWithoutWaiting() {
+    runTest {
+      // The reply goes on in the drain, which bounds it, so the handover cuts it at once.
+      val run =
+        backgroundAnswerMidReply(
+          rest = emptyList(),
+          beforeAnswer = listOf(Respond(goAway(timeLeft = 5.seconds)), audioFrame()),
+          answerAfter = 100.milliseconds,
+        )
+
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = true)
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferDuringAGoAwayDrainOfAnAudioOnlyReply_cutsIt() {
+    runTest {
+      // No transcript comes with the audio, so the cut keeps no words, only the interruption.
+      val audio = listOf(audioFrame(), Respond(goAway(timeLeft = 5.seconds)), audioFrame())
+      val run =
+        backgroundAnswerMidReply(
+          rest = emptyList(),
+          spokenFirst = false,
+          beforeAnswer = audio,
+          answerAfter = 100.milliseconds,
+        )
+
+      val router = run.events.filter { it.author == "router" }
+      assertThat(router.mapNotNull { it.outputTranscription }).isEmpty()
+      assertThat(router.count { it.interrupted }).isEqualTo(1)
+      val cutAt = run.events.indexOfFirst { it.author == "router" && it.interrupted }
+      assertThat(cutAt).isLessThan(run.events.indexOfFirst { it.author == "weather_agent" })
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferAfterTheReplyEndsInAGoAwayDrain_cutsNothing() {
+    runTest {
+      // With resumption, the drain waits for a handle after the turn, so the reply ended first.
+      val live = LiveRunConfig(sessionResumption = SessionResumptionConfig(handle = "h-1"))
+      val run =
+        backgroundAnswerMidReply(
+          rest = emptyList(),
+          beforeAnswer = listOf(Respond(goAway(timeLeft = 5.seconds)), turnCompleteStep()),
+          answerAfter = 100.milliseconds,
+          runConfig = RunConfig(live = live),
+        )
+
+      assertThat(run.events.filter { it.author == "router" && it.interrupted }).isEmpty()
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenTheReplyCallsATool_handsOverWithoutRunningIt() {
+    runTest {
+      var lookedUp = false
+      val lookup = DummyTool("lookup", declares = true) { _, _ -> "found".also { lookedUp = true } }
+      val rest =
+        listOf(
+          outputTranscriptionStep("Rain on", finished = true),
+          Respond(modelFunctionCallResponse("lookup", id = "l1")),
+        )
+      val run = backgroundAnswerMidReply(rest = rest, otherTools = listOf(lookup))
+
+      // The call ends the reply; the handover is decided, so its tool never runs.
+      run.assertReplyKeptBeforeTheHandover("Rain on", cut = false)
+      assertThat(lookedUp).isFalse()
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  @Test
+  fun runLive_backgroundTransferWhenACallbackBlocksTheReply_storesNoneOfIt() {
+    runTest {
+      val refusal = Content(Role.MODEL, listOf(Part(text = "not now")))
+      val block = AfterModelCallback { _, response ->
+        if (response.outputTranscription?.text?.contains("both") == true) {
+          LlmResponse(content = refusal)
+        } else {
+          response
+        }
+      }
+      val rest = listOf(audioFrame(), outputTranscriptionStep(" both days.", finished = false))
+      val run = backgroundAnswerMidReply(rest = rest, afterModel = block)
+
+      // The block ends the reply, so the handover goes with the refusal and no blocked words.
+      val stored = run.runner.storedEvents()
+      assertThat(stored.filter { it.author == "router" && it.outputTranscription != null })
+        .isEmpty()
+      assertThat(stored.count { it.content?.parts?.any { p -> p.text == "not now" } == true })
+        .isEqualTo(1)
+      assertThat(run.events.filter { it.author == "router" && it.interrupted }).isEmpty()
+      assertThat(run.handedOverAt - run.answeredAt).isLessThan(1_000L)
+    }
+  }
+
+  /** The rest of a Gemini Live reply that started with "Rain on": more audio, then its end. */
+  private fun replyEnd(): List<DummyLiveStep> =
+    listOf(
+      audioFrame(),
+      outputTranscriptionStep(" both days.", finished = false),
+      outputTranscriptionStep("Rain on both days.", finished = true),
+      turnCompleteStep(),
+    )
+
+  /** Model audio cut off by a barge-in, which comes before the finished copy of its words. */
+  private fun cutOffAudio(): LlmResponse =
+    (audioFrame() as Respond).response.copy(interrupted = true)
+
+  /** What [backgroundAnswerMidReply] observed, with virtual times in milliseconds. */
+  private class MidReplyRun(
+    val runner: InMemoryRunner,
+    val events: List<Event>,
+    val answeredAt: Long,
+    val handedOverAt: Long,
+  ) {
+    /**
+     * Asserts that the router's finished reply [heard] was emitted and stored after the background
+     * answer and before `weather_agent`'s turn, followed by an interruption only if it was [cut].
+     */
+    suspend fun assertReplyKeptBeforeTheHandover(heard: String, cut: Boolean) {
+      val heardAt = events.indexOfFirst { it.author == "router" && it.isFinishedSpeech(heard) }
+      val cutAt = events.indexOfFirst { it.author == "router" && it.interrupted }
+      val childAt = events.indexOfFirst { it.author == "weather_agent" }
+      assertThat(heardAt).isIn(0 until childAt)
+      if (cut) assertThat(cutAt).isIn(heardAt + 1 until childAt)
+      else assertThat(cutAt).isEqualTo(-1)
+      // Kept once: neither the words nor the cut goes out twice.
+      assertThat(events.count { it.author == "router" && it.isFinishedSpeech(heard) }).isEqualTo(1)
+      assertThat(events.count { it.author == "router" && it.interrupted })
+        .isEqualTo(if (cut) 1 else 0)
+      val stored = runner.storedEvents()
+      assertThat(stored.count { it.author == "router" && it.isFinishedSpeech(heard) }).isEqualTo(1)
+      val answerAt = stored.indexOfFirst { e -> e.functionResponses().any { it.id == "r1" } }
+      val storedAt = stored.indexOfFirst { it.author == "router" && it.isFinishedSpeech(heard) }
+      assertThat(answerAt).isAtLeast(0)
+      assertThat(storedAt)
+        .isIn(answerAt + 1 until stored.indexOfFirst { it.author == "weather_agent" })
+    }
+
+    private fun Event.isFinishedSpeech(text: String) =
+      outputTranscription?.let { it.finished == true && it.text == text } == true
+  }
+
+  /**
+   * Runs a Gemini Live `router` whose background call answers mid-reply, and reports what the run
+   * emitted and when the handover went.
+   *
+   * @param rest the reply after the answer; the connection stays open once it ends.
+   * @param taskCompleted ends the router's step in a sequence instead of transferring.
+   * @param spokenFirst answers once the router starts saying "Rain on"; otherwise before it speaks.
+   * @param otherTools more tools for the router.
+   * @param afterModel an after-model callback for the router.
+   * @param beforeAnswer steps read before the answer.
+   * @param answerAfter how long after the reply starts the answer comes.
+   * @param textReply starts the reply with text instead of audio.
+   * @param slowOn events the caller takes longer than the wait's bound to handle.
+   * @param runConfig the run's configuration.
+   */
+  private suspend fun TestScope.backgroundAnswerMidReply(
+    rest: List<DummyLiveStep>,
+    taskCompleted: Boolean = false,
+    spokenFirst: Boolean = true,
+    otherTools: List<BaseTool> = emptyList(),
+    afterModel: AfterModelCallback? = null,
+    beforeAnswer: List<DummyLiveStep> = emptyList(),
+    answerAfter: Duration = Duration.ZERO,
+    textReply: Boolean = false,
+    slowOn: (Event) -> Boolean = { false },
+    runConfig: RunConfig = RunConfig(),
+  ): MidReplyRun {
+    val child =
+      LlmAgent(
+        name = "weather_agent",
+        description = "A sequential step.",
+        model = DummyLiveModel(listOf(wholeText("sunny"), EndStream)),
+      )
+    val answer = CompletableDeferred<Unit>()
+    val tool =
+      if (taskCompleted) {
+        nonBlockingTool(TASK_COMPLETED_TOOL_NAME) {
+          answer.await()
+          "done"
+        }
+      } else {
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          answer.await()
+          "routed"
+        }
+      }
+    val textStart = LlmResponse(content = Content(Role.MODEL, listOf(Part(text = "Rain on"))))
+    val replyStart =
+      when {
+        !spokenFirst -> emptyList()
+        textReply -> listOf(Respond(textStart.copy(partial = true)))
+        else -> listOf(audioFrame(), outputTranscriptionStep("Rain on", finished = false))
+      }
+    val script =
+      listOf(Respond(modelFunctionCallResponse(tool.name, id = "r1"))) +
+        replyStart +
+        beforeAnswer +
+        awaitToolResponse() +
+        rest +
+        EndStream
+    val router =
+      LlmAgent(
+        name = "router",
+        description = "A sequential step.",
+        model = openAfterScript(DummyLiveModel(script)),
+        subAgents = if (taskCompleted) emptyList() else listOf(child),
+        tools = listOf(tool) + otherTools,
+        afterModelCallbacks = listOfNotNull(afterModel),
+      )
+    val agent =
+      if (taskCompleted) SequentialAgent(name = "sequence", subAgents = listOf(router, child))
+      else router
+    val runner = InMemoryRunner(agent = agent)
+    var answeredAt: Long? = null
+    var handedOverAt: Long? = null
+
+    val events =
+      runner
+        .runLive("u", "s", LiveRequestQueue(), runConfig)
+        .onEach { event ->
+          if (slowOn(event)) delay(SPOKEN_REPLY_WAIT_TIMEOUT + 1.seconds)
+          val replyStarted =
+            event.outputTranscription?.text == "Rain on" || event.contentText() == "Rain on"
+          if (replyStarted || (!spokenFirst && event.functionCalls().isNotEmpty())) {
+            backgroundScope.launch {
+              delay(answerAfter)
+              answer.complete(Unit)
+            }
+          }
+          if (answeredAt == null && event.functionResponses().any { it.id == "r1" }) {
+            answeredAt = testScheduler.currentTime
+          }
+          if (handedOverAt == null && event.author == "weather_agent") {
+            handedOverAt = testScheduler.currentTime
+          }
+        }
+        .toList()
+
+    return MidReplyRun(runner, events, assertNotNull(answeredAt), assertNotNull(handedOverAt))
+  }
+
+  /** [model], whose connections stay open once their script ends, like a reply that never ends. */
+  private fun openAfterScript(model: DummyLiveModel): Model =
+    object : Model by model {
+      override suspend fun connect(request: LlmRequest): LiveConnection {
+        val connection = model.connect(request)
+        val closed = CompletableDeferred<Unit>()
+        return object : LiveConnection by connection {
+          override fun receive() = flow {
+            var turnEnded = false
+            connection.receive().collect { response ->
+              turnEnded = response.turnComplete == true
+              emit(response)
+            }
+            // A turn's end ends the collection; a script's end waits for the close instead.
+            if (!turnEnded) closed.await()
+          }
+
+          override suspend fun closeSession() {
+            closed.complete(Unit)
+            connection.closeSession()
+          }
+        }
+      }
+    }
+
+  @Test
   fun runLive_backgroundTransferDuringAGoAwayDrain_handsOverWithoutWaiting() {
     runTest {
       // The drain stopped the parent's writes, so its answer goes out on neither connection.
@@ -1521,6 +2045,8 @@ class LlmAgentLiveTransferTest {
       assertThat(toolResponseNames(childModel)).isEmpty()
       assertThat(events.filter { it.author == "weather_agent" }.map { it.contentText() })
         .contains("sunny")
+      // The reply was text, not audio, so the handover cuts nothing.
+      assertThat(events.filter { it.author == "router" && it.interrupted }).isEmpty()
       // The handover went at the answer, with no wait or pause inside the drain's four seconds.
       assertThat(testScheduler.currentTime).isLessThan(200L)
     }

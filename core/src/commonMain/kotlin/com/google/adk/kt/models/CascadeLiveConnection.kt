@@ -1462,9 +1462,9 @@ internal class DrainedSpeech(val text: String, val awaited: Boolean, val screenO
 internal val SPEECH_WAIT_TIMEOUT = 5.seconds
 
 /**
- * Maximum duration a background handover waits for the reply being spoken on a
- * [CascadeLiveConnection] and for the user's utterance in progress; a reply still being spoken is
- * then cut off, and the user keeps what they heard.
+ * Maximum duration a background handover waits for the reply being spoken, and on a
+ * [CascadeLiveConnection] for the user's utterance in progress; a reply still being spoken is then
+ * cut off, and the user keeps what they heard.
  */
 internal val SPOKEN_REPLY_WAIT_TIMEOUT = 5.seconds
 
