@@ -63,6 +63,10 @@ sealed interface SttEvent {
     }
   }
 
-  /** The start of the user's speech. */
+  /**
+   * The start of the user's speech. A stage that emits it should also emit interim transcripts
+   * while the user keeps speaking, because [CascadeLive] treats 5 seconds without a transcript as
+   * the end of the user's speech when a reply is waiting for it.
+   */
   @ExperimentalCascadeLiveApi data object SpeechStarted : SttEvent
 }
