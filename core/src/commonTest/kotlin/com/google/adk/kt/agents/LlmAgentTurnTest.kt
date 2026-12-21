@@ -4675,11 +4675,15 @@ class LlmAgentTurnTest {
 
   /**
    * A live connection whose [script] drives what `receive()` emits or throws, for the reconnect and
-   * drop tests. [onSendContent] and [onClose] let a test interpose on a write or the teardown, and
-   * the script runs once, so a later `receive()` returns empty, which the flow reads as a close.
+   * drop tests. [onSendContent] and [onClose] let a test interpose on a write or the teardown. The
+   * script runs once and [afterwards], if set, on the next `receive()`; a later `receive()` returns
+   * empty, which the flow reads as a close.
    */
   private class ScriptedConn(
     val name: String,
+    private val afterwards:
+      (suspend kotlinx.coroutines.flow.FlowCollector<LlmResponse>.(ScriptedConn) -> Unit)? =
+      null,
     private val script:
       suspend kotlinx.coroutines.flow.FlowCollector<LlmResponse>.(ScriptedConn) -> Unit,
   ) : LiveConnection {
@@ -4689,7 +4693,7 @@ class LlmAgentTurnTest {
     var onSendRealtime: suspend (RealtimeInput) -> Unit = {}
     var onClose: suspend () -> Unit = {}
     var sendHistoryCalls = 0
-    private var served = false
+    private var served = 0
 
     override suspend fun sendHistory(history: List<Content>) {
       sendHistoryCalls++
@@ -4704,9 +4708,8 @@ class LlmAgentTurnTest {
     }
 
     override fun receive(): Flow<LlmResponse> = flow {
-      if (served) return@flow
-      served = true
-      script(this@ScriptedConn)
+      val next = listOfNotNull(script, afterwards).getOrNull(served++) ?: return@flow
+      next(this@ScriptedConn)
     }
 
     override suspend fun closeSession() {
@@ -5340,6 +5343,261 @@ class LlmAgentTurnTest {
   }
 
   @Test
+  fun runLive_speechDuringTheHandoverPause_isStoredFinishedWithoutTheCallsOrAudio(): Unit =
+    runBlocking {
+      var lookups = 0
+      val lookup =
+        DummyTool(
+          "lookup",
+          onRun = { _, _ ->
+            lookups++
+            "found"
+          },
+        )
+      val queue = LiveRequestQueue()
+      val parentConn =
+        ScriptedConn(
+          "parent",
+          afterwards = {
+            emit(LlmResponse(outputTranscription = Transcription("One moment"), partial = true))
+            emit(LlmResponse(content = modelAudio(1, 2)))
+            emit(modelFunctionCallResponse("lookup", id = "l1"))
+            emit(LlmResponse(outputTranscription = Transcription(" please."), partial = true))
+            it.closed.await()
+          },
+        ) {
+          emit(modelTransferToAgentResponse("child"))
+        }
+
+      val events = runTransferToChattyChild(queue, parentConn, tools = listOf(lookup))
+
+      assertEquals(listOf("One moment please.", "child here"), spokenAndSaid(events))
+      assertEquals(0, lookups)
+      assertTrue(events.none { e -> e.functionCalls().any { it.name == "lookup" } })
+      assertTrue(events.none { e -> e.content?.parts?.any { it.inlineData != null } == true })
+    }
+
+  @Test
+  fun runLive_dropAfterSpeechDuringTheHandoverPause_keepsTheSpeechAndTransfers(): Unit =
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val parentConn =
+        ScriptedConn(
+          "parent",
+          afterwards = {
+            emit(LlmResponse(outputTranscription = Transcription("One moment."), partial = true))
+            throw connectionDrop()
+          },
+        ) {
+          emit(modelTransferToAgentResponse("child"))
+        }
+      val parentModel = RecordingLiveModel(parentConn)
+
+      val events = runTransferToChattyChild(queue, parentConn, parentModel = parentModel)
+
+      assertEquals(1, parentModel.connectCalls)
+      assertEquals(listOf("One moment.", "child here"), spokenAndSaid(events))
+    }
+
+  @Test
+  fun runLive_sendSideDropAfterSpeechDuringTheHandoverPause_keepsTheSpeechAndTransfers(): Unit =
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val parentConn =
+        ScriptedConn(
+          "parent",
+          afterwards = {
+            emit(LlmResponse(outputTranscription = Transcription("One moment."), partial = true))
+            it.closed.await()
+          },
+        ) {
+          emit(modelTransferToAgentResponse("child"))
+        }
+      parentConn.onSendContent = { content ->
+        when {
+          // Once the answer is written, the caller speaks, and writing that drops the connection.
+          content.parts.any { it.functionResponse != null } ->
+            queue.sendContent(userMessage("late"))
+          content.parts.any { it.text == "late" } -> throw connectionDrop()
+        }
+      }
+
+      // A long pause, so only the drop can end it in time.
+      val runConfig = RunConfig(live = LiveRunConfig(handoverDelay = 60.seconds))
+
+      val events =
+        withTimeout(10.seconds) {
+          runTransferToChattyChild(queue, parentConn, runConfig = runConfig)
+        }
+
+      assertEquals(listOf("One moment.", "child here"), spokenAndSaid(events) - "late")
+    }
+
+  @Test
+  fun runLive_inputWhileTheHandoverPausesSpeechIsScreened_goesToTheNextAgent(): Unit = runBlocking {
+    val queue = LiveRequestQueue()
+    val parentConn =
+      ScriptedConn(
+        "parent",
+        afterwards = {
+          emit(LlmResponse(outputTranscription = Transcription("One moment."), partial = true))
+          it.closed.await()
+        },
+      ) {
+        emit(modelTransferToAgentResponse("child"))
+      }
+    val parentGot = mutableListOf<String>()
+    parentConn.onSendContent = { content -> parentGot += content.parts.mapNotNull { it.text } }
+    val childGotLate = CompletableDeferred<Unit>()
+    val childConn =
+      ScriptedConn("child") {
+        withTimeoutOrNull(5.seconds) { childGotLate.await() }
+        emit(LlmResponse(content = modelMessage("child here"), turnComplete = true))
+        queue.close()
+        it.closed.await()
+      }
+    childConn.onSendContent = { content ->
+      if (content.parts.any { it.text == "late" }) childGotLate.complete(Unit)
+    }
+    // The caller speaks while the heard speech is screened, after the parent stopped writing.
+    val screen = AfterModelCallback { _, response ->
+      if (response.outputTranscription?.text == "One moment." && "late" !in parentGot) {
+        queue.sendContent(userMessage("late"))
+        yield()
+      }
+      response
+    }
+    val child = LlmAgent(name = "child", description = "c", model = RecordingLiveModel(childConn))
+    val parent =
+      LlmAgent(
+        name = "parent",
+        model = RecordingLiveModel(parentConn),
+        subAgents = listOf(child),
+        afterModelCallbacks = listOf(screen),
+      )
+
+    val events = parent.runLive(liveContextFor(parent, queue)).toList()
+
+    assertTrue("late" !in parentGot, "the old connection got $parentGot")
+    assertTrue(childGotLate.isCompleted)
+    assertEquals(listOf("One moment.", "child here"), spokenAndSaid(events) - "late")
+  }
+
+  @Test
+  fun runLive_failureAfterSpeechDuringTheHandoverPause_finishesTheTurnsWordsAndTransfers(): Unit =
+    runBlocking {
+      // Neither part is finished, so the words before the call are finished with the rest.
+      val queue = LiveRequestQueue()
+      val parentConn =
+        ScriptedConn(
+          "parent",
+          afterwards = {
+            emit(LlmResponse(outputTranscription = Transcription(" please."), partial = true))
+            throw IllegalStateException("closed")
+          },
+        ) {
+          emit(LlmResponse(outputTranscription = Transcription("One moment"), partial = true))
+          emit(modelTransferToAgentResponse("child"))
+        }
+
+      val events = runTransferToChattyChild(queue, parentConn)
+
+      assertEquals(listOf("One moment please.", "child here"), spokenAndSaid(events))
+    }
+
+  @Test
+  fun runLive_blockedSpeechDuringTheHandoverPause_isReplacedAndStillTransfers(): Unit =
+    runBlocking {
+      val queue = LiveRequestQueue()
+      val parentConn =
+        ScriptedConn(
+          "parent",
+          afterwards = {
+            emit(LlmResponse(outputTranscription = Transcription("secret"), partial = true))
+            it.closed.await()
+          },
+        ) {
+          emit(modelTransferToAgentResponse("child"))
+        }
+
+      val events =
+        runTransferToChattyChild(queue, parentConn, afterModelCallbacks = listOf(blockSecret()))
+
+      assertEquals(listOf("x", "child here"), spokenAndSaid(events))
+    }
+
+  @Test
+  fun runLive_speechAfterATransferToItself_isNotStored(): Unit = runBlocking {
+    // Its next connection must end on the transfer's answer, so the model answers it.
+    val queue = LiveRequestQueue()
+    val first =
+      ScriptedConn(
+        "first",
+        afterwards = {
+          emit(LlmResponse(outputTranscription = Transcription(" please.", finished = true)))
+          it.closed.await()
+        },
+      ) {
+        emit(modelTransferToAgentResponse("parent"))
+      }
+    val second =
+      ScriptedConn("second") {
+        queue.close()
+        it.closed.await()
+      }
+    val model = RecordingLiveModel(first, second)
+    // A transfer target, so the parent is offered `transfer_to_agent` at all.
+    val child =
+      LlmAgent(
+        name = "child",
+        description = "c",
+        model = RecordingLiveModel(ScriptedConn("child") { it.closed.await() }),
+      )
+    val parent = LlmAgent(name = "parent", model = model, subAgents = listOf(child))
+
+    val events = parent.runLive(liveContextFor(parent, queue)).toList()
+
+    assertEquals(2, model.connectCalls)
+    assertTrue(events.none { it.outputTranscription != null })
+  }
+
+  /**
+   * Runs a parent on [parentConn], which transfers to a child that says "child here" and hangs up,
+   * and returns the run's events.
+   */
+  private suspend fun runTransferToChattyChild(
+    queue: LiveRequestQueue,
+    parentConn: ScriptedConn,
+    tools: List<BaseTool> = emptyList(),
+    parentModel: RecordingLiveModel = RecordingLiveModel(parentConn),
+    afterModelCallbacks: List<AfterModelCallback> = emptyList(),
+    runConfig: RunConfig? = null,
+  ): List<Event> {
+    val childConn =
+      ScriptedConn("child") {
+        emit(LlmResponse(content = modelMessage("child here"), turnComplete = true))
+        queue.close()
+        it.closed.await()
+      }
+    val child = LlmAgent(name = "child", description = "c", model = RecordingLiveModel(childConn))
+    val parent =
+      LlmAgent(
+        name = "parent",
+        model = parentModel,
+        tools = tools,
+        subAgents = listOf(child),
+        afterModelCallbacks = afterModelCallbacks,
+      )
+    return parent.runLive(liveContextFor(parent, queue, runConfig = runConfig)).toList()
+  }
+
+  /** The finished output transcriptions and the single-text contents of [events], in order. */
+  private fun spokenAndSaid(events: List<Event>): List<String> = events.mapNotNull { event ->
+    event.outputTranscription?.takeIf { it.finished == true }?.text
+      ?: event.content?.parts?.singleOrNull()?.text
+  }
+
+  @Test
   fun runLive_transferSetOnANonToolEvent_handsOverWithoutWaitingForAnAnswer() = runTest {
     val queue = LiveRequestQueue()
     val parentConn =
@@ -5376,13 +5634,15 @@ class LlmAgentTurnTest {
           ),
       )
 
-    parent.runLive(liveContextFor(parent, queue)).toList()
+    val events = parent.runLive(liveContextFor(parent, queue)).toList()
 
     assertEquals(1, childModel.connectCalls)
     assertTrue(
       childAtMs in 0 until 2_000,
       "the handover waited for an answer that never comes (${childAtMs}ms)",
     )
+    // No call came, so no speech can follow one, and the partial "ok" stays unfinished.
+    assertTrue(events.none { it.outputTranscription?.finished == true })
   }
 
   @Test
@@ -7110,18 +7370,18 @@ class LlmAgentTurnTest {
   @Test
   fun runLive_modelTransferQueuedBehindHungWriteAtReceiveDrop_keepsItsAnswerFromTheTarget(): Unit =
     runTest {
-      // A receive-side drop ends the attempt while a hung write holds the transfer's answer.
+      // A receive-side drop in the pause ends the attempt while a hung write holds the answer.
       val queue = LiveRequestQueue()
       queue.sendActivityStart()
       val conn =
-        ScriptedConn("router") {
-          emitAll(
-            channelFlow {
-              send(modelTransferToAgentResponse("child", id = "t1"))
-              delay(1)
-              throw connectionDrop()
-            }
-          )
+        ScriptedConn(
+          "router",
+          afterwards = {
+            delay(1)
+            throw connectionDrop()
+          },
+        ) {
+          emit(modelTransferToAgentResponse("child", id = "t1"))
         }
       conn.onSendRealtime = { awaitCancellation() }
       val childSent = mutableListOf<String>()

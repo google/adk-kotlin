@@ -604,9 +604,10 @@ internal class HistoryRewriterProcessor {
   }
 
   /**
-   * Whether the event at [index] is speech its author gave after their own transfer, with no other
-   * agent [visible] in between. A live agent may finish speaking after a background transfer, and a
-   * turn started on those words would drop the user input that led to the transfer.
+   * Whether the event at [index] is speech or another message without calls its author gave after
+   * their own transfer, such as a callback's replacement for blocked speech, with no other agent
+   * [visible] in between. A live agent may finish speaking after its transfer, and a turn started
+   * on those words would drop the user input that led to the transfer.
    */
   private fun isSpeechAfterOwnTransfer(
     events: List<Event>,
@@ -614,7 +615,9 @@ internal class HistoryRewriterProcessor {
     visible: (Event) -> Boolean,
   ): Boolean {
     val event = events[index]
-    if (transcriptionKind(event) != TranscriptionKind.OUTPUT) return false
+    val ownMessage =
+      event.author != Role.USER && event.functionCalls().isEmpty() && hasContent(event)
+    if (transcriptionKind(event) != TranscriptionKind.OUTPUT && !ownMessage) return false
     for (i in index - 1 downTo 0) {
       val earlier = events[i]
       if (earlier.author == Role.USER) continue

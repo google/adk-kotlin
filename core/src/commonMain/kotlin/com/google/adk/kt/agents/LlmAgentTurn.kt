@@ -111,6 +111,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -252,6 +253,12 @@ internal class LlmAgentTurn(
    * delivers it after them.
    */
   private val pendingTurnEnd = AtomicReference<Event?>(null)
+
+  /**
+   * The model's speech heard during a handover's pause and not yet emitted. It goes out once the
+   * reading has ended: after a drop ends it, or once the writing has stopped too.
+   */
+  private val speechInPause = AtomicReference<List<LlmResponse>?>(null)
 
   /**
    * The completed turns callbacks put in place of blocked output or speech in a run that records,
@@ -711,6 +718,7 @@ internal class LlmAgentTurn(
       storeTimedOut = false
       hungTurnEndSave = null
       pendingTurnEnd.store(null)
+      speechInPause.store(null)
       val handle = resumptionHandle.load()
       val attemptRequest = if (handle == null) request else request.resumingFrom(handle)
       val connectRequest = if (handle == null) connectBase else connectBase.resumingFrom(handle)
@@ -1219,6 +1227,15 @@ internal class LlmAgentTurn(
               // A drop still hands over, so a reply the handover waited for keeps its words.
               if (e.isRecoverableDrop(opening = false)) {
                 emitCutReply(request, queue, result, drain, deliver)
+                // So does the speech heard during a handover's pause.
+                try {
+                  emitSpeechInPause(request, queue, deliver)
+                } catch (emitFailure: Throwable) {
+                  if (emitFailure !is CancellationException && !saves.finish(saveWaitLeft())) {
+                    storeTimedOut = true
+                  }
+                  throw emitFailure
+                }
               }
               // A drop or error cancels this scope; finish running saves first.
               if (!saves.finish(saveWaitLeft())) storeTimedOut = true
@@ -1446,6 +1463,14 @@ internal class LlmAgentTurn(
         // Joined so the sender has stopped before the caller restarts or reconnects.
         sender.cancelAndJoin()
         toolEvents?.cancelAndJoin()
+        // The speech heard during a handover's pause; with the sender stopped, no drop can cut it
+        // and input the caller sends meanwhile stays queued for the next agent.
+        try {
+          emitSpeechInPause(request, queue, deliver)
+        } catch (e: Throwable) {
+          if (e !is CancellationException && !saves.finish(saveWaitLeft())) storeTimedOut = true
+          throw e
+        }
         var awaitedBlocked = false
         if (sendDrop == null && connection is CascadeLiveConnection) {
           // Join so any close it started finishes before the speech drain reads what was queued.
@@ -1525,7 +1550,8 @@ internal class LlmAgentTurn(
   /**
    * Reads the model's turns off [connection] and emits their events, answering tool calls through
    * [queue], and records in [result] how the reading stopped. A go-away that leaves time starts the
-   * [drain], which lets the model finish its turn first.
+   * [drain], which lets the model finish its turn first. The model's handover then waits in
+   * [handOverHearingSpeech].
    */
   private suspend fun receiveTurns(
     request: LlmRequest,
@@ -1611,6 +1637,10 @@ internal class LlmAgentTurn(
         }
         .collect()
       end?.let {
+        val handover = pendingHandover.load()?.takeIf { h -> !h.inBackground && h.end == it }
+        if (handover != null) {
+          handOverHearingSpeech(connection, queue, result, drain, handover)
+        }
         result.end = it
         return
       }
@@ -1625,7 +1655,7 @@ internal class LlmAgentTurn(
 
   /**
    * Handles one [received] response that [receiveTurns] read: stores or screens the user's speech,
-   * emits the response, and releases a held transfer or hands over when it is due.
+   * emits the response, and releases a held transfer when it is due.
    *
    * @return how the reading stops after [received], including at the end of a go-away's [drain], or
    *   null to read on.
@@ -1706,12 +1736,6 @@ internal class LlmAgentTurn(
       val handover = releaseHeldTransfer()
       if (handover != null) {
         emitEvent(handover.event)
-        stoppingCallsAround(handover) {
-          // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
-          if (!drain.isDraining && liveTools?.isPaused != true) {
-            handOverConnection(handover, queue, result.writeFailed)
-          }
-        }
         return LiveTurnsEnd.TRANSFER
       }
       return null
@@ -1798,17 +1822,7 @@ internal class LlmAgentTurn(
         pendingHandover.store(null)
         return LiveTurnsEnd.BLOCKED
       }
-      // A background answer's handover runs once the reading has stopped; see collectLiveTurns.
-      if (!handover.inBackground) {
-        stoppingCallsAround(handover) {
-          // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
-          if (!drain.isDraining && liveTools?.isPaused != true) {
-            handOverConnection(handover, queue, result.writeFailed)
-            // A hang-up leaving the queue empty ends the run, even if the speech drain blocks it.
-            if (handover.dropsOnBlock && queue.isDrainedAfterClose()) result.closedByCaller = true
-          }
-        }
-      }
+      // The handover runs once the reading stops, in receiveTurns or in collectLiveTurns.
       return handover.end
     }
     // Released speech precedes the awaited speech; if blocked, a pending handover keeps waiting.
@@ -1844,6 +1858,87 @@ internal class LlmAgentTurn(
       return LiveTurnsEnd.BLOCKED
     }
     return LiveTurnsEnd.GO_AWAY
+  }
+
+  /**
+   * Waits out the model's [handover] as [handOverConnection] does, still reading [connection],
+   * since the model's speech can be transcribed after its call, into [speechInPause]. A transfer to
+   * the agent itself, a callback's transfer with no call, and a CascadeLive connection only wait.
+   * Records a hang-up that leaves the queue empty during the wait in [result].
+   */
+  // Only the hearing reads the connection and adds to `heard` until it is joined, so it is safe.
+  @Suppress("UnsafeCoroutineCrossing")
+  private suspend fun handOverHearingSpeech(
+    connection: LiveConnection,
+    queue: LiveRequestQueue,
+    result: LiveAttemptResult,
+    drain: GoAwayDrain,
+    handover: PendingHandover,
+  ) {
+    stoppingCallsAround(handover) {
+      // A drain or a tool's pause is closing this connection anyway, so skip the settle pause.
+      if (drain.isDraining || liveTools?.isPaused == true) return@stoppingCallsAround
+      // This agent's next connection must end on its own transfer's answer, not on its words. Only
+      // a call has speech after it, so a callback's transfer keeps the turn's words as they are. A
+      // CascadeLive connection drops the model's output after a handover, and its speech drain
+      // needs the user's speech left unread.
+      val hears =
+        handover.transferTo != agent.name && handover.answer != null && cascadeConnection == null
+      if (!hears) {
+        handOverConnection(handover, queue, result.writeFailed)
+      } else {
+        val heard = mutableListOf<LlmResponse>()
+        speechInPause.store(heard)
+        coroutineScope {
+          // Undispatched, so frames already buffered are heard even without a pause.
+          val hearing =
+            launch(start = CoroutineStart.UNDISPATCHED) { hearSpeech(connection, heard) }
+          handOverConnection(handover, queue, result.writeFailed)
+          hearing.cancelAndJoin()
+        }
+      }
+      // A hang-up leaving the queue empty ends the run, even if the speech drain blocks it.
+      if (handover.dropsOnBlock && queue.isDrainedAfterClose()) result.closedByCaller = true
+    }
+  }
+
+  /**
+   * Adds the output transcriptions of the rest of the model's turn on [connection] to [heard],
+   * dropping its calls and audio, since the handover is decided. A transport drop or lost socket is
+   * rethrown, so the attempt ends as a drop; any other failure only ends the listening.
+   */
+  private suspend fun hearSpeech(connection: LiveConnection, heard: MutableList<LlmResponse>) {
+    try {
+      connection.receive().collect { response ->
+        response.outputTranscriptionOnly()?.let { heard += it }
+      }
+    } catch (e: Exception) {
+      if (e is CancellationException || e.isLiveTransportDrop()) throw e
+      if (e.liveSocketLossCause() != null) throw LiveSocketLost(e)
+      logger.debug { "Stopped reading speech before a handover: ${e::class.simpleName}." }
+    }
+  }
+
+  /**
+   * Emits the model's speech heard during a handover's pause, if not yet emitted, screened as the
+   * turn's output, then the turn's unfinished words as a finished transcription, since its
+   * connection now closes.
+   */
+  private suspend fun emitSpeechInPause(
+    request: LlmRequest,
+    queue: LiveRequestQueue,
+    emitEvent: suspend (Event) -> Unit,
+  ) {
+    val heard = speechInPause.exchange(null) ?: return
+    for (response in heard) {
+      spoken = spokenSoFar(spoken, response)
+      val screened = spoken.takeIf { shouldScreenModelOutput(response, spoken) }
+      if (handleLiveResponse(request, response, screened, queue, emitEvent)) return
+    }
+    if (spoken.isEmpty()) return
+    val finished = (heard.lastOrNull() ?: LlmResponse()).asFinishedOutput(spoken)
+    spoken = ""
+    val unused = handleLiveResponse(request, finished, screenedOutput = null, queue, emitEvent)
   }
 
   /** Emits the model's words a drain held, in order and unscreened. */
@@ -4058,6 +4153,24 @@ private fun LlmResponse.asFinishedInput(speech: String): LlmResponse =
     modelVersion = modelVersion,
     liveSessionId = liveSessionId,
   )
+
+/** The model's [speech] as a finished transcription on a response of its own, from this session. */
+private fun LlmResponse.asFinishedOutput(speech: String): LlmResponse =
+  LlmResponse(
+    outputTranscription = Transcription(text = speech, finished = true),
+    modelVersion = modelVersion,
+    liveSessionId = liveSessionId,
+  )
+
+/** This response's output transcription alone, or null when it has none. */
+private fun LlmResponse.outputTranscriptionOnly(): LlmResponse? = outputTranscription?.let {
+  LlmResponse(
+    outputTranscription = it,
+    partial = partial,
+    modelVersion = modelVersion,
+    liveSessionId = liveSessionId,
+  )
+}
 
 /**
  * Span over the history a live run sends at connect, which no `call_llm` span covers; named as in
