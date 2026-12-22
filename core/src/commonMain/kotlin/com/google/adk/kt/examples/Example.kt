@@ -17,6 +17,7 @@
 package com.google.adk.kt.examples
 
 import com.google.adk.kt.types.Content
+import kotlinx.serialization.Serializable
 
 /**
  * A few-shot example: a user turn and the turns that should follow it.
@@ -25,4 +26,4 @@ import com.google.adk.kt.types.Content
  * @property output The expected turns after [input], such as model replies, function calls and
  *   function responses.
  */
-internal data class Example(val input: Content, val output: List<Content>)
+@Serializable data class Example(val input: Content, val output: List<Content>)
