@@ -19,6 +19,7 @@ package com.google.adk.kt.tools
 import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.acceptsNull
 import com.google.adk.kt.agents.BaseAgent
+import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalNodeToolApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
@@ -37,7 +38,7 @@ import com.google.adk.kt.workflow.FunctionNode
 import com.google.adk.kt.workflow.Node
 import com.google.adk.kt.workflow.NodeInputValidationException
 import com.google.adk.kt.workflow.ParallelWorkerNode
-import com.google.adk.kt.workflow.START_NODE_NAME
+import com.google.adk.kt.workflow.ToolNode
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.validateInput
 import com.google.adk.kt.workflow.validateNodeName
@@ -51,8 +52,8 @@ import kotlin.jvm.JvmStatic
  * level when the agent runs live as an app's root), on a `<tool>@<callId>` branch that keeps the
  * node's messages out of the model's history.
  *
- * @property node the node to run, which needs an input schema unless it is a [FunctionNode] whose
- *   input type is `Unit`
+ * @property node the node to run. It needs an input schema, except a [FunctionNode] whose input
+ *   type is `Unit`, and a [Workflow] without one, which takes the schema its entry nodes agree on
  * @param name the tool's name; when null or empty, the node's name
  * @param description the tool's description; when null or empty, the node's description, or a
  *   generated one if that is empty too
@@ -81,6 +82,12 @@ constructor(
         ?: node.description.ifEmpty { "Executes the node: ${node.name}" },
   ) {
 
+  /** The schema of the model's arguments, or null when [node] takes no arguments. */
+  private val inputSchema: Schema?
+
+  /** The inferred schema [checkInput] enforces, or null when [node] owns validation. */
+  private val validatedInferredSchema: Schema?
+
   init {
     require(node !is BaseAgent) {
       "Agent '${node.name}' cannot be wrapped as a NodeTool. Agents should be invoked as" +
@@ -90,27 +97,30 @@ constructor(
     validateNodeName(this.name)
     require(itemNodeOf(node) == null) {
       "NodeTool cannot wrap node '${node.name}': it is a parallel node, which declares no input" +
-        " schema of its own. Wrap it in a Workflow with an inputSchema instead."
-    }
-    require(
-      node.inputSchema != null ||
-        (node is FunctionNode<*, *> && node.inputType?.classifier == Unit::class)
-    ) {
-      "Node '${node.name}' does not have an inputSchema defined. NodeTool requires an explicit" +
-        " inputSchema on the wrapped node."
+        " schema of its own. Wrap it in a Workflow instead."
     }
     require(node !is FunctionNode<*, *> || !node.takesFrameworkInput) {
       "NodeTool cannot wrap node '${node.name}': its input type is Content or Event, and tool" +
         " arguments are JSON data that cannot become a message or an event. Give the node a data" +
         " input type instead."
     }
+    // As in ADK Python, only a function node or a workflow goes without an explicit schema.
+    val resolved =
+      if (node is FunctionNode<*, *> || node is Workflow) resolveInputSchema(node)
+      else node.inputSchema?.let { ToolInput(it) }
+    requireNotNull(resolved) {
+      "Node '${node.name}' does not have an inputSchema defined. NodeTool requires an explicit" +
+        " inputSchema on the wrapped node."
+    }
+    inputSchema = resolved.schema
+    validatedInferredSchema = if (node.inputSchema == null) resolved.validationSchema else null
   }
 
   override fun declaration(): FunctionDeclaration =
     FunctionDeclaration(
       name = name,
       description = description,
-      parameters = node.inputSchema?.let(::asObjectParameters),
+      parameters = inputSchema?.let(::asObjectParameters),
       // Vertex rejects a response schema holding anyOf, failing every request, so it is left out.
       response = node.outputSchema?.takeUnless { it.containsAnyOf() },
     )
@@ -129,7 +139,7 @@ constructor(
     // The node decodes the arguments itself; this check only turns bad ones into an error answer.
     val nodeInput =
       try {
-        readInput(args).also { checkInput(node, it) }
+        readInput(args).also { checkInput(node, it, inferredSchema = validatedInferredSchema) }
       } catch (e: IllegalArgumentException) {
         return InternalToolHelpers.argumentValidationError(name, e.message)
       } catch (e: NodeInputValidationException) {
@@ -157,9 +167,9 @@ constructor(
 
   /** Reads the node's input from [args], undoing [asObjectParameters]. */
   private fun readInput(args: Map<String, Any?>): Any? {
-    val schema = node.inputSchema
+    val schema = inputSchema
     return when {
-      // init leaves a node without a schema only when it takes no arguments.
+      // init leaves no schema only for a node that takes no arguments.
       schema == null -> null
       schema.type != Type.OBJECT -> {
         require(AgentTool.REQUEST_KEY in args) {
@@ -244,31 +254,97 @@ private fun itemNodeOf(node: Node): Node? =
   }
 
 /**
- * Validates [input] for [node] and for each node it passes the input to: a workflow's entry nodes
- * (START successors that don't wait for all predecessors), and a parallel node's item node, once
- * per item. Throws the first validation error.
+ * A tool input schema; [schema] is null when the node takes no arguments, and [validationSchema] is
+ * the schema [checkInput] enforces (such as an unconstrained `OBJECT` for a tool node, leaving its
+ * fields to [ToolNode]).
  */
-private fun checkInput(node: Node, input: Any?) {
+private class ToolInput(val schema: Schema?, val validationSchema: Schema? = schema)
+
+/**
+ * Resolves the tool input schema of [node] as ADK Python does: its own schema, else one inferred
+ * from its kind. Returns null when the schema is missing, or when a workflow's entry nodes give
+ * none or disagree.
+ */
+private fun resolveInputSchema(node: Node): ToolInput? {
+  // Tool arguments cannot become a message or an event, as for a node wrapped directly.
+  if (node is FunctionNode<*, *> && node.takesFrameworkInput) return null
+  val ownSchema = node.inputSchema
+  if (ownSchema != null) return ToolInput(ownSchema)
+  val itemNode = itemNodeOf(node)
+  if (itemNode != null) {
+    val item = resolveInputSchema(itemNode) ?: return null
+    val items = item.schema ?: return null
+    return ToolInput(
+      schema = Schema(type = Type.ARRAY, items = items),
+      validationSchema = Schema(type = Type.ARRAY, items = item.validationSchema),
+    )
+  }
+  return when (node) {
+    is FunctionNode<*, *> ->
+      if (node.inputType?.classifier == Unit::class) ToolInput(null) else null
+    // Check only that arguments form an object, leaving fields and state fallback to ToolNode.
+    is ToolNode ->
+      node.tool.declaration()?.let { decl ->
+        ToolInput(
+          decl.parameters,
+          validationSchema = decl.parameters?.let { Schema(type = Type.OBJECT) },
+        )
+      }
+    is LlmAgent -> ToolInput(Schema(type = Type.STRING))
+    is Workflow -> {
+      val entries = node.entryNodes
+      if (entries.isEmpty()) return null
+      val inputs = entries.mapNotNull { entry ->
+        (resolveInputSchema(entry) ?: return null).takeIf { it.schema != null }
+      }
+      when {
+        inputs.isEmpty() -> ToolInput(null)
+        inputs.all { it.schema == inputs.first().schema } -> {
+          val schema = inputs.first().schema
+          val validationSchema =
+            if (inputs.any { it.validationSchema == schema }) schema
+            else inputs.firstNotNullOfOrNull { it.validationSchema }
+          ToolInput(schema, validationSchema)
+        }
+        else -> null
+      }
+    }
+    else -> null
+  }
+}
+
+/**
+ * Validates [input] for [node], against [inferredSchema] too when given, and for each node it
+ * passes the input to: a workflow's entry nodes (START successors that don't wait for all
+ * predecessors), and a parallel node's item node, once per item. Throws the first validation error.
+ */
+private fun checkInput(node: Node, input: Any?, inferredSchema: Schema? = null) {
   // The schema check lets null through, so a schema that rejects null is checked here.
   if (input == null) {
-    node.inputSchema?.let {
+    (node.inputSchema ?: inferredSchema)?.let {
       require(it.acceptsNull()) { "Node '${node.name}' takes no null input." }
     }
-  } else if (node is FunctionNode<*, *> && node.explicitInputSchema == null) {
-    // A typed port checks only an explicit schema, and Jackson reads a missing field as null.
-    node.inputSchema?.let { schema ->
+  } else {
+    // Nodes check only an explicit schema, and Jackson reads a missing field as null.
+    val uncheckedSchema =
+      inferredSchema
+        ?: node.inputSchema.takeIf {
+          node is FunctionNode<*, *> && node.explicitInputSchema == null
+        }
+    if (uncheckedSchema != null) {
       val what = "input of node '${node.name}'"
-      ValueCoercer.coerceValue(input, schema.allowingUndeclaredKeys(), what, fillDefaults = false)
+      ValueCoercer.coerceValue(
+          input,
+          uncheckedSchema.allowingUndeclaredKeys(),
+          what,
+          fillDefaults = false,
+        )
         .onFailure { throw NodeInputValidationException(it.message.orEmpty(), it) }
     }
   }
   val checked = node.validateInput(input)
   if (node is Workflow) {
-    for (edge in node.edges) {
-      if (edge.from.name == START_NODE_NAME && !edge.to.requiresAllPredecessors) {
-        checkInput(edge.to, checked)
-      }
-    }
+    for (entry in node.entryNodes) checkInput(entry, checked)
   }
   itemNodeOf(node)?.let { itemNode ->
     // A parallel node runs a non-list input as one item.

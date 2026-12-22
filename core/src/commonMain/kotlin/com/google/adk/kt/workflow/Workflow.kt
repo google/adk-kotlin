@@ -80,6 +80,16 @@ class Workflow(
   /** The assembled graph, or null when the workflow has no edges. */
   internal val graph: Graph? = if (edges.isEmpty()) null else Graph.of(edges)
 
+  /**
+   * The START successors in [graph] that receive this workflow's input, leaving out fan-in nodes.
+   */
+  internal val entryNodes: List<Node> =
+    graph
+      ?.edges
+      .orEmpty()
+      .filter { it.from.name == START_NODE_NAME && !it.to.requiresAllPredecessors }
+      .map { it.to }
+
   init {
     validateNodeName(name)
     require(maxConcurrency == null || maxConcurrency >= 1) {
