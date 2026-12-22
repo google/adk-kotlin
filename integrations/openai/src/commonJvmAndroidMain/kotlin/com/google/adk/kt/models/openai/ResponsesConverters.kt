@@ -40,7 +40,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-private val responsesLogger = LoggerFactory.getLogger(ResponsesClient::class)
+private val responsesLogger = LoggerFactory.getLogger(Responses::class)
 
 private val warnedResponsesSampling = AtomicBoolean()
 /** One-shot warning flag for dropped non-function tools; internal for testing. */
@@ -380,11 +380,11 @@ internal fun ResponsesResponse.toLlmResponse(
         for ((index, item) in responseOutput.withIndex()) {
           if (item.type == "function_call") {
             val incompleteCall =
-              item.status == "incomplete" ||
-                item.status == "in_progress" ||
-                (status == "incomplete" &&
-                  index == responseOutput.lastIndex &&
-                  item.status != "completed")
+              isIncompleteFunctionCall(
+                itemStatus = item.status,
+                responseStatus = status,
+                isLastItem = index == responseOutput.lastIndex,
+              )
             val resolvedId =
               item.callId?.ifEmpty { null } ?: fallbackCallId(index) ?: item.id?.ifEmpty { null }
             val part =
@@ -413,6 +413,19 @@ internal fun ResponsesResponse.toLlmResponse(
     modelVersion = model ?: fallbackModel,
   )
 }
+
+/** Returns true when a `function_call` item status indicates an incomplete or in-progress call. */
+internal fun isIncompleteFunctionCall(itemStatus: String?): Boolean =
+  itemStatus == "incomplete" || itemStatus == "in_progress"
+
+/** Returns true when a `function_call` output item is still incomplete or truncated. */
+internal fun isIncompleteFunctionCall(
+  itemStatus: String?,
+  responseStatus: String?,
+  isLastItem: Boolean,
+): Boolean =
+  isIncompleteFunctionCall(itemStatus) ||
+    (responseStatus == "incomplete" && isLastItem && itemStatus != "completed")
 
 /** Converts a `message` or `reasoning` output item into ADK [Part]s. */
 internal fun ResponsesOutputItem.messageOrReasoningParts(): List<Part> = buildList {

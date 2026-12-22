@@ -16,6 +16,7 @@
 package com.google.adk.kt.models.openai
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.TrackingHeaders
 import com.google.adk.kt.types.HttpOptions
 import com.google.common.truth.Truth.assertThat
@@ -32,7 +33,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
 
-/** Transport tests exercising [KtorResponsesClient] against [MockWebServer]. */
+/** Transport tests exercising [KtorResponsesClient] and [Responses] against [MockWebServer]. */
 @RunWith(JUnit4::class)
 class KtorResponsesClientTest {
 
@@ -66,6 +67,48 @@ class KtorResponsesClientTest {
     assertThat(recorded.headers["upgrade"]).isNull()
     assertThat(recorded.body?.utf8()).doesNotContain("stream")
     assertThat(response.status).isEqualTo("completed")
+  }
+
+  @Test
+  fun constructors_applyApiKeyAndHeadersProviders() {
+    val options =
+      HttpOptions(baseUrl = server.url("/").toString(), headers = mapOf("X-Custom" to "override"))
+    repeat(5) { server.enqueue(jsonResponse("""{"status":"completed"}""")) }
+
+    runBlocking {
+      val unusedStatic =
+        Responses("gpt-5", "static-key", options)
+          .generateContent(LlmRequest(), stream = false)
+          .toList()
+      val unusedDynamic =
+        Responses("gpt-5", options) { "dynamic-key" }
+          .generateContent(LlmRequest(), stream = false)
+          .toList()
+      val unusedHeaders =
+        Responses.withHeadersProvider("gpt-5", options) {
+            mapOf("api-key" to "azure-key", "x-custom" to "initial")
+          }
+          .generateContent(LlmRequest(), stream = false)
+          .toList()
+      val unusedNoKey =
+        Responses("gpt-5", httpOptions = options)
+          .generateContent(LlmRequest(), stream = false)
+          .toList()
+      // A blank key counts as unset.
+      val unusedBlankKey =
+        Responses("gpt-5", " ", options).generateContent(LlmRequest(), stream = false).toList()
+    }
+
+    val staticReq = server.takeRequest()
+    assertThat(staticReq.headers["Authorization"]).isEqualTo("Bearer static-key")
+    val dynamicReq = server.takeRequest()
+    assertThat(dynamicReq.headers["Authorization"]).isEqualTo("Bearer dynamic-key")
+    val headersReq = server.takeRequest()
+    assertThat(headersReq.headers["api-key"]).isEqualTo("azure-key")
+    assertThat(headersReq.headers["X-Custom"]).isEqualTo("override")
+    assertThat(headersReq.headers["Authorization"]).isNull()
+    assertThat(server.takeRequest().headers["Authorization"]).isNull()
+    assertThat(server.takeRequest().headers["Authorization"]).isNull()
   }
 
   @Test

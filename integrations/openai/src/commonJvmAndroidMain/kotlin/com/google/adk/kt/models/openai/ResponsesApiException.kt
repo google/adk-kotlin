@@ -20,6 +20,6 @@ package com.google.adk.kt.models.openai
  * error reported in a successful response or inside a stream. Messages never include request or
  * response bodies.
  */
-internal class ResponsesApiException
-internal constructor(message: String, cause: Throwable? = null, val statusCode: Int? = null) :
-  RuntimeException(message, cause)
+class ResponsesApiException
+internal constructor(message: String, cause: Throwable? = null, statusCode: Int? = null) :
+  OpenAiApiException(message, cause, statusCode)

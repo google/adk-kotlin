@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 /**
- * Responses API transport in wire types, so the model owns ADK conversion and tests can swap out
+ * Responses API transport in wire types, so [Responses] owns ADK conversion and tests can swap out
  * the HTTP client.
  */
 internal interface ResponsesClient {

@@ -91,7 +91,7 @@ version shown above.
 | `integrations`           | `google-adk-kotlin-integrations`           | All of the `integrations/*` modules below, in one dependency. JVM only.                                     |
 | `integrations/spring`    | `google-adk-kotlin-integrations-spring`    | Use any Spring AI `ChatModel` (OpenAI, Anthropic, Vertex, ...) to drive an ADK agent. JVM only.             |
 | `integrations/anthropic` | `google-adk-kotlin-integrations-anthropic` | Anthropic Claude models, built on the official Anthropic Java SDK. JVM only.                                |
-| `integrations/openai`    | `google-adk-kotlin-integrations-openai`    | OpenAI models, and others behind a compatible Chat Completions endpoint, such as Gemini. JVM and Android.   |
+| `integrations/openai`    | `google-adk-kotlin-integrations-openai`    | OpenAI models via Chat Completions or Responses; Gemini and others via Chat Completions. JVM and Android.   |
 | `integrations/bigquery`  | `google-adk-kotlin-integrations-bigquery`  | BigQuery agent analytics: a plugin that logs agent invocation events to a BigQuery table. JVM only.         |
 | `a2a`                    | `google-adk-kotlin-a2a`                    | Agent2Agent (A2A) support for talking to remote agents.                                                     |
 | `litertlm`               | `google-adk-kotlin-litertlm`               | On-device models through LiteRT-LM. Requires JDK 21+; see [litertlm/README.md](litertlm/README.md).         |
