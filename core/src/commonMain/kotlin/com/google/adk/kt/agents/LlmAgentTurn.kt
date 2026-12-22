@@ -77,6 +77,7 @@ import com.google.adk.kt.tools.createGoogleSearchAgent
 import com.google.adk.kt.tools.createVertexAiSearchAgent
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.InteractionStatus
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -3482,79 +3483,136 @@ internal class LlmAgentTurn(
     }
     // Ordinary calls beside a handover or a finish answer in their turn.
     val hasHandover = calls.any { it.name in tools && it.name in TURN_STEERING_TOOL_NAMES }
-    val (background, functionCalls) =
-      calls.partition { liveTools != null && runsInBackground(tools[it.name], hasHandover) }
+    fun runsInTurn(call: FunctionCall) =
+      liveTools == null || !runsInBackground(tools[call.name], hasHandover)
+    // A stop of a tool this response also calls runs where that tool's calls run. In the turn, it
+    // runs alone between them, so it stops the ones before it and none after it.
+    fun targetCallOf(stop: FunctionCall): FunctionCall? {
+      if (stop.name !in tools) return null
+      val target = stopTarget(stop) ?: return null
+      return calls.firstOrNull { it !== stop && it.name == target }
+    }
+    val stopsInTurn =
+      if (liveTools == null) emptySet()
+      else calls.filterTo(mutableSetOf()) { targetCallOf(it)?.let(::runsInTurn) == true }
+    fun inBackground(call: FunctionCall) = !runsInTurn(targetCallOf(call) ?: call)
+    val (background, functionCalls) = calls.partition { inBackground(it) }
+    // Background calls after the first stream or in-turn stop wait for the turn's answers, so they
+    // keep the model's order.
+    val deferFrom =
+      calls.indexOfFirst { streams(tools[it.name]) || it in stopsInTurn }.takeIf { it >= 0 }
+        ?: calls.size
+    val launchNow = calls.take(deferFrom).count { inBackground(it) }
     val liveSessionId = actionEvent.liveSessionId
     val sequential = context.runConfig?.toolExecutionMode == ToolExecutionMode.SEQUENTIAL
-    if (liveTools != null && background.isNotEmpty()) {
-      for (call in background) {
-        val tool = tools.getValue(call.name)
-        val errorEvent = createModelResponseEvent().copy(liveSessionId = liveSessionId)
-        // Every live call has an id: the turn fills in a missing one before any tool runs.
-        val callId = checkNotNull(call.id) { "A live tool call has no id." }
-        turnCallIds.mutate { ids -> ids + callId }
-        liveTools.runInBackground(
-          tool,
-          callId,
-          errorEvent,
-          sequential = sequential && !isNonBlocking(tool),
-        ) {
-          context
-            .executeSingleFunctionCall(call, tools, toolRunner = liveTools::run)
-            ?.copy(liveSessionId = liveSessionId)
-        }
-      }
-    }
-    val functionResponseEvent =
-      functionCalls
-        .takeIf { it.isNotEmpty() }
-        ?.let { calls ->
-          // A live run runs tools through its streaming tools, so a returned Flow streams.
-          val runner: ToolRunner = if (liveTools == null) DEFAULT_TOOL_RUNNER else liveTools::run
-          // A background handover may cancel the reader while it awaits or runs these calls.
-          runningTurnCalls = true
-          try {
-            // A blocking call kept in the turn still runs after the earlier sequential calls.
-            if (sequential && calls.any { runsInBackground(tools[it.name], false) }) {
-              liveTools?.awaitLastSequential(toolFinishTimeout())
-              if (liveTools?.isPaused == true) return null
+    launchInBackground(background.take(launchNow), calls, tools, liveSessionId, sequential)
+    try {
+      val functionResponseEvent =
+        functionCalls
+          .takeIf { it.isNotEmpty() }
+          ?.let { calls ->
+            // A live run runs tools through its streaming tools, so a returned Flow streams.
+            val runner: ToolRunner = if (liveTools == null) DEFAULT_TOOL_RUNNER else liveTools::run
+            // A background handover may cancel the reader while it awaits or runs these calls.
+            runningTurnCalls = true
+            try {
+              // A blocking call kept in the turn still runs after the earlier sequential calls. An
+              // in-turn stop waits for no queued call: its targets run in this turn, and any of
+              // them that is ordinary waits here already.
+              if (
+                sequential &&
+                  calls.any { it !in stopsInTurn && runsInBackground(tools[it.name], false) }
+              ) {
+                liveTools?.awaitLastSequential(toolFinishTimeout())
+                if (liveTools?.isPaused == true) return null
+              }
+              // A failed live call gets an error answer, so it cannot end the conversation.
+              context.handleFunctionCallsWith(
+                calls,
+                tools,
+                toolRunner = runner,
+                onCallFailed = if (liveTools == null) null else liveTools::onCallFailed,
+                runsAlone = { it in stopsInTurn },
+              )
+            } finally {
+              runningTurnCalls = false
             }
-            // A failed live call gets an error answer, so it cannot end the conversation.
-            context.handleFunctionCallsWith(
-              calls,
-              tools,
-              toolRunner = runner,
-              onCallFailed = if (liveTools == null) null else liveTools::onCallFailed,
-            )
-          } finally {
-            runningTurnCalls = false
+          }
+          // A live answer names the session its call came from, as in ADK Python.
+          ?.copy(liveSessionId = liveSessionId)
+          // Rejected here, so the open connection hears what the stored event says.
+          ?.let { if (delegated.load()) it.withFinishTaskRejected() else it }
+
+      functionResponseEvent?.let { responseEvent ->
+        // A live run can't take approvals or sign-ins yet, so it asks for neither.
+        if (context.liveRequestQueue == null) {
+          generateRequestCredentialEvent(context, responseEvent)?.let {
+            emitEvent(it)
+            // The tool's response isn't final, so end the call before another model call.
+            context.isEndOfInvocation = true
+          }
+          // A gated tool's placeholder sets skipSummarization: the turn ends, the call doesn't.
+          generateRequestConfirmationEvent(context, actionEvent, responseEvent)?.let {
+            emitEvent(it)
           }
         }
-        // A live answer names the session its call came from, as in ADK Python.
-        ?.copy(liveSessionId = liveSessionId)
-        // Rejected here, so the open connection hears what the stored event says.
-        ?.let { if (delegated.load()) it.withFinishTaskRejected() else it }
-
-    functionResponseEvent?.let { responseEvent ->
-      // A live run can't take approvals or sign-ins yet, so it asks for neither.
-      if (context.liveRequestQueue == null) {
-        generateRequestCredentialEvent(context, responseEvent)?.let {
-          emitEvent(it)
-          // The tool's response isn't final, so end the call before another model call.
-          context.isEndOfInvocation = true
+        emitEvent(responseEvent)
+        // When the output-schema-with-tools workaround is active, the model produces its final
+        // answer by calling the `set_model_response` tool. Convert that structured response into
+        // a synthetic final model-response event so the turn terminates and the output is saved
+        // to state.
+        getStructuredModelResponse(responseEvent, tools)?.let { json ->
+          emitEvent(createFinalModelResponseEvent(context, json))
         }
-        // A gated tool's placeholder sets skipSummarization, so the turn ends but the call doesn't.
-        generateRequestConfirmationEvent(context, actionEvent, responseEvent)?.let { emitEvent(it) }
       }
-      emitEvent(responseEvent)
-      // When the output-schema-with-tools workaround is active, the model produces its final answer
-      // by calling the `set_model_response` tool. Convert that structured response into a synthetic
-      // final model-response event so the turn terminates and the output is saved to state.
-      getStructuredModelResponse(responseEvent, tools)?.let { json ->
-        emitEvent(createFinalModelResponseEvent(context, json))
+      return functionResponseEvent
+    } finally {
+      // Started even if a turn call throws, pauses or is cancelled, like the calls launched above.
+      launchInBackground(background.drop(launchNow), calls, tools, liveSessionId, sequential)
+    }
+  }
+
+  /**
+   * Starts [calls], from the model's [response], in the background of a live run; their answers
+   * name [liveSessionId].
+   */
+  private fun launchInBackground(
+    calls: List<FunctionCall>,
+    response: List<FunctionCall>,
+    tools: Map<String, BaseTool>,
+    liveSessionId: String?,
+    sequential: Boolean,
+  ) {
+    val liveTools = liveTools ?: return
+    for (call in calls) {
+      val tool = tools.getValue(call.name)
+      val errorEvent = createModelResponseEvent().copy(liveSessionId = liveSessionId)
+      // Every live call has an id: the turn fills in a missing one before any tool runs.
+      val callId = checkNotNull(call.id) { "A live tool call has no id." }
+      turnCallIds.mutate { ids -> ids + callId }
+      // A stop waits for the response's earlier calls to the tool it names, which may return a
+      // stream, and a call waits for the response's earlier stops of its tool.
+      val target = stopTarget(call)
+      val earlier =
+        response
+          .takeWhile { it !== call }
+          .filter { it.name == target || stopTarget(it) == call.name }
+      liveTools.runInBackground(
+        tool,
+        callId,
+        errorEvent,
+        // A stop that waits for a non-blocking call stays out of the queue too.
+        sequential =
+          sequential &&
+            !isNonBlocking(tool) &&
+            earlier.none { it.name == target && tools[it.name]?.let(::isNonBlocking) == true },
+        after = earlier.mapNotNullTo(mutableSetOf()) { it.id },
+      ) {
+        context
+          .executeSingleFunctionCall(call, tools, toolRunner = liveTools::run)
+          ?.copy(liveSessionId = liveSessionId)
       }
     }
-    return functionResponseEvent
   }
 
   // Pauses while any long-running call remains unanswered, mirroring Python decide_resume.
@@ -4281,6 +4339,13 @@ private fun runsInBackground(tool: BaseTool?, nonBlockingOnly: Boolean): Boolean
   tool != null &&
     !tool.isStreaming &&
     (isNonBlocking(tool) || (!nonBlockingOnly && !steersTheTurn(tool)))
+
+/** Whether [tool] streams, which keeps its live call in the turn. */
+@OptIn(FrameworkInternalApi::class)
+private fun streams(tool: BaseTool?): Boolean = tool?.isStreaming == true
+
+/** The tool a stop_streaming [call] names, or null when [call] is no such stop. */
+private fun stopTarget(call: FunctionCall): String? = stopTargetOf(call.name, call.args)
 
 /** Whether [tool] hands the conversation over, or ends or delegates a task. */
 private fun steersTheTurn(tool: BaseTool): Boolean =

@@ -734,6 +734,51 @@ class LiveStreamingToolsTest {
     }
 
   @Test
+  fun runInBackground_sequentialCallStartedAfterAPause_isSkipped(): Unit =
+    runBlocking(InNodeRun) {
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val pause = NodeInterruptedException()
+      var ranAfterPause = false
+      tools.runInBackground(DummyTool("a"), "p1", errorEvent, sequential = true) { throw pause }
+      assertThat(assertFailsWith<NodeInterruptedException> { tools.nextEvent() })
+        .isSameInstanceAs(pause)
+
+      tools.runInBackground(DummyTool("b"), "p2", errorEvent, sequential = true) {
+        ranAfterPause = true
+        null
+      }
+      val stopped = tools.close()
+
+      assertThat(ranAfterPause).isFalse()
+      assertThat(stopped.background).isEmpty()
+    }
+
+  @Test
+  fun runInBackground_sequentialCallAfterACallThatPauses_isSkipped(): Unit =
+    runBlocking(InNodeRun) {
+      val errorEvent = Event(invocationId = "invocation", author = "agent")
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      var ranAfterPause = false
+      tools.runInBackground(DummyTool("a"), "p1", errorEvent) { throw NodeInterruptedException() }
+      tools.runInBackground(
+        DummyTool("b"),
+        "p2",
+        errorEvent,
+        sequential = true,
+        after = setOf("p1"),
+      ) {
+        ranAfterPause = true
+        null
+      }
+
+      assertFailsWith<NodeInterruptedException> { tools.nextEvent() }
+      val unused = tools.close()
+
+      assertThat(ranAfterPause).isFalse()
+    }
+
+  @Test
   fun awaitCalls_sequentialCallBehindAnUntakenAnswer_stillRuns(): Unit = runBlocking {
     val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
     val errorEvent = Event(invocationId = "invocation", author = "agent")
@@ -965,6 +1010,30 @@ class LiveStreamingToolsTest {
         .isEqualTo(mapOf("status" to "Successfully stopped streaming function monitor"))
       // Only news is still streaming when the run ends.
       assertThat(closed.flatMap { it.parts }.map { it.functionResponse?.id }).containsExactly("n1")
+    }
+  }
+
+  @Test
+  fun run_stopStreamingWithANonStringName_failsAndNamesNoTarget() {
+    runBlocking {
+      val tools = LiveStreamingTools(LiveRequestQueue(), "agent", "invocation", coroutineContext)
+      val stop = DummyTool(name = "stop_streaming") { _, _ -> "ran" }
+      val args = mapOf("function_name" to 42)
+
+      val failure =
+        try {
+          assertFailsWith<IllegalArgumentException> {
+            tools.run(stop, streamingToolContext("s1"), args)
+          }
+        } finally {
+          withContext(NonCancellable) { tools.close() }
+        }
+
+      assertThat(failure)
+        .hasMessageThat()
+        .isEqualTo("stop_streaming requires a string function_name.")
+      // So a live turn orders the call as an ordinary one, which then gets this failure's answer.
+      assertThat(stopTargetOf("stop_streaming", args)).isNull()
     }
   }
 

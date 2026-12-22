@@ -74,6 +74,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 private val STOP_STREAMING_ARGS =
   mapOf("stop_streaming" to "function_name", "stopStreaming" to "functionName")
 
+/**
+ * The tool a call to [name] with [args] stops, or null when [name] is no stop tool or [args] names
+ * no tool as a string. [LiveStreamingTools.run] fails a stop whose argument is not a string.
+ */
+@JvmSynthetic
+internal fun stopTargetOf(name: String, args: Map<String, Any?>): String? =
+  STOP_STREAMING_ARGS[name]?.let { args[it] as? String }
+
 private const val ERROR_KEY = "error"
 
 /**
@@ -312,8 +320,8 @@ internal class LiveStreamingTools(
   suspend fun run(tool: BaseTool, context: ToolContext, args: Map<String, Any?>): Any {
     val stopArg = STOP_STREAMING_ARGS[tool.name]
     if (stopArg != null && stopArg in args) {
-      val target = args[stopArg]
-      require(target is String) { "${tool.name} requires a string $stopArg." }
+      val target =
+        requireNotNull(stopTargetOf(tool.name, args)) { "${tool.name} requires a string $stopArg." }
       return mapOf(STATUS_KEY to stop(target))
     }
     // Checked before the tool runs, so a repeat skips the work a tool does to start a stream.
@@ -344,7 +352,8 @@ internal class LiveStreamingTools(
    * answer reaches the caller, then the model; a failure is answered with an error on a copy of
    * [errorEvent], and a pause of its node gets no answer but pauses the run. With [sequential], it
    * runs [execute] once the caller has taken the previous sequential call's answer, or that call
-   * ended; `stop_streaming` leaves the call itself running.
+   * ended, and not at all after a pause; `stop_streaming` leaves the call itself running. It also
+   * waits for the background calls [after] to answer or end.
    */
   // Only the launched coroutine reads errorEvent, and the state it shares here is atomic.
   @Suppress("UnsafeCoroutineCrossing")
@@ -353,14 +362,26 @@ internal class LiveStreamingTools(
     callId: String,
     errorEvent: Event,
     sequential: Boolean = false,
+    after: Set<String> = emptySet(),
     execute: suspend () -> Event?,
   ) {
+    // Skipped, as a sequential call queued behind the pausing call is.
+    if (sequential && isPaused) return
+    // A stream an earlier call returns is listed by the time that call answers.
+    val earlier = active.load().filter { it.inBackground && it.callId in after }
     val answered = CompletableDeferred<Unit>()
     val ready = CompletableDeferred<Unit>()
     val prior = AtomicReference<StreamingCall?>(null)
     // Lazy, so the call is listed and chained before it can finish and leave the list.
     val job =
       scope.launch(start = CoroutineStart.LAZY) {
+        if (earlier.isNotEmpty()) {
+          for (call in earlier) call.answered.await()
+          // The run may have stopped this call meanwhile.
+          currentCoroutineContext().ensureActive()
+        }
+        // A pause may also come after the check above, or while this call waited.
+        if (sequential && isPaused) return@launch
         prior.exchange(null)?.let { prev ->
           prev.ready.await()
           currentCoroutineContext().ensureActive()

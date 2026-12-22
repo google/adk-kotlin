@@ -545,7 +545,9 @@ data class InvocationContext(
   /**
    * As [handleFunctionCalls], running each resolved tool through [toolRunner]. Given
    * [onCallFailed], as a live run gives it, a call that throws gets an error answer instead of
-   * failing the others, and [onCallFailed] receives its id before that answer is queued.
+   * failing the others, and [onCallFailed] receives its id before that answer is queued. A call
+   * that [runsAlone] accepts starts once the calls before it end, and the calls after it wait for
+   * it.
    */
   internal suspend fun handleFunctionCallsWith(
     functionCalls: List<FunctionCall>,
@@ -554,6 +556,7 @@ data class InvocationContext(
     toolConfirmations: Map<String, ToolConfirmation> = emptyMap(),
     toolRunner: ToolRunner = DEFAULT_TOOL_RUNNER,
     onCallFailed: ((callId: String) -> Unit)? = null,
+    runsAlone: (FunctionCall) -> Boolean = { false },
   ): Event? {
     // Filter function calls
     val filteredCalls =
@@ -567,7 +570,14 @@ data class InvocationContext(
     }
 
     val functionResponseEvents =
-      executeFunctionCalls(filteredCalls, tools, toolConfirmations, toolRunner, onCallFailed)
+      executeFunctionCalls(
+        filteredCalls,
+        tools,
+        toolConfirmations,
+        toolRunner,
+        onCallFailed,
+        runsAlone,
+      )
     if (functionResponseEvents.isEmpty()) {
       return null
     }
@@ -589,6 +599,7 @@ data class InvocationContext(
     toolConfirmations: Map<String, ToolConfirmation>,
     toolRunner: ToolRunner,
     onCallFailed: ((callId: String) -> Unit)?,
+    runsAlone: (FunctionCall) -> Boolean,
   ): List<Event> =
     when (runConfig?.toolExecutionMode ?: ToolExecutionMode.PARALLEL) {
       ToolExecutionMode.SEQUENTIAL ->
@@ -602,22 +613,39 @@ data class InvocationContext(
           )
         }
       ToolExecutionMode.PARALLEL ->
-        coroutineScope {
-          functionCalls
-            .map { functionCall ->
-              async {
-                executeFunctionCall(
-                  functionCall,
-                  tools,
-                  toolConfirmations[functionCall.id],
-                  toolRunner,
-                  onCallFailed,
-                )
+        stages(functionCalls, runsAlone).flatMap { stage ->
+          coroutineScope {
+            stage
+              .map { functionCall ->
+                async {
+                  executeFunctionCall(
+                    functionCall,
+                    tools,
+                    toolConfirmations[functionCall.id],
+                    toolRunner,
+                    onCallFailed,
+                  )
+                }
               }
-            }
-            .awaitAll()
-            .filterNotNull()
+              .awaitAll()
+              .filterNotNull()
+          }
         }
+    }
+
+  /** Splits [calls], in order, into groups that run together; [runsAlone] calls get their own. */
+  private fun stages(
+    calls: List<FunctionCall>,
+    runsAlone: (FunctionCall) -> Boolean,
+  ): List<List<FunctionCall>> =
+    buildList<MutableList<FunctionCall>> {
+      for (call in calls) {
+        if (isEmpty() || runsAlone(call) || runsAlone(last().last())) {
+          add(mutableListOf(call))
+        } else {
+          last() += call
+        }
+      }
     }
 
   /**
