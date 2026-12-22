@@ -59,7 +59,7 @@ object ChatCompletionsOpenAiDemo {
     )
 }
 
-/** Dice and prime tools for [ChatCompletionsOpenAiDemo]. */
+/** Dice and prime tools for [ChatCompletionsOpenAiDemo] and the Responses demos. */
 class DiceTools {
 
   /** Rolls a die and returns the result. */

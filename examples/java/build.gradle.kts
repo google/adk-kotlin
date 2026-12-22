@@ -41,7 +41,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.reactor)
   implementation(project(":google-adk-kotlin-litertlm"))
   implementation(libs.google.ai.edge.litertlm.jvm)
-  // The Chat Completions Vertex and MCP demos get access tokens from the auth library directly.
+  // The OpenAI-compatible Vertex and MCP demos get access tokens from the auth library directly.
   implementation(libs.google.auth.oauth2.http)
   // LiveWorkflowJava marks an optional record field with JSpecify's @Nullable, which the workflow
   // reads at run time to accept a missing value.
