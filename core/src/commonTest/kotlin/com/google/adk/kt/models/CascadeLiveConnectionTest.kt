@@ -72,7 +72,6 @@ import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
@@ -1551,11 +1550,11 @@ class CascadeLiveConnectionTest {
       val replyAt = events.indexOfFirst {
         it.author == "first" &&
           it.outputTranscription?.finished == true &&
-          it.outputTranscription?.text == SECOND_ANSWER
+          it.outputTranscription.text == SECOND_ANSWER
       }
       val turnEndAt = events.indexOfLast { it.author == "first" && it.turnComplete }
       // The reply ends on its own rather than being cut off at the handover.
-      assertThat(events.none { it.author == "first" && it.interrupted }).isTrue()
+      assertThat(events.filter { it.author == "first" && it.interrupted }).isEmpty()
       assertThat(replyAt).isAtLeast(0)
       assertThat(turnEndAt).isGreaterThan(replyAt)
       assertThat(events.indexOfFirst { it.author == "second" }).isGreaterThan(turnEndAt)
@@ -1912,7 +1911,7 @@ class CascadeLiveConnectionTest {
         )
         .isEqualTo(ANSWER)
       assertThat(before.last().turnComplete).isTrue()
-      assertThat(received.none { it.interrupted }).isTrue()
+      assertThat(received.filter { it.interrupted }).isEmpty()
     }
 
   @Test
@@ -1986,63 +1985,62 @@ class CascadeLiveConnectionTest {
    * finalizes the previous segment, holds the reply end until its own utterance ends. The previous
    * segment's final comes before the STT reads that segment's end if [finalBeforeItsEnd].
    */
-  private suspend fun CoroutineScope.assertActivityStartOutlivesTheLastSegment(
-    finalBeforeItsEnd: Boolean
-  ) {
-    val tts = HeldTts()
-    val firstSegmentAudio = CompletableDeferred<Unit>()
-    val finishFirstSegment = CompletableDeferred<Unit>()
-    // Each segment's final comes after its audio; the first one's only once released.
-    var sessions = 0
-    val stt = SpeechToText { audio ->
-      flow {
-        val session = ++sessions
-        var heard = ""
-        audio.collect { chunk ->
-          heard = chunk.blob.data!!.decodeToString()
-          emit(SttEvent.Transcript(heard, partial = true))
-          if (session == 1) {
-            firstSegmentAudio.complete(Unit)
-            if (finalBeforeItsEnd) {
-              finishFirstSegment.await()
-              emit(SttEvent.Transcript(heard, partial = false))
+  private suspend fun assertActivityStartOutlivesTheLastSegment(finalBeforeItsEnd: Boolean): Unit =
+    coroutineScope {
+      val tts = HeldTts()
+      val firstSegmentAudio = CompletableDeferred<Unit>()
+      val finishFirstSegment = CompletableDeferred<Unit>()
+      // Each segment's final comes after its audio; the first one's only once released.
+      var sessions = 0
+      val stt = SpeechToText { audio ->
+        flow {
+          val session = ++sessions
+          var heard = ""
+          audio.collect { chunk ->
+            heard = chunk.blob.data!!.decodeToString()
+            emit(SttEvent.Transcript(heard, partial = true))
+            if (session == 1) {
+              firstSegmentAudio.complete(Unit)
+              if (finalBeforeItsEnd) {
+                finishFirstSegment.await()
+                emit(SttEvent.Transcript(heard, partial = false))
+              }
             }
           }
+          if (session == 1 && !finalBeforeItsEnd) finishFirstSegment.await()
+          if (session != 1 || !finalBeforeItsEnd) emit(SttEvent.Transcript(heard, partial = false))
         }
-        if (session == 1 && !finalBeforeItsEnd) finishFirstSegment.await()
-        if (session != 1 || !finalBeforeItsEnd) emit(SttEvent.Transcript(heard, partial = false))
       }
+      val connection =
+        connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), stt = stt, tts = tts)
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(TIMEOUT) { tts.speaking.await() }
+      val received = mutableListOf<LlmResponse>()
+      val collector = collectInto(connection, received)
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.sendRealtime(audio(FOLLOW_UP))
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      withTimeout(TIMEOUT) { firstSegmentAudio.await() }
+      // A new barge-in starts before the first segment's session has finished.
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      finishFirstSegment.complete(Unit)
+      connection.settle()
+      val queuedDuringTheNewUtterance = replyEndQueued.isCompleted
+      connection.sendRealtime(audio(NEW_FINAL))
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      withTimeout(TIMEOUT) { replyEndQueued.await() }
+      waitUntil { received.any(connection::endsSpokenReply) }
+      connection.closeSession()
+      collector.join()
+
+      assertThat(queuedDuringTheNewUtterance).isFalse()
+      val utterance = received.indexOfFirst { it.inputTranscription?.text == NEW_FINAL }
+      assertThat(utterance).isAtLeast(0)
+      assertThat(received.indexOfFirst(connection::endsSpokenReply)).isGreaterThan(utterance)
     }
-    val connection =
-      connect(ScriptedReasoner(listOf(listOf(modelText(ANSWER)))), stt = stt, tts = tts)
-    connection.sendContent(user(UTTERANCE))
-    withTimeout(TIMEOUT) { tts.speaking.await() }
-    val received = mutableListOf<LlmResponse>()
-    val collector = collectInto(connection, received)
-    val replyEndQueued = CompletableDeferred<Unit>()
-    connection.startHandover(CompletableDeferred(), replyEndQueued)
-
-    connection.sendRealtime(RealtimeInput.ActivityStart)
-    connection.sendRealtime(audio(FOLLOW_UP))
-    connection.sendRealtime(RealtimeInput.ActivityEnd)
-    withTimeout(TIMEOUT) { firstSegmentAudio.await() }
-    // A new barge-in starts before the first segment's session has finished.
-    connection.sendRealtime(RealtimeInput.ActivityStart)
-    finishFirstSegment.complete(Unit)
-    connection.settle()
-    val queuedDuringTheNewUtterance = replyEndQueued.isCompleted
-    connection.sendRealtime(audio(NEW_FINAL))
-    connection.sendRealtime(RealtimeInput.ActivityEnd)
-    withTimeout(TIMEOUT) { replyEndQueued.await() }
-    waitUntil { received.any(connection::endsSpokenReply) }
-    connection.closeSession()
-    collector.join()
-
-    assertThat(queuedDuringTheNewUtterance).isFalse()
-    val utterance = received.indexOfFirst { it.inputTranscription?.text == NEW_FINAL }
-    assertThat(utterance).isAtLeast(0)
-    assertThat(received.indexOfFirst(connection::endsSpokenReply)).isGreaterThan(utterance)
-  }
 
   @Test
   fun activityStartWhileTheLastSegmentFinalizes_queuesTheReplyEndAfterTheNewUtterance() =
@@ -2296,7 +2294,7 @@ class CascadeLiveConnectionTest {
       connection.closeSession()
       collector.join()
       assertThat(requests).isEqualTo(1)
-      assertThat(received.none { it.interrupted == true }).isTrue()
+      assertThat(received.filter { it.interrupted == true }).isEmpty()
     }
 
   @Test
@@ -2342,7 +2340,7 @@ class CascadeLiveConnectionTest {
       collector.join()
       assertThat(requests).isEqualTo(1)
       assertThat(launchedTurnCancelled).isTrue()
-      assertThat(received.none { it.interrupted == true }).isTrue()
+      assertThat(received.filter { it.interrupted == true }).isEmpty()
     }
 
   @Test
@@ -2740,6 +2738,110 @@ class CascadeLiveConnectionTest {
       assertThat(declarations.map { it.name })
         .containsExactly("non_blocking_tool", "scheduled_tool", "blocking_tool")
       assertThat(declarations.map { it.behavior }).containsExactly(null, null, null)
+    }
+
+  @Test
+  fun whenIdleAnswerMidUtteranceInLiveRun_defersUntilBoundAndExpiresSpeechBeforeHandover() =
+    runBlocking<Unit> {
+      val clock = FakeClock()
+      val sleepStarted = CompletableDeferred<Unit>()
+      val releaseSleep = CompletableDeferred<Unit>()
+      var deferredFor: Duration? = null
+      val slowTool =
+        GatedTool(
+          "slow_tool",
+          behavior = Behavior.NON_BLOCKING,
+          responseScheduling = FunctionResponseScheduling.WHEN_IDLE,
+        )
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(call("slow_tool", emptyMap())),
+            listOf(call("transfer_to_agent", mapOf("agent_name" to "child"), id = "fc-2")),
+          )
+        )
+      val childReasoner = ScriptedReasoner(listOf(listOf(modelText(ANSWER))))
+      lateinit var rootConnection: CascadeLiveConnection
+      val model =
+        object : Model by reasoner {
+          override suspend fun connect(request: LlmRequest): LiveConnection =
+            CascadeLiveConnection(
+                request,
+                reasoner,
+                partialsStt(CompletableDeferred()),
+                FakeTts(),
+                currentCoroutineContext(),
+                clock::now,
+              ) { duration ->
+                deferredFor = duration
+                sleepStarted.complete(Unit)
+                releaseSleep.await()
+              }
+              .also { rootConnection = it }
+        }
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model = model,
+          tools = listOf(slowTool),
+          subAgents = listOf(childAgent(childReasoner)),
+        )
+      val runner = InMemoryRunner(agent = root, appName = APP)
+      val queue = LiveRequestQueue()
+      val events = Channel<Event>(Channel.UNLIMITED)
+      val run = launch {
+        try {
+          runner
+            .runLive(USER, SESSION, queue, RunConfig(streamingMode = StreamingMode.BIDI))
+            .collect { events.send(it) }
+        } finally {
+          events.close()
+        }
+      }
+
+      queue.sendRealtime(audio(UTTERANCE))
+      withTimeout(TIMEOUT) { slowTool.started.await() }
+      // The user starts speaking; the live flow reads the partial transcript.
+      queue.sendRealtime(audio(PARTIALS))
+      withTimeout(TIMEOUT) {
+        while (true) {
+          val event = events.receive()
+          if (event.partial && event.inputTranscription?.text == "what is") break
+        }
+      }
+      // The WHEN_IDLE answer arrives mid-utterance and must wait for the speech bound.
+      slowTool.release.complete(Unit)
+      withTimeout(TIMEOUT) { sleepStarted.await() }
+      rootConnection.settle()
+      val requestsMidUtterance = reasoner.requests.size
+
+      val timer = HandoverTimer()
+      timer.speechEnded()
+      clock.value += SPEECH_WAIT_TIMEOUT
+      releaseSleep.complete(Unit)
+      val afterDeferral = mutableListOf<Event>()
+      withTimeout(TIMEOUT) {
+        while (true) {
+          val event = events.receive()
+          afterDeferral += event
+          if (event.author == "child") timer.handedOver()
+          if (event.author == "child" && event.turnComplete) break
+        }
+      }
+      queue.close()
+      withTimeout(TIMEOUT) { run.join() }
+
+      assertThat(deferredFor).isEqualTo(SPEECH_WAIT_TIMEOUT)
+      assertThat(requestsMidUtterance).isEqualTo(1)
+      timer.assertHandedOverPromptly()
+      assertThat(reasoner.requests).hasSize(2)
+      assertThat(reasoner.requests[1].replayed()).contains("response:slow_tool")
+      assertThat(
+          afterDeferral
+            .filter { it.author == "child" }
+            .mapNotNull { it.outputTranscription?.takeIf { t -> t.finished == true }?.text }
+        )
+        .containsExactly(ANSWER)
     }
 
   /** A request declaring `get_weather` as non-blocking, as a live run does. */
@@ -3939,7 +4041,7 @@ class CascadeLiveConnectionTest {
           },
         )
 
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
       assertThat(run.events.last().turnComplete).isTrue()
     }
 
@@ -3982,7 +4084,7 @@ class CascadeLiveConnectionTest {
         .inOrder()
       assertThat(run.session.events.mapNotNull { it.outputTranscription?.text })
         .containsExactly(ANSWER)
-      assertThat(run.session.events.none { it.content.hasMedia() }).isTrue()
+      assertThat(run.session.events.filter { it.content.hasMedia() }).isEmpty()
       assertThat(run.events.last().turnComplete).isTrue()
     }
 
@@ -3991,7 +4093,7 @@ class CascadeLiveConnectionTest {
     runBlocking<Unit> {
       val run = speakWhileThinking(tts = null, clientOnset = false, turns = 2)
 
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
       assertThat(run.requests).hasSize(2)
       assertThat(run.requests.last().replayed())
         .containsExactly("user:$UTTERANCE", "model:$ANSWER", "user:$FOLLOW_UP", "user:$AND_FRIDAY")
@@ -4013,7 +4115,7 @@ class CascadeLiveConnectionTest {
     runBlocking<Unit> {
       val run = speakWhileThinking(tts = null, clientOnset = true, turns = 2)
 
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
       assertThat(run.requests.last().replayed())
         .containsExactly("user:$UTTERANCE", "model:$ANSWER", "user:$FOLLOW_UP", "user:$AND_FRIDAY")
         .inOrder()
@@ -4052,7 +4154,7 @@ class CascadeLiveConnectionTest {
           tools = listOf(weatherTool()),
         )
 
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
       assertThat(run.requests).hasSize(2)
       assertThat(run.requests.last().replayed())
         .containsExactly(
@@ -4626,7 +4728,7 @@ class CascadeLiveConnectionTest {
         )
 
       run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
     }
 
   @Test
@@ -4679,7 +4781,7 @@ class CascadeLiveConnectionTest {
         )
 
       run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
     }
 
   @Test
@@ -4699,7 +4801,7 @@ class CascadeLiveConnectionTest {
         )
 
       run.assertRootReplyPrecedesTheChild(SECOND_ANSWER)
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
     }
 
   @Test
@@ -4750,7 +4852,7 @@ class CascadeLiveConnectionTest {
         )
 
       run.assertRootReplyPrecedesTheChild(LET_ME_CHECK)
-      assertThat(run.events.none { it.interrupted }).isTrue()
+      assertThat(run.events.filter { it.interrupted }).isEmpty()
       assertThat(lookedUp).isFalse()
       assertThat(run.session.stored()).doesNotContain("call:lookup")
     }
@@ -4839,7 +4941,7 @@ class CascadeLiveConnectionTest {
         )
 
       // A turn cancelled at the handover had not spoken, so its unread words are discarded.
-      assertThat(run.events.none { it.outputTranscription?.text == "on " }).isTrue()
+      assertThat(run.events.filter { it.outputTranscription?.text == "on " }).isEmpty()
       assertThat(run.childRequests).hasSize(1)
     }
 
@@ -4857,7 +4959,7 @@ class CascadeLiveConnectionTest {
       val replyAt = events.indexOfFirst {
         it.author == "root_agent" &&
           it.outputTranscription?.finished == true &&
-          it.outputTranscription?.text == reply
+          it.outputTranscription.text == reply
       }
       val childAt = events.indexOfFirst { it.author == "child" }
       assertThat(replyAt).isAtLeast(0)

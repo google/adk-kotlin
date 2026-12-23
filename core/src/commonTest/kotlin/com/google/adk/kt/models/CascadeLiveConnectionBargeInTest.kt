@@ -61,8 +61,14 @@ class CascadeLiveConnectionBargeInTest {
 
   private val clock = FakeClock()
 
+  /** A timer waiting for [clock] to reach [wakeAt]. */
+  private class Sleeper(
+    val wakeAt: Duration,
+    val wake: CompletableDeferred<Unit> = CompletableDeferred(),
+  )
+
   /** Sleepers waiting for [clock] to reach their wake-up time, oldest first. */
-  private val sleepers = mutableListOf<Pair<Duration, CompletableDeferred<Unit>>>()
+  private val sleepers = mutableListOf<Sleeper>()
 
   /**
    * A connection driven directly, on the test's thread, with [clock] as its clock; its deferred
@@ -81,10 +87,10 @@ class CascadeLiveConnectionBargeInTest {
   /** Sleeps until [advance] moves [clock] [duration] past its current value. */
   private suspend fun sleepOnClock(duration: Duration) {
     if (!duration.isPositive()) return
-    val sleeper = clock.value + duration to CompletableDeferred<Unit>()
+    val sleeper = Sleeper(clock.value + duration)
     sleepers += sleeper
     try {
-      sleeper.second.await()
+      sleeper.wake.await()
     } finally {
       sleepers -= sleeper
     }
@@ -97,8 +103,25 @@ class CascadeLiveConnectionBargeInTest {
   private suspend fun CascadeLiveConnection.advance(by: Duration) {
     settle()
     clock.value += by
-    sleepers.filter { it.first <= clock.value }.forEach { it.second.complete(Unit) }
+    for (sleeper in sleepers.toList()) {
+      if (sleeper.wakeAt <= clock.value) sleeper.wake.complete(Unit)
+    }
     settle()
+  }
+
+  /** Keeps the utterance alive with partial transcripts every 4 seconds for [steps] steps. */
+  private suspend fun CascadeLiveConnection.speakPartials(steps: Int) {
+    for (step in 1..steps) {
+      advance(4.seconds)
+      sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
+      settle()
+    }
+  }
+
+  /** Keeps the utterance alive with partials until the 15-second deferral cap passes. */
+  private suspend fun CascadeLiveConnection.advancePartialsToDeferralCap() {
+    speakPartials(steps = 3)
+    advance(3.seconds)
   }
 
   @Test
@@ -1062,9 +1085,42 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       connection.settle()
-      // The activity never ends; once the cap passes, the next timer starts the turn.
-      connection.advance(SPEECH_WAIT_TIMEOUT * 3)
+      // Step across each bound; the activity stays open, so the turn waits until the 15 s cap.
+      connection.advance(SPEECH_WAIT_TIMEOUT)
+      connection.advance(SPEECH_WAIT_TIMEOUT)
+      connection.advance(SPEECH_WAIT_TIMEOUT - 1.milliseconds)
+      val requestsBeforeTheCap = reasoner.requests.size
+      connection.advance(1.milliseconds)
       waitBriefly { reasoner.requests.size == 2 }
+
+      assertThat(requestsBeforeTheCap).isEqualTo(1)
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun answerAfterDuplicateActivityStart_startsItsTurnWhenTheActivityEnds() =
+    runBlocking<Unit> {
+      val reasoner =
+        ScriptedReasoner(listOf(listOf(call(TOOL, emptyMap())), listOf(modelText(ANSWER))))
+      val connection = connect(reasoner, StepStt(), FakeTts(), nonBlockingRequest())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      waitUntil { received.any { it.turnComplete == true } }
+      // Two ActivityStart signals without an ActivityEnd between them open only one activity.
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.sendRealtime(RealtimeInput.ActivityStart)
+      connection.settle()
+      connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
+      connection.settle()
+      val requestsMidActivity = reasoner.requests.size
+      connection.sendRealtime(RealtimeInput.ActivityEnd)
+      waitBriefly { reasoner.requests.size == 2 }
+
+      assertThat(requestsMidActivity).isEqualTo(1)
 
       connection.closeSession()
       reader.join()
@@ -1290,11 +1346,7 @@ class CascadeLiveConnectionBargeInTest {
       withTimeout(5.seconds) { reasoner.thinking.await() }
       connection.sendRealtime(audio(StepStt.ONSET))
       // The user keeps talking past the cap, so the cut turn waits for the final transcript.
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
       val requestsMidUtterance = reasoner.requests.size
       connection.sendRealtime(audio(UTTERANCE))
       waitBriefly { reasoner.requests.size == 3 }
@@ -1327,11 +1379,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       // Another onset cuts the restarted reply unheard, and the user talks past the cap.
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
       val requestsMidUtterance = reasoner.requests.size
       connection.sendRealtime(audio(FOLLOW_UP))
       waitBriefly { reasoner.requests.size == 3 }
@@ -1366,11 +1414,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       // Another onset cuts the restarted reply unheard, and the user talks past the cap.
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
       val requestsMidUtterance = reasoner.requests.size
       connection.sendRealtime(audio(FOLLOW_UP))
       waitBriefly { reasoner.requests.size == 3 }
@@ -1403,11 +1447,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       connection.settle()
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
 
       // The answer's cap passes mid-utterance, and the restarted turn answers both.
       assertThat(reasoner.requests).hasSize(3)
@@ -1466,11 +1506,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendContent(user(FOLLOW_UP))
       // An onset cuts the answer's turn unheard and drops the typed turn queued behind it.
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
 
       // The answer's cap passes mid-utterance, and the restarted turn answers both.
       assertThat(reasoner.requests).hasSize(3)
@@ -1521,6 +1557,48 @@ class CascadeLiveConnectionBargeInTest {
         .containsExactly("user:$FOLLOW_UP", "response:$TOOL")
         .inOrder()
 
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
+  fun answerDeferredAfterAnUncappedUserDeferral_stillStartsAtTheCap() =
+    runBlocking<Unit> {
+      val tts = HeldTts()
+      val reasoner =
+        ScriptedReasoner(
+          listOf(
+            listOf(modelText(THOUGHT_OVER)),
+            listOf(call(TOOL, emptyMap())),
+            listOf(modelText(ANSWER)),
+          )
+        )
+      val connection = connect(reasoner, StepStt(), tts, nonBlockingRequest())
+      val received = mutableListOf<LlmResponse>()
+      val reader = collectInto(connection, received)
+
+      connection.sendContent(user(UTTERANCE))
+      withTimeout(5.seconds) { tts.speaking.await() }
+      // First deferral is an uncapped user turn cut unheard.
+      connection.sendRealtime(audio(StepStt.ONSET))
+      connection.settle()
+      connection.sendRealtime(audio(StepStt.END))
+      waitUntil { received.any { it.turnComplete == true } }
+      // Later than the first deferral, so a stale start time would cap this one early.
+      connection.advance(10.seconds)
+      // A later WHEN_IDLE answer starts a fresh deferral that must still be capped at 15 s.
+      connection.sendRealtime(audio(StepStt.ONSET))
+      connection.settle()
+      connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
+      connection.speakPartials(steps = 3)
+      val requestsBeforeTheCap = reasoner.requests.size
+      connection.advance(3.seconds)
+      waitBriefly { reasoner.requests.size == 3 }
+
+      assertThat(requestsBeforeTheCap).isEqualTo(2)
+      assertThat(reasoner.requests[2].replayed().last()).isEqualTo("response:$TOOL")
+
+      tts.release.complete(Unit)
       connection.closeSession()
       reader.join()
     }
@@ -1617,11 +1695,7 @@ class CascadeLiveConnectionBargeInTest {
       withTimeout(5.seconds) { reasoner.thinking.await() }
       typing.join()
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
 
       assertThat(reasoner.requests[1].replayed().takeLast(2))
         .containsExactly("response:$TOOL", "user:$FOLLOW_UP")
@@ -1653,11 +1727,7 @@ class CascadeLiveConnectionBargeInTest {
       withTimeout(5.seconds) { reasoner.thinking.await() }
       connection.sendRealtime(audio(StepStt.ONSET))
       // The user keeps talking past the cap, which the cut turn keeps for its answer.
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
 
       assertThat(reasoner.requests[1].replayed().takeLast(2))
         .containsExactly("response:$TOOL", "user:$FOLLOW_UP")
@@ -1688,11 +1758,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       withTimeout(5.seconds) { reasoner.thinking.await() }
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
 
       assertThat(reasoner.requests[1].replayed().takeLast(2))
         .containsExactly("user:$FOLLOW_UP", "response:$TOOL")
@@ -1725,11 +1791,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE, id = "fc-2"))
       withTimeout(5.seconds) { reasoner.thinking.await() }
       connection.sendRealtime(audio(StepStt.ONSET))
-      for (step in 1..5) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 5)
 
       assertThat(reasoner.requests[1].replayed().takeLast(2))
         .containsExactly("response:$TOOL", "response:$TOOL")
@@ -1777,11 +1839,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       // Background talk keeps sending partials, each within the bound, and never a final.
-      for (step in 1..3) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "and".repeat(step)))
-        connection.settle()
-      }
+      connection.speakPartials(steps = 3)
       val requestsBeforeTheCap = reasoner.requests.size
       connection.advance(3.seconds)
       waitBriefly { reasoner.requests.size == 2 }
@@ -1816,13 +1874,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       // Partials within the bound reach the cap during the reply, then the user keeps talking.
-      for (step in 1..3) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
-      connection.advance(3.seconds)
-      connection.settle()
+      connection.advancePartialsToDeferralCap()
       connection.sendRealtime(audio(StepStt.PARTIAL + "still"))
       connection.settle()
       tts.release.complete(Unit)
@@ -1904,8 +1956,11 @@ class CascadeLiveConnectionBargeInTest {
       waitUntil { received.count { it.turnComplete == true } == 2 }
       connection.settle()
       val requestsMidUtterance = reasoner.requests.size
+      connection.sendRealtime(audio(StepStt.END))
+      waitBriefly { reasoner.requests.size == 3 }
 
       assertThat(requestsMidUtterance).isEqualTo(2)
+      assertThat(reasoner.requests).hasSize(3)
 
       connection.closeSession()
       reader.join()
@@ -2032,6 +2087,30 @@ class CascadeLiveConnectionBargeInTest {
     }
 
   @Test
+  fun handoverDuringSpeechWithinTheBound_queuesTheReplyEndAfterTheRemainingQuiet() =
+    runBlocking<Unit> {
+      val connection = connect(ScriptedReasoner(), StepStt(), FakeTts())
+      val reader = collectInto(connection, mutableListOf())
+
+      connection.sendRealtime(audio(StepStt.ONSET))
+      connection.settle()
+      // Speech started less than SPEECH_WAIT_TIMEOUT ago; 1 second of quiet remains.
+      clock.value += SPEECH_WAIT_TIMEOUT - 1.seconds
+      val replyEndQueued = CompletableDeferred<Unit>()
+      connection.startHandover(CompletableDeferred(), replyEndQueued)
+      connection.settle()
+      connection.advance(1.seconds - 1.milliseconds)
+      val queuedBeforeQuietEnd = replyEndQueued.isCompleted
+      connection.advance(1.milliseconds)
+      waitBriefly { replyEndQueued.isCompleted }
+
+      assertThat(queuedBeforeQuietEnd).isFalse()
+
+      connection.closeSession()
+      reader.join()
+    }
+
+  @Test
   fun answerAfterAHandover_defersNoTurn() =
     runBlocking<Unit> {
       val reasoner =
@@ -2121,13 +2200,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       // Partials within the bound reach the cap, which queues the answer's turn behind the reply.
-      for (step in 1..3) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
-      connection.advance(3.seconds)
-      connection.settle()
+      connection.advancePartialsToDeferralCap()
       // A wordless barge-in cuts the reply and drops the queued turn.
       connection.sendRealtime(audio(StepStt.ONSET))
       connection.settle()
@@ -2156,13 +2229,8 @@ class CascadeLiveConnectionBargeInTest {
       connection.sendRealtime(audio(StepStt.ONSET))
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
-      for (step in 1..3) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
       // The cap starts the answer's turn, and a wordless onset cuts it before it speaks.
-      connection.advance(3.seconds)
+      connection.advancePartialsToDeferralCap()
       withTimeout(5.seconds) { reasoner.thinking.await() }
       connection.sendRealtime(audio(StepStt.ONSET))
       connection.settle()
@@ -2334,13 +2402,7 @@ class CascadeLiveConnectionBargeInTest {
       connection.settle()
       connection.sendContent(answer(FunctionResponseScheduling.WHEN_IDLE))
       // The cap queues the first answer's turn behind the reply.
-      for (step in 1..3) {
-        connection.advance(4.seconds)
-        connection.sendRealtime(audio(StepStt.PARTIAL + "uh".repeat(step)))
-        connection.settle()
-      }
-      connection.advance(3.seconds)
-      connection.settle()
+      connection.advancePartialsToDeferralCap()
       // The queued turn will answer the second answer too.
       connection.sendRealtime(audio(StepStt.PARTIAL + "and"))
       waitUntil { connection.speechPending }
@@ -2801,7 +2863,7 @@ class CascadeLiveConnectionBargeInTest {
     override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
       requests += request
       when (requests.size) {
-        1 -> first.forEach { emit(it) }
+        1 -> for (response in first) emit(response)
         2 -> {
           thinking.complete(Unit)
           try {
@@ -2812,7 +2874,7 @@ class CascadeLiveConnectionBargeInTest {
           }
           emit(modelText(THOUGHT_OVER))
         }
-        else -> third.forEach { emit(it) }
+        else -> for (response in third) emit(response)
       }
     }
   }

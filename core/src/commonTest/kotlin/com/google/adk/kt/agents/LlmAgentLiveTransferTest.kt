@@ -972,7 +972,7 @@ class LlmAgentLiveTransferTest {
         run.events.indexOfFirst {
           it.author == "router" &&
             it.outputTranscription?.finished == true &&
-            it.outputTranscription?.text == "Rain"
+            it.outputTranscription.text == "Rain"
         }
       val interruptedAt = run.events.indexOfFirst { it.author == "router" && it.interrupted }
       val childAt = run.events.indexOfFirst { it.author == "weather_agent" }
