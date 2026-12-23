@@ -1,5 +1,36 @@
 # Changelog
 
+## [2.3.0](https://github.com/google/adk-kotlin/compare/v2.2.0...v2.3.0) (2026-12-23)
+
+
+### Features
+
+* add ExampleTool for few-shot examples ([7dff604](https://github.com/google/adk-kotlin/commit/7dff6042a55f6dd95f1a508ccec782cec5d2e05f))
+* add VertexAiExampleStore ([df6a2b4](https://github.com/google/adk-kotlin/commit/df6a2b444fcf4a06b8bea6450fd478509907f2ba))
+* **integrations:** add a Responses model backend ([9e05ab7](https://github.com/google/adk-kotlin/commit/9e05ab79efd229a7623ccc9117d9b48c6dcc11e1))
+* let ExampleTool take an ExampleProvider ([24e7aa7](https://github.com/google/adk-kotlin/commit/24e7aa777a6ad386850fdb74ba0e0a597f6830ab))
+* **models:** add FileUriPolicy to ADK Kotlin core ([4f2666e](https://github.com/google/adk-kotlin/commit/4f2666e8bb147db42b761ca5b0fad0b498e95770))
+* **workflow:** infer a NodeTool workflow's input schema from its entry nodes ([d6b5931](https://github.com/google/adk-kotlin/commit/d6b59317ca8d9d854b59d2af7b704507e80e8e5c))
+
+
+### Bug Fixes
+
+* **bigquery:** log function_call args, drop invocation placeholders, harden URI redaction ([46ac33a](https://github.com/google/adk-kotlin/commit/46ac33ad5c86dba53f1f03010b13fd0413b54300))
+* **bigquery:** move setup off callbacks and harden write retries ([74204f4](https://github.com/google/adk-kotlin/commit/74204f4564b7f11a0f7f538e9e0d4b10227af677))
+* **live:** answer CascadeLive turns cut off by a wordless barge-in ([ab49006](https://github.com/google/adk-kotlin/commit/ab49006185a3c857d59cc7b8833378c798ed498b))
+* **live:** keep a parallel task node waiting when a caller hangs up ([100d4a7](https://github.com/google/adk-kotlin/commit/100d4a734c84499b99ecc87c9f0f9cae05cd2a33))
+* **live:** keep a response's tool calls in order around streaming tools ([9a72bd8](https://github.com/google/adk-kotlin/commit/9a72bd88f6d9c5c1a06f26ff3e1811bff0452e77))
+* **live:** keep an agent's speech transcribed after its handover call ([879a3ed](https://github.com/google/adk-kotlin/commit/879a3ed9c049f017fb7f852af4cb7c1fc8ff5dbc))
+* **live:** let a Gemini Live reply finish before a background handover ([c50c10e](https://github.com/google/adk-kotlin/commit/c50c10eb3476ddcd2e83f4c4424da99017a49339))
+* **live:** let a listen-only CascadeLive reply finish at a background handover ([7d99da8](https://github.com/google/adk-kotlin/commit/7d99da867a26b27adcbbe6d14486c9b8aa3e6d02))
+* **workflow:** replay a finished delegated task's output on the next run ([9f1ae94](https://github.com/google/adk-kotlin/commit/9f1ae943857627443e35ef3158bf66772776cc28))
+* **workflow:** resume a paused single-turn sub-agent alongside its caller's long-running call ([acf1330](https://github.com/google/adk-kotlin/commit/acf1330f3d54e97f353a861889f2ea8faddbf45d))
+
+
+### Documentation
+
+* **examples:** add Responses model demos ([9c0fc84](https://github.com/google/adk-kotlin/commit/9c0fc84902ff9c51fe321a0ecc9f6e974ee862d8))
+
 ## [2.2.0](https://github.com/google/adk-kotlin/compare/v2.1.0...v2.2.0) (2026-12-18)
 
 
