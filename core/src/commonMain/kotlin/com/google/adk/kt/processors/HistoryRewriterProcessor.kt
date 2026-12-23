@@ -76,7 +76,8 @@ internal class HistoryRewriterProcessor {
         }
     // A tool's own messages sit on a `<tool>@<call id>` branch named by a recorded call id.
     val toolCallIds = events.functionCallIds()
-    val visibleEvents = withoutCallerEventsAfterCall(events, toolCallRun)
+    val visibleEvents =
+      withoutCallerEventsAfterCall(events.map(::withoutFrameworkAnswersBesideOthers), toolCallRun)
     val workingEvents =
       when (includeContents) {
         IncludeContents.DEFAULT -> visibleEvents
@@ -1085,6 +1086,19 @@ internal class HistoryRewriterProcessor {
   }
 
   /**
+   * Drops the answers to credential and confirmation requests from a user reply that also answers
+   * other calls. The framework applies those answers itself, and [shouldIncludeEventInContext]
+   * would otherwise drop the whole reply, other answers included.
+   */
+  private fun withoutFrameworkAnswersBesideOthers(event: Event): Event {
+    val content = event.content
+    if (event.author != Role.USER || content == null) return event
+    val parts = content.parts.filterNot { it.functionResponse?.name in FRAMEWORK_ANSWER_NAMES }
+    if (parts.size == content.parts.size || parts.none { it.functionResponse != null }) return event
+    return event.copy(content = content.copy(parts = parts))
+  }
+
+  /**
    * Whether [event] sits on a `<tool>@<call id>` branch below [currentBranch] for a call in
    * [toolCallIds], excluding [agentName]'s own branch when run as a tool. The caller sees these
    * events, while the model receives only the tool's response.
@@ -1439,6 +1453,11 @@ internal class HistoryRewriterProcessor {
   companion object {
     private val logger = LoggerFactory.getLogger(HistoryRewriterProcessor::class)
     private const val AF_FUNCTION_CALL_ID_PREFIX = "adk-"
+    private val FRAMEWORK_ANSWER_NAMES =
+      setOf(
+        FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME,
+        FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+      )
     private const val SINGLE_TURN_NUDGE =
       "Important: You will not receive any user replies or clarifications." +
         " Complete the task using only the information provided above."

@@ -1944,6 +1944,97 @@ class InvocationContextTest {
   }
 
   @Test
+  fun getEvents_currentBranch_keepsUserResponseOnAncestorBranchToCallHere() = runBlocking {
+    // A reply answering calls here and above sits on their common branch, above this one.
+    val callHere = callEventOn("outer.helper@c1", "fc_1")
+    val reply = userResponseEventOn("outer", "fc_1")
+
+    assertEquals(
+      listOf(callHere, reply),
+      contextOn("outer.helper@c1", callHere, reply).currentBranchEvents(),
+    )
+  }
+
+  @Test
+  fun getEvents_currentBranch_dropsUserResponseOnAncestorBranchToCallThere() = runBlocking {
+    val callAbove = callEventOn("outer", "fc_1")
+    val reply = userResponseEventOn("outer", "fc_1")
+
+    assertEquals(
+      emptyList<Event>(),
+      contextOn("outer.helper@c1", callAbove, reply).currentBranchEvents(),
+    )
+  }
+
+  @Test
+  fun getEvents_currentBranch_dropsUserResponseToCallHereFromSiblingOrLookalike() = runBlocking {
+    // Only an ancestor's branch may carry an answer here; a sibling or a name prefix may not.
+    val callHere = callEventOn("outer.helper@c1", "fc_1")
+    for (replyBranch in listOf("outer.other@c2", "out")) {
+      val reply = userResponseEventOn(replyBranch, "fc_1")
+
+      assertEquals(
+        replyBranch,
+        listOf(callHere),
+        contextOn("outer.helper@c1", callHere, reply).currentBranchEvents(),
+      )
+    }
+  }
+
+  @Test
+  fun toolCallsWithAnswersBelow_countsOnlyLaterAnswersInThisInvocation() = runBlocking {
+    // Call ids can repeat, so only a later answer in this invocation resumes a tool below.
+    val earlier = callEventOn("outer.helper@c0", "fc_1").copy(invocationId = "inv-0")
+    val calls = listOf("c1", "c2").map { callEventOn("outer.helper@$it", "fc_1") }
+    val context =
+      contextOn("outer", earlier, calls[0], userResponseEventOn("outer", "fc_1"), calls[1])
+
+    assertEquals(setOf("c1"), context.toolCallsWithAnswersBelow(setOf("fc_1")))
+  }
+
+  @Test
+  fun hasUnansweredPausedCall_judgesEachCallByTheAnswersAfterIt() = runBlocking {
+    // The helper's call c1 paused on a1 beside its parent's `lr`. Neither an earlier invocation's
+    // open call nor an earlier answer for a reused id decides whether the parent still waits.
+    fun pause(vararg ids: String): Event {
+      val parts =
+        (ids.toList() + "lr").map { Part(functionCall = FunctionCall(id = it, name = "t")) }
+      return callEventOn("outer", "lr")
+        .copy(content = Content(parts = parts), longRunningToolIds = setOf("lr"))
+    }
+    fun answers(vararg ids: String) = ids.map { userResponseEventOn("outer", it) }.toTypedArray()
+    val approval = callEventOn("outer.helper@c1", "a1").copy(longRunningToolIds = setOf("a1"))
+    val stale =
+      callEventOn("outer.helper@c1", "a0")
+        .copy(invocationId = "inv-0", longRunningToolIds = setOf("a0"))
+    val resumable = ResumabilityConfig(isResumable = true)
+    suspend fun waiting(vararg events: Event) =
+      contextOn("outer", *events).copy(resumabilityConfig = resumable).hasUnansweredPausedCall()
+
+    assertFalse("stale call", waiting(stale, pause("c1"), approval, *answers("a1", "lr")))
+    assertTrue(
+      "earlier a1",
+      waiting(callEventOn("outer", "a1"), *answers("a1"), pause("c1"), approval, *answers("lr")),
+    )
+    val reusedC1 = arrayOf(callEventOn("outer", "c1"), *answers("c1"))
+    assertFalse("reused c1", waiting(*reusedC1, pause("c2", "c1"), approval, *answers("a1", "lr")))
+    // The helper finished, so its sibling r1 still needs an answer.
+    assertTrue("finished helper", waiting(pause("c1", "r1"), approval, *answers("a1", "c1", "lr")))
+  }
+
+  @Test
+  fun getEvents_currentBranch_dropsAncestorReplyFromBeforeTheCallHere() = runBlocking {
+    // The reply answered an earlier call above, whose id the call here reuses.
+    val callHere = callEventOn("outer.helper@c1", "fc_1")
+    val earlier = arrayOf(callEventOn("outer", "fc_1"), userResponseEventOn("outer", "fc_1"))
+
+    assertEquals(
+      listOf(callHere),
+      contextOn("outer.helper@c1", *earlier, callHere).currentBranchEvents(),
+    )
+  }
+
+  @Test
   fun getEvents_currentBranch_emptyBranchAndDotPrefixedEvent_isExcluded() = runBlocking {
     // Pins the empty-branch guard: without it the prefix test would admit a dot-prefixed branch.
     val dotPrefixed = userEventOn(".x")

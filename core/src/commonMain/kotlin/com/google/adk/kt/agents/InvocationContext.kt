@@ -56,6 +56,7 @@ import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.EventSink
 import com.google.adk.kt.workflow.Node
 import kotlin.concurrent.atomics.AtomicInt
@@ -386,10 +387,10 @@ data class InvocationContext(
    * session service each step, matching Python, Java, and Go ADK.
    *
    * @param currentInvocation Whether to filter the events by the current invocation.
-   * @param currentBranch Whether to filter the events by the current branch. The rule is
-   *   author-asymmetric: a user event matches this branch, a descendant sub-branch, or no branch,
-   *   and one carrying function responses must also answer a call issued on this branch or below,
-   *   while every other event must sit on exactly this branch.
+   * @param currentBranch Whether to filter the events by the current branch. User events match this
+   *   branch, a descendant sub-branch, or no branch; one carrying function responses must answer an
+   *   earlier call on this branch or below, and may then sit on an ancestor branch too. Every other
+   *   event must sit on exactly this branch.
    * @return A list of events from the current session.
    */
   // suspend kept for the ReadonlyContext.getEvents contract; the read never suspends.
@@ -400,29 +401,32 @@ data class InvocationContext(
   ): List<Event> {
     // One snapshot per call, so the filter and the id set derived from it cannot disagree.
     val allEvents: List<Event> = session.events.toList()
-    var results: List<Event> = allEvents
-    if (currentInvocation) {
-      results = results.filter { it.invocationId == this.invocationId }
+    val scopeBranch = branch
+    // Calls so far across invocations, so a reply matches only calls made before it.
+    val branchCallIds = mutableSetOf<String>()
+    return buildList {
+      for (event in allEvents) {
+        // Only the user-response cross-check needs these; a null or empty branch skips it.
+        if (currentBranch && !scopeBranch.isNullOrEmpty()) {
+          branchCallIds += branchFunctionCallIds(listOf(event), scopeBranch)
+        }
+        val inInvocation = !currentInvocation || event.invocationId == invocationId
+        if (
+          inInvocation && (!currentBranch || isOnCurrentBranch(event, scopeBranch, branchCallIds))
+        ) {
+          add(event)
+        }
+      }
     }
-    if (currentBranch) {
-      // Only the user-response cross-check needs these; a null or empty branch skips it.
-      val scopeBranch = branch
-      // From the unfiltered session, so a reply to an earlier invocation's call keeps its id.
-      val branchCallIds =
-        if (scopeBranch.isNullOrEmpty()) emptySet()
-        else branchFunctionCallIds(allEvents, scopeBranch)
-      results = results.filter { isOnCurrentBranch(it, scopeBranch, branchCallIds) }
-    }
-    return results
   }
 
   /**
    * Returns whether [event] belongs to the branch this invocation is running on.
    *
    * A user event matches this branch, a descendant sub-branch, or no branch at all; one carrying
-   * function responses must additionally answer a call issued on this branch or below, which is
-   * what stops a reply leaking in from a parallel tree. Any other event must sit on exactly this
-   * branch, so a descendant's own events stay hidden.
+   * function responses must additionally answer an earlier call on this branch or below, which
+   * stops a reply leaking in from a parallel tree, and may then sit on an ancestor branch too. Any
+   * other event must sit on exactly this branch, so a descendant's own events stay hidden.
    */
   private fun isOnCurrentBranch(
     event: Event,
@@ -435,8 +439,10 @@ data class InvocationContext(
     }
     if (!scopeBranch.isNullOrEmpty()) {
       val responseIds = event.functionResponses().mapNotNull { it.id }.toSet()
-      if (responseIds.isNotEmpty() && responseIds.none { it in branchCallIds }) {
-        return false
+      if (responseIds.isNotEmpty()) {
+        if (responseIds.none { it in branchCallIds }) return false
+        // A reply to calls on several branches sits on their common branch, which may be above.
+        if (!eventBranch.isNullOrEmpty() && scopeBranch.startsWith("$eventBranch.")) return true
       }
     }
     return eventBranch == null ||
@@ -495,31 +501,68 @@ data class InvocationContext(
   }
 
   /**
-   * Returns whether any long-running call this invocation paused on remains unanswered, scanning
-   * all events in the current invocation and branch including the last. Including the last event is
-   * intentional and load-bearing: it lets a resume catch a last-event long-running call before the
-   * replay path would re-run it, and keeps partially answered parallel calls waiting while a fully
-   * answered set resumes.
+   * Returns whether this branch's pausing events still wait on a call, scanning every event of the
+   * current invocation, the last included. A pausing event waits on its long-running calls, and on
+   * every other call unless an answer below this branch replays the event; then it waits only on
+   * calls whose tool still waits below. Including the last event is deliberate: it lets a resume
+   * catch a last-event long-running call before the replay path would re-run it, and keeps
+   * partially answered parallel calls waiting while a fully answered set resumes.
    */
   internal suspend fun hasUnansweredPausedCall(): Boolean {
     val events = getEvents(currentInvocation = true, currentBranch = true)
-    if (events.isEmpty()) return false
-    val awaited = mutableSetOf<String>()
-    for (event in events) {
-      if (!shouldPauseInvocation(event)) continue
-      for (call in event.functionCalls()) {
-        call.id?.let { awaited.add(it) }
+    // A tool may answer its own long-running call, on a branch this one does not read.
+    val invocationEvents = getEvents(currentInvocation = true)
+    val waitingCallIds =
+      runIdsBelow(invocationEvents) { event, answeredLater ->
+        event.longRunningToolIds.any { it !in answeredLater }
       }
-      awaited.addAll(event.longRunningToolIds)
-    }
-    if (awaited.isEmpty()) return false
-    val answered = mutableSetOf<String>()
-    for (event in events) {
-      for (response in event.functionResponses()) {
-        response.id?.let { answered.add(it) }
+    val callsWithAnswersBelow = toolCallsWithAnswersBelow(answeredCallIds(events), invocationEvents)
+    // Only answers after a pausing event count, as an earlier call may have used the same id.
+    val answeredLater = mutableSetOf<String>()
+    for (event in events.asReversed()) {
+      if (shouldPauseInvocation(event)) {
+        val callIds = event.functionCalls().mapNotNull { it.id }
+        // Replaying a paused tool's call also runs its event's other unanswered calls again.
+        val replayed = callIds.any { it in callsWithAnswersBelow && it !in answeredLater }
+        val awaited = callIds.filter { !replayed || it in waitingCallIds }
+        if (!answeredLater.containsAll(event.longRunningToolIds + awaited)) return true
       }
+      event.functionResponses().mapNotNullTo(answeredLater) { it.id }
     }
-    return !answered.containsAll(awaited)
+    return false
+  }
+
+  /**
+   * Returns the ids of the calls whose sub-branches below this one hold a call that [answeredIds]
+   * answer after it. A sub-branch is named after the call that opened it, so replaying that call
+   * resumes its tool with those answers.
+   */
+  internal suspend fun toolCallsWithAnswersBelow(answeredIds: Set<String>): Set<String> =
+    toolCallsWithAnswersBelow(answeredIds, getEvents(currentInvocation = true))
+
+  private fun toolCallsWithAnswersBelow(
+    answeredIds: Set<String>,
+    invocationEvents: List<Event>,
+  ): Set<String> =
+    runIdsBelow(invocationEvents) { event, answeredLater ->
+      event.functionCalls().any { it.id in answeredIds && it.id in answeredLater }
+    }
+
+  /**
+   * Returns the run ids of the branches below this one that hold an event [keep] accepts. [keep]
+   * gets the call ids that later events answer, so an answer to an earlier call with the same id
+   * does not count.
+   */
+  private fun runIdsBelow(events: List<Event>, keep: (Event, Set<String>) -> Boolean): Set<String> {
+    val answeredLater = mutableSetOf<String>()
+    val runIds = mutableSetOf<String>()
+    for (event in events.asReversed()) {
+      if (keep(event, answeredLater)) {
+        BranchPath.segmentsBelow(event.branch, branch).flatMapTo(runIds) { BranchPath.runIds(it) }
+      }
+      event.functionResponses().mapNotNullTo(answeredLater) { it.id }
+    }
+    return runIds
   }
 
   /**

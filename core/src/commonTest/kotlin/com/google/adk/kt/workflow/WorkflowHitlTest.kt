@@ -6537,6 +6537,46 @@ class WorkflowHitlTest {
   }
 
   @Test
+  fun scan_replyOnACommonBranch_resolvesEachResponseByItsCallsBranch() {
+    // Arrange: one reply on the shared branch answers `ask_b` and a call under `ask_1`.
+    val innerCall =
+      Event(
+        author = "task",
+        invocationId = "inv",
+        branch = "wf@1.task@ask_1",
+        content =
+          Content(Role.MODEL, listOf(Part(functionCall = FunctionCall("f", emptyMap(), "c9")))),
+      )
+    val answers =
+      answer("c9", mapOf("result" to "ok")).parts + answer("ask_b", mapOf("result" to "b")).parts
+    val reply =
+      Event(
+        author = Role.USER,
+        invocationId = "inv",
+        branch = "wf@1",
+        content = Content(Role.USER, answers),
+      )
+    val events =
+      listOf(
+        requestEvent("wf@1/ask@1", "ask_1"),
+        requestEvent("wf@1/b@1", "ask_b"),
+        innerCall,
+        reply,
+      )
+
+    // Act
+    val recovered = ResumeScan.scan(events, "wf@1", "inv")
+
+    // Assert
+    assertEquals(
+      mapOf<String, Any?>("ask_1" to "ok"),
+      recovered.getValue("ask@1").resolvedResponses,
+    )
+    assertEquals(mapOf<String, Any?>("ask_b" to "b"), recovered.getValue("b@1").resolvedResponses)
+    assertTrue(recovered.getValue("ask@1").place.openInterrupts.isEmpty())
+  }
+
+  @Test
   fun intercept_nothingRecorded_rerunsADynamicNodeButSkipsAStaticOne() {
     // Arrange: history holds the node's path but no output, route or interrupt for it.
     val node = Emitter("n", "out")

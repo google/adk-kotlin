@@ -61,6 +61,7 @@ import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseBlob
 import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.Part
@@ -74,7 +75,9 @@ import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.asNode
 import com.google.adk.kt.workflow.parallelNode
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -686,6 +689,61 @@ class InMemoryRunnerTest {
           .branch
       )
       .isEqualTo("my_special_branch")
+  }
+
+  @Test
+  fun runAsync_withResponsesToCallsOnTwoBranches_takesTheirCommonBranch() = runBlocking {
+    // Arrange: calls on two sibling branches, answered after an unmatched or null id.
+    val calls =
+      listOf(Triple("parent.a@1", "call_a", "task_scope_1"), Triple("parent.b@2", "call_b", null))
+    for (ids in listOf(listOf("unknown", "call_b", "call_a"), listOf(null, "call_b", "call_a"))) {
+      // Act
+      val reply = storedReply(calls, ids)
+
+      // Assert: the message sits where both branches read it, in the scope of the call with one.
+      assertWithMessage("$ids").that(reply.branch).isEqualTo("parent")
+      assertWithMessage("$ids").that(reply.isolationScope).isEqualTo("task_scope_1")
+    }
+  }
+
+  @Test
+  fun runAsync_withResponseToAReusedCallId_takesTheLatestCallsBranch() = runBlocking {
+    // Arrange: the same id is asked again on another branch, without a scope.
+    val calls =
+      listOf(Triple("parent.a@1", "ask", "task_scope_1"), Triple("parent.b@2", "ask", null))
+
+    // Act
+    val reply = storedReply(calls, listOf("ask"))
+
+    // Assert
+    assertThat(reply.branch).isEqualTo("parent.b@2")
+    assertThat(reply.isolationScope).isNull()
+  }
+
+  /** Stores [calls] as `(branch, id, scope)` call events, answers [ids], and returns the reply. */
+  private suspend fun storedReply(
+    calls: List<Triple<String, String, String?>>,
+    ids: List<String?>,
+  ): Event {
+    val runner = InMemoryRunner(agent = dummyAgent)
+    val key = SessionKey(runner.appName, "user1", "session1")
+    val session = runner.sessionService.createSession(key, State())
+    for ((branch, id, scope) in calls) {
+      val call = modelFunctionCall(name = "test_func", id = id)
+      val event =
+        Event(
+          invocationId = "test-inv",
+          author = dummyAgent.name,
+          branch = branch,
+          isolationScope = scope,
+          content = call,
+        )
+      val unused = runner.sessionService.appendEvent(session, event)
+    }
+    val answers = ids.map { Part(functionResponse = FunctionResponse(name = "test_func", id = it)) }
+    val message = Content(Role.USER, answers)
+    runner.runAsync("user1", "session1", invocationId = "test-inv", newMessage = message).toList()
+    return assertNotNull(runner.sessionService.getSession(key)).events.last { it.author == "user" }
   }
 
   @Test

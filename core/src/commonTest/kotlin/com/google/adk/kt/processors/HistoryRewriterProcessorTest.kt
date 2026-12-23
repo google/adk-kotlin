@@ -1421,6 +1421,30 @@ class HistoryRewriterProcessorTest {
   }
 
   @Test
+  fun rewrite_replyAlsoAnsweringAFrameworkRequest_keepsItsOtherAnswer() {
+    val requests =
+      listOf(
+        FunctionCall.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+        FunctionCall.REQUEST_EUC_FUNCTION_CALL_NAME,
+      )
+    for (request in requests) {
+      val confirmed = Part(functionResponse = FunctionResponse(name = "confirm", id = "c1"))
+      val frameworkAnswer = Part(functionResponse = FunctionResponse(name = request, id = "r1"))
+      val events =
+        listOf(
+          userEvent("Go."),
+          longRunningCall("confirm", "c1"),
+          Event(author = "user", content = userMessage(confirmed, frameworkAnswer)),
+        )
+
+      val contents = rewrite(events)
+
+      // The framework applies its own answer; the model still reads `confirm`'s.
+      assertEquals(listOf("Go.", "confirm", "confirm"), partNames(contents), request)
+    }
+  }
+
+  @Test
   fun rewrite_emptyCallAndResponseIds_stayPaired() {
     val events =
       listOf(

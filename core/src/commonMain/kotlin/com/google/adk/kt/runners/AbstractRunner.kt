@@ -71,6 +71,7 @@ import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.NodeTool
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.Node
 import com.google.adk.kt.workflow.NodeRunner
 import com.google.adk.kt.workflow.ParallelWorkerNode
@@ -1023,13 +1024,21 @@ abstract class AbstractRunner : Runner {
 
   /**
    * Gives a function-response message the branch and isolation scope of the call it answers, so the
-   * answer lands in the history of the branch and scope the call was made in.
+   * answer lands in the history of the branch and scope the call was made in. A message answering
+   * calls on several branches takes their common branch, which each of them reads.
    */
   private suspend fun Event.withContextFromMatchingCall(context: InvocationContext): Event {
-    val call = context.findMatchingFunctionCall(this) ?: return this
+    // The latest call with each id, as an id can be asked again.
+    val callsById = mutableMapOf<String, Event>()
+    for (event in context.getEvents(currentInvocation = true)) {
+      for (call in event.functionCalls()) {
+        call.id?.let { callsById[it] = event }
+      }
+    }
+    val calls = functionResponses().mapNotNull { response -> response.id?.let { callsById[it] } }
     return copy(
-      branch = call.branch ?: branch,
-      isolationScope = isolationScope ?: call.isolationScope,
+      branch = BranchPath.commonPrefix(calls.map { it.branch }).ifEmpty { null } ?: branch,
+      isolationScope = isolationScope ?: calls.firstNotNullOfOrNull { it.isolationScope },
     )
   }
 

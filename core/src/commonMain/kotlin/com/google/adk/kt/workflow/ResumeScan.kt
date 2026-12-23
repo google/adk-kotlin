@@ -270,8 +270,11 @@ internal object ResumeScan {
     /** Response schema each `adk_request_input` carried, to validate its answer when it arrives. */
     private val schemas = mutableMapOf<String, Schema>()
 
-    /** Ids of every call in the invocation, so a response to one is not a new user message. */
-    private val callIds = mutableSetOf<String>()
+    /**
+     * The branch of every call in the invocation by id, so a response to one is not a new user
+     * message, and is read on its call's branch whatever branch its reply sits on.
+     */
+    private val callBranches = mutableMapOf<String, String?>()
 
     private val childPrefix = BranchPath.childNodePath(basePath, "")
 
@@ -284,7 +287,7 @@ internal object ResumeScan {
 
     /** Attributes [event] to its owner and records what it says about that node. */
     fun recordNodeEvent(event: Event) {
-      event.functionCalls().mapNotNullTo(callIds) { it.id }
+      for (call in event.functionCalls()) call.id?.let { callBranches[it] = event.branch }
       val eventPath = event.nodeInfo?.path.orEmpty()
       // An error's function responses close interrupts, wherever the error came from.
       if (event.errorCode != null)
@@ -324,7 +327,7 @@ internal object ResumeScan {
       closePlaces(event, byError = false, fromNode = false)
       recordAnswers(event)
       val parts = event.content?.parts.orEmpty()
-      val onlyAnswers = parts.isNotEmpty() && parts.all { it.functionResponse?.id in callIds }
+      val onlyAnswers = parts.isNotEmpty() && parts.all { it.functionResponse?.id in callBranches }
       // A node's injected input or task answer carries its path; it is not the user writing.
       if (onlyAnswers || !event.nodeInfo?.path.isNullOrEmpty()) return
       val scope = event.isolationScope
@@ -349,7 +352,8 @@ internal object ResumeScan {
       for (response in event.functionResponses()) {
         val id = response.id ?: continue
         val targets =
-          interruptOwner[id]?.let { listOf(it to id) } ?: interruptsMatchingBranch(event.branch)
+          interruptOwner[id]?.let { listOf(it to id) }
+            ?: interruptsMatchingBranch(answeredBranch(id, event))
         if (targets.isEmpty()) continue
         val answer = validateAnswer(schemas[id], response.response, id)
         for ((node, interruptId) in targets) node.recordAnswer(interruptId, answer)
@@ -358,7 +362,8 @@ internal object ResumeScan {
 
     /**
      * Pending `(node, interruptId)` pairs whose interrupt ID is one of [branch]'s segment run IDs,
-     * used to resolve an outer tool-call interrupt when a reply arrives on its sub-branch.
+     * used to resolve an outer tool-call interrupt when the call a response answers sits on its
+     * sub-branch.
      */
     private fun interruptsMatchingBranch(branch: String?): List<Pair<RecoveredNode, String>> {
       val branchRunIds = BranchPath.runIds(branch)
@@ -367,6 +372,10 @@ internal object ResumeScan {
         node.interruptIds.filter { it in branchRunIds }.map { node to it }
       }
     }
+
+    /** The branch of the call [id] answers, or [event]'s own when no recorded call has that id. */
+    private fun answeredBranch(id: String, event: Event): String? =
+      if (id in callBranches) callBranches[id] else event.branch
 
     /** Returns the key owning [eventPath], or null if it lies outside [basePath]. */
     private fun ownerKey(eventPath: String): String? =
@@ -456,7 +465,7 @@ internal object ResumeScan {
           val ids =
             if (id in owners) listOf(id)
             else if (byError) emptyList()
-            else owners.keys.filter { it in BranchPath.runIds(event.branch) }
+            else owners.keys.filter { it in BranchPath.runIds(answeredBranch(id, event)) }
           for (closed in ids) owners.remove(closed)?.close(closed, byError, fromNode)
         }
       }
