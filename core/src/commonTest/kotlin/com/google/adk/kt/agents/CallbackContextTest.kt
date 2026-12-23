@@ -16,6 +16,8 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.collections.concurrentMutableMapOf
 import com.google.adk.kt.events.Event
@@ -229,6 +231,88 @@ class CallbackContextTest {
     val unused = callbackContext.saveArtifact("a", Part(text = "hello"))
 
     assertEquals(Part(text = "hello"), callbackContext.loadArtifact("a"))
+  }
+
+  @Test
+  fun saveArtifact_withCustomMetadata_storesItAndRecordsDelta() = runBlocking {
+    val service = InMemoryArtifactService()
+    val context = testInvocationContext(artifactService = service)
+    val callbackContext = context.toCallbackContext()
+
+    val version = callbackContext.saveArtifact("a", Part(text = "hello"), mapOf("stage" to "draft"))
+
+    assertEquals(
+      mapOf("stage" to "draft"),
+      service.getArtifactVersion(context.session.key, "a", version)?.customMetadata,
+    )
+    assertEquals(mapOf("a" to version), callbackContext.actions.artifactDelta.toMap())
+  }
+
+  @Test
+  fun saveArtifact_withoutCustomMetadata_callsThreeArgumentServiceSave() = runBlocking {
+    // A wrapper overriding only the three-argument save must still see plain saves.
+    val service =
+      object : ArtifactService by InMemoryArtifactService() {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int = 42
+      }
+    val callbackContext = testInvocationContext(artifactService = service).toCallbackContext()
+
+    assertEquals(42, callbackContext.saveArtifact("a", Part(text = "hello")))
+  }
+
+  @Test
+  fun getArtifactVersion_returnsMetadataOfTheRequestedVersion() = runBlocking {
+    val service = InMemoryArtifactService()
+    val context = testInvocationContext(artifactService = service)
+    val callbackContext = context.toCallbackContext()
+    val first = callbackContext.saveArtifact("a", Part(text = "v0"), mapOf("stage" to "draft"))
+    val latest = callbackContext.saveArtifact("a", Part(text = "v1"), mapOf("stage" to "final"))
+
+    val firstVersion = callbackContext.getArtifactVersion("a", first)
+    val latestVersion = callbackContext.getArtifactVersion("a")
+
+    assertEquals(service.getArtifactVersion(context.session.key, "a", first), firstVersion)
+    assertEquals(mapOf("stage" to "draft"), firstVersion?.customMetadata)
+    assertEquals(service.getArtifactVersion(context.session.key, "a", latest), latestVersion)
+    assertEquals(mapOf("stage" to "final"), latestVersion?.customMetadata)
+  }
+
+  @Test
+  fun getArtifactVersion_returnsNullForMissingArtifactOrVersion() = runBlocking {
+    val callbackContext =
+      testInvocationContext(artifactService = InMemoryArtifactService()).toCallbackContext()
+    val version = callbackContext.saveArtifact("a", Part(text = "hello"))
+
+    assertNull(callbackContext.getArtifactVersion("missing"))
+    assertNull(callbackContext.getArtifactVersion("a", version + 1))
+  }
+
+  @Test
+  fun getArtifactVersion_throwsWhenServiceLacksVersionMetadata() {
+    val service =
+      object : ArtifactService by InMemoryArtifactService() {
+        override suspend fun getArtifactVersion(
+          sessionKey: SessionKey,
+          filename: String,
+          version: Int?,
+        ): ArtifactVersion? = throw UnsupportedOperationException("no metadata")
+      }
+    val callbackContext = testInvocationContext(artifactService = service).toCallbackContext()
+
+    assertThrows(UnsupportedOperationException::class.java) {
+      runBlocking { callbackContext.getArtifactVersion("a") }
+    }
+  }
+
+  @Test
+  fun getArtifactVersion_returnsNullWhenNoArtifactService() = runBlocking {
+    val callbackContext = testInvocationContext(artifactService = null).toCallbackContext()
+
+    assertNull(callbackContext.getArtifactVersion("missing"))
   }
 
   @Test

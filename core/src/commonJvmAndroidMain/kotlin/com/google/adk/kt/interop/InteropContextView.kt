@@ -19,6 +19,7 @@ package com.google.adk.kt.interop
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.events.Event
@@ -83,6 +84,28 @@ private constructor(private val context: Context, private val coroutineContext: 
   fun saveArtifact(name: String, artifact: Part): CompletableFuture<Int> = call {
     context.saveArtifact(name, artifact)
   }
+
+  /**
+   * Calls [Context.saveArtifact] with [customMetadata]; the returned future completes with the
+   * saved version. Await it before the node emits another output or finishes.
+   */
+  fun saveArtifact(
+    name: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): CompletableFuture<Int> = call { context.saveArtifact(name, artifact, customMetadata) }
+
+  /**
+   * Calls [Context.getArtifactVersion], which gets the latest version when [version] is `null`. The
+   * future completes with `null` if there is no such artifact or version, or no artifact service,
+   * and fails with [UnsupportedOperationException] if the service does not support version
+   * metadata.
+   */
+  @JvmOverloads
+  fun getArtifactVersion(name: String, version: Int? = null): CompletableFuture<ArtifactVersion?> =
+    call {
+      context.getArtifactVersion(name, version)
+    }
 
   /** Calls [Context.addSessionToMemory]. */
   fun addSessionToMemory(): CompletableFuture<Void?> = call {

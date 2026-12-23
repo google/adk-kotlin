@@ -34,6 +34,13 @@ internal class ForwardingArtifactService(private val toolContext: ToolContext) :
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
     toolContext.saveArtifact(filename, artifact)
 
+  override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int = toolContext.saveArtifact(filename, artifact, customMetadata)
+
   override suspend fun saveAndReloadArtifact(
     sessionKey: SessionKey,
     filename: String,
