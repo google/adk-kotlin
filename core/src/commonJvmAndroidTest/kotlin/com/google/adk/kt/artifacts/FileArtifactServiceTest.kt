@@ -778,6 +778,64 @@ class FileArtifactServiceTest {
     }
 
   @Test
+  fun saveArtifact_customMetadata_roundTripsThroughTheSidecar(): Unit = runBlocking {
+    val metadata =
+      mapOf(
+        "type" to "video_frame_sequence",
+        "frameCount" to 2,
+        "estimatedFps" to 1.5,
+        "complete" to true,
+        "tags" to listOf("a", null),
+        "source" to mapOf("kind" to "camera"),
+      )
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("b"))
+
+    val versions = FileArtifactService(baseDir.path).listArtifactVersions(SESSION_KEY, FILENAME)
+
+    // JSON keeps no integer width, so whole numbers read back as Long.
+    assertEquals(
+      listOf(metadata + ("frameCount" to 2L), emptyMap()),
+      versions.map { it.customMetadata },
+    )
+    assertContains(sidecar(0).readText(), "\"customMetadata\":{\"type\":\"video_frame_sequence\"")
+    assertEquals(part("a"), service.loadArtifact(SESSION_KEY, FILENAME, 0))
+  }
+
+  @Test
+  fun saveArtifact_customMetadataWithoutJsonForm_throwsBeforeWriting(): Unit = runBlocking {
+    for (value in listOf(Clock.System, Double.NaN, listOf(Double.POSITIVE_INFINITY))) {
+      val metadata = mapOf("secret-key" to "secret-value", "v" to value)
+      val error =
+        assertFailsWith<IllegalArgumentException> {
+          service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+        }
+
+      // Coroutine stack-trace recovery may wrap the error in a copy of itself, so check the chain.
+      val chain = generateSequence<Throwable>(error) { it.cause }.toList()
+      val type = value::class.simpleName
+      assertTrue(chain.all { it::class == IllegalArgumentException::class }, "value: $type")
+      assertTrue(chain.none { it.message.orEmpty().contains("secret") }, "value: $type")
+    }
+    assertFalse(File(baseDir, "users").exists())
+  }
+
+  @Test
+  fun getArtifactVersion_sidecarWithCustomMetadata_readsIt(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
+    sidecar(0)
+      .writeText(
+        """{"version":0,"canonicalUri":"x","customMetadata":{"frameCount":2,"type":"zip"},""" +
+          """"createTime":1.5,"mimeType":"text/plain","fileName":"$FILENAME"}"""
+      )
+
+    assertEquals(
+      mapOf("frameCount" to 2L, "type" to "zip"),
+      service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata,
+    )
+  }
+
+  @Test
   fun listArtifactVersions_userScoped_returnsUserUri(): Unit = runBlocking {
     val unused = service.saveArtifact(SESSION_KEY, "user:global.txt", part("a"))
     val expected =

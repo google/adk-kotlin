@@ -19,6 +19,7 @@ package com.google.adk.kt.artifacts
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.serialization.adkJson
+import com.google.adk.kt.serialization.jsonElementToAny
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.FileData
@@ -38,6 +39,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonElement
 
 /**
  * An [ArtifactService] that persists artifacts on the local filesystem.
@@ -50,6 +52,9 @@ import kotlinx.serialization.SerializationException
  * <baseDir>/users/<userId>/sessions/<sessionId>/artifacts/<artifactPath>/versions/<v>/metadata.json
  * <baseDir>/users/<userId>/artifacts/<artifactPath>/versions/<v>/<basename>            # user-scoped
  * ```
+ *
+ * The sidecar stores a version's custom metadata as JSON, so whole numbers in it read back as
+ * [Long].
  *
  * An artifact is user-scoped when the session id is `null` or the filename starts with `user:` (the
  * prefix is stripped from the path and preserved in metadata). `<artifactPath>` is derived from the
@@ -98,13 +103,23 @@ private constructor(
   private fun lockFor(artifactDir: File): Mutex =
     locks.computeIfAbsent(artifactDir.path) { Mutex() }
 
-  @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
+    saveArtifact(sessionKey, filename, artifact, emptyMap())
+
+  @Suppress("GlobalCoroutineDispatchers") // Blocking java.io must run off the caller's thread.
+  override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int =
     withContext(Dispatchers.IO) {
       val inlineData =
         requireNotNull(artifact.inlineData) { "Saveable artifact must have inline data." }
       val data =
         requireNotNull(inlineData.data) { "Saveable artifact inline data must not be null." }
+      // Converted before anything is written, so a value with no JSON form leaves no version.
+      val customJson = customMetadataToJson(customMetadata)
 
       val scopeRoot = artifactScopeRoot(sessionKey, filename)
       val artifactDir = resolveScopedArtifactDir(scopeRoot, filename)
@@ -140,6 +155,7 @@ private constructor(
               createTime = System.currentTimeMillis() / 1000.0,
               mimeType = inlineData.mimeType,
               displayName = inlineData.displayName,
+              customMetadata = customJson.ifEmpty { null },
             )
           File(staging, METADATA_FILE_NAME)
             .writeText(adkJson.encodeToString(FileArtifactMetadata.serializer(), metadata))
@@ -406,6 +422,7 @@ private constructor(
           Clock.System.now()
         },
       mimeType = metadata?.mimeType,
+      customMetadata = metadata?.customMetadata?.mapValues { jsonElementToAny(it.value) }.orEmpty(),
     )
   }
 
@@ -511,8 +528,8 @@ private constructor(
  *
  * The field names are the JSON keys and intentionally match the camelCase schema written by the
  * other ADK file-backed artifact services, so versions written by one port are readable by another.
- * Unknown keys (such as `customMetadata`, which this port does not surface) are ignored on read via
- * [adkJson]; null optional fields are omitted on write.
+ * Unknown keys are ignored on read via [adkJson]; null optional fields and empty custom metadata
+ * are omitted on write.
  */
 @Serializable
 internal data class FileArtifactMetadata(
@@ -522,4 +539,5 @@ internal data class FileArtifactMetadata(
   val createTime: Double,
   val mimeType: String? = null,
   val displayName: String? = null,
+  val customMetadata: Map<String, JsonElement>? = null,
 )

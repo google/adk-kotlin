@@ -307,7 +307,7 @@ internal class AudioCacheManager(
         bytes.copyInto(combined, offset)
         offset += bytes.size
       }
-      combined
+      ArtifactPayload(combined)
     }
   }
 
@@ -317,12 +317,20 @@ internal class AudioCacheManager(
     return writeArtifact(first, filename, ZIP_MIME_TYPE, INPUT_VISUAL) {
       // The archive rejects a decreasing time, and the wall clock can step back.
       val times = entries.map { it.timestamp }.runningReduce { latest, time -> maxOf(latest, time) }
-      packVisualFrames(entries.zip(times) { entry, time -> VisualFrame(entry.data, time) })
+      val packed =
+        packVisualFrames(entries.zip(times) { entry, time -> VisualFrame(entry.data, time) })
+      ArtifactPayload(packed.archive, packed.metadata)
     }
   }
 
+  /** The bytes of one recording and the custom metadata to save with them. */
+  private class ArtifactPayload(
+    val data: ByteArray,
+    val customMetadata: Map<String, Any?> = emptyMap(),
+  )
+
   /**
-   * Saves the bytes [build] returns as [filename] and returns an event referencing them, authored
+   * Saves the payload [build] returns as [filename] and returns an event referencing it, authored
    * and timed as the [first] entry. A failed save, or a failed [build], is logged and dropped.
    */
   private suspend fun writeArtifact(
@@ -330,16 +338,19 @@ internal class AudioCacheManager(
     filename: String,
     mimeType: String,
     kind: String,
-    build: () -> ByteArray,
+    build: () -> ArtifactPayload,
   ): Event? {
     val artifactService = context.artifactService ?: return null
     val revision =
       try {
-        artifactService.saveArtifact(
-          context.session.key,
-          filename,
-          Part(inlineData = Blob(mimeType = mimeType, data = build())),
-        )
+        val payload = build()
+        val part = Part(inlineData = Blob(mimeType = mimeType, data = payload.data))
+        // Without metadata, a wrapper overriding only the three-argument save still sees it.
+        if (payload.customMetadata.isEmpty()) {
+          artifactService.saveArtifact(context.session.key, filename, part)
+        } else {
+          artifactService.saveArtifact(context.session.key, filename, part, payload.customMetadata)
+        }
       } catch (e: CancellationException) {
         // Rethrow coroutine cancellation so catching Exception below does not swallow it.
         throw e

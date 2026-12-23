@@ -33,6 +33,16 @@ import kotlinx.serialization.json.decodeFromJsonElement
  * Reads a body the endpoint requires, answering `422` itself and returning `null` when the body
  * parses but does not fit [T], so a caller must stop on `null` rather than carry on.
  *
+ * @throws BadRequestException if the body is missing, or is not JSON the server can take; Ktor
+ *   answers `400`
+ */
+internal suspend inline fun <reified T : Any> ApplicationCall.receiveRequiredBodyOrRespond(): T? =
+  decodeBodyOrRespond<T>(receiveRequiredJson())
+
+/**
+ * Reads a body the endpoint requires as JSON, for a route that decodes it into one of several
+ * types.
+ *
  * The receive has to be nullable: content negotiation reports an empty body as no body only for a
  * nullable type, and a non-nullable one leaves the body untransformed, which the engine answers
  * with `415`.
@@ -40,22 +50,31 @@ import kotlinx.serialization.json.decodeFromJsonElement
  * @throws BadRequestException if the body is missing, or is not JSON the server can take; Ktor
  *   answers `400`
  */
-@OptIn(FrameworkInternalApi::class)
-internal suspend inline fun <reified T : Any> ApplicationCall.receiveRequiredBodyOrRespond(): T? {
+internal suspend fun ApplicationCall.receiveRequiredJson(): JsonElement {
   // Read, not parsed: parsing a malformed type throws here, outside the catch, and logs its value.
   val framesNoBody =
     request.header(HttpHeaders.TransferEncoding) == null && (request.contentLength() ?: 0L) == 0L
   if (request.header(HttpHeaders.ContentType).isNullOrBlank() && framesNoBody) {
     throw BadRequestException("Missing request body")
   }
-  val json =
-    try {
-      receiveNullable<JsonElement?>()
-    } catch (cause: BadRequestException) {
-      // Ktor's message quotes the input it rejected, and the engine logs it with the cause, so
-      // only the underlying failure's type survives - enough to tell a parse error from a fault.
-      throw BadRequestException("Unreadable request: ${cause.cause?.let { it::class.simpleName }}")
-    } ?: throw BadRequestException("Missing request body")
+  return try {
+    receiveNullable<JsonElement?>()
+  } catch (cause: BadRequestException) {
+    // Ktor's message quotes the input it rejected, and the engine logs it with the cause, so
+    // only the underlying failure's type survives - enough to tell a parse error from a fault.
+    throw BadRequestException("Unreadable request: ${cause.cause?.let { it::class.simpleName }}")
+  } ?: throw BadRequestException("Missing request body")
+}
+
+/**
+ * Decodes [json] into [T]. Answers `422` itself and returns `null` when the body does not fit.
+ *
+ * @throws BadRequestException if [json] nests too deeply to decode; Ktor answers `400`
+ */
+@OptIn(FrameworkInternalApi::class)
+internal suspend inline fun <reified T : Any> ApplicationCall.decodeBodyOrRespond(
+  json: JsonElement
+): T? {
   val body =
     try {
       adkJson.decodeFromJsonElement<T>(json)

@@ -19,17 +19,21 @@ package com.google.adk.kt.webserver.routes
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.ArtifactVersion
+import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.webserver.captureStandardError
+import com.google.adk.kt.webserver.jsonBody
 import com.google.common.truth.Truth.assertThat
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -39,12 +43,15 @@ import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
+import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import kotlin.time.Instant
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.double
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Test
@@ -684,7 +691,271 @@ class ArtifactRoutesTest {
     assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
   }
 
+  // Save routes, request shape: `{filename, artifact, customMetadata?}` answered with the version.
+
+  @Test
+  fun saveArtifact_withRequestBody_savesCustomMetadataAndReturnsVersion() = testApplication {
+    val service = InMemoryArtifactService()
+
+    val response =
+      postArtifact(
+        service,
+        """{"filename":"greeting.txt","artifact":{"text":"hello"},""" +
+          """"customMetadata":{"stage":"draft","count":2,"note":null}}""",
+      )
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    val body = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+    assertThat(body["version"]?.jsonPrimitive?.int).isEqualTo(0)
+    assertThat(body["customMetadata"])
+      .isEqualTo(Json.parseToJsonElement("""{"stage":"draft","count":2,"note":null}"""))
+    assertThat(body["canonicalUri"]?.jsonPrimitive?.content).isNotEmpty()
+    assertThat(body["createTime"]?.jsonPrimitive?.double).isGreaterThan(0.0)
+    assertThat(service.loadArtifact(SESSION_KEY, "greeting.txt")?.text).isEqualTo("hello")
+    assertThat(service.getArtifactVersion(SESSION_KEY, "greeting.txt")?.customMetadata)
+      .isEqualTo(mapOf("stage" to "draft", "count" to 2L, "note" to null))
+  }
+
+  @Test
+  fun saveArtifact_withSnakeCaseCustomMetadata_savesIt() = testApplication {
+    val service = InMemoryArtifactService()
+
+    val response =
+      postArtifact(
+        service,
+        """{"filename":"a.txt","artifact":{"text":"x"},"custom_metadata":{"stage":"draft"}}""",
+      )
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(service.getArtifactVersion(SESSION_KEY, "a.txt")?.customMetadata)
+      .isEqualTo(mapOf("stage" to "draft"))
+  }
+
+  @Test
+  fun saveArtifact_withRequestBodyWithoutCustomMetadata_callsThreeArgumentSave() = testApplication {
+    // A wrapper overriding only the three-argument save must still see saves without metadata.
+    val delegate = InMemoryArtifactService()
+    val savedNames = mutableListOf<String>()
+    val service =
+      object : ArtifactService by delegate {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int {
+          savedNames += filename
+          return delegate.saveArtifact(sessionKey, filename, artifact)
+        }
+      }
+
+    val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+    val emptyMetadataResponse =
+      postArtifactBody("""{"filename":"b.txt","artifact":{"text":"y"},"customMetadata":{}}""")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(emptyMetadataResponse.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(savedNames).containsExactly("a.txt", "b.txt").inOrder()
+    val body = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+    assertThat(body["customMetadata"]).isEqualTo(Json.parseToJsonElement("{}"))
+  }
+
+  @Test
+  fun saveArtifact_withRequestBodyReferencingAFile_savesTheReference() = testApplication {
+    val service = InMemoryArtifactService()
+
+    val response =
+      postArtifact(
+        service,
+        """{"filename":"reference.txt","artifact":""" +
+          """{"fileData":{"fileUri":"gs://bucket/target.txt","mimeType":"text/plain"}}}""",
+      )
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(service.loadArtifact(SESSION_KEY, "reference.txt")?.fileData?.fileUri)
+      .isEqualTo("gs://bucket/target.txt")
+  }
+
+  @Test
+  fun saveArtifact_bareNamedPartWithOneStrayRequestKey_stillSavesThePart() = testApplication {
+    val service = InMemoryArtifactService()
+
+    val response =
+      postArtifact(
+        service,
+        """{"inlineData":{"displayName":"x.png","data":"AQI="},"filename":"x"}""",
+      )
+    val strayArtifactResponse =
+      postArtifactBody("""{"inlineData":{"displayName":"y.png","data":"AQI="},"artifact":"y"}""")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(strayArtifactResponse.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(adkJson.decodeFromString<Part>(response.bodyAsText()).inlineData?.displayName)
+      .isEqualTo("x.png")
+    assertThat(service.listArtifactKeys(SESSION_KEY)).containsExactly("x.png", "y.png")
+  }
+
+  @Test
+  fun saveArtifact_withMalformedRequestBody_returnsUnprocessableEntity() = testApplication {
+    val service = InMemoryArtifactService()
+
+    val response =
+      postArtifact(
+        service,
+        """{"filename":"a.txt","artifact":{"text":"x"},"customMetadata":"not an object"}""",
+      )
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+    assertThat(service.listArtifactKeys(SESSION_KEY)).isEmpty()
+  }
+
+  @Test
+  fun saveArtifact_withRequestBodyMissingArtifact_returnsUnprocessableEntity() = testApplication {
+    val service = InMemoryArtifactService()
+
+    val response = postArtifact(service, """{"filename":"a.txt"}""")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+    assertThat(service.listArtifactKeys(SESSION_KEY)).isEmpty()
+  }
+
+  @Test
+  fun saveArtifact_withRequestBodyRejectedByService_returnsBadRequestWithoutItsMessage() =
+    testApplication {
+      val service =
+        object : ArtifactService by FakeArtifactService() {
+          override suspend fun saveArtifact(
+            sessionKey: SessionKey,
+            filename: String,
+            artifact: Part,
+          ): Int = throw IllegalArgumentException("Invalid filename a.txt")
+        }
+
+      val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.BadRequest)
+      assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Invalid artifact"}""")
+    }
+
+  @Test
+  fun saveArtifact_withRequestBodyOtherServiceFailure_answersAFixedErrorAndLogsOnlyItsType() {
+    val service =
+      object : ArtifactService by FakeArtifactService() {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int = throw IllegalStateException(STORE_DETAILS)
+      }
+
+    val log = captureStandardError {
+      testApplication {
+        val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+
+        assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+        assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Failed to save artifact"}""")
+      }
+    }
+
+    assertThat(log).contains("Saving an artifact failed: IllegalStateException")
+    assertThat(log).doesNotContain(STORE_DETAILS)
+  }
+
+  @Test
+  fun saveArtifact_withRequestBodyStoredDataFailsToEncode_returnsInternalServerError() =
+    testApplication {
+      // SerializationException is an IllegalArgumentException, but not the caller's mistake.
+      val service =
+        object : ArtifactService by FakeArtifactService() {
+          override suspend fun saveArtifact(
+            sessionKey: SessionKey,
+            filename: String,
+            artifact: Part,
+          ): Int = throw SerializationException("sidecar failed")
+        }
+
+      val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+      assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Failed to save artifact"}""")
+    }
+
+  @Test
+  fun saveArtifact_withRequestBodyServiceWithoutMetadata_returnsNotImplementedButKeepsTheSave() =
+    testApplication {
+      val service =
+        object : ArtifactService by InMemoryArtifactService() {
+          override suspend fun getArtifactVersion(
+            sessionKey: SessionKey,
+            filename: String,
+            version: Int?,
+          ): ArtifactVersion? = throw UnsupportedOperationException()
+        }
+
+      val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.NotImplemented)
+      assertThat(response.bodyAsText())
+        .isEqualTo("""{"detail":"Artifact version metadata is not supported"}""")
+      assertThat(service.loadArtifact(SESSION_KEY, "a.txt")?.text).isEqualTo("x")
+    }
+
+  @Test
+  fun saveArtifact_withRequestBody_answersWithTheVersionTheServiceSaved() = testApplication {
+    val requestedVersions = mutableListOf<Int?>()
+    val service =
+      object :
+        ArtifactService by FakeArtifactService(
+          onGetArtifactVersion = { _, _, version ->
+            requestedVersions += version
+            BARE_VERSION.copy(version = 7)
+          }
+        ) {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int = 7
+      }
+
+    val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+
+    assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+    assertThat(requestedVersions).containsExactly(7)
+    val body = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+    assertThat(body["version"]?.jsonPrimitive?.int).isEqualTo(7)
+  }
+
+  @Test
+  fun saveArtifact_withRequestBodyAndNoSavedVersionMetadata_returnsInternalServerError() =
+    testApplication {
+      val service = FakeArtifactService(onGetArtifactVersion = { _, _, _ -> null })
+
+      val response = postArtifact(service, """{"filename":"a.txt","artifact":{"text":"x"}}""")
+
+      assertThat(response.status).isEqualTo(HttpStatusCode.InternalServerError)
+      assertThat(response.bodyAsText()).isEqualTo("""{"detail":"Artifact metadata unavailable"}""")
+    }
+
+  private suspend fun ApplicationTestBuilder.postArtifact(
+    service: ArtifactService,
+    body: String,
+  ): HttpResponse {
+    application {
+      install(ContentNegotiation) { json(adkJson) }
+      routing { artifactRoutes(service) }
+    }
+    return postArtifactBody(body)
+  }
+
+  private suspend fun ApplicationTestBuilder.postArtifactBody(body: String): HttpResponse =
+    client.post(ARTIFACTS_PATH) { jsonBody(body) }
+
   private companion object {
+    const val ARTIFACTS_PATH = "/apps/testApp/users/testUser/sessions/testSession/artifacts"
+    val SESSION_KEY = SessionKey("testApp", "testUser", "testSession")
+    // Stands in for a backend message naming the user's file, which must not reach the log.
+    const val STORE_DETAILS = "users/testUser/sessions/testSession/artifacts/a.txt"
+
     const val VERSIONS_PATH =
       "/apps/testApp/users/testUser/sessions/testSession/artifacts/report.txt/versions"
 
