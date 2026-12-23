@@ -2066,8 +2066,8 @@ internal class LlmAgentTurn(
     val cascade = cascadeConnection
     // Ready at once unless the user is speaking; the receiver may read it before the gate is set.
     if (cascade == null || !cascade.speechPending) handover.speechEnd.complete(Unit)
-    // A background handover waits for a reply being spoken; a model-made one follows its reply.
-    val awaitsReply = handover.inBackground && if (cascade != null) cascade.speaks else replying
+    // Only a background handover waits for a reply in progress, which CascadeLive detects itself.
+    val awaitsReply = handover.inBackground && (cascade != null || replying)
     // Other connections end a reply on the connection itself; only CascadeLive queues an end.
     if (!awaitsReply || cascade == null) handover.replyEndQueued.complete(Unit)
     if (!awaitsReply) handover.replyEnd.complete(Unit)

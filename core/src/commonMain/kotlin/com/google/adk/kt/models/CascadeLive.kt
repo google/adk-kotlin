@@ -45,9 +45,11 @@ import kotlinx.coroutines.flow.Flow
  * @param stt Turns the user's audio into text; when [tts] is set, the start of speech interrupts an
  *   in-progress reply.
  * @param tts Converts the model's text to audio. With `null`, the agent listens without speaking:
- *   replies reach the client and session only as output transcriptions, nothing interrupts a reply,
- *   and an utterance finished during a reply is stored after the reply, though a turn typed in the
- *   meantime is stored before that utterance.
+ *   replies reach the client and session only as output transcriptions, and an utterance finished
+ *   during a reply is stored after the reply, though a turn typed in the meantime is stored before
+ *   that utterance. Speech and interrupting function responses never cut a reply off; a transfer or
+ *   task completion from a background tool waits up to 5 seconds for a reply in progress and the
+ *   user's utterance, then cuts off a reply still streaming, keeping its text.
  */
 @ExperimentalCascadeLiveApi
 class CascadeLive(

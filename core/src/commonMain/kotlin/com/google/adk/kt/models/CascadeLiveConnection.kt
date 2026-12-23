@@ -67,14 +67,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * The [LiveConnection] of a [CascadeLive] model: [stt] recognizes the user's turns, [model] answers
  * each with a streamed request over the conversation so far, and [tts], if set, speaks the answer;
- * without it, the answer's text counts as spoken as it streams, and nothing interrupts a turn.
+ * without it, the answer's text counts as spoken as it streams, and only a reply that outlasts a
+ * background handover's wait is cut off.
  *
  * The conversation records the model's text only once spoken, and on an interruption only the part
- * the user heard. Each turn's responses end with turn-complete, with two exceptions: a turn ending
- * in calls that are not all non-blocking omits it and resumes when responses to its calls arrive
- * through [sendContent] (unless a handover follows); and a turn cut off by the user, or cut off
- * while speaking by a function response or a handover, ends with `interrupted` (a turn cut off
- * before it speaks by a function response or a handover ends with neither).
+ * the user heard, or without a TTS the text streamed so far. Each turn's responses end with
+ * turn-complete, with two exceptions: a turn ending in calls that are not all non-blocking omits it
+ * and resumes when responses to its calls arrive through [sendContent] (unless a handover follows);
+ * and a turn cut off by the user, or cut off while speaking by a function response or a handover,
+ * ends with `interrupted` (a turn cut off before it speaks by a function response or a handover
+ * ends with neither).
  */
 @OptIn(ExperimentalAtomicApi::class)
 internal class CascadeLiveConnection(
@@ -331,8 +333,9 @@ internal class CascadeLiveConnection(
 
   /**
    * Lets [speaking], the turn speaking at a handover if any, finish and then the user's utterance
-   * in progress end, both within [SPOKEN_REPLY_WAIT_TIMEOUT]. At the bound, a reply still being
-   * spoken is cut off like a barge-in. Then queues [replyEndMarker] behind every earlier response.
+   * in progress end, both within [SPOKEN_REPLY_WAIT_TIMEOUT]. At the bound, a reply still in
+   * progress is cut off by [cutSpokenTurn]. Then queues [replyEndMarker] behind every earlier
+   * response.
    */
   private suspend fun finishSpokenReply(speaking: Job?) {
     // Coroutine time bounds the whole wait; the inner noise bound reads [now] and [sleep].
@@ -368,10 +371,6 @@ internal class CascadeLiveConnection(
    * unless the user is mid-utterance.
    */
   private fun lastSpeech(): Duration? = lastSpeechAt?.let { if (clientActivityOpen) now() else it }
-
-  /** Whether this connection speaks its turns; without a TTS no reply outlasts a handover. */
-  internal val speaks: Boolean
-    get() = tts != null
 
   /** Whether [response] follows the last response of the reply a handover let finish. */
   internal fun endsSpokenReply(response: LlmResponse): Boolean = response === replyEndMarker
@@ -639,11 +638,15 @@ internal class CascadeLiveConnection(
     }
   }
 
-  /** Cuts off the speaking turn, keeping only what the user heard, and reports `interrupted`. */
+  /**
+   * Cuts off the speaking turn, keeping only what the user heard, or all its text so far without a
+   * TTS, then emits any speech held during it and reports `interrupted`.
+   */
   private fun cutSpokenTurn() {
     turn?.cancel()
     state = TurnState.LISTENING
-    val unused = recordSpoken(heardOnly = true)
+    val unused = recordSpoken(heardOnly = tts != null)
+    releaseHeldSpeech()
     respond(LlmResponse(interrupted = true))
   }
 
@@ -1065,6 +1068,8 @@ internal class CascadeLiveConnection(
         )
       }
       is TtsEvent.SpokenOutput -> {
+        // Without a TTS the streamed text is the reply, so a background handover lets it finish.
+        if (tts == null) state = TurnState.AGENT_SPEAKING
         // A sentence's audio precedes its text, so it spans [sentenceStartMs, turnAudioMs).
         spokenMarks += SpokenMark(sentenceStartMs, event.text)
         sentenceStartMs = turnAudioMs
@@ -1092,9 +1097,9 @@ internal class CascadeLiveConnection(
 
   /**
    * Records the turn's spoken text in the conversation, at most once per turn and before input that
-   * came during the turn, and emits it as the turn's final output transcription. On an interruption
-   * ([heardOnly]) it keeps only the sentences and whole words whose audio had played by now.
-   * Returns whether it recorded any text.
+   * came during the turn, and emits it as the turn's final output transcription. With [heardOnly],
+   * as on an interruption with a TTS, it keeps only the sentences and whole words whose audio had
+   * played by now. Returns whether it recorded any text.
    */
   private fun recordSpoken(heardOnly: Boolean): Boolean {
     val start = playbackStart
@@ -1490,7 +1495,8 @@ internal val SPEECH_WAIT_TIMEOUT = 5.seconds
 /**
  * Maximum duration a background handover waits for the reply being spoken, and on a
  * [CascadeLiveConnection] for the user's utterance in progress; a reply still being spoken is then
- * cut off, and the user keeps what they heard.
+ * cut off, keeping what the user heard, or on a [CascadeLiveConnection] without a TTS the text
+ * streamed so far.
  */
 internal val SPOKEN_REPLY_WAIT_TIMEOUT = 5.seconds
 

@@ -44,6 +44,7 @@ import com.google.adk.kt.models.TextToSpeech
 import com.google.adk.kt.models.audio
 import com.google.adk.kt.models.call
 import com.google.adk.kt.models.modelText
+import com.google.adk.kt.models.settle
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
@@ -964,29 +965,111 @@ class LlmAgentLiveTransferTest {
 
   @Test
   fun runLive_cascadeBackgroundTransferWhileTheReplyOutlastsTheBound_cutsTheReplyFirst() {
-    runTest {
-      val run = transferWhileTheReplyOutlastsTheBound()
+    // 5 of the reply's 15 seconds had played, which covers "Rain" but not "Rain on".
+    runTest { assertTheReplyIsCutAtTheBound(listenOnly = false, reply = "Rain") }
+  }
 
-      // 5 of the reply's 15 seconds had played, which covers "Rain" but not "Rain on".
-      val replyAt =
-        run.events.indexOfFirst {
-          it.author == "router" &&
-            it.outputTranscription?.finished == true &&
-            it.outputTranscription.text == "Rain"
+  @Test
+  fun runLive_cascadeListenOnlyTransferWhileTheReplyOutlastsTheBound_keepsItsStreamedText() {
+    runTest { assertTheReplyIsCutAtTheBound(listenOnly = true, reply = "Rain ") }
+  }
+
+  @Test
+  fun runLive_cascadeListenOnlyTransferDuringAnOpenActivityWithNoReply_waitsForTheActivityToEnd() {
+    runTest {
+      val (child, _) = talkingChild("weather_agent")
+      val release = CompletableDeferred<Unit>()
+      val route =
+        nonBlockingTool("route", transferTo = "weather_agent") {
+          release.await()
+          "routed"
         }
-      val interruptedAt = run.events.indexOfFirst { it.author == "router" && it.interrupted }
-      val childAt = run.events.indexOfFirst { it.author == "weather_agent" }
-      assertThat(replyAt).isAtLeast(0)
-      assertThat(interruptedAt).isGreaterThan(replyAt)
-      assertThat(childAt).isGreaterThan(interruptedAt)
-      assertThat(run.childAt - run.transferredAt)
-        .isAtLeast(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
-      val stored = run.runner.storedEvents()
-      val storedReplyAt = stored.indexOfFirst { it.outputTranscription?.text == "Rain" }
-      assertThat(storedReplyAt)
-        .isGreaterThan(stored.indexOfFirst { it.functionResponses().isNotEmpty() })
-      assertThat(storedReplyAt).isLessThan(stored.indexOfFirst { it.author == "weather_agent" })
+      val parentModel =
+        speechCascade(
+          listOf(listOf(call("route", emptyMap(), id = "r1"))),
+          tts = null,
+          gated = false,
+          now = { testScheduler.currentTime.milliseconds },
+        )
+      val parent =
+        LlmAgent(
+          name = "router",
+          model = parentModel,
+          subAgents = listOf(child),
+          tools = listOf(route),
+        )
+      val runner = InMemoryRunner(agent = parent)
+      val queue = LiveRequestQueue()
+      queue.sendRealtime(audio("hello"))
+      var opened = false
+      var transferredAt: Long? = null
+      var activityEndedAt: Long? = null
+      var childAt: Long? = null
+      val activityEndDelay = SPOKEN_REPLY_WAIT_TIMEOUT / 2
+
+      val unused =
+        withTimeout(1.minutes) {
+          runner
+            .runLive("u", "s", queue)
+            .onEach { event ->
+              if (!opened && event.functionCalls().any { it.name == "route" }) {
+                opened = true
+                queue.sendActivityStart()
+                // Let ActivityStart reach CascadeLiveConnection before the transfer fires.
+                launch {
+                  delay(50.milliseconds)
+                  parentModel.connections.single().settle()
+                  release.complete(Unit)
+                }
+              }
+              if (event.actions.transferToAgent != null && transferredAt == null) {
+                transferredAt = testScheduler.currentTime
+                launch {
+                  delay(activityEndDelay)
+                  activityEndedAt = testScheduler.currentTime
+                  queue.sendActivityEnd()
+                }
+              }
+              if (event.author == "weather_agent" && childAt == null) {
+                childAt = testScheduler.currentTime
+              }
+            }
+            .toList()
+        }
+
+      assertThat(transferredAt).isNotNull()
+      assertThat(activityEndedAt).isNotNull()
+      assertThat(childAt).isAtLeast(activityEndedAt!!)
+      assertThat(childAt!! - transferredAt!!)
+        .isLessThan(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
     }
+  }
+
+  /**
+   * Asserts that a router whose reply outlasts the bound, without a TTS if [listenOnly], is cut
+   * once the bound passes, keeping [reply] before the child.
+   */
+  private suspend fun TestScope.assertTheReplyIsCutAtTheBound(listenOnly: Boolean, reply: String) {
+    val run = transferWhileTheReplyOutlastsTheBound(listenOnly)
+
+    val replyAt =
+      run.events.indexOfFirst {
+        it.author == "router" &&
+          it.outputTranscription?.finished == true &&
+          it.outputTranscription.text == reply
+      }
+    val interruptedAt = run.events.indexOfFirst { it.author == "router" && it.interrupted }
+    val childAt = run.events.indexOfFirst { it.author == "weather_agent" }
+    assertThat(replyAt).isAtLeast(0)
+    assertThat(interruptedAt).isGreaterThan(replyAt)
+    assertThat(childAt).isGreaterThan(interruptedAt)
+    assertThat(run.childAt - run.transferredAt)
+      .isAtLeast(SPOKEN_REPLY_WAIT_TIMEOUT.inWholeMilliseconds)
+    val stored = run.runner.storedEvents()
+    val storedReplyAt = stored.indexOfFirst { it.outputTranscription?.text == reply }
+    assertThat(storedReplyAt)
+      .isGreaterThan(stored.indexOfFirst { it.functionResponses().isNotEmpty() })
+    assertThat(storedReplyAt).isLessThan(stored.indexOfFirst { it.author == "weather_agent" })
   }
 
   @Test
@@ -1016,11 +1099,12 @@ class LlmAgentLiveTransferTest {
 
   /**
    * Runs a CascadeLive `router` whose `route` tool transfers to `weather_agent` and returns while
-   * the router speaks a reply with 15 seconds of audio that never finishes. Runs [afterTransfer]
-   * once the transfer arrives.
+   * the router replies and then never finishes: "Rain on both." as 15 seconds of audio, or, if
+   * [listenOnly], "Rain " as text alone. Runs [afterTransfer] once the transfer arrives.
    */
   private suspend fun TestScope.transferWhileTheReplyOutlastsTheBound(
-    afterTransfer: suspend (LiveRequestQueue) -> Unit = {}
+    listenOnly: Boolean = false,
+    afterTransfer: suspend (LiveRequestQueue) -> Unit = {},
   ): OutlastingReplyRun {
     val (child, _) = talkingChild("weather_agent")
     val tts = SingleWordGatedTts(audio = SPOKEN_REPLY_WAIT_TIMEOUT * 3)
@@ -1030,13 +1114,15 @@ class LlmAgentLiveTransferTest {
         releaseRoute.await()
         "routed"
       }
+    val reply = if (listenOnly) modelText("Rain ", partial = true) else modelText("Rain on both.")
     val parentModel =
       speechCascade(
-        listOf(listOf(call("route", emptyMap(), id = "r1")), listOf(modelText("Rain on both."))),
-        tts = tts,
+        listOf(listOf(call("route", emptyMap(), id = "r1")), listOf(reply)),
+        tts = tts.takeUnless { listenOnly },
         gated = false,
         // Playback time is virtual too, so the cut finds exactly the bound's worth played.
         now = { testScheduler.currentTime.milliseconds },
+        holdsTheLastTurnOpen = listenOnly,
       )
     val parent =
       LlmAgent(
@@ -1060,11 +1146,15 @@ class LlmAgentLiveTransferTest {
             sentFollowUp = true
             queue.sendRealtime(audio("and tomorrow"))
             // The route returns while the reply, which never finishes, is being spoken.
-            launch {
-              tts.speaking.await()
-              releaseRoute.complete(Unit)
+            if (!listenOnly) {
+              launch {
+                tts.speaking.await()
+                releaseRoute.complete(Unit)
+              }
             }
           }
+          // Without a TTS, the route returns once the reply's first words reach the caller.
+          if (listenOnly && event.outputTranscription?.text == "Rain ") releaseRoute.complete(Unit)
           if (event.actions.transferToAgent != null && transferredAt == null) {
             transferredAt = testScheduler.currentTime
             launch { afterTransfer(queue) }
@@ -1273,13 +1363,14 @@ class LlmAgentLiveTransferTest {
    * A [CascadeLive] whose speech-to-text emits each audio chunk's text as a transcript (partial
    * when the text ends with "...") and whose model runs [turns] with [tts]. When [gated] is true,
    * each turn starts only after the first partial transcript so that the model's output follows the
-   * user's unfinished speech.
+   * user's unfinished speech. With [holdsTheLastTurnOpen], the last turn never ends on its own.
    */
   private fun speechCascade(
     turns: List<List<LlmResponse>>,
-    tts: TextToSpeech = FakeTts(),
+    tts: TextToSpeech? = FakeTts(),
     gated: Boolean = true,
     now: (() -> Duration)? = null,
+    holdsTheLastTurnOpen: Boolean = false,
     onConnect: (connections: Int) -> Unit = {},
   ): CascadeCapture {
     val partialSent = CompletableDeferred<Unit>()
@@ -1289,6 +1380,7 @@ class LlmAgentLiveTransferTest {
         override fun generateContent(request: LlmRequest, stream: Boolean) = flow {
           if (gated) partialSent.await()
           emitAll(reasoner.generateContent(request, stream))
+          if (holdsTheLastTurnOpen && reasoner.requests.size == turns.size) awaitCancellation()
         }
       }
     val stt = SpeechToText { audio ->
