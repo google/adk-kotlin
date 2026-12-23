@@ -46,12 +46,14 @@ private const val FUNCTION_RESPONSE_PREFIX = "```tool_outputs\n"
 private const val FUNCTION_SUFFIX = "\n```\n"
 
 /**
- * Renders [examples] as the few-shot block for a system instruction, in the layout of ADK Python.
- * Call arguments other than strings, and function responses, are one-line JSON. Function calls and
- * responses go in plain fences for Gemini models and when [model] is null, and in `tool_code` and
- * `tool_outputs` fences for other models.
+ * Renders [examples] as the few-shot block for a system instruction, in the layout of ADK Python,
+ * or as an empty string when there are none. Call arguments other than strings, and function
+ * responses, are one-line JSON. Function calls and responses go in plain fences for Gemini models
+ * and when [model] is null, and in `tool_code` and `tool_outputs` fences for other models.
  */
 internal fun convertExamplesToText(examples: List<Example>, model: String?): String {
+  // An empty block makes some models read the conversation that follows it as examples.
+  if (examples.isEmpty()) return ""
   // A loose match, so vendor-hosted ids such as `google.gemini-2.5-flash` count as Gemini.
   val isGemini = model == null || "gemini-" in model
   val callPrefix = if (isGemini) FUNCTION_PREFIX else FUNCTION_CALL_PREFIX
