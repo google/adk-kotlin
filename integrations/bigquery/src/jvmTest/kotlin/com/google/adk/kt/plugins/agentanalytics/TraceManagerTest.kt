@@ -17,6 +17,7 @@
 package com.google.adk.kt.plugins.agentanalytics
 
 import com.google.adk.kt.agents.CallbackContext
+import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testToolContext
@@ -25,6 +26,7 @@ import io.opentelemetry.api.trace.SpanContext
 import io.opentelemetry.api.trace.TraceFlags
 import io.opentelemetry.api.trace.TraceId
 import io.opentelemetry.api.trace.TraceState
+import java.lang.ref.WeakReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,6 +36,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -187,6 +190,155 @@ class TraceManagerTest {
 
     assertEquals(invocationSpan, unwound?.spanId)
     assertNull(traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun pushAgentSpan_nestsUnderAnEnclosingAgentOfTheSameName() {
+    traceManager.ensureInvocationSpan(context)
+    // A context of the run for an inner run of the same agent, as a recursive agent has.
+    val inner = context.copy()
+    val outerSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+
+    val innerSpan = traceManager.pushAgentSpan(inner, "agent:root_agent")
+
+    assertEquals(
+      TraceManager.SpanIds(innerSpan, outerSpan),
+      traceManager.getCurrentSpanAndParent(inner),
+    )
+  }
+
+  @Test
+  fun unwindAgentSpan_popsTheSpanOfItsContextAndTheSpansLeftAboveIt() {
+    traceManager.ensureInvocationSpan(context)
+    val invocationSpan = traceManager.getCurrentSpanId(context)
+    val agentSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val unusedLlmSpan = traceManager.pushSpan(context, "llm_request")
+    val unusedToolSpan = traceManager.pushSpanRecord(context, "tool", "call-1")
+
+    val unwound = traceManager.unwindAgentSpan(context, "agent:root_agent", requireOwned = true)
+
+    assertEquals(agentSpan, unwound?.spanId)
+    assertEquals(invocationSpan, unwound?.parentSpanId)
+    assertEquals(invocationSpan, traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun unwindAgentSpan_innerAgentOfTheSameName_popsItsOwnSpanAndLeavesTheOuterOne() {
+    traceManager.ensureInvocationSpan(context)
+    val inner = context.copy()
+    val outerSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val innerSpan = traceManager.pushAgentSpan(inner, "agent:root_agent")
+    val unusedToolSpan = traceManager.pushSpanRecord(inner, "tool", "call-1")
+
+    val unwound = traceManager.unwindAgentSpan(inner, "agent:root_agent", requireOwned = true)
+
+    assertEquals(innerSpan, unwound?.spanId)
+    assertEquals(outerSpan, unwound?.parentSpanId)
+    assertEquals(outerSpan, traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun unwindAgentSpan_requireOwnedOnAContextThatPushedNone_popsNothing() {
+    traceManager.ensureInvocationSpan(context)
+    val agentSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val toolSpan = traceManager.pushSpanRecord(context, "tool", "call-1")
+    // An inner run of the same agent, whose span a failing earlier callback never let it push.
+    val inner = context.copy()
+
+    val unwound = traceManager.unwindAgentSpan(inner, "agent:root_agent", requireOwned = true)
+
+    assertNull(unwound)
+    assertEquals(
+      TraceManager.SpanIds(toolSpan.spanId, agentSpan),
+      traceManager.getCurrentSpanAndParent(context),
+    )
+  }
+
+  @Test
+  fun unwindAgentSpan_requireOwnedOnAContextWhoseSpanWasPopped_popsNothing() {
+    traceManager.ensureInvocationSpan(context)
+    val inner = context.copy()
+    val outerSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val innerSpan = traceManager.pushAgentSpan(inner, "agent:root_agent")
+    // The inner run's span is closed, and then a later callback for that run fails.
+    assertEquals(innerSpan, traceManager.unwindAgentSpan(inner, "agent:root_agent")?.spanId)
+
+    val unwound = traceManager.unwindAgentSpan(inner, "agent:root_agent", requireOwned = true)
+
+    assertNull(unwound)
+    assertEquals(outerSpan, traceManager.getCurrentSpanId(context))
+    val outer = traceManager.unwindAgentSpan(context, "agent:root_agent", requireOwned = true)
+    assertEquals(outerSpan, outer?.spanId)
+  }
+
+  @Test
+  fun unwindAgentSpan_onAContextThatPushedNone_unwindsTheNewestSpanOfTheKind() {
+    traceManager.ensureInvocationSpan(context)
+    val invocationSpan = traceManager.getCurrentSpanId(context)
+    val agentSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val unusedLlmSpan = traceManager.pushSpan(context, "llm_request")
+    // Another context of the run, such as one that a test builds for each callback.
+    val sibling = context.copy()
+
+    val unwound = traceManager.unwindAgentSpan(sibling, "agent:root_agent")
+
+    assertEquals(agentSpan, unwound?.spanId)
+    assertEquals(invocationSpan, traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun unwindAgentSpan_ofASpanUnwoundWithAnEnclosingOne_returnsNullAndPopsNothing() {
+    traceManager.ensureInvocationSpan(context)
+    val inner = context.copy()
+    val outerSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val innerSpan = traceManager.pushAgentSpan(inner, "agent:root_agent")
+    // Unwinding by kind, as for a context that pushed no span, takes the newest: the inner one.
+    assertEquals(innerSpan, traceManager.unwindSpan(context, "agent:root_agent")?.spanId)
+
+    val unwound = traceManager.unwindAgentSpan(inner, "agent:root_agent")
+
+    assertNull(unwound)
+    assertEquals(outerSpan, traceManager.getCurrentSpanId(context))
+  }
+
+  @Test
+  fun pushAgentSpan_ofAContextDroppedWithItsSpanOpen_keepsNoReferenceToIt() {
+    traceManager.ensureInvocationSpan(context)
+    val outerSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val inner = pushAgentSpanOfADroppedCopy("agent:root_agent")
+    // The enclosing agent's close pops the inner span, which its own context never closed.
+    assertEquals(outerSpan, traceManager.unwindAgentSpan(context, "agent:root_agent")?.spanId)
+
+    awaitCollected(inner)
+  }
+
+  @Test
+  fun unwindAgentSpan_onAnotherBranch_leavesTheSpansOfThatBranch() {
+    traceManager.ensureInvocationSpan(context)
+    val parentSpan = traceManager.pushAgentSpan(context, "agent:root_agent")
+    val branchA =
+      testInvocationContext(
+        agent = DummyAgent("a"),
+        invocationId = "inv-1",
+        branch = "root_agent.a",
+      )
+    val branchB =
+      testInvocationContext(
+        agent = DummyAgent("b"),
+        invocationId = "inv-1",
+        branch = "root_agent.b",
+      )
+    val agentA = traceManager.pushAgentSpan(branchA, "agent:a")
+    val agentB = traceManager.pushAgentSpan(branchB, "agent:b")
+
+    val unwound = traceManager.unwindAgentSpan(branchA, "agent:a", requireOwned = true)
+
+    assertEquals(agentA, unwound?.spanId)
+    assertEquals(parentSpan, unwound?.parentSpanId)
+    assertEquals(
+      TraceManager.SpanIds(agentB, parentSpan),
+      traceManager.getCurrentSpanAndParent(branchB),
+    )
   }
 
   @Test
@@ -740,6 +892,22 @@ class TraceManagerTest {
   private fun poppedSpan(kind: String): TraceManager.SpanRecord {
     val unusedSpanId = traceManager.pushSpan(context, kind)
     return assertNotNull(traceManager.popSpanRecord(context, kind))
+  }
+
+  /** Pushes an agent span of [kind] for a copy of [context] that only the result refers to. */
+  private fun pushAgentSpanOfADroppedCopy(kind: String): WeakReference<InvocationContext> {
+    val copy = context.copy()
+    val unusedSpanId = traceManager.pushAgentSpan(copy, kind)
+    return WeakReference(copy)
+  }
+
+  private fun awaitCollected(reference: WeakReference<*>) {
+    val deadline = TimeSource.Monotonic.markNow() + 10.seconds
+    while (reference.get() != null) {
+      assertTrue(deadline.hasNotPassedNow(), "The referent was not garbage collected.")
+      System.gc()
+      Thread.sleep(10)
+    }
   }
 
   private suspend fun eventually(condition: () -> Boolean): Unit =

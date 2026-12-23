@@ -167,7 +167,12 @@ internal class Parser(
     return SanitizedText(truncated, sanitized.any { it.isChanged } || truncated != joined)
   }
 
-  private fun formatContent(content: Content): SanitizedText {
+  /**
+   * Formats the parts of [content] as entries such as `text: '...'` joined by ` | `, or as `None`.
+   *
+   * [SanitizedText.isChanged] reports redaction as well as truncation.
+   */
+  fun formatContent(content: Content): SanitizedText {
     if (content.parts.isEmpty()) return SanitizedText("None", isChanged = false)
     var isChanged = false
     val parts =

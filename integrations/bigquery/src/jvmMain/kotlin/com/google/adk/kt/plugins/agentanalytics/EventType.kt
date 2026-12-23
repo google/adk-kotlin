@@ -17,11 +17,10 @@
 package com.google.adk.kt.plugins.agentanalytics
 
 /**
- * The `event_type` vocabulary written to the BigQuery events table. Python ADK also writes
- * AGENT_ERROR, AGENT_STATE_CHECKPOINT, AGENT_TRANSFER, EVENT_COMPACTION, NODE_ERROR and
- * NODE_OUTPUT, which this plugin does not. The plugin API has no agent-level error hook, so a
- * failure that ends the run is an INVOCATION_ERROR and a model or tool failure is an ERROR status
- * on its own row.
+ * The `event_type` vocabulary written to the BigQuery events table. A failure that escapes an agent
+ * is an AGENT_ERROR, one that ends the run an INVOCATION_ERROR, and a model or tool failure an
+ * ERROR status on its own row. Workflow node events, such as NODE_OUTPUT and NODE_ERROR, are not
+ * written.
  */
 internal object EventType {
 
@@ -33,7 +32,10 @@ internal object EventType {
 
   const val AGENT_STARTING = "AGENT_STARTING"
   const val AGENT_COMPLETED = "AGENT_COMPLETED"
+  const val AGENT_ERROR = "AGENT_ERROR"
   const val AGENT_RESPONSE = "AGENT_RESPONSE"
+  const val AGENT_TRANSFER = "AGENT_TRANSFER"
+  const val AGENT_STATE_CHECKPOINT = "AGENT_STATE_CHECKPOINT"
 
   const val LLM_REQUEST = "LLM_REQUEST"
   const val LLM_RESPONSE = "LLM_RESPONSE"
@@ -45,6 +47,7 @@ internal object EventType {
   const val TOOL_PAUSED = "TOOL_PAUSED"
 
   const val STATE_DELTA = "STATE_DELTA"
+  const val EVENT_COMPACTION = "EVENT_COMPACTION"
   const val A2A_INTERACTION = "A2A_INTERACTION"
 
   const val HITL_CREDENTIAL_REQUEST = "HITL_CREDENTIAL_REQUEST"
