@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.tools
 
+import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.examples.Example
 import com.google.adk.kt.models.LlmRequest
@@ -137,12 +138,13 @@ class ExampleToolTest {
   }
 
   @Test
-  fun processLlmRequest_noExamples_appendsIntroAndEnd(): Unit = runBlocking {
-    val updated =
-      ExampleTool(emptyList())
-        .processLlmRequest(contextWith(userMessage("hi")), LlmRequest(model = DummyModel(GEMINI)))
+  fun processLlmRequest_noExamples_leavesRequestUnchanged(): Unit = runBlocking {
+    val request = LlmRequest(model = DummyModel(GEMINI))
 
-    assertThat(updated.config.systemInstruction?.text()).isEqualTo(INTRO + END)
+    val updated =
+      ExampleTool(emptyList()).processLlmRequest(contextWith(userMessage("hi")), request)
+
+    assertThat(updated).isEqualTo(request)
   }
 
   @Test
@@ -205,6 +207,34 @@ class ExampleToolTest {
     assertThat(instruction).endsWith(EXAMPLES_TEXT)
     assertThat(instruction.split("<EXAMPLES>").size - 1).isEqualTo(2)
     assertThat(requests.first().config.tools).isNull()
+  }
+
+  @Test
+  fun runAsync_agentWithEmptyExampleTool_sendsTheSameInstructionAsWithoutIt(): Unit = runBlocking {
+    val withTool = firstSystemInstruction(tools = listOf(ExampleTool(emptyList())))
+    val withoutTool = firstSystemInstruction(tools = emptyList())
+
+    assertThat(withTool).isEqualTo(withoutTool)
+  }
+
+  private suspend fun firstSystemInstruction(tools: List<BaseTool>): Content? {
+    val requests = mutableListOf<LlmRequest>()
+    val model =
+      DummyModel(GEMINI) { request ->
+        requests += request
+        flowOf(LlmResponse(content = modelMessage("ok")))
+      }
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model = model,
+        instruction = Instruction("Be brief."),
+        tools = tools,
+      )
+    InMemoryRunner(agent = agent)
+      .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("hi"))
+      .toList()
+    return requests.first().config.systemInstruction
   }
 
   private fun contextWith(userContent: Content?) =
