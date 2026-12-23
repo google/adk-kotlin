@@ -17,6 +17,7 @@
 package com.google.adk.kt.tools
 
 import com.google.adk.kt.examples.Example
+import com.google.adk.kt.examples.ExampleProvider
 import com.google.adk.kt.examples.convertExamplesToText
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.types.Content
@@ -28,10 +29,19 @@ import com.google.adk.kt.types.Part
  * user message. The model does not call it. A request without a user message, or for one with no
  * parts, is left unchanged; an empty example list still adds the block's intro and end.
  */
-class ExampleTool(examples: List<Example>) :
+class ExampleTool
+private constructor(private val examples: List<Example>, private val provider: ExampleProvider?) :
   BaseTool(name = "example_tool", description = "Adds few-shot examples to the request") {
 
-  private val examples = examples.toList()
+  /** Adds [examples] to each request. */
+  constructor(examples: List<Example>) : this(examples.toList(), provider = null)
+
+  /**
+   * Adds the examples [provider] returns for the text of the user message, its non-thought text
+   * parts joined with spaces. A message with no such text leaves the request unchanged without
+   * calling [provider].
+   */
+  constructor(provider: ExampleProvider) : this(emptyList(), provider)
 
   override fun declaration(): FunctionDeclaration? = null
 
@@ -43,8 +53,22 @@ class ExampleTool(examples: List<Example>) :
     toolContext: ToolContext,
     llmRequest: LlmRequest,
   ): LlmRequest {
-    if (toolContext.userContent?.parts.isNullOrEmpty()) return llmRequest
-    val text = convertExamplesToText(examples, llmRequest.model?.name)
+    // The context's userContent copy drops Part.thought, which the provider query must skip.
+    val parts = toolContext.invocationContext.userContent?.parts
+    if (parts.isNullOrEmpty()) return llmRequest
+    val selected =
+      if (provider == null) {
+        examples
+      } else {
+        val query =
+          parts
+            .filter { it.thought != true }
+            .mapNotNull { it.text?.ifEmpty { null } }
+            .joinToString(" ")
+        if (query.isEmpty()) return llmRequest
+        provider.getExamples(query)
+      }
+    val text = convertExamplesToText(selected, llmRequest.model?.name)
     return llmRequest.appendInstructions(Content(parts = listOf(Part(text = text))))
   }
 }

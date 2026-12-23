@@ -18,6 +18,7 @@ package com.google.adk.kt.tools
 
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.examples.Example
+import com.google.adk.kt.examples.ExampleProvider
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.runners.InMemoryRunner
@@ -187,6 +188,102 @@ class ExampleToolTest {
   }
 
   @Test
+  fun processLlmRequest_providerAndLeadingNonTextPart_queriesWithTheText(): Unit = runBlocking {
+    val provider = RecordingProvider(listOf(EXAMPLE))
+    val message = userMessage(IMAGE, Part(text = "Summarize this document"))
+
+    val updated =
+      ExampleTool(provider)
+        .processLlmRequest(contextWith(message), LlmRequest(model = DummyModel(GEMINI)))
+
+    assertThat(provider.queries).containsExactly("Summarize this document")
+    assertThat(updated.config.systemInstruction?.text()).isEqualTo(EXAMPLES_TEXT)
+  }
+
+  @Test
+  fun processLlmRequest_providerAndSeveralTextParts_joinsThemWithSpaces(): Unit = runBlocking {
+    val provider = RecordingProvider(listOf(EXAMPLE))
+    val message =
+      userMessage(
+        Part(text = "[Attachment]"),
+        IMAGE,
+        Part(text = ""),
+        Part(text = "What error is shown?"),
+      )
+
+    val updated =
+      ExampleTool(provider)
+        .processLlmRequest(contextWith(message), LlmRequest(model = DummyModel(GEMINI)))
+
+    assertThat(provider.queries).containsExactly("[Attachment] What error is shown?")
+    assertThat(updated.config.systemInstruction?.text()).isEqualTo(EXAMPLES_TEXT)
+  }
+
+  @Test
+  fun processLlmRequest_providerAndThoughtPart_leavesTheThoughtOutOfTheQuery(): Unit = runBlocking {
+    val provider = RecordingProvider(listOf(EXAMPLE))
+    val message =
+      userMessage(
+        Part(text = "internal reasoning", thought = true),
+        Part(text = "What error is shown?"),
+      )
+
+    val updated =
+      ExampleTool(provider)
+        .processLlmRequest(contextWith(message), LlmRequest(model = DummyModel(GEMINI)))
+
+    assertThat(provider.queries).containsExactly("What error is shown?")
+    assertThat(updated.config.systemInstruction?.text()).isEqualTo(EXAMPLES_TEXT)
+  }
+
+  @Test
+  fun processLlmRequest_providerAndNoText_leavesRequestUnchanged(): Unit = runBlocking {
+    val provider = RecordingProvider(listOf(EXAMPLE))
+    val request = LlmRequest(model = DummyModel(GEMINI))
+    val message = userMessage(Part(text = ""), IMAGE, Part(text = "thinking", thought = true))
+
+    val updated = ExampleTool(provider).processLlmRequest(contextWith(message), request)
+
+    assertThat(updated).isEqualTo(request)
+    assertThat(provider.queries).isEmpty()
+  }
+
+  @Test
+  fun processLlmRequest_providerReturnsNoExamples_appendsIntroAndEnd(): Unit = runBlocking {
+    val provider = RecordingProvider(emptyList())
+
+    val updated =
+      ExampleTool(provider)
+        .processLlmRequest(contextWith(userMessage("hi")), LlmRequest(model = DummyModel(GEMINI)))
+
+    assertThat(updated.config.systemInstruction?.text()).isEqualTo(INTRO + END)
+    assertThat(provider.queries).containsExactly("hi")
+  }
+
+  @Test
+  fun processLlmRequest_providerWithoutUserContent_leavesRequestUnchanged(): Unit = runBlocking {
+    val provider = RecordingProvider(listOf(EXAMPLE))
+    val request = LlmRequest(model = DummyModel(GEMINI))
+
+    val updated = ExampleTool(provider).processLlmRequest(contextWith(null), request)
+
+    assertThat(updated).isEqualTo(request)
+    assertThat(provider.queries).isEmpty()
+  }
+
+  @Test
+  fun processLlmRequest_providerThrows_propagatesTheError(): Unit = runBlocking {
+    val tool = ExampleTool { error("store unavailable") }
+
+    val thrown =
+      assertFailsWith<IllegalStateException> {
+        tool.processLlmRequest(contextWith(userMessage("hi")), LlmRequest())
+      }
+
+    assertThat(thrown).hasMessageThat().isEqualTo("store unavailable")
+  }
+
+  @Test
   fun runAsync_agentWithExampleTool_sendsExamplesInFirstModelRequest(): Unit = runBlocking {
     val requests = mutableListOf<LlmRequest>()
     val model =
@@ -207,6 +304,31 @@ class ExampleToolTest {
     assertThat(requests.first().config.tools).isNull()
   }
 
+  @Test
+  fun runAsync_agentWithExampleProvider_queriesWithTheMessageText(): Unit = runBlocking {
+    val requests = mutableListOf<LlmRequest>()
+    val model =
+      DummyModel(GEMINI) { request ->
+        requests += request
+        flowOf(LlmResponse(content = modelMessage("ok")))
+      }
+    val provider = RecordingProvider(listOf(EXAMPLE))
+    val agent = LlmAgent(name = "test_agent", model = model, tools = listOf(ExampleTool(provider)))
+    val message =
+      userMessage(
+        Part(text = "internal reasoning", thought = true),
+        IMAGE,
+        Part(text = "What error is shown?"),
+      )
+
+    InMemoryRunner(agent = agent)
+      .runAsync(userId = "user", sessionId = "session", newMessage = message)
+      .toList()
+
+    assertThat(provider.queries).containsExactly("What error is shown?")
+    assertThat(requests.first().config.systemInstruction?.text()).endsWith(EXAMPLES_TEXT)
+  }
+
   private fun contextWith(userContent: Content?) =
     testToolContext(testInvocationContext(userContent = userContent))
 
@@ -215,6 +337,15 @@ class ExampleToolTest {
       "EXAMPLE 1:\nBegin example\n[user]\nroll\n[model]\n${fence}roll_die(sides=6)\n```\n" +
       "End example\n\n" +
       END
+
+  private class RecordingProvider(private val examples: List<Example>) : ExampleProvider {
+    val queries = mutableListOf<String>()
+
+    override suspend fun getExamples(query: String): List<Example> {
+      queries += query
+      return examples
+    }
+  }
 
   companion object {
     private const val GEMINI = "gemini-2.5-flash"
