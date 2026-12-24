@@ -64,9 +64,11 @@ class ParallelAgent(
   ): Flow<Event> = flow {
     if (subAgents.isEmpty()) return@flow
 
-    val activeSubAgents = subAgents.filter { context.endOfAgents[it.name] != true }
-
-    if (context.isResumable && !context.agentStates.containsKey(name)) {
+    if (context.isResumable && loadAgentState(context) { it } == null) {
+      // Only a fresh run resets sub-agents; a re-entered ended ParallelAgent still skips them.
+      if (context.endOfAgents[context.agentStateKey(name)] != true) {
+        context.resetSubAgentStates(name)
+      }
       context.setAgentState(name, TypedData.MapValue(emptyMap()))
       emit(
         Event(
@@ -78,6 +80,8 @@ class ParallelAgent(
         )
       )
     }
+
+    val activeSubAgents = subAgents.filter { context.endOfAgents[it.name] != true }
 
     var pauseInvocation = false
     var escalated = false

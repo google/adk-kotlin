@@ -59,6 +59,7 @@ import com.google.adk.kt.types.FunctionResponsePart
 import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
+import com.google.adk.kt.workflow.NodeInfo
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -735,6 +736,124 @@ class InvocationContextTest {
     assertTrue(context.agentStates.isEmpty())
     assertTrue(context.endOfAgents.isEmpty())
   }
+
+  @Test
+  fun populateInvocationAgentStates_eventOfAgentRunAsWorkflowNode_keysByNodePath() = runBlocking {
+    val session = testSession()
+    val context =
+      testInvocationContext(
+        session = session,
+        resumabilityConfig = ResumabilityConfig(isResumable = true),
+        invocationId = "inv-1",
+      )
+    val savedState = TypedData.MapValue(mapOf("k" to TypedData.StringValue("v")))
+    session.events.add(
+      Event(
+        invocationId = "inv-1",
+        author = "seq",
+        actions = EventActions(agentState = savedState),
+        nodeInfo = NodeInfo(path = "wf@1/seq@1"),
+      )
+    )
+
+    context.populateInvocationAgentStates()
+
+    assertEquals(mapOf("wf@1/seq@1" to savedState), context.agentStates)
+    assertEquals(mapOf("wf@1/seq@1" to false), context.endOfAgents)
+  }
+
+  @Test
+  fun populateInvocationAgentStates_subAgentEventRelayedByWorkflowNode_keysByAuthor() =
+    runBlocking {
+      val session = testSession()
+      val context =
+        testInvocationContext(
+          session = session,
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+          invocationId = "inv-1",
+        )
+      val savedState = TypedData.MapValue(mapOf("k" to TypedData.StringValue("v")))
+      session.events.add(
+        Event(
+          invocationId = "inv-1",
+          author = "seq",
+          actions = EventActions(agentState = savedState),
+          nodeInfo = NodeInfo(path = "wf@1/seq@1"),
+        )
+      )
+      // Keyed by its author, not the relaying node's path as in ADK Python.
+      session.events.add(
+        Event(
+          invocationId = "inv-1",
+          author = "draft",
+          actions = EventActions(endOfAgent = true),
+          nodeInfo = NodeInfo(path = "wf@1/seq@1"),
+        )
+      )
+
+      context.populateInvocationAgentStates()
+
+      assertEquals(mapOf("wf@1/seq@1" to savedState), context.agentStates)
+      assertEquals(mapOf("wf@1/seq@1" to false, "draft" to true), context.endOfAgents)
+    }
+
+  @Test
+  fun populateInvocationAgentStates_contentEventOfAgentRunAsWorkflowNode_keysByNodePath() =
+    runBlocking {
+      val session = testSession()
+      val context =
+        testInvocationContext(
+          session = session,
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+          invocationId = "inv-1",
+        )
+      session.events.add(
+        Event(
+          invocationId = "inv-1",
+          author = "worker",
+          content = modelMessage("partial progress"),
+          nodeInfo = NodeInfo(path = "wf@1/worker@1"),
+        )
+      )
+
+      context.populateInvocationAgentStates()
+
+      assertEquals(mapOf("wf@1/worker@1" to TypedData.MapValue(emptyMap())), context.agentStates)
+      assertEquals(mapOf("wf@1/worker@1" to false), context.endOfAgents)
+    }
+
+  @Test
+  fun populateInvocationAgentStates_endOfAgentEventOfAgentRunAsWorkflowNode_keysByNodePath() =
+    runBlocking {
+      val session = testSession()
+      val context =
+        testInvocationContext(
+          session = session,
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+          invocationId = "inv-1",
+        )
+      session.events.add(
+        Event(
+          invocationId = "inv-1",
+          author = "worker",
+          content = modelMessage("done"),
+          nodeInfo = NodeInfo(path = "wf@1/worker@1"),
+        )
+      )
+      session.events.add(
+        Event(
+          invocationId = "inv-1",
+          author = "worker",
+          actions = EventActions(endOfAgent = true),
+          nodeInfo = NodeInfo(path = "wf@1/worker@1"),
+        )
+      )
+
+      context.populateInvocationAgentStates()
+
+      assertTrue(context.agentStates.isEmpty())
+      assertEquals(mapOf("wf@1/worker@1" to true), context.endOfAgents)
+    }
 
   @Test
   fun resetSubAgentStates_recursive_clearsNestedSubAgentStates() {

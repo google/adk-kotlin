@@ -73,6 +73,7 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.workflow.BranchPath
 import com.google.adk.kt.workflow.Node
+import com.google.adk.kt.workflow.NodeInfo
 import com.google.adk.kt.workflow.NodeRunner
 import com.google.adk.kt.workflow.ParallelWorkerNode
 import com.google.adk.kt.workflow.ToolNode
@@ -1167,7 +1168,13 @@ abstract class AbstractRunner : Runner {
 
     currentContext.populateInvocationAgentStates()
 
-    return if (currentContext.endOfAgents[root.name] == false) {
+    val rootOpen =
+      currentContext.endOfAgents[root.name] == false ||
+        (runsOnNodePath &&
+          currentContext.endOfAgents.any { (key, ended) ->
+            !ended && '/' !in key && NodeInfo(key).name == root.name
+          })
+    return if (rootOpen) {
       // The root has a pending checkpoint (a mid-run workflow such as Sequential/Loop/Parallel):
       // keep it as the agent to run so it fast-forwards and advances its remaining sub-agents.
       currentContext
