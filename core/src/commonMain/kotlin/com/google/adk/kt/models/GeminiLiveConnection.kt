@@ -20,6 +20,8 @@ import com.google.adk.kt.artifacts.isAdkLiveArtifact
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.FunctionResponse
+import com.google.adk.kt.types.FunctionResponseScheduling
 import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
@@ -201,6 +203,16 @@ internal class GeminiLiveConnection(
 
   override val sentMessages: Long
     get() = sent.load()
+
+  /**
+   * Without realtime text, a turn completed after a tool response draws a second reply. Silent
+   * answers start no reply, so a turn left open before only those would go unanswered.
+   */
+  override fun sendsAnswersLast(content: Content): Boolean =
+    !capabilities.liveRealtimeText &&
+      content.parts
+        .mapNotNull { it.functionResponse }
+        .any { it.scheduling != FunctionResponseScheduling.SILENT }
 
   private fun countSent() {
     val unused = sent.addAndFetch(1)
@@ -573,27 +585,40 @@ internal class GeminiLiveConnection(
     val input = ContentInput(content, partial)
     val answers = input.content.parts.mapNotNull { it.functionResponse }
     val rest = input.content.parts.filter { it.functionResponse == null }
-    if (answers.isNotEmpty()) {
-      // Gemini Live ignores function responses in client content and drops text sent before them.
-      session.sendToolResponse(answers.map { it.toGenaiSdk() })
-      countSent()
-      if (rest.isEmpty()) return
+    when {
+      answers.isEmpty() -> sendTurn(input.content, input.partial)
+      rest.isEmpty() -> sendAnswers(answers)
+      sendsAnswersLast(input.content) -> {
+        // Left open, the turn is answered in the reply the tool response starts.
+        sendTurn(input.content.copy(parts = rest), partial = true)
+        sendAnswers(answers)
+      }
+      else -> {
+        // Sent after the answers, the turn is answered in the same reply.
+        sendAnswers(answers)
+        sendTurn(input.content.copy(parts = rest), partial = false)
+      }
     }
-    val text = rest.singleOrNull()?.text
-    if (capabilities.liveRealtimeText && !input.partial && !text.isNullOrEmpty()) {
+  }
+
+  /** Sends [answers] as a tool response, the only frame that answers a call on every model. */
+  private suspend fun sendAnswers(answers: List<FunctionResponse>) {
+    session.sendToolResponse(answers.map { it.toGenaiSdk() })
+    countSent()
+  }
+
+  /** Sends [content], which holds no function responses, as one user turn. */
+  private suspend fun sendTurn(content: Content, partial: Boolean) {
+    val text = content.parts.singleOrNull()?.text
+    if (capabilities.liveRealtimeText && !partial && !text.isNullOrEmpty()) {
       // The model takes typed text as realtime input; client content there only seeds context.
       session.sendRealtimeInput(text = text)
       countSent()
       return
     }
     session.sendClientContent(
-      listOf(
-        input.content
-          .copy(role = input.content.role ?: Role.USER, parts = rest)
-          .forBackend()
-          .toGenaiSdk()
-      ),
-      turnComplete = !input.partial,
+      listOf(content.copy(role = content.role ?: Role.USER).forBackend().toGenaiSdk()),
+      turnComplete = !partial,
     )
     countSent()
   }
@@ -749,11 +774,15 @@ private fun Part.isAudio(): Boolean =
 
 /**
  * A live connection that reports how many client messages it has sent, the setup excluded, which is
- * how the server numbers them in a resumption handle's last consumed index.
+ * how the server numbers them in a resumption handle's last consumed index, and in what order it
+ * splits mixed content into them.
  */
 internal interface SentMessageCount {
   val sentMessages: Long
 
   /** Whether the session asked for transparent resumption, so its handles carry that index. */
   val reportsConsumedIndex: Boolean
+
+  /** Whether mixed [content] goes as its other parts before its function responses. */
+  fun sendsAnswersLast(content: Content): Boolean
 }
