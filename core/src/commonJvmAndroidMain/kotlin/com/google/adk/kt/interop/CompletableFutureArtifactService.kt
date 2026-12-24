@@ -61,6 +61,22 @@ class CompletableFutureArtifactService private constructor(private val delegate:
       delegate.saveArtifact(sessionKey, filename, artifact)
     }
 
+  /**
+   * Calls [ArtifactService.saveArtifact] with [customMetadata]; the future completes with the saved
+   * version.
+   */
+  @JvmOverloads
+  fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+    coroutineContext: CoroutineContext = EmptyCoroutineContext,
+  ): CompletableFuture<Int> =
+    scope.future(callerContext(coroutineContext)) {
+      delegate.saveArtifact(sessionKey, filename, artifact, customMetadata)
+    }
+
   /** Calls [ArtifactService.saveAndReloadArtifact]. */
   @JvmOverloads
   fun saveAndReloadArtifact(
