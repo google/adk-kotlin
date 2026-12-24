@@ -170,19 +170,21 @@ internal class HistoryRewriterProcessor {
         }
     // The unscoped delegating call was filtered out, so restate the task as the opening turn.
     val taskInput = isolationScope?.let {
-      buildTaskInputContent(workingEvents, it, singleTurnNode, userContent)
+      buildTaskInputContent(workingEvents, it, nodePath, singleTurnNode, userContent)
     }
     return if (taskInput != null) listOf(taskInput) + contents else contents
   }
 
   /**
-   * Returns the task a scoped agent was given, as a user turn: the arguments of the function call
-   * whose id is [isolationScope], else [userContent]. A single-turn agent is also told that no
-   * reply will follow.
+   * Returns the task a scoped agent was given, as a user turn, or null when there is none to add.
+   * The task is the arguments of the function call whose id is [isolationScope], with a note to a
+   * single-turn agent that no reply will follow. Without that call, the task is [userContent],
+   * unless a single-turn agent's input is already a user turn on [nodePath].
    */
   private fun buildTaskInputContent(
     events: List<Event>,
     isolationScope: String,
+    nodePath: String?,
     singleTurnNode: Boolean,
     userContent: Content?,
   ): Content? {
@@ -191,12 +193,18 @@ internal class HistoryRewriterProcessor {
     }
     val parts =
       when {
-        delegatingCall != null -> listOf(Part(text = taskArgsText(delegatingCall.args)))
+        delegatingCall != null ->
+          buildList {
+            add(Part(text = taskArgsText(delegatingCall.args)))
+            if (singleTurnNode) add(Part(text = SINGLE_TURN_NUDGE))
+          }
+        // A resume does not inject the input again, so it then opens from userContent.
+        singleTurnNode && events.any { it.author == Role.USER && it.nodeInfo?.path == nodePath } ->
+          return null
         userContent != null && userContent.parts.isNotEmpty() -> userContent.parts
         else -> return null
       }
-    val nudge = if (singleTurnNode) listOf(Part(text = SINGLE_TURN_NUDGE)) else emptyList()
-    return Content(role = Role.USER, parts = parts + nudge)
+    return Content(role = Role.USER, parts = parts)
   }
 
   /** Renders task arguments as JSON, or as their text when a value has no JSON form. */

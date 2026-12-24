@@ -8523,6 +8523,38 @@ class WorkflowLiveTest {
   }
 
   @Test
+  fun singleTurnNode_inALiveRun_seesItsInputAsTheUserContent() = runBlocking {
+    // Arrange: the live run starts with no user message, so only the node input can be the content.
+    val seen = mutableListOf<String?>()
+    val summarizer =
+      LlmAgent(
+        name = "summarizer",
+        model = DummyModel("summarizer") { flowOf(LlmResponse(content = modelMessage("summary"))) },
+        mode = AgentMode.SINGLE_TURN,
+        beforeModelCallbacks =
+          listOf(
+            BeforeModelCallback { context, request ->
+              seen += context.userContent?.parts?.mapNotNull { it.text }?.joinToString()
+              CallbackChoice.Continue(request)
+            }
+          ),
+      )
+    val prep = Emitter("prep", "the notes")
+    val workflow =
+      Workflow(
+        "wf",
+        listOf(Edge(Start, prep), Edge(prep, summarizer), Edge(summarizer, CaptureInput("capture"))),
+      )
+
+    // Act
+    val events = runLiveWorkflow(workflow, LiveRequestQueue())
+
+    // Assert
+    assertContains(events.mapNotNull { it.output }, mapOf("received" to "summary"))
+    assertEquals(listOf<String?>("the notes"), seen)
+  }
+
+  @Test
   fun chatNode_ordinaryToolRunsInTheBackground_soTheModelIsHeardWhileItRuns() = runBlocking {
     // Arrange: the model speaks while its ordinary call still runs; the call waits for that speech.
     val release = CompletableDeferred<Unit>()

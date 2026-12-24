@@ -19,6 +19,7 @@ package com.google.adk.kt.workflow
 import com.google.adk.kt.agents.AgentMode
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.Context
+import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
@@ -28,13 +29,18 @@ import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.memory.InMemoryMemoryService
+import com.google.adk.kt.memory.MemoryService
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
+import com.google.adk.kt.testing.modelFunctionCall
 import com.google.adk.kt.testing.testInvocationContext
+import com.google.adk.kt.testing.userFunctionResponse
+import com.google.adk.kt.tools.PreloadMemoryTool
 import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -1514,6 +1520,265 @@ class LlmAgentAsNodeTest {
     assertEquals(listOf("NodeTimeoutException"), events.mapNotNull { it.errorCode })
     assertEquals("recovered", capture.captured)
   }
+
+  @Test
+  fun runAsync_dispatchedSingleTurnNode_seesItsInputButNotTheUserMessageInItsScope() = runBlocking {
+    for (case in INPUT_AND_SCOPE_CASES) {
+      val model = ScriptedModel(Content.fromText(Role.MODEL, "worker done"))
+      val worker =
+        LlmAgent(
+          name = "worker",
+          model = model,
+          mode = AgentMode.SINGLE_TURN,
+          includeContents = case.includeContents,
+        )
+
+      // Act
+      val events = dispatchedRunner(worker, case.input, case.scope).send(ROOT_MESSAGE)
+
+      // Assert
+      val label =
+        "input=${case.input != null}, scope=${case.scope != null}, ${case.includeContents}"
+      assertTrue(events.any { it.output == "worker done" }, label)
+      assertEquals(case.expected, model.requests.single().contents.map { it.texts() }, label)
+    }
+  }
+
+  @Test
+  fun runAsync_scopedSingleTurnNodeCallingATool_keepsOnlyItsInputAcrossRounds() = runBlocking {
+    for (includeContents in LlmAgent.IncludeContents.entries) {
+      val model =
+        ScriptedModel(
+          modelFunctionCall("lookup_item", mapOf("item" to "x"), id = "lookup-1"),
+          Content.fromText(Role.MODEL, "worker done"),
+        )
+      val lookup = DummyTool(name = "lookup_item") { _, _ -> mapOf("status" to "found:x") }
+      val worker =
+        LlmAgent(
+          name = "worker",
+          model = model,
+          mode = AgentMode.SINGLE_TURN,
+          includeContents = includeContents,
+          tools = listOf(lookup),
+        )
+
+      // Act
+      val events = dispatchedRunner(worker).send(ROOT_MESSAGE)
+
+      // Assert
+      assertTrue(events.any { it.output == "worker done" }, "$includeContents")
+      assertEquals(
+        listOf(listOf(WORKER_INPUT)),
+        model.requests[0].contents.map { it.texts() },
+        "$includeContents",
+      )
+      val second = model.requests[1].contents
+      assertEquals(
+        listOf(Role.USER, Role.MODEL, Role.USER),
+        second.map { it.role },
+        "$includeContents",
+      )
+      assertEquals(listOf(WORKER_INPUT), second[0].texts(), "$includeContents")
+      assertEquals("lookup_item", second[1].parts.single().functionCall?.name, "$includeContents")
+      assertEquals(
+        mapOf("status" to "found:x"),
+        second[2].parts.single().functionResponse?.response,
+        "$includeContents",
+      )
+    }
+  }
+
+  @Test
+  fun runAsync_scopedTaskNode_opensWithItsInputWithoutTheNoReplyNudge() = runBlocking {
+    // Arrange
+    val model = ScriptedModel(modelFunctionCall("finish_task", mapOf("result" to "task done")))
+    val taskWorker = LlmAgent(name = "task_worker", model = model, mode = AgentMode.TASK)
+
+    // Act
+    val events =
+      dispatchedRunner(taskWorker, input = "task input", scope = "task-scope").send(ROOT_MESSAGE)
+
+    // Assert
+    assertTrue(events.any { it.output == mapOf("result" to "task done") })
+    assertEquals(listOf(listOf("task input")), model.requests.single().contents.map { it.texts() })
+  }
+
+  @Test
+  fun runAsync_singleTurnSubAgentOfATaskCoordinator_seesOnlyItsRequest() = runBlocking {
+    for (delegatedFromChat in listOf(true, false)) {
+      val subModel = ScriptedModel(Content.fromText(Role.MODEL, "ok"))
+      val sub =
+        LlmAgent(
+          name = "sub",
+          description = "Handles requests.",
+          model = subModel,
+          mode = AgentMode.SINGLE_TURN,
+        )
+      val coordModel =
+        ScriptedModel(
+          modelFunctionCall("sub", mapOf("request" to "R")),
+          modelFunctionCall("finish_task", mapOf("result" to "finished")),
+        )
+      val coord =
+        LlmAgent(
+          name = "coord",
+          description = "Coordinates a task.",
+          model = coordModel,
+          mode = AgentMode.TASK,
+          subAgents = listOf(sub),
+        )
+      val entry: Node =
+        if (delegatedFromChat) {
+          LlmAgent(
+            name = "root",
+            model =
+              ScriptedModel(
+                modelFunctionCall("coord", mapOf("request" to "T-ARGS")),
+                Content.fromText(Role.MODEL, "done"),
+              ),
+            mode = AgentMode.CHAT,
+            subAgents = listOf(coord),
+          )
+        } else {
+          Workflow("wf", listOf(Edge(Start, coord)))
+        }
+
+      // Act
+      val unused =
+        InMemoryRunner(app = App("app", rootNode = entry))
+          .runAsync("u", "s", newMessage = Content.fromText(Role.USER, "root prompt"))
+          .toList()
+
+      // Assert
+      val case = "delegatedFromChat=$delegatedFromChat"
+      assertEquals(
+        listOf(listOf("R")),
+        subModel.requests.single().contents.map { it.texts() },
+        case,
+      )
+      val coordAnswers =
+        coordModel.requests[1].contents.flatMap { it.parts }.mapNotNull { it.functionResponse }
+      assertEquals(listOf(mapOf("result" to "ok")), coordAnswers.map { it.response }, case)
+    }
+  }
+
+  @Test
+  fun runAsync_singleTurnNodeWithInput_givesItToCallbacksInstructionsAndMemory() = runBlocking {
+    for (scope in listOf(WORKER_SCOPE, null)) {
+      val observer = UserContentObserver()
+      val model = ScriptedModel(Content.fromText(Role.MODEL, "worker done"))
+      val memory = seededMemory()
+
+      // Act
+      val events =
+        dispatchedRunner(observer.worker(model), scope = scope, memoryService = memory)
+          .send(WORKFLOW_MESSAGE)
+
+      // Assert
+      val case = "scope=${scope != null}"
+      assertTrue(events.any { it.output == "worker done" }, case)
+      assertEquals(listOf(listOf(WORKER_INPUT)), observer.callbackSaw.map { it?.texts() }, case)
+      assertTrue(observer.instructionSaw.isNotEmpty(), case)
+      assertTrue(observer.instructionSaw.all { it?.texts() == listOf(WORKER_INPUT) }, case)
+      val request = model.requests.single()
+      assertEquals(listOf(WORKER_INPUT), request.contents.last().texts(), case)
+      assertTrue(request.contents.flatMap { it.texts() }.none { NO_REPLY_NUDGE in it }, case)
+      assertContains(request.systemInstructionText(), "helpful otter", message = case)
+      assertFalse("secret zebra" in request.systemInstructionText(), case)
+    }
+  }
+
+  @Test
+  fun runAsync_scopedSingleTurnNodeWithoutInput_hasNoUserContent() = runBlocking {
+    // Arrange
+    val observer = UserContentObserver()
+    val model = ScriptedModel(Content.fromText(Role.MODEL, "worker done"))
+    val runner =
+      dispatchedRunner(observer.worker(model), input = null, memoryService = seededMemory())
+
+    // Act
+    val events = runner.send(WORKFLOW_MESSAGE)
+
+    // Assert: nothing stands in for the missing input, so the model gets no contents.
+    assertTrue(events.any { it.output == "worker done" })
+    assertEquals(listOf<Content?>(null), observer.callbackSaw)
+    assertTrue(observer.instructionSaw.isNotEmpty())
+    assertTrue(observer.instructionSaw.all { it == null })
+    val request = model.requests.single()
+    assertEquals(emptyList(), request.contents)
+    assertFalse("secret zebra" in request.systemInstructionText())
+  }
+
+  @Test
+  fun runAsync_unscopedSingleTurnNodeWithoutInput_keepsTheUserMessageAsUserContent() = runBlocking {
+    // Arrange
+    val observer = UserContentObserver()
+    val model = ScriptedModel(Content.fromText(Role.MODEL, "worker done"))
+    val runner = dispatchedRunner(observer.worker(model), input = null, scope = null)
+
+    // Act
+    val unused = runner.send(WORKFLOW_MESSAGE)
+
+    // Assert
+    assertEquals(listOf(listOf(WORKFLOW_MESSAGE)), observer.callbackSaw.map { it?.texts() })
+  }
+
+  @Test
+  fun runAsync_resumedScopedSingleTurnNode_opensWithItsInput() = runBlocking {
+    // Arrange: the worker pauses on a long-running call, which the second turn answers.
+    val model =
+      ScriptedModel(
+        modelFunctionCall("approval_gate", id = "gate-1"),
+        Content.fromText(Role.MODEL, "resumed done"),
+      )
+    val worker =
+      LlmAgent(
+        name = "worker",
+        model = model,
+        mode = AgentMode.SINGLE_TURN,
+        includeContents = LlmAgent.IncludeContents.DEFAULT,
+        tools =
+          listOf(DummyTool(name = "approval_gate", isLongRunning = true, onRun = { _, _ -> Unit })),
+      )
+    val runner = dispatchedRunner(worker, resumable = true)
+    val unusedFirst = runner.send(ROOT_MESSAGE)
+    val answer = userFunctionResponse("approval_gate", id = "gate-1", mapOf("ok" to true))
+
+    // Act
+    val resumed = runner.runAsync("u", "s", newMessage = answer).toList()
+
+    // Assert: the resumed history opens with the node's input, not the user message.
+    assertTrue(resumed.any { it.output == "resumed done" })
+    assertEquals(listOf(listOf(WORKER_INPUT)), model.requests[0].contents.map { it.texts() })
+    val second = model.requests[1].contents
+    assertEquals(listOf(Role.USER, Role.MODEL, Role.USER), second.map { it.role })
+    assertEquals(listOf(WORKER_INPUT), second[0].texts())
+    assertEquals("gate-1", second[1].parts.single().functionCall?.id)
+    assertEquals(mapOf("ok" to true), second[2].parts.single().functionResponse?.response)
+  }
+
+  @Test
+  fun runAsync_handoffTargetOfAScopedSingleTurnNode_opensWithTheUserMessage() = runBlocking {
+    // Arrange: the scoped worker hands off to its chat helper, which runs in the worker's scope.
+    val helperModel = ScriptedModel(Content.fromText(Role.MODEL, "from helper"))
+    val helper = LlmAgent(name = "helper", model = helperModel)
+    val worker =
+      LlmAgent(
+        name = "worker",
+        model =
+          ScriptedModel(modelFunctionCall("transfer_to_agent", mapOf("agent_name" to "helper"))),
+        mode = AgentMode.SINGLE_TURN,
+        subAgents = listOf(helper),
+      )
+
+    // Act
+    val events = dispatchedRunner(worker).send(ROOT_MESSAGE)
+
+    // Assert: as a chat agent, the target opens with the user content, then the worker's input.
+    assertTrue(events.any { it.output == "from helper" })
+    val contents = helperModel.requests.single().contents.map { it.texts() }
+    assertEquals(listOf(listOf(ROOT_MESSAGE), listOf(WORKER_INPUT)), contents.take(2))
+  }
 }
 
 private data class Slot(val day: String)
@@ -1586,3 +1851,114 @@ private suspend fun targetRequestTexts(useSubBranch: Boolean): List<String> {
     runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "root prompt")).toList()
   return textsOf(targetModel.requests.single())
 }
+
+private const val ROOT_MESSAGE = "root msg"
+private const val WORKFLOW_MESSAGE = "workflow message"
+private const val WORKER_INPUT = "worker input"
+private const val WORKER_SCOPE = "worker-scope"
+
+/** A dispatched node's [input] and [scope], and the texts of each content its model receives. */
+private data class DispatchCase(
+  val input: String?,
+  val scope: String?,
+  val includeContents: LlmAgent.IncludeContents,
+  val expected: List<List<String>>,
+)
+
+/** Ported from ADK Python's `_INPUT_AND_SCOPE_CASES`. */
+private val INPUT_AND_SCOPE_CASES =
+  listOf(
+    DispatchCase(WORKER_INPUT, null, LlmAgent.IncludeContents.NONE, listOf(listOf(WORKER_INPUT))),
+    DispatchCase(
+      WORKER_INPUT,
+      null,
+      LlmAgent.IncludeContents.DEFAULT,
+      listOf(listOf(ROOT_MESSAGE), listOf(WORKER_INPUT)),
+    ),
+    DispatchCase(null, null, LlmAgent.IncludeContents.NONE, listOf(listOf(ROOT_MESSAGE))),
+    DispatchCase(null, null, LlmAgent.IncludeContents.DEFAULT, listOf(listOf(ROOT_MESSAGE))),
+    DispatchCase(
+      WORKER_INPUT,
+      WORKER_SCOPE,
+      LlmAgent.IncludeContents.NONE,
+      listOf(listOf(WORKER_INPUT)),
+    ),
+    DispatchCase(
+      WORKER_INPUT,
+      WORKER_SCOPE,
+      LlmAgent.IncludeContents.DEFAULT,
+      listOf(listOf(WORKER_INPUT)),
+    ),
+    DispatchCase(null, WORKER_SCOPE, LlmAgent.IncludeContents.NONE, emptyList()),
+    DispatchCase(null, WORKER_SCOPE, LlmAgent.IncludeContents.DEFAULT, emptyList()),
+  )
+
+/**
+ * A runner for a workflow whose only node dispatches [worker] on [input] in [scope], as ADK
+ * Python's `_make_dispatched_runner` builds.
+ */
+private fun dispatchedRunner(
+  worker: Node,
+  input: Any? = WORKER_INPUT,
+  scope: String? = WORKER_SCOPE,
+  memoryService: MemoryService = InMemoryMemoryService(),
+  resumable: Boolean = false,
+): InMemoryRunner {
+  val app =
+    App(
+      "app",
+      rootNode =
+        Workflow(
+          "wf",
+          listOf(Edge(Start, ScopedDispatcher("dispatch", worker, scope, childInput = input))),
+        ),
+      resumabilityConfig = ResumabilityConfig(isResumable = true).takeIf { resumable },
+    )
+  return InMemoryRunner(app = app, memoryService = memoryService)
+}
+
+/** Runs one turn on the user message [text] and returns its events. */
+private suspend fun InMemoryRunner.send(text: String): List<Event> =
+  withTimeout(10.seconds) {
+    runAsync("u", "s", newMessage = Content.fromText(Role.USER, text)).toList()
+  }
+
+/** A memory holding one past message about the user message and one about the worker input. */
+private suspend fun seededMemory(): MemoryService {
+  val memory = InMemoryMemoryService()
+  val pastMessages =
+    listOf("workflow message recalls secret zebra", "worker input recalls helpful otter").map {
+      Event(author = Role.USER, content = Content.fromText(Role.USER, it))
+    }
+  memory.addEventsToMemory(appName = "app", userId = "u", events = pastMessages)
+  return memory
+}
+
+/** Records the user content a single-turn worker's callback and instruction provider see. */
+private class UserContentObserver {
+  val callbackSaw = mutableListOf<Content?>()
+  val instructionSaw = mutableListOf<Content?>()
+
+  /** A single-turn worker on [model] that preloads memory and reports to this observer. */
+  fun worker(model: Model): LlmAgent {
+    val instruction = Instruction { context ->
+      instructionSaw += context.userContent
+      Content.fromText(Role.USER, "Worker.")
+    }
+    val callback = BeforeAgentCallback { context ->
+      callbackSaw += context.userContent
+      CallbackChoice.Continue(EventActions())
+    }
+    return LlmAgent(
+      name = "worker",
+      model = model,
+      mode = AgentMode.SINGLE_TURN,
+      instruction = instruction,
+      tools = listOf(PreloadMemoryTool()),
+      beforeAgentCallbacks = listOf(callback),
+    )
+  }
+}
+
+private fun LlmRequest.systemInstructionText(): String =
+  config.systemInstruction?.parts?.mapNotNull { it.text }?.joinToString("\n").orEmpty()
