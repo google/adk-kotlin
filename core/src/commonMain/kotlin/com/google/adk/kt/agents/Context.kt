@@ -21,6 +21,7 @@ import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.auth.Secret
@@ -516,15 +517,44 @@ open class Context(
    * @throws IllegalStateException if the invocation has no artifact service configured.
    */
   suspend fun saveArtifact(name: String, artifact: Part): Int {
-    val service =
-      invocationContext.artifactService
-        ?: throw IllegalStateException(
-          "artifactService not configured on invocation; cannot save an artifact."
-        )
-    val version = service.saveArtifact(invocationContext.session.key, name, artifact)
+    val version =
+      requireArtifactService().saveArtifact(invocationContext.session.key, name, artifact)
     actions.artifactDelta[name] = version
     return version
   }
+
+  /**
+   * Saves [artifact] under [name] with [customMetadata], as the two-argument [saveArtifact] does.
+   * The metadata is stored only if the artifact service supports it; see [ArtifactService].
+   *
+   * @throws IllegalStateException if the invocation has no artifact service configured.
+   */
+  suspend fun saveArtifact(name: String, artifact: Part, customMetadata: Map<String, Any?>): Int {
+    val version =
+      requireArtifactService()
+        .saveArtifact(invocationContext.session.key, name, artifact, customMetadata)
+    actions.artifactDelta[name] = version
+    return version
+  }
+
+  /**
+   * Gets the metadata of one version of an artifact attached to the current session, such as its
+   * custom metadata and creation time. Returns `null` if no artifact service is configured or the
+   * artifact or version is not found.
+   *
+   * @param version the version to get, or `null` for the latest.
+   * @throws UnsupportedOperationException if the artifact service does not support version
+   *   metadata.
+   */
+  suspend fun getArtifactVersion(name: String, version: Int? = null): ArtifactVersion? {
+    val service = invocationContext.artifactService ?: return null
+    return service.getArtifactVersion(invocationContext.session.key, name, version)
+  }
+
+  private fun requireArtifactService(): ArtifactService =
+    checkNotNull(invocationContext.artifactService) {
+      "artifactService not configured on invocation; cannot save an artifact."
+    }
 
   /**
    * Triggers memory generation for the current session.
