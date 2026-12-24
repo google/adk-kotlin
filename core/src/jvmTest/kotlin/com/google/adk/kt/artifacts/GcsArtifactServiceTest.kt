@@ -46,12 +46,14 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.stub
+import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
 
@@ -120,6 +122,71 @@ class GcsArtifactServiceTest {
     }
 
     assertThat(service.saveArtifact(SESSION_KEY, FILENAME, artifact)).isEqualTo(1)
+  }
+
+  @Test
+  fun saveArtifact_customMetadata_isStoredAsStringsWithoutReservedKeys(): Unit = runBlocking {
+    stubList()
+    val savedBlob = mock<GcsBlob>()
+    storage.stub {
+      on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
+        savedBlob
+    }
+    val metadata =
+      mapOf(
+        "type" to "video_frame_sequence",
+        "frameCount" to 2,
+        "estimatedFps" to 1.5,
+        "tags" to listOf("a"),
+      ) + RESERVED_KEYS.associateWith { "spoofed" }
+
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("b"))
+
+    val infos = argumentCaptor<BlobInfo>()
+    verify(storage, times(2))
+      .create(infos.capture(), any<ByteArray>(), any<Storage.BlobTargetOption>())
+    assertThat(infos.firstValue.metadata)
+      .containsExactly(
+        "type",
+        "video_frame_sequence",
+        "frameCount",
+        "2",
+        "estimatedFps",
+        "1.5",
+        "tags",
+        "[\"a\"]",
+      )
+    assertThat(infos.secondValue.metadata).isNull()
+  }
+
+  @Test
+  fun listArtifactVersions_blobMetadata_isReportedWithoutReservedKeys(): Unit = runBlocking {
+    val metadata = mapOf("frameCount" to "2") + RESERVED_KEYS.associateWith { "x" }
+    // Built before stubbing: Mockito rejects creating a mock inside another mock's stubbing.
+    val listed = blob("$PREFIX/0", metadata = metadata)
+    val fetched = blob("$PREFIX/0", metadata = metadata)
+    stubList(listed)
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn fetched }
+
+    assertThat(service.listArtifactVersions(SESSION_KEY, FILENAME).single().customMetadata)
+      .containsExactly("frameCount", "2")
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME, 0)?.customMetadata)
+      .containsExactly("frameCount", "2")
+  }
+
+  @Test
+  fun saveArtifact_customMetadataWithoutJsonForm_throwsBeforeAnyRequest(): Unit = runBlocking {
+    val error =
+      assertFailsWith<IllegalArgumentException> {
+        service.saveArtifact(SESSION_KEY, FILENAME, part("a"), mapOf("secret" to Double.NaN))
+      }
+
+    // Coroutine stack-trace recovery may wrap the error in a copy of itself, so check the chain.
+    val chain = generateSequence<Throwable>(error) { it.cause }.toList()
+    assertThat(chain.map { it::class }.distinct()).containsExactly(IllegalArgumentException::class)
+    assertThat(chain.none { it.message.orEmpty().contains("secret") }).isTrue()
+    verifyNoInteractions(storage)
   }
 
   @Test
@@ -417,9 +484,7 @@ class GcsArtifactServiceTest {
       Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -438,9 +503,7 @@ class GcsArtifactServiceTest {
   fun loadArtifact_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -602,14 +665,10 @@ class GcsArtifactServiceTest {
   fun deleteArtifact_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
-      assertFailsWith<IllegalStateException> {
-        service.deleteArtifact(SESSION_KEY, FILENAME)
-      }
+      assertFailsWith<IllegalStateException> { service.deleteArtifact(SESSION_KEY, FILENAME) }
     assertThat(error).hasMessageThat().contains("HTTP 500")
     assertThat(error).hasMessageThat().doesNotContain(FILENAME)
     assertThat(error).hasMessageThat().doesNotContain(USER_ID)
@@ -621,8 +680,7 @@ class GcsArtifactServiceTest {
   @Test
   fun listVersions_listFailsWith404_returnsEmptyList() = runTest {
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow
-        StorageException(404, "Not Found")
+      on { list(eq(bucketName), any<BlobListOption>()) } doThrow StorageException(404, "Not Found")
     }
 
     val versions = service.listVersions(SESSION_KEY, FILENAME)
@@ -634,14 +692,10 @@ class GcsArtifactServiceTest {
   fun listVersions_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
-      assertFailsWith<IllegalStateException> {
-        service.listVersions(SESSION_KEY, FILENAME)
-      }
+      assertFailsWith<IllegalStateException> { service.listVersions(SESSION_KEY, FILENAME) }
     assertThat(error).hasMessageThat().contains("HTTP 500")
     assertThat(error).hasMessageThat().doesNotContain(FILENAME)
     assertThat(error).hasMessageThat().doesNotContain(USER_ID)
@@ -656,9 +710,7 @@ class GcsArtifactServiceTest {
       Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -695,13 +747,20 @@ class GcsArtifactServiceTest {
     storage.stub { on { list(bucketName, BlobListOption.prefix(prefix)) } doReturn page }
   }
 
-  private fun blob(blobName: String, created: Instant = Instant.fromEpochSeconds(0)): GcsBlob =
-    mock {
-      on { name } doReturn blobName
-      on { contentType } doReturn "text/plain"
-      on { createTimeOffsetDateTime } doReturn
-        OffsetDateTime.ofInstant(created.toJavaInstant(), ZoneOffset.UTC)
-    }
+  private fun blob(
+    blobName: String,
+    created: Instant = Instant.fromEpochSeconds(0),
+    metadata: Map<String, String>? = null,
+  ): GcsBlob = mock {
+    on { name } doReturn blobName
+    on { contentType } doReturn "text/plain"
+    on { createTimeOffsetDateTime } doReturn
+      OffsetDateTime.ofInstant(created.toJavaInstant(), ZoneOffset.UTC)
+    on { this.metadata } doReturn metadata
+  }
+
+  private fun part(content: String): Part =
+    Part(inlineData = Blob(data = content.toByteArray(), mimeType = "text/plain"))
 
   private companion object {
     const val APP_NAME = "test-app"
@@ -712,5 +771,7 @@ class GcsArtifactServiceTest {
     const val PREFIX = "$SESSION_SCOPE/$FILENAME"
     const val USER_SCOPE = "$APP_NAME/$USER_ID/user"
     val SESSION_KEY = SessionKey(appName = APP_NAME, userId = USER_ID, id = SESSION_ID)
+    val RESERVED_KEYS =
+      listOf("adkDisplayName", "adkIsText", "adkFileUri", "adkFileMimeType", "file_uri")
   }
 }

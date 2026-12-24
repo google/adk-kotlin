@@ -16,9 +16,11 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.SaveHookArtifactService
 import com.google.adk.kt.testing.storedBytes
@@ -35,6 +37,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -45,6 +48,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 
+@OptIn(FrameworkInternalApi::class)
 class VisualFramesTest {
 
   @Test
@@ -56,21 +60,21 @@ class VisualFramesTest {
         frame("image/webp", "webp-bytes", timestampMillis = 3_000),
       )
 
-    assertEquals(frames, unpack(packVisualFrames(frames)))
+    assertEquals(frames, unpack(packVisualFrames(frames).archive))
   }
 
   @Test
   fun packVisualFrames_singleFrame_roundTripsToTheSameFrame() {
     val frames = frames(count = 1)
 
-    assertEquals(frames, unpack(packVisualFrames(frames)))
+    assertEquals(frames, unpack(packVisualFrames(frames).archive))
   }
 
   @Test
   fun packVisualFrames_twentyFiveFrames_keepTheirOrder() {
     val frames = frames(count = 25, step = 40)
 
-    val archive = packVisualFrames(frames)
+    val archive = packVisualFrames(frames).archive
 
     assertEquals(frames, unpack(archive))
     assertEquals(
@@ -83,8 +87,9 @@ class VisualFramesTest {
   fun packVisualFrames_anyFrames_storesEveryMemberUncompressedWithItsCrc() {
     val archive =
       packVisualFrames(
-        listOf(frame("image/png", "png-bytes"), frame(null, "unknown-bytes", timestampMillis = 1))
-      )
+          listOf(frame("image/png", "png-bytes"), frame(null, "unknown-bytes", timestampMillis = 1))
+        )
+        .archive
 
     readZipEntries(archive).forEach { (entry, data) ->
       assertEquals(ZipEntry.STORED, entry.method, entry.name)
@@ -124,7 +129,7 @@ class VisualFramesTest {
     for ((mimeType, extension) in expectedExtensions) {
       assertEquals(
         "frames/frame_0000.$extension",
-        firstMemberName(packVisualFrames(listOf(frame(mimeType)))),
+        firstMemberName(packVisualFrames(listOf(frame(mimeType))).archive),
         "mime type: $mimeType",
       )
     }
@@ -135,7 +140,7 @@ class VisualFramesTest {
     for (mimeType in listOf("image/../../etc/passwd", "image/..\\..\\etc\\passwd", "image/..")) {
       assertEquals(
         "frames/frame_0000.jpeg",
-        firstMemberName(packVisualFrames(listOf(frame(mimeType)))),
+        firstMemberName(packVisualFrames(listOf(frame(mimeType))).archive),
         "mime type: $mimeType",
       )
     }
@@ -143,7 +148,8 @@ class VisualFramesTest {
 
   @Test
   fun packVisualFrames_fiveFramesAQuarterSecondApart_describesTheSequence() {
-    val manifest = manifestOf(packVisualFrames(frames(count = 5, start = 10_000, step = 250)))
+    val manifest =
+      manifestOf(packVisualFrames(frames(count = 5, start = 10_000, step = 250)).archive)
 
     assertEquals("video_frame_sequence", manifest.getValue("type").jsonPrimitive.content)
     assertEquals(5, manifest.getValue("frameCount").jsonPrimitive.int)
@@ -156,7 +162,7 @@ class VisualFramesTest {
 
   @Test
   fun packVisualFrames_rateBetweenHundredths_roundsToTheNearest() {
-    val manifest = manifestOf(packVisualFrames(frames(count = 2, step = 150)))
+    val manifest = manifestOf(packVisualFrames(frames(count = 2, step = 150)).archive)
 
     // 1000 / 150 = 6.666..., which truncation would record as 6.66.
     assertEquals(6.67, manifest.getValue("estimatedFps").jsonPrimitive.double)
@@ -164,7 +170,7 @@ class VisualFramesTest {
 
   @Test
   fun packVisualFrames_singleFrame_reportsNoFrameRate() {
-    val manifest = manifestOf(packVisualFrames(frames(count = 1)))
+    val manifest = manifestOf(packVisualFrames(frames(count = 1)).archive)
 
     assertEquals(1, manifest.getValue("frameCount").jsonPrimitive.int)
     assertEquals(0, manifest.getValue("durationMs").jsonPrimitive.long)
@@ -173,7 +179,7 @@ class VisualFramesTest {
 
   @Test
   fun packVisualFrames_framesSharingOneTimestamp_reportNoFrameRate() {
-    val manifest = manifestOf(packVisualFrames(frames(count = 3, step = 0)))
+    val manifest = manifestOf(packVisualFrames(frames(count = 3, step = 0)).archive)
 
     assertEquals(0, manifest.getValue("durationMs").jsonPrimitive.long)
     assertEquals(0.0, manifest.getValue("estimatedFps").jsonPrimitive.double)
@@ -188,7 +194,7 @@ class VisualFramesTest {
   @Test
   fun packVisualFrames_frameWithoutMimeType_recordsJpeg() {
     for (mimeType in listOf(null, "")) {
-      val manifest = manifestOf(packVisualFrames(listOf(frame(mimeType))))
+      val manifest = manifestOf(packVisualFrames(listOf(frame(mimeType))).archive)
 
       assertEquals(
         "image/jpeg",
@@ -200,7 +206,7 @@ class VisualFramesTest {
 
   @Test
   fun packVisualFrames_upperCaseMimeType_recordsItLowercased() {
-    val manifest = manifestOf(packVisualFrames(listOf(frame(mimeType = "IMAGE/PNG"))))
+    val manifest = manifestOf(packVisualFrames(listOf(frame(mimeType = "IMAGE/PNG"))).archive)
 
     assertEquals("image/png", firstFrameEntry(manifest).getValue("mimeType").jsonPrimitive.content)
   }
@@ -209,11 +215,12 @@ class VisualFramesTest {
   fun packVisualFrames_twoFrames_writesTheManifestKeysInOrderWithTwoSpaceIndent() {
     val archive =
       packVisualFrames(
-        listOf(
-          frame("image/png", "a", timestampMillis = 1_000),
-          frame("image/jpeg", "bc", timestampMillis = 1_500),
+          listOf(
+            frame("image/png", "a", timestampMillis = 1_000),
+            frame("image/jpeg", "bc", timestampMillis = 1_500),
+          )
         )
-      )
+        .archive
 
     assertEquals(
       """
@@ -246,6 +253,41 @@ class VisualFramesTest {
         .trimIndent(),
       readArchive(archive).getValue("metadata.json").decodeToString(),
     )
+  }
+
+  @Test
+  fun packVisualFrames_twoFrames_returnsTheManifestWithoutFramesAsMetadata() {
+    val packed =
+      packVisualFrames(
+        listOf(
+          frame("image/png", "a", timestampMillis = 1_000),
+          frame("image/jpeg", "bc", timestampMillis = 1_500),
+        )
+      )
+
+    assertEquals(
+      mapOf(
+        "formatVersion" to 1L,
+        "type" to "video_frame_sequence",
+        "frameCount" to 2L,
+        "startTimestampMs" to 1_000L,
+        "endTimestampMs" to 1_500L,
+        "durationMs" to 500L,
+        "estimatedFps" to 2.0,
+      ),
+      packed.metadata,
+    )
+    assertEquals(manifestOf(packed.archive).keys.toList() - "frames", packed.metadata.keys.toList())
+  }
+
+  @Test
+  fun packVisualFrames_metadata_doesNotGrowWithTheFrameCount() {
+    // Some stores cap custom metadata at a few kilobytes, which a per-frame index would pass.
+    val short = packVisualFrames(frames(count = 2)).metadata
+    val long = packVisualFrames(frames(count = 600)).metadata
+
+    assertEquals(short.keys, long.keys)
+    assertTrue(anyToJsonElement(long).toString().encodeToByteArray().size < 1024)
   }
 
   @Test
@@ -293,8 +335,14 @@ class VisualFramesTest {
   fun packVisualFrames_referenceArchiveFrames_writesTheSameMembersAndManifestBytes() {
     val reference = readArchive(referenceArchive())
 
-    val packed = readArchive(packVisualFrames(REFERENCE_FRAMES))
+    val packedFrames = packVisualFrames(REFERENCE_FRAMES)
+    val packed = readArchive(packedFrames.archive)
 
+    // The reference packer returns its manifest without the frame list as the metadata.
+    assertEquals(
+      JsonObject(manifestOf(referenceArchive()) - "frames"),
+      anyToJsonElement(packedFrames.metadata),
+    )
     assertEquals(reference.keys.toList(), packed.keys.toList())
     assertEquals(
       reference.getValue("metadata.json").decodeToString(),
@@ -327,6 +375,26 @@ class VisualFramesTest {
     assertEquals(
       "adk_live_visual_storage_input_visual_$start.zip#0",
       event.content?.parts?.single()?.fileData?.fileUri?.substringAfterLast('/'),
+    )
+  }
+
+  @Test
+  fun flush_imageFrames_savesTheManifestWithoutFramesAsCustomMetadata(): Unit = runBlocking {
+    val artifacts = InMemoryArtifactService()
+    val context = liveContext(artifacts)
+    val manager = AudioCacheManager(context)
+    manager.cacheVideoInput(Blob(mimeType = "image/jpeg", data = "frame_1".encodeToByteArray()))
+    manager.cacheVideoInput(Blob(mimeType = "image/png", data = "frame_2".encodeToByteArray()))
+
+    val event = manager.flush().single()
+
+    val archive = assertNotNull(artifacts.storedBytes(event, context.session.key))
+    val reference = event.content?.parts?.single()?.fileData?.fileUri?.substringAfterLast('/')
+    val filename = assertNotNull(reference).substringBefore('#')
+    val version = assertNotNull(artifacts.getArtifactVersion(context.session.key, filename))
+    assertEquals(
+      JsonObject(manifestOf(archive) - "frames"),
+      anyToJsonElement(version.customMetadata),
     )
   }
 

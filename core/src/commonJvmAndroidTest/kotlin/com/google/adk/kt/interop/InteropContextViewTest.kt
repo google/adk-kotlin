@@ -854,6 +854,26 @@ class InteropContextViewTest {
   }
 
   @Test
+  fun saveArtifact_withCustomMetadata_storesItWithTheVersion() = runBlocking {
+    // Arrange
+    val service = InMemoryArtifactService()
+    val context = Context(testInvocationContext(artifactService = service))
+    val view = InteropContextView.of(context)
+
+    // Act
+    val version =
+      view.saveArtifact("notes.txt", Part(text = "hello"), mapOf("stage" to "draft")).await()
+
+    // Assert
+    assertEquals(0, version)
+    assertEquals(
+      mapOf("stage" to "draft"),
+      service.getArtifactVersion(context.invocationContext.session.key, "notes.txt")?.customMetadata,
+    )
+    assertEquals(mapOf("notes.txt" to 0), context.actions.artifactDelta.toMap())
+  }
+
+  @Test
   fun loadArtifact_withVersion_loadsThatVersion() = runBlocking {
     // Arrange
     val view =
@@ -869,6 +889,27 @@ class InteropContextViewTest {
     // Assert
     assertTrue(latestVersion > firstVersion)
     assertEquals("first", loaded?.text)
+  }
+
+  @Test
+  fun getArtifactVersion_getsTheRequestedOrLatestVersion() = runBlocking {
+    // Arrange
+    val view =
+      InteropContextView.of(
+        Context(testInvocationContext(artifactService = InMemoryArtifactService()))
+      )
+    val firstVersion =
+      view.saveArtifact("notes.txt", Part(text = "first"), mapOf("stage" to "draft")).await()
+    val latestVersion = view.saveArtifact("notes.txt", Part(text = "second")).await()
+
+    // Act
+    val first = view.getArtifactVersion("notes.txt", firstVersion).await()
+    val latest = view.getArtifactVersion("notes.txt").await()
+
+    // Assert
+    assertEquals(firstVersion, first?.version)
+    assertEquals(mapOf("stage" to "draft"), first?.customMetadata)
+    assertEquals(latestVersion, latest?.version)
   }
 
   @Test

@@ -21,6 +21,7 @@ import com.google.adk.kt.events.Event
 import com.google.adk.kt.serialization.jsonElementToAny
 import com.google.adk.kt.sessions.State
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Tool
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.ContextualSerializer
@@ -114,6 +115,17 @@ internal data class CreateSessionRequest(
 internal data class UpdateSessionRequest(
   @JsonNames("state_delta")
   val stateDelta: Map<String, @Serializable(with = StateDeltaValueSerializer::class) Any>
+)
+
+/**
+ * Body of `POST /apps/{app}/users/{uid}/sessions/{sessionId}/artifacts` that names the artifact and
+ * can attach [customMetadata] to the saved version. The route also takes a bare [Part].
+ */
+@Serializable
+internal data class SaveArtifactRequest(
+  val filename: String,
+  val artifact: Part,
+  @JsonNames("custom_metadata") val customMetadata: Map<String, @Contextual Any?>? = null,
 )
 
 @Serializable internal data class RunResponse(val output: String, val sessionId: String)

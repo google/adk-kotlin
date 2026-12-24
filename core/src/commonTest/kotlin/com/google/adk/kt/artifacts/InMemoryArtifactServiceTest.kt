@@ -278,6 +278,66 @@ class InMemoryArtifactServiceTest {
   }
 
   @Test
+  fun saveArtifact_customMetadata_isReportedOnlyForItsVersion(): Unit = runBlocking {
+    val metadata = mapOf("stage" to "draft", "pages" to 3, "tags" to listOf("a"), "empty" to null)
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("first"), metadata)
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("second"))
+
+    val versions = service.listArtifactVersions(SESSION_KEY, FILENAME)
+
+    assertEquals(listOf(metadata, emptyMap()), versions.map { it.customMetadata })
+    assertEquals(metadata, service.getArtifactVersion(SESSION_KEY, FILENAME, 0)?.customMetadata)
+    assertEquals(part("first"), service.loadArtifact(SESSION_KEY, FILENAME, 0))
+  }
+
+  @Test
+  fun saveArtifact_customMetadata_isCopiedAtSave(): Unit = runBlocking {
+    val tags = mutableListOf("a")
+    val source = mutableMapOf<String, Any?>("kind" to "camera")
+    val metadata = mutableMapOf<String, Any?>("tags" to tags, "source" to source)
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("x"), metadata)
+
+    tags += "b"
+    source["kind"] = "screen"
+    metadata["late"] = true
+
+    assertEquals(
+      mapOf("tags" to listOf("a"), "source" to mapOf("kind" to "camera")),
+      service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata,
+    )
+  }
+
+  @Test
+  fun getArtifactVersion_changingReturnedCustomMetadata_leavesTheStoredVersion(): Unit =
+    runBlocking {
+      val metadata = mapOf("tags" to listOf("a"), "stage" to "draft")
+      val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("x"), metadata)
+
+      mutate(service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata)
+
+      assertEquals(metadata, service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata)
+    }
+
+  @Test
+  fun listArtifactVersions_changingReturnedCustomMetadata_leavesTheStoredVersion(): Unit =
+    runBlocking {
+      val metadata = mapOf("tags" to listOf("a"), "stage" to "draft")
+      val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("x"), metadata)
+
+      mutate(service.listArtifactVersions(SESSION_KEY, FILENAME).single().customMetadata)
+
+      assertEquals(metadata, service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata)
+    }
+
+  /** Changes [customMetadata] as a Java caller can, since Java sees a mutable `java.util.Map`. */
+  @Suppress("UNCHECKED_CAST")
+  private fun mutate(customMetadata: Map<String, Any?>?) {
+    val returned = customMetadata as MutableMap<String, Any?>
+    (returned["tags"] as MutableList<Any?>) += "b"
+    returned["stage"] = "final"
+  }
+
+  @Test
   fun listArtifactVersions_userScoped_returnsUserUrisFromAnySession(): Unit = runBlocking {
     val unused0 = service.saveArtifact(SESSION_KEY, USER_FILENAME, part("first"))
     val unused1 = service.saveArtifact(OTHER_SESSION_KEY, USER_FILENAME, part("second"))

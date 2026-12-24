@@ -19,6 +19,7 @@ package com.google.adk.kt.webserver
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.webserver.models.AgentRunRequest
 import com.google.adk.kt.webserver.models.CreateSessionRequest
+import com.google.adk.kt.webserver.models.SaveArtifactRequest
 import com.google.adk.kt.webserver.models.UpdateSessionRequest
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
@@ -45,8 +46,8 @@ import org.junit.runners.JUnit4
 class WireAliasCoverageTest {
 
   /**
-   * The request bodies the routes decode: `/run` and `/run_sse` take the first, uploads the second,
-   * session creation the third, and session updates the fourth.
+   * The request bodies the routes decode: `/run` and `/run_sse` take `AgentRunRequest`, artifact
+   * uploads `Part` or `SaveArtifactRequest`, and the session routes the two session requests.
    */
   private val requestRoots: Map<String, KSerializer<*>> =
     mapOf(
@@ -54,6 +55,7 @@ class WireAliasCoverageTest {
       "Part" to Part.serializer(),
       "CreateSessionRequest" to CreateSessionRequest.serializer(),
       "UpdateSessionRequest" to UpdateSessionRequest.serializer(),
+      "SaveArtifactRequest" to SaveArtifactRequest.serializer(),
     )
 
   @Test

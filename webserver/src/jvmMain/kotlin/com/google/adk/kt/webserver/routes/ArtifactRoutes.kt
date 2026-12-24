@@ -21,6 +21,7 @@ import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.webserver.models.ArtifactVersionDto
+import com.google.adk.kt.webserver.models.SaveArtifactRequest
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
@@ -30,6 +31,9 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import java.lang.invoke.MethodHandles
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
 import org.slf4j.LoggerFactory
 
 private val logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass())
@@ -50,6 +54,12 @@ internal object ArtifactRoutesErrors {
   // A fixed body, because a third-party service's exception message could quote caller data.
   val ERR_VERSION_METADATA_UNSUPPORTED =
     ArtifactRoutesError("Artifact version metadata is not supported", HttpStatusCode.NotImplemented)
+  // Fixed too: a service's rejection message could quote the filename or metadata.
+  val ERR_INVALID_ARTIFACT = ArtifactRoutesError("Invalid artifact", HttpStatusCode.BadRequest)
+  val ERR_SAVE_FAILED =
+    ArtifactRoutesError("Failed to save artifact", HttpStatusCode.InternalServerError)
+  val ERR_ARTIFACT_METADATA_UNAVAILABLE =
+    ArtifactRoutesError("Artifact metadata unavailable", HttpStatusCode.InternalServerError)
 }
 
 /** The version id meaning "no preference", which the artifact service spells as a null version. */
@@ -125,6 +135,45 @@ private suspend inline fun <T> ApplicationCall.withMetadataSupport(
     onUnsupported()
   }
 
+/**
+ * Saves [request]'s artifact and answers with the saved version's metadata. A request with no
+ * custom metadata takes the three-argument save, so a wrapper that overrides only that one sees it.
+ */
+private suspend fun ApplicationCall.saveAndRespondVersion(
+  artifactService: ArtifactService,
+  sessionKey: SessionKey,
+  request: SaveArtifactRequest,
+) {
+  val customMetadata = request.customMetadata
+  val version =
+    try {
+      if (customMetadata.isNullOrEmpty()) {
+        artifactService.saveArtifact(sessionKey, request.filename, request.artifact)
+      } else {
+        artifactService.saveArtifact(sessionKey, request.filename, request.artifact, customMetadata)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      // SerializationException is an IllegalArgumentException, but means encoding failed.
+      if (e is IllegalArgumentException && e !is SerializationException) {
+        logger.debug("Artifact save rejected: {}", e.typeName)
+        return respondDetail(ArtifactRoutesErrors.ERR_INVALID_ARTIFACT)
+      }
+      logger.warn("Saving an artifact failed: {}", e.typeName)
+      return respondDetail(ArtifactRoutesErrors.ERR_SAVE_FAILED)
+    }
+  val artifactVersion =
+    withMetadataSupport(
+      onUnsupported = {
+        return
+      }
+    ) {
+      artifactService.getArtifactVersion(sessionKey, request.filename, version)
+    } ?: return respondDetail(ArtifactRoutesErrors.ERR_ARTIFACT_METADATA_UNAVAILABLE)
+  respond(artifactVersion.toDto())
+}
+
 internal fun Route.artifactRoutes(artifactService: ArtifactService) {
 
   route("/apps/{appName}/users/{userId}/sessions/{sessionId}/artifacts") {
@@ -153,11 +202,16 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
             return@post call.respond(result.error.code, result.error.message)
           }
         }
-      val appName = params.appName
-      val userId = params.userId
-      val sessionId = params.sessionId
+      val sessionKey = SessionKey(params.appName, params.userId, params.sessionId)
 
-      val part = call.receiveRequiredBodyOrRespond<Part>() ?: return@post
+      // Both keys must be present to pick the request shape, so a bare part with one stray key
+      // still saves.
+      val json = call.receiveRequiredJson()
+      if (json is JsonObject && "filename" in json && "artifact" in json) {
+        val request = call.decodeBodyOrRespond<SaveArtifactRequest>(json) ?: return@post
+        return@post call.saveAndRespondVersion(artifactService, sessionKey, request)
+      }
+      val part = call.decodeBodyOrRespond<Part>(json) ?: return@post
       val artifactName =
         part.fileData?.displayName
           ?: part.inlineData?.displayName
@@ -168,12 +222,7 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
         return@post
       }
 
-      val savedPart =
-        artifactService.saveAndReloadArtifact(
-          SessionKey(appName, userId, sessionId),
-          artifactName,
-          part,
-        )
+      val savedPart = artifactService.saveAndReloadArtifact(sessionKey, artifactName, part)
       call.respond(HttpStatusCode.OK, savedPart)
     }
 

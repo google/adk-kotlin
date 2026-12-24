@@ -15,9 +15,15 @@
  */
 package com.google.adk.kt.artifacts
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.serialization.adkJson
+import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Base interface for artifact services.
@@ -38,6 +44,29 @@ interface ArtifactService {
    * @return the revision ID (version) of the saved artifact.
    */
   suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int
+
+  /**
+   * Saves an artifact with [customMetadata], which [listArtifactVersions] reports back as
+   * [ArtifactVersion.customMetadata].
+   *
+   * The default ignores [customMetadata] and saves through the three-argument overload; override it
+   * to store the metadata. A wrapper that delegates with `by` must override both overloads to see
+   * every save.
+   *
+   * @param sessionKey identifies the user and session the operation is scoped to.
+   * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
+   * @param artifact the artifact
+   * @param customMetadata JSON-native values (strings, numbers, booleans, null, lists and maps).
+   * @return the revision ID (version) of the saved artifact.
+   * @throws IllegalArgumentException if the service stores metadata as JSON and a value has no JSON
+   *   form, such as NaN.
+   */
+  suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int = saveArtifact(sessionKey, filename, artifact)
 
   /**
    * Saves an artifact and returns it with fileData if available.
@@ -137,3 +166,26 @@ internal val REWIND_TOMBSTONE: Part =
 
 /** Returns true when [this] is the marker saved as [REWIND_TOMBSTONE]. */
 internal fun Part.isRewindTombstone(): Boolean = this == REWIND_TOMBSTONE
+
+/**
+ * Returns the JSON form of [customMetadata] for a service that stores it as JSON. Throws
+ * [IllegalArgumentException], naming no key or value, for a value with no JSON form such as NaN.
+ */
+@OptIn(FrameworkInternalApi::class)
+internal fun customMetadataToJson(customMetadata: Map<String, Any?>): Map<String, JsonElement> {
+  if (customMetadata.isEmpty()) return emptyMap()
+  // Serialization errors echo the values in their messages, so none is passed on.
+  return try {
+    val json = customMetadata.mapValues { (_, value) ->
+      anyToJsonElement(value, adkJson) { unsupported ->
+        val type = unsupported::class.simpleName ?: "value of an unnamed type"
+        throw IllegalArgumentException("Custom metadata cannot hold a $type; use JSON values.")
+      }
+    }
+    // Rejects non-finite numbers, which have no JSON form.
+    val unused = adkJson.encodeToString(JsonObject.serializer(), JsonObject(json))
+    json
+  } catch (e: SerializationException) {
+    throw IllegalArgumentException("Custom metadata holds a value with no JSON form, such as NaN.")
+  }
+}
