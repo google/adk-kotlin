@@ -656,10 +656,11 @@ open class Context(
 
   /**
    * Every [LiveRequest] the live run takes off its queue, caller input and tool answers alike,
-   * including this tool's own, from when this flow is collected. Each collection gets its own
-   * buffered copy, which ends when the queue closes, the run ends, or this call's stream ends or is
-   * stopped. It is empty unless collected while the [Flow] a streaming tool returns in a live run
-   * is running, so callbacks and workflow nodes always see it empty.
+   * including this tool's own, from when this flow is collected or, for a first collection within a
+   * second of the stream starting, from when the tool returned the stream. Each collection gets its
+   * own buffered copy, which ends when the queue closes, the run ends, or this call's stream ends
+   * or is stopped. It is empty unless collected while the [Flow] a streaming tool returns in a live
+   * run is running, so callbacks and workflow nodes always see it empty.
    */
   val liveRequests: Flow<LiveRequest>
     get() = flow { liveInputSource?.let { emitAll(it.requests(this@Context)) } }
