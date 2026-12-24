@@ -52,6 +52,7 @@ import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.ExecutableCode
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.Language
@@ -64,8 +65,10 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -310,6 +313,166 @@ class AgentToolTest {
 
     // Assert
     assertEquals("coordinator done", result)
+  }
+
+  @Test
+  fun run_wrappedClassicAgentRequiresConfirmation_returnsErrorAndClearsSkipSummarization(): Unit =
+    runBlocking {
+      // Ported from ADK Python's test_run_async_reports_error_when_llm_agent_requires_confirmation.
+      var called = false
+      val deleteItem =
+        object : FunctionTool("delete_item", "Deletes items.", requiresConfirmation = true) {
+          override fun declaration(): FunctionDeclaration? = null
+
+          override suspend fun execute(context: ToolContext, args: Map<String, Any?>): Any {
+            called = true
+            return mapOf("result" to "deleted ${args["item_id"]}")
+          }
+        }
+      val inner =
+        LlmAgent(
+          name = "inner_agent",
+          description = "Deletes items",
+          model =
+            DummyModel.createSequential(
+              "inner_model",
+              listOf(modelFunctionCallResponse("delete_item", mapOf("item_id" to "42"))),
+            ),
+          tools = listOf(deleteItem),
+        )
+      val root =
+        LlmAgent(
+          name = "root_agent",
+          model =
+            DummyModel.createSequential(
+              "root_model",
+              listOf(
+                modelFunctionCallResponse("inner_agent", mapOf("request" to "delete 42")),
+                LlmResponse(
+                  content = modelMessage("Could not delete item because confirmation is required.")
+                ),
+              ),
+            ),
+          tools = listOf(AgentTool(inner, skipSummarization = true)),
+        )
+      val runner = InMemoryRunner(App(appName = "app", rootAgent = root))
+
+      val events =
+        runner.runAsync("user", "session", newMessage = userMessage("please delete 42")).toList()
+
+      assertFalse(called)
+      val response =
+        events.flatMap { it.functionResponses() }.single { it.name == "inner_agent" }.response
+      assertContains(
+        response["result"].toString(),
+        "Error: agent 'inner_agent' stopped waiting on unresolved long-running tool call(s)",
+      )
+      assertTrue(
+        events.any {
+          it.author == "root_agent" &&
+            it.content?.text() == "Could not delete item because confirmation is required."
+        }
+      )
+    }
+
+  @Test
+  fun run_wrappedAgentResolvesLongRunningCall_returnsAgentsReply(): Unit = runBlocking {
+    // Arrange: a long-running tool that answers synchronously resolves its pending id.
+    val immediateLro =
+      DummyTool(name = "quick_lro", isLongRunning = true) { _, _ -> mapOf("ok" to true) }
+    val inner =
+      LlmAgent(
+        name = "inner",
+        model =
+          DummyModel.createSequential(
+            "m",
+            listOf(
+              modelFunctionCallResponse("quick_lro", emptyMap(), id = "lro_1"),
+              LlmResponse(content = modelMessage("All finished.")),
+            ),
+          ),
+        tools = listOf(immediateLro),
+        mode = AgentMode.CHAT,
+      )
+    val tool = AgentTool(inner)
+    val context = testToolContext(testInvocationContext(agent = inner))
+
+    // Act
+    val result = tool.run(context, mapOf("request" to "go"))
+
+    // Assert
+    assertEquals("All finished.", result)
+  }
+
+  @Test
+  fun run_wrappedAgentPausesWithMultiplePendingIds_returnsExactSortedErrorAndClearsSkipSummarization():
+    Unit = runBlocking {
+    // Ported from ADK Python's test_run_async_reports_error_when_wrapped_agent_pauses.
+    val inner =
+      DummyAgent(
+        name = "inner_agent",
+        onRunAsync = {
+          emit(
+            Event(
+              author = "inner_agent",
+              content = Content.fromText(Role.MODEL, "Waiting..."),
+              longRunningToolIds = setOf("call_b", "call_a"),
+            )
+          )
+        },
+      )
+    val tool = AgentTool(inner, skipSummarization = true)
+    val context = testToolContext(testInvocationContext(agent = inner))
+
+    val result = tool.run(context, mapOf("request" to "go"))
+
+    assertEquals(
+      "Error: agent 'inner_agent' stopped waiting on unresolved long-running tool call(s)" +
+        " (pending call ids: [call_a, call_b]), which AgentTool cannot resume.",
+      result,
+    )
+    assertFalse(context.actions.skipSummarization)
+  }
+
+  @Test
+  fun run_wrappedAgentResolvesLongRunningCallOnSameEvent_returnsAgentsReply(): Unit = runBlocking {
+    // Ported from ADK Python's test_agent_tool.py same-event longRunningToolIds + FunctionResponse.
+    val inner =
+      DummyAgent(
+        name = "inner_agent",
+        onRunAsync = {
+          emit(
+            Event(
+              author = "inner_agent",
+              content =
+                Content(
+                  role = Role.MODEL,
+                  parts =
+                    listOf(
+                      Part(functionCall = FunctionCall(name = "a2a_tool", id = "call_1")),
+                      Part(
+                        functionResponse =
+                          FunctionResponse(
+                            name = "a2a_tool",
+                            id = "call_1",
+                            response = mapOf("ok" to true),
+                          )
+                      ),
+                      Part(text = "Done on one event."),
+                    ),
+                ),
+              longRunningToolIds = setOf("call_1"),
+            )
+          )
+        },
+      )
+    val tool = AgentTool(inner, skipSummarization = true)
+    val context = testToolContext(testInvocationContext(agent = inner))
+
+    val result = tool.run(context, mapOf("request" to "go"))
+
+    assertEquals("Done on one event.", result)
+    assertTrue(context.actions.skipSummarization)
   }
 
   @Test
@@ -1094,8 +1257,8 @@ class AgentToolTest {
     }
 
   /**
-   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records none
-   * of it, and the caller's own `temp:` value is unchanged. Mirrors Python
+   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records
+   * none of it, and the caller's own `temp:` value is unchanged. Mirrors Python
    * `test_agent_tool_temp_state_is_not_copied_back_to_caller`, except that the wrapped agent writes
    * new `temp:` keys rather than editing the caller's, since Kotlin does not pass the caller's
    * `temp:` state to it.
