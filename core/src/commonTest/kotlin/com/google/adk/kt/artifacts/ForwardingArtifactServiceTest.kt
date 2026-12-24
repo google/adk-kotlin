@@ -55,6 +55,29 @@ class ForwardingArtifactServiceTest {
   }
 
   @Test
+  fun saveArtifact_customMetadata_reachesParentServiceAndRecordsDelta(): Unit = runBlocking {
+    val parentService = InMemoryArtifactService()
+    val toolContext = testToolContext(testInvocationContext(artifactService = parentService))
+    val forwarder = ForwardingArtifactService(toolContext)
+
+    val version =
+      forwarder.saveArtifact(
+        unusedChildSessionKey,
+        "a",
+        Part(text = "x"),
+        mapOf("stage" to "draft"),
+      )
+
+    assertEquals(
+      mapOf("stage" to "draft"),
+      parentService
+        .getArtifactVersion(toolContext.invocationContext.session.key, "a", version)
+        ?.customMetadata,
+    )
+    assertEquals(version, toolContext.actions.artifactDelta["a"])
+  }
+
+  @Test
   fun loadArtifact_readsFromParentServiceIgnoringIncomingSessionKey() = runTest {
     val parentService = InMemoryArtifactService()
     val toolContext = testToolContext(testInvocationContext(artifactService = parentService))

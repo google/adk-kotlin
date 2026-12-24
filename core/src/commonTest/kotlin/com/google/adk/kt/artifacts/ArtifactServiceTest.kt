@@ -18,6 +18,7 @@ package com.google.adk.kt.artifacts
 
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyArtifactService
+import com.google.adk.kt.types.Part
 import com.google.common.truth.Truth.assertThat
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
@@ -26,6 +27,28 @@ import kotlinx.coroutines.runBlocking
 
 /** Unit tests for the default members of [ArtifactService]. */
 class ArtifactServiceTest {
+
+  @Test
+  fun saveArtifactWithCustomMetadata_notOverridden_savesThroughThreeArgumentOverload(): Unit =
+    runBlocking {
+      val saved = mutableListOf<Triple<SessionKey, String, Part>>()
+      val service =
+        object : DummyArtifactService() {
+          override suspend fun saveArtifact(
+            sessionKey: SessionKey,
+            filename: String,
+            artifact: Part,
+          ): Int {
+            saved += Triple(sessionKey, filename, artifact)
+            return 4
+          }
+        }
+
+      val version = service.saveArtifact(KEY, FILENAME, Part(text = "x"), mapOf("stage" to "draft"))
+
+      assertThat(version).isEqualTo(4)
+      assertThat(saved).containsExactly(Triple(KEY, FILENAME, Part(text = "x")))
+    }
 
   @Test
   fun listArtifactVersions_notOverridden_throwsUnsupportedOperation(): Unit = runBlocking {

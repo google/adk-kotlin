@@ -44,19 +44,29 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
     mutableMapOf()
 
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
-    mutex.withLock {
-      val versions = store(sessionKey, filename).getOrPut(filename) { mutableListOf() }
-      val version = versions.size
-      val metadata =
-        ArtifactVersion(
-          version = version,
-          canonicalUri = canonicalUri(sessionKey, filename, version),
-          createTime = clock.now(),
-          mimeType = mimeTypeOf(artifact),
-        )
-      versions.add(StoredVersion(artifact, metadata))
-      version
-    }
+    saveArtifact(sessionKey, filename, artifact, emptyMap())
+
+  override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int = mutex.withLock {
+    // Copied before the store changes, so a copy that throws leaves no empty artifact behind.
+    val copiedMetadata = copyOf(customMetadata)
+    val versions = store(sessionKey, filename).getOrPut(filename) { mutableListOf() }
+    val version = versions.size
+    val metadata =
+      ArtifactVersion(
+        version = version,
+        canonicalUri = canonicalUri(sessionKey, filename, version),
+        createTime = clock.now(),
+        mimeType = mimeTypeOf(artifact),
+        customMetadata = copiedMetadata,
+      )
+    versions.add(StoredVersion(artifact, metadata))
+    version
+  }
 
   override suspend fun loadArtifact(
     sessionKey: SessionKey,
@@ -97,7 +107,8 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
     sessionKey: SessionKey,
     filename: String,
   ): List<ArtifactVersion> = mutex.withLock {
-    existingStore(sessionKey, filename)?.get(filename)?.map { it.metadata } ?: emptyList()
+    existingStore(sessionKey, filename)?.get(filename)?.map { it.metadata.snapshot() }
+      ?: emptyList()
   }
 
   override suspend fun getArtifactVersion(
@@ -106,7 +117,10 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
     version: Int?,
   ): ArtifactVersion? = mutex.withLock {
     val versions = existingStore(sessionKey, filename)?.get(filename) ?: return@withLock null
-    if (version == null) versions.lastOrNull()?.metadata else versions.getOrNull(version)?.metadata
+    val stored =
+      if (version == null) versions.lastOrNull()?.metadata
+      else versions.getOrNull(version)?.metadata
+    stored?.snapshot()
   }
 
   /** User-scoped names keep their `user:` prefix in the URI and have no session segment. */
@@ -123,6 +137,20 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
       part.text != null -> "text/plain"
       // Kept for compatibility: any other part is still saved, with a null MIME type.
       else -> part.fileData?.mimeType
+    }
+
+  /** Copies nested maps and lists, so no caller's map can change a stored version. */
+  private fun copyOf(metadata: Map<String, Any?>): Map<String, Any?> =
+    if (metadata.isEmpty()) emptyMap() else metadata.mapValues { deepCopy(it.value) }
+
+  private fun ArtifactVersion.snapshot(): ArtifactVersion =
+    copy(customMetadata = copyOf(customMetadata))
+
+  private fun deepCopy(value: Any?): Any? =
+    when (value) {
+      is Map<*, *> -> value.mapValues { deepCopy(it.value) }
+      is List<*> -> value.map { deepCopy(it) }
+      else -> value
     }
 
   /**

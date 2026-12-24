@@ -159,6 +159,44 @@ public final class ArtifactServiceJavaInteropTest {
     }
   }
 
+  @Test
+  public void saveHookOnly_saveArtifactWithCustomMetadata_savesThroughThreeArgumentHook()
+      throws Exception {
+    SavingArtifactService delegate = new SavingArtifactService();
+    try (CompletableFutureArtifactService service = CompletableFutureArtifactService.of(delegate)) {
+      Part part = Part.builder().text("draft").build();
+
+      int version =
+          service.saveArtifact(KEY, "report.txt", part, Map.of("stage", "draft")).get(5, SECONDS);
+
+      assertThat(version).isEqualTo(3);
+      assertThat(delegate.savedFilenames).containsExactly("report.txt");
+    }
+  }
+
+  @Test
+  public void metadataSaveHookOverridden_saveArtifact_passesCustomMetadataFromJava()
+      throws Exception {
+    MetadataSavingArtifactService delegate = new MetadataSavingArtifactService();
+    try (CompletableFutureArtifactService service = CompletableFutureArtifactService.of(delegate)) {
+      Part part = Part.builder().text("final").build();
+
+      int first =
+          service.saveArtifact(KEY, "report.txt", part, Map.of("stage", "draft")).get(5, SECONDS);
+      int second =
+          service
+              .saveArtifact(
+                  KEY, "report.txt", part, Map.of("stage", "final"), EmptyCoroutineContext.INSTANCE)
+              .get(5, SECONDS);
+
+      assertThat(first).isEqualTo(7);
+      assertThat(second).isEqualTo(7);
+      assertThat(delegate.savedMetadata)
+          .containsExactly(Map.of("stage", "draft"), Map.of("stage", "final"))
+          .inOrder();
+    }
+  }
+
   /** Overrides only the six required hooks to verify version metadata hooks stay optional. */
   private static class MinimalArtifactService extends BaseFutureArtifactService {
     @Override
@@ -215,6 +253,30 @@ public final class ArtifactServiceJavaInteropTest {
     protected CompletableFuture<List<ArtifactVersion>> listArtifactVersionsAsync(
         SessionKey sessionKey, String filename) {
       return CompletableFuture.completedFuture(versions);
+    }
+  }
+
+  /** Overrides only the three-argument save hook, so a save with metadata falls back to it. */
+  private static final class SavingArtifactService extends MinimalArtifactService {
+    final List<String> savedFilenames = new ArrayList<>();
+
+    @Override
+    protected CompletableFuture<Integer> saveArtifactAsync(
+        SessionKey sessionKey, String filename, Part artifact) {
+      savedFilenames.add(filename);
+      return CompletableFuture.completedFuture(3);
+    }
+  }
+
+  /** Overrides the save hook that receives custom metadata. */
+  private static final class MetadataSavingArtifactService extends MinimalArtifactService {
+    final List<Map<String, Object>> savedMetadata = new ArrayList<>();
+
+    @Override
+    protected CompletableFuture<Integer> saveArtifactAsync(
+        SessionKey sessionKey, String filename, Part artifact, Map<String, Object> customMetadata) {
+      savedMetadata.add(customMetadata);
+      return CompletableFuture.completedFuture(7);
     }
   }
 
