@@ -28,10 +28,12 @@ import com.google.adk.kt.interop.BaseFutureClassifier;
 import com.google.adk.kt.interop.CompletableFutureClassifier;
 import com.google.adk.kt.interop.FunctionNodes;
 import com.google.adk.kt.models.LlmResponse;
+import com.google.adk.kt.models.VertexCredentials;
 import com.google.adk.kt.runners.InMemoryRunner;
 import com.google.adk.kt.testing.DummyModel;
 import com.google.adk.kt.types.Content;
 import com.google.adk.kt.types.GenerateContentConfig;
+import com.google.adk.kt.types.HttpOptions;
 import com.google.adk.kt.workflow.FunctionNode;
 import com.google.adk.kt.workflow.Route;
 import com.google.adk.kt.workflow.Workflow;
@@ -343,6 +345,97 @@ public final class ClassifierJavaInteropTest {
     assertThat(mistypedKey)
         .hasMessageThat()
         .isEqualTo("ScoreAnswer probabilities keys must be Int, got String.");
+  }
+
+  @Test
+  public void geminiDecisionsClassifier_constructorsAndBuilder_workFromJava() {
+    HttpOptions httpOptions =
+        HttpOptions.builder()
+            .baseUrl("https://generativelanguage.googleapis.com")
+            .apiVersion("v1beta")
+            .build();
+    VertexCredentials vertexCredentials =
+        VertexCredentials.builder().project("test-project").location("global").build();
+
+    GeminiDecisionsClassifier defaultClassifier = new GeminiDecisionsClassifier();
+    assertThat(defaultClassifier.getModel()).isEqualTo(GeminiDecisionsClassifier.DEFAULT_MODEL);
+    assertThat(defaultClassifier.getName()).isEqualTo(GeminiDecisionsClassifier.DEFAULT_MODEL);
+    assertThat(defaultClassifier.getVertexCredentials()).isNull();
+    assertThat(defaultClassifier.getHttpOptions()).isNull();
+
+    GeminiDecisionsClassifier modelOnly = new GeminiDecisionsClassifier("custom-decisions");
+    assertThat(modelOnly.getModel()).isEqualTo("custom-decisions");
+
+    GeminiDecisionsClassifier apiKeyClassifier =
+        new GeminiDecisionsClassifier("custom-decisions", "secret-api-key", httpOptions);
+    assertThat(apiKeyClassifier.getModel()).isEqualTo("custom-decisions");
+    assertThat(apiKeyClassifier.getHttpOptions()).isEqualTo(httpOptions);
+    assertThat(apiKeyClassifier.toString()).doesNotContain("secret-api-key");
+
+    GeminiDecisionsClassifier vertexClassifier =
+        new GeminiDecisionsClassifier("custom-decisions", vertexCredentials, httpOptions);
+    assertThat(vertexClassifier.getVertexCredentials()).isEqualTo(vertexCredentials);
+    assertThat(vertexClassifier.getHttpOptions()).isEqualTo(httpOptions);
+
+    GeminiDecisionsClassifier builtDeveloper =
+        GeminiDecisionsClassifier.builder()
+            .model("builder-model")
+            .apiKey("builder-secret-key")
+            .httpOptions(httpOptions)
+            .build();
+    assertThat(builtDeveloper.getModel()).isEqualTo("builder-model");
+    assertThat(builtDeveloper.getHttpOptions()).isEqualTo(httpOptions);
+    assertThat(builtDeveloper.toString()).doesNotContain("builder-secret-key");
+
+    GeminiDecisionsClassifier builtVertex =
+        GeminiDecisionsClassifier.builder()
+            .model("builder-vertex")
+            .vertexAi(true)
+            .vertexCredentials(vertexCredentials)
+            .build();
+    assertThat(builtVertex.getModel()).isEqualTo("builder-vertex");
+    assertThat(builtVertex.getVertexCredentials()).isEqualTo(vertexCredentials);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            GeminiDecisionsClassifier.builder()
+                .apiKey("k")
+                .vertexCredentials(vertexCredentials)
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> GeminiDecisionsClassifier.builder().vertexAi(true).apiKey("k").build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            GeminiDecisionsClassifier.builder()
+                .vertexAi(false)
+                .vertexCredentials(vertexCredentials)
+                .build());
+  }
+
+  @Test
+  public void geminiDecisionsException_overloadsAndProperties_workFromJava() {
+    GeminiDecisionsException minimal = new GeminiDecisionsException("failed");
+    assertThat(minimal).hasMessageThat().isEqualTo("failed");
+    assertThat(minimal.getStatusCode()).isNull();
+    assertThat(minimal.getErrorCode()).isNull();
+    assertThat(minimal.getRequestId()).isNull();
+    assertThat(minimal.getCause()).isNull();
+
+    GeminiDecisionsException withStatus = new GeminiDecisionsException("bad request", 400);
+    assertThat(withStatus.getStatusCode()).isEqualTo(400);
+    assertThat(withStatus.getErrorCode()).isNull();
+
+    RuntimeException cause = new RuntimeException("root");
+    GeminiDecisionsException full =
+        new GeminiDecisionsException("bad request", 400, "INVALID_ARGUMENT", "req-123", cause);
+    assertThat(full).hasMessageThat().isEqualTo("bad request");
+    assertThat(full.getStatusCode()).isEqualTo(400);
+    assertThat(full.getErrorCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(full.getRequestId()).isEqualTo("req-123");
+    assertThat(full.getCause()).isSameInstanceAs(cause);
   }
 
   // Raw collections bypass Kotlin's declared element types.
