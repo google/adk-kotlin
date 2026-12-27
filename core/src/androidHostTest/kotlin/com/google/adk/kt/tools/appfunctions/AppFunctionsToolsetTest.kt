@@ -129,8 +129,9 @@ class AppFunctionsToolsetTest {
   @Test
   fun getTools_twiceInOneInvocation_queriesThePlatformOnce() =
     runBlocking<Unit> {
-      // getTools runs again for every streamed chunk of the model's reply, and each discovery is a
-      // platform query plus a full schema conversion.
+      // processLlmRequest and getTools both need the discovery within a step (and across model
+      // steps of one invocation), and each discovery is a platform query plus a full schema
+      // conversion.
       val client = FakeAppFunctionClient(listOf(function()))
       val toolset = toolset(client)
       val context = testToolContext(testInvocationContext(invocationId = "turn-1")).context
