@@ -19,4 +19,11 @@ package com.google.adk.kt.types
 import kotlinx.serialization.Serializable
 
 /** Tool to support URL context retrieval. */
-@Serializable class UrlContext
+@Serializable
+class UrlContext {
+  override fun equals(other: Any?): Boolean = other is UrlContext
+
+  override fun hashCode(): Int = UrlContext::class.hashCode()
+
+  override fun toString(): String = "UrlContext()"
+}
