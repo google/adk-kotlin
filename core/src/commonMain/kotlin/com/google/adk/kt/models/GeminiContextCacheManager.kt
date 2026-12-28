@@ -23,9 +23,18 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.HttpOptions
 import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.ToolConfig
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -51,12 +60,29 @@ import kotlinx.serialization.json.encodeToJsonElement
  * @param cacheScope The backend namespace that owns cache resources (e.g. backend type and, for the
  *   enterprise backend, project and location). Folded into the fingerprint so a cache is never
  *   reused across backends or projects.
+ * @param deleteTimeout Maximum time to wait for a best-effort stale cache deletion before moving
+ *   on. Bounded here rather than via SDK `HttpOptions.timeout` so shorter caller timeouts and the
+ *   client's HTTP connection pool bucket are preserved.
  */
 internal class GeminiContextCacheManager(
   private val modelName: String,
   private val cacheClient: CacheClient,
   private val cacheScope: Map<String, String> = emptyMap(),
+  private val deleteTimeout: Duration = 10.seconds,
 ) {
+
+  init {
+    require(deleteTimeout.isPositive()) {
+      "deleteTimeout must be positive, but was $deleteTimeout."
+    }
+  }
+
+  // Counter exposed internally to guard against redundant fingerprint recomputations in tests.
+  @OptIn(ExperimentalAtomicApi::class) private val _fingerprintComputations = AtomicInt(0)
+
+  @OptIn(ExperimentalAtomicApi::class)
+  internal val fingerprintComputations: Int
+    get() = _fingerprintComputations.load()
 
   /**
    * The outcome of [handleContextCaching]: the (possibly rewritten) [request] to send to the model
@@ -74,25 +100,26 @@ internal class GeminiContextCacheManager(
    * @return The (possibly rewritten) request plus the cache metadata to include in the response.
    */
   suspend fun handleContextCaching(request: LlmRequest): CacheResult {
+    // Memoize fingerprints by clamped prefix count within this invocation so repeated checks
+    // (validation, mismatch inspection, and cache creation) never serialize and hash the same
+    // prefix twice, even when contents shrank below the previous cached count.
+    val fingerprints = HashMap<Int, String>(2)
+    fun fingerprintFor(count: Int): String {
+      val effectiveCount = count.coerceIn(0, request.contents.size)
+      return fingerprints.getOrPut(effectiveCount) { generateFingerprint(request, effectiveCount) }
+    }
+
     val existing = request.cacheMetadata
     if (existing != null) {
-      if (isCacheValid(request)) {
+      if (isCacheValid(request, ::fingerprintFor)) {
         logger.debug { "Cache is valid, reusing cache: ${existing.cacheName}" }
         val applied = applyCacheToRequest(request, existing.cacheName!!, existing.contentsCount)
         return CacheResult(applied, existing)
       }
 
-      // Invalid cache: clean up any active cache, then decide whether to recreate. Only a real
-      // cache has a backend resource to delete; a fingerprint-only record (cacheName == null) has
-      // nothing to delete.
       val staleCacheName = existing.cacheName
-      if (staleCacheName != null) {
-        logger.debug { "Cache is invalid, cleaning up: $staleCacheName" }
-        cleanupCache(staleCacheName)
-      }
-
       val cacheContentsCount = existing.contentsCount
-      val currentFingerprint = generateFingerprint(request, cacheContentsCount)
+      val currentFingerprint = fingerprintFor(cacheContentsCount)
 
       if (currentFingerprint == existing.fingerprint) {
         // The previously cached prefix is unchanged (fingerprints match) but the cache expired.
@@ -100,8 +127,21 @@ internal class GeminiContextCacheManager(
         // so it keeps up as the conversation grows, matching Python's
         // max(previousCount, currentCacheableCount).
         val newCount = maxOf(cacheContentsCount, findCountOfContentsToCache(request.contents))
-        val newFingerprint = generateFingerprint(request, newCount)
-        val created = createNewCacheWithContents(request, newCount)
+        val newFingerprint = fingerprintFor(newCount)
+        // Overlap deleting the stale cache with creating the replacement so the turn pays
+        // max(delete, create) instead of delete + create. Both stay structured: cancelling the turn
+        // cancels both, and a replacement created just before cancellation expires with its TTL,
+        // as any cache whose metadata is never recorded does.
+        val created =
+          if (staleCacheName != null) {
+            logger.debug { "Cache is invalid, cleaning up: $staleCacheName" }
+            coroutineScope {
+              launch { cleanupCache(staleCacheName) }
+              createNewCacheWithContents(request, newCount, newFingerprint)
+            }
+          } else {
+            createNewCacheWithContents(request, newCount, newFingerprint)
+          }
         if (created != null) {
           val applied = applyCacheToRequest(request, created.cacheName!!, newCount)
           return CacheResult(applied, created)
@@ -114,10 +154,17 @@ internal class GeminiContextCacheManager(
         )
       }
 
-      // Fingerprints differ: recompute over the current cacheable prefix and return
-      // fingerprint-only metadata.
+      // Invalid cache with mismatched fingerprint: clean up any active cache, then recompute over
+      // the current cacheable prefix and return fingerprint-only metadata. Only a real cache has a
+      // backend resource to delete; a fingerprint-only record (cacheName == null) has nothing to
+      // delete.
+      if (staleCacheName != null) {
+        logger.debug { "Cache is invalid, cleaning up: $staleCacheName" }
+        cleanupCache(staleCacheName)
+      }
+
       val newCount = findCountOfContentsToCache(request.contents)
-      val fingerprint = generateFingerprint(request, newCount)
+      val fingerprint = fingerprintFor(newCount)
       return CacheResult(
         request,
         CacheMetadata(fingerprint = fingerprint, contentsCount = newCount),
@@ -127,7 +174,7 @@ internal class GeminiContextCacheManager(
     // No existing metadata: return fingerprint-only metadata. A cache is never created without a
     // prior fingerprint to match against.
     val cacheContentsCount = findCountOfContentsToCache(request.contents)
-    val fingerprint = generateFingerprint(request, cacheContentsCount)
+    val fingerprint = fingerprintFor(cacheContentsCount)
     return CacheResult(
       request,
       CacheMetadata(fingerprint = fingerprint, contentsCount = cacheContentsCount),
@@ -152,7 +199,7 @@ internal class GeminiContextCacheManager(
   }
 
   /** Checks whether the cache referenced by the request's metadata is still usable. */
-  private fun isCacheValid(request: LlmRequest): Boolean {
+  private fun isCacheValid(request: LlmRequest, fingerprintFor: (Int) -> String): Boolean {
     val metadata = request.cacheMetadata ?: return false
     // Fingerprint-only metadata is not an active cache.
     if (metadata.cacheName == null) return false
@@ -168,7 +215,7 @@ internal class GeminiContextCacheManager(
       }
       return false
     }
-    val currentFingerprint = generateFingerprint(request, metadata.contentsCount)
+    val currentFingerprint = fingerprintFor(metadata.contentsCount)
     if (currentFingerprint != metadata.fingerprint) {
       logger.debug { "Cache content fingerprint mismatch" }
       return false
@@ -184,8 +231,9 @@ internal class GeminiContextCacheManager(
    * field-boundary ambiguity. The model and cache scope are included because explicit caches are
    * model- and backend-specific.
    */
-  @OptIn(FrameworkInternalApi::class)
+  @OptIn(FrameworkInternalApi::class, ExperimentalAtomicApi::class)
   private fun generateFingerprint(request: LlmRequest, cacheContentsCount: Int): String {
+    _fingerprintComputations.fetchAndAdd(1)
     val fields =
       buildMap<String, JsonElement> {
         this["model"] = JsonPrimitive(modelName)
@@ -220,6 +268,7 @@ internal class GeminiContextCacheManager(
   private suspend fun createNewCacheWithContents(
     request: LlmRequest,
     cacheContentsCount: Int,
+    fingerprint: String,
   ): CacheMetadata? {
     val tokenCount = request.cacheableContentsTokenCount
     if (tokenCount == null) {
@@ -245,7 +294,9 @@ internal class GeminiContextCacheManager(
       return null
     }
     return try {
-      createGeminiCache(request, cacheContentsCount)
+      createGeminiCache(request, cacheContentsCount, fingerprint)
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
       logger.warn { "Failed to create cache: ${e.message}" }
       null
@@ -269,6 +320,7 @@ internal class GeminiContextCacheManager(
   private suspend fun createGeminiCache(
     request: LlmRequest,
     cacheContentsCount: Int,
+    fingerprint: String,
   ): CacheMetadata {
     val cacheConfig = requireNotNull(request.cacheConfig) { "cacheConfig must be set." }
     val displayName = "adk-cache-${Clock.System.now().epochSeconds}-${cacheContentsCount}contents"
@@ -290,7 +342,7 @@ internal class GeminiContextCacheManager(
     logger.info { "Cache created successfully: ${createdCache.name}" }
 
     return CacheMetadata(
-      fingerprint = generateFingerprint(request, cacheContentsCount),
+      fingerprint = fingerprint,
       contentsCount = cacheContentsCount,
       cacheName = createdCache.name,
       // Prefer the server-reported expiry, since a locally computed one can drift from it.
@@ -302,11 +354,22 @@ internal class GeminiContextCacheManager(
     )
   }
 
-  /** Deletes a cache, logging and swallowing any failure. */
+  /** Deletes a cache within [deleteTimeout], logging and swallowing non-caller failures. */
   private suspend fun cleanupCache(cacheName: String) {
     try {
-      cacheClient.delete(cacheName)
-      logger.info { "Cache cleaned up: $cacheName" }
+      val completed =
+        withTimeoutOrNull(deleteTimeout) {
+          cacheClient.delete(cacheName)
+          true
+        }
+      if (completed == null) {
+        logger.warn { "Timed out cleaning up cache $cacheName after $deleteTimeout" }
+      } else {
+        logger.info { "Cache cleaned up: $cacheName" }
+      }
+    } catch (e: CancellationException) {
+      if (!currentCoroutineContext().isActive) throw e
+      logger.warn { "Cache cleanup cancelled for $cacheName: ${e.message}" }
     } catch (e: Exception) {
       logger.warn { "Failed to cleanup cache $cacheName: ${e.message}" }
     }
@@ -368,42 +431,42 @@ internal class GeminiContextCacheManager(
    * Estimates the token count of the prefix that will actually be cached (system instruction,
    * tools, and the first [cacheContentsCount] contents). The only accurate count available is
    * [LlmRequest.cacheableContentsTokenCount], which covers the whole previous prompt, so this
-   * scales it by the prefix's estimated character share of the request.
+   * scales it by the prefix's estimated character share of the request in a single pass.
    */
   @OptIn(FrameworkInternalApi::class)
   private fun estimateCacheablePrefixTokens(request: LlmRequest, cacheContentsCount: Int): Int {
     val fullTokens = request.cacheableContentsTokenCount ?: return 0
     if (fullTokens == 0) return 0
-    val fullEstimate = estimateRequestTokens(request, null)
-    // No text to estimate from (e.g. binary-only parts): trust the accurate full count.
-    if (fullEstimate <= 0) return fullTokens
-    val prefixEstimate = estimateRequestTokens(request, cacheContentsCount)
-    val ratio = minOf(1.0, prefixEstimate.toDouble() / fullEstimate)
-    return (fullTokens * ratio).toInt()
-  }
 
-  /**
-   * Rough character-based token estimate (~4 chars/token) for the request, or its cacheable prefix
-   * when [cacheContentsCount] is non-null. Always counts system instruction and tools.
-   */
-  @OptIn(FrameworkInternalApi::class)
-  private fun estimateRequestTokens(request: LlmRequest, cacheContentsCount: Int?): Int {
-    var totalChars = 0
-    request.config.systemInstruction?.parts?.forEach { totalChars += it.text?.length ?: 0 }
+    var sharedChars = 0
+    request.config.systemInstruction?.parts?.forEach { sharedChars += it.text?.length ?: 0 }
     request.config.tools?.let { tools ->
       for (tool in tools) {
-        totalChars += adkJson.encodeToString(Tool.serializer(), tool).length
+        sharedChars += adkJson.encodeToString(Tool.serializer(), tool).length
       }
     }
-    val contents =
-      if (cacheContentsCount != null) request.contents.take(cacheContentsCount)
-      else request.contents
-    for (content in contents) {
-      for (part in content.parts) {
-        totalChars += part.text?.length ?: 0
+
+    val prefixLimit = cacheContentsCount.coerceIn(0, request.contents.size)
+    var prefixContentChars = 0
+    var suffixContentChars = 0
+    for (i in request.contents.indices) {
+      var contentChars = 0
+      for (part in request.contents[i].parts) {
+        contentChars += part.text?.length ?: 0
+      }
+      if (i < prefixLimit) {
+        prefixContentChars += contentChars
+      } else {
+        suffixContentChars += contentChars
       }
     }
-    return totalChars / CHARS_PER_TOKEN
+
+    val fullEstimate = (sharedChars + prefixContentChars + suffixContentChars) / CHARS_PER_TOKEN
+    // No text to estimate from (e.g. binary-only parts): trust the accurate full count.
+    if (fullEstimate <= 0) return fullTokens
+    val prefixEstimate = (sharedChars + prefixContentChars) / CHARS_PER_TOKEN
+    val ratio = minOf(1.0, prefixEstimate.toDouble() / fullEstimate)
+    return (fullTokens * ratio).toInt()
   }
 
   private companion object {
