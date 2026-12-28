@@ -55,6 +55,7 @@ import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -313,7 +314,7 @@ class LiteRtLmModelTest {
       .whenever(mockConversation)
       .sendMessageAsync(any<LiteRtLmMessage>(), any<MessageCallback>())
 
-    val model = LiteRtLmModel.create(mockEngine)
+    val model = LiteRtLmModel.create(mockEngine, coroutineContext = EmptyCoroutineContext)
     val request =
       LlmRequest(contents = listOf(AdkContent(role = "user", parts = listOf(AdkPart(text = "Hi")))))
 
@@ -2007,7 +2008,7 @@ class LiteRtLmModelTest {
       .whenever(mockConversation)
       .sendMessageAsync(any<LiteRtLmMessage>(), any<MessageCallback>())
 
-    val model = LiteRtLmModel.create(mockEngine)
+    val model = LiteRtLmModel.create(mockEngine, coroutineContext = EmptyCoroutineContext)
     val request1 =
       LlmRequest(
         contents = listOf(AdkContent(role = "user", parts = listOf(AdkPart(text = "Hello 1"))))
