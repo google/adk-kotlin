@@ -1668,12 +1668,15 @@ class LlmAgent(
 
   /**
    * Feeds the node's input to the agent as its user turn: the user message for a first node, or the
-   * predecessor's output. Skipped on resume, for a null input, and for a user message the runner
-   * already recorded. Returns the injected event, or null.
+   * predecessor's output. On resume it goes back before the run's first event in this invocation,
+   * and is skipped when the run has none. It is also skipped for a null input and for a user
+   * message the runner already recorded; returns the injected event, or null.
    */
   private fun injectNodeInput(context: Context, nodeInput: Any?): Event? {
-    if (nodeInput == null || context.resumeInputs.isNotEmpty()) return null
+    if (nodeInput == null) return null
     val ic = context.invocationContext
+    val resumeIndex =
+      if (context.resumeInputs.isEmpty()) null else resumeInputIndex(context) ?: return null
     val recorded =
       nodeInput == ic.userContent &&
         ic.session.events.any {
@@ -1693,8 +1696,31 @@ class LlmAgent(
         nodeInfo = NodeInfo(path = context.nodePath),
         isolationScope = context.isolationScope,
       )
-    ic.session.events.add(event)
-    return event
+    if (resumeIndex == null) {
+      ic.session.events.add(event)
+      return event
+    }
+    // Shares its anchor's timestamp, so sorting by time keeps it ahead of the run's events.
+    val restored = event.copy(timestamp = ic.session.events[resumeIndex].timestamp)
+    ic.session.events.add(resumeIndex, restored)
+    return restored
+  }
+
+  /**
+   * Returns where a resumed run's input goes back: the index of the first active event in this
+   * invocation from the run or a node under it, or null when there is none.
+   */
+  private fun resumeInputIndex(context: Context): Int? {
+    val ic = context.invocationContext
+    val nodePath = context.nodePath
+    if (nodePath.isEmpty()) return null
+    val first =
+      applyRewinds(ic.session.events).firstOrNull {
+        val path = it.nodeInfo?.path
+        it.invocationId == ic.invocationId &&
+          (path == nodePath || path?.startsWith("$nodePath/") == true)
+      } ?: return null
+    return ic.session.events.indexOfFirst { it === first }
   }
 
   /**

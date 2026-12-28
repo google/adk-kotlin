@@ -1793,7 +1793,7 @@ class AgentTransferLoopTest {
       // Act
       val unused = runner.runAsync("u", "s", newMessage = answer).toList()
 
-      // Assert: as in ADK Python, a resumed turn injects no input, so only the first turn sees it.
+      // Assert: as in ADK Python, only the router's own turn has its input, not the resumed target.
       assertEquals(2, helperRequests.size)
       assertContains(requestTexts(helperRequests.first()), "prep out")
       assertTrue("prep out" !in requestTexts(helperRequests.last()))
@@ -1801,6 +1801,45 @@ class AgentTransferLoopTest {
       assertContains(laterTexts, "approved")
       assertTrue("prep out" !in laterTexts)
     }
+
+  @Test
+  fun runAsync_singleTurnNodeTransferAfterAResume_showsTheNodeInputToTheTarget() = runBlocking {
+    // Arrange: Prep -> a router that waits on a long-running call, then hands off to its helper.
+    val requests = mutableListOf<LlmRequest>()
+    val helper = chatAgent("helper", recordingModel(requests, "from helper"))
+    val approve = DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })
+    val router =
+      LlmAgent(
+        "router",
+        DummyModel.createSequential(
+          "m",
+          listOf(modelFunctionCallResponse("approve"), transferResponse("helper")),
+        ),
+        tools = listOf(approve),
+        subAgents = listOf(helper),
+        mode = AgentMode.SINGLE_TURN,
+      )
+    val capture = TransferCaptureNode()
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            appName = "app",
+            rootNode = prepWorkflow(router, capture),
+            resumabilityConfig = ResumabilityConfig(isResumable = true),
+          )
+      )
+    val first = runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
+    val callId = first.flatMap { it.functionCalls() }.single { it.name == "approve" }.id
+    val answer = userFunctionResponse("approve", id = callId, response = mapOf("ok" to true))
+
+    // Act
+    val unused = runner.runAsync("u", "s", newMessage = answer).toList()
+
+    // Assert: as in ADK Python, the helper sees the input the resumed router got back, once.
+    assertEquals(1, requestTexts(requests.single()).count { it == "prep out" })
+    assertEquals("from helper", capture.received)
+  }
 
   @Test
   fun runAsync_singleTurnNodeTransfer_keepsTheNodeInputFromLaterNodes() = runBlocking {
