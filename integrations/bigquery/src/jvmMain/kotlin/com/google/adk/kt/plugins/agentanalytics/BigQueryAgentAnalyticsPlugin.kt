@@ -17,12 +17,15 @@
 package com.google.adk.kt.plugins.agentanalytics
 
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.cfg.JsonNodeFeature
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.TypedData
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
@@ -52,6 +55,7 @@ import com.google.cloud.bigquery.StandardTableDefinition
 import com.google.cloud.bigquery.TableId
 import com.google.cloud.bigquery.TableInfo
 import com.google.cloud.bigquery.TimePartitioning
+import java.math.BigDecimal
 import java.time.Instant
 import java.util.Collections
 import java.util.UUID
@@ -224,6 +228,12 @@ internal constructor(
     return CallbackChoice.Continue(Unit)
   }
 
+  /**
+   * Logs the rows of an event that an agent yields, such as for its state delta or compaction.
+   *
+   * The built-in compactors append their compactions straight to the session, where no plugin sees
+   * them, so those compactions get no `EVENT_COMPACTION` row and stay out of its view.
+   */
   override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
     if (!config.enabled) return event
     guarded("onEvent") { logEventRows(invocationContext, event) }
@@ -244,6 +254,51 @@ internal constructor(
             extraAttributes = mapOf("state_delta" to event.actions.stateDelta),
             sourceEvent = event,
           ),
+      )
+    }
+
+    // Each action below gets a row of its own, besides any other row of the same event.
+    val transferTarget = event.actions.transferToAgent
+    if (!transferTarget.isNullOrEmpty()) {
+      logEvent(
+        eventType = EventType.AGENT_TRANSFER,
+        invocationContext = invocationContext,
+        content = mapOf("from_agent" to event.author, "to_agent" to transferTarget),
+        eventData = EventData(sourceEvent = event),
+      )
+    }
+    event.actions.compaction?.let { compaction ->
+      val formatted = parser.formatContent(compaction.compactedContent)
+      logEvent(
+        eventType = EventType.EVENT_COMPACTION,
+        invocationContext = invocationContext,
+        // Epoch seconds, exact to the millisecond.
+        content =
+          Collections.unmodifiableMap(
+            mapOf(
+              "start_timestamp" to BigDecimal.valueOf(compaction.startTimestamp, 3),
+              "end_timestamp" to BigDecimal.valueOf(compaction.endTimestamp, 3),
+              "compacted_content" to formatted.text,
+            )
+          ),
+        isContentTruncated = formatted.isChanged,
+        // The content is read-only, so no formatter's edit in place skips the parser.
+        isContentPreformatted = true,
+        eventData = EventData(sourceEvent = event),
+      )
+    }
+    val agentState = event.actions.agentState
+    val endOfAgent = event.actions.endOfAgent
+    if (agentState != null || endOfAgent) {
+      // Redacted and bounded before a content formatter sees it.
+      val truncatedState = agentState?.let { smartTruncate(typedDataToPlain(it), maxContentLength) }
+      logEvent(
+        eventType = EventType.AGENT_STATE_CHECKPOINT,
+        invocationContext = invocationContext,
+        content =
+          mapOf("agent_state" to truncatedState?.toPlainValue(), "end_of_agent" to endOfAgent),
+        isContentTruncated = truncatedState?.isTruncated ?: false,
+        eventData = EventData(sourceEvent = event),
       )
     }
 
@@ -366,13 +421,16 @@ internal constructor(
     try {
       guarded("onRunError") {
         val completedData = closeSpan(invocationContext, TraceManager.INVOCATION_KIND)
-        val traceback = JsonFormatter.sanitizeText(error.stackTraceToString(), maxContentLength)
+        val traceback = JsonFormatter.sanitizeText(formatTraceback(error), maxContentLength)
         logEvent(
           eventType = EventType.INVOCATION_ERROR,
           invocationContext = invocationContext,
           content = mapOf("error_traceback" to traceback.text),
           isContentTruncated = traceback.isChanged,
-          eventData = completedData.copy(status = STATUS_ERROR, errorMessage = error.message),
+          // Redacted and cut already; the parser would turn a bracket-led traceback into a marker.
+          isContentPreformatted = true,
+          eventData =
+            completedData.copy(status = STATUS_ERROR, errorMessage = formatErrorMessage(error)),
         )
       }
     } finally {
@@ -388,7 +446,7 @@ internal constructor(
     guarded("beforeAgent") {
       val invocationContext = context.invocationContext
       val agent = invocationContext.agent
-      val unusedSpanId = traceManager.pushSpan(invocationContext, agentSpanKind(agent))
+      val unusedSpanId = traceManager.pushAgentSpan(invocationContext, agentSpanKind(agent))
       val llmAgent = agent as? LlmAgent
       logEvent(
         EventType.AGENT_STARTING,
@@ -408,10 +466,30 @@ internal constructor(
     if (!config.enabled) return CallbackChoice.Continue(Unit)
     guarded("afterAgent") {
       val invocationContext = context.invocationContext
-      val completedData = closeSpan(invocationContext, agentSpanKind(invocationContext.agent))
+      val completedData = closeAgentSpan(invocationContext, requireOwned = false)
       logEvent(EventType.AGENT_COMPLETED, invocationContext, eventData = completedData)
     }
     return CallbackChoice.Continue(Unit)
+  }
+
+  override suspend fun onAgentError(context: CallbackContext, error: Throwable) {
+    if (!config.enabled) return
+    guarded("onAgentError") {
+      val invocationContext = context.invocationContext
+      // Pops only a span this agent pushed: it can fail before the push or after the pop.
+      val completedData = closeAgentSpan(invocationContext, requireOwned = true)
+      val traceback = JsonFormatter.sanitizeText(formatTraceback(error), maxContentLength)
+      logEvent(
+        eventType = EventType.AGENT_ERROR,
+        invocationContext = invocationContext,
+        content = mapOf("error_traceback" to traceback.text),
+        isContentTruncated = traceback.isChanged,
+        // Redacted and cut already; the parser would replace a bracket-led traceback with a marker.
+        isContentPreformatted = true,
+        eventData =
+          completedData.copy(status = STATUS_ERROR, errorMessage = formatErrorMessage(error)),
+      )
+    }
   }
 
   override suspend fun beforeModel(
@@ -789,6 +867,14 @@ internal constructor(
     return message?.ifEmpty { null } ?: error::class.simpleName ?: error.javaClass.name
   }
 
+  // The error's stack trace, or only its class name if printing fails, as when its message throws.
+  private fun formatTraceback(error: Throwable): String =
+    try {
+      error.stackTraceToString()
+    } catch (e: Exception) {
+      error::class.simpleName ?: error.javaClass.name
+    }
+
   // Appends [note] to [error], which is already cut to the budget, and cuts the two to it again.
   private fun withFormatterNote(
     error: JsonFormatter.SanitizedText?,
@@ -848,7 +934,11 @@ internal constructor(
     val attributes = smartTruncate(getAttributes(eventData, invocationContext), maxContentLength)
     val parsed =
       if (isContentPreformatted && formattedContent === content) {
-        Parser.ParsedContent(emptyList(), mapper.valueToTree(formattedContent), isTruncated = false)
+        Parser.ParsedContent(
+          emptyList(),
+          EXACT_DECIMAL_MAPPER.valueToTree(formattedContent),
+          isTruncated = false,
+        )
       } else {
         parser.parse(formattedContent, traceId, spanId.orEmpty(), offloader)
       }
@@ -1150,8 +1240,24 @@ internal constructor(
     }
   }
 
-  private fun closeSpan(invocationContext: InvocationContext, kind: String): EventData {
-    val popped = traceManager.unwindSpan(invocationContext, kind) ?: return EventData()
+  private fun closeSpan(invocationContext: InvocationContext, kind: String): EventData =
+    closedSpanData(invocationContext, traceManager.unwindSpan(invocationContext, kind))
+
+  private fun closeAgentSpan(
+    invocationContext: InvocationContext,
+    requireOwned: Boolean,
+  ): EventData {
+    val kind = agentSpanKind(invocationContext.agent)
+    val popped = traceManager.unwindAgentSpan(invocationContext, kind, requireOwned)
+    return closedSpanData(invocationContext, popped)
+  }
+
+  // The span of a row that closes [popped], or the current span if nothing was popped.
+  private fun closedSpanData(
+    invocationContext: InvocationContext,
+    popped: TraceManager.RecordData?,
+  ): EventData {
+    if (popped == null) return EventData()
     return EventData(
       latency = popped.duration,
       spanIdOverride = popped.spanId,
@@ -1233,6 +1339,13 @@ internal constructor(
     private const val LLM_REQUEST_KIND = "llm_request"
     private const val TOOL_KIND = "tool"
 
+    // Deeper state lies past where smartTruncate cuts the state off, so it is never logged.
+    private const val MAX_AGENT_STATE_DEPTH = JsonFormatter.MAX_TRUNCATE_DEPTH + 1
+
+    // Keeps the trailing zeros of a decimal, so that 1700000000.000 is not written as 1.7E+9.
+    private val EXACT_DECIMAL_MAPPER: ObjectMapper =
+      mapper.copy().configure(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES, false)
+
     // Closes write clients; apart from the stream closes, so that those cannot hold these up.
     private val WRITER_CLOSE_EXECUTOR: ExecutorService =
       newCloseExecutor("bigquery-analytics-writer-close")
@@ -1278,6 +1391,22 @@ internal constructor(
         "adk_request_confirmation" to "hitl_confirmation",
         "adk_request_input" to "hitl_input",
       )
+
+    // Converts [data] to plain values, which smartTruncate then redacts and bounds.
+    private fun typedDataToPlain(data: TypedData, depth: Int = 0): Any? {
+      if (depth > MAX_AGENT_STATE_DEPTH) return null
+      return when (data) {
+        TypedData.NullValue -> null
+        is TypedData.IntValue -> data.value
+        is TypedData.LongValue -> data.value
+        is TypedData.DoubleValue -> data.value
+        is TypedData.BooleanValue -> data.value
+        is TypedData.StringValue -> data.value
+        is TypedData.ListValue -> data.elements.map { typedDataToPlain(it, depth + 1) }
+        is TypedData.MapValue ->
+          data.fields.mapValues { (_, value) -> typedDataToPlain(value, depth + 1) }
+      }
+    }
 
     /**
      * Creates a [BigQuery] client instance from [config].

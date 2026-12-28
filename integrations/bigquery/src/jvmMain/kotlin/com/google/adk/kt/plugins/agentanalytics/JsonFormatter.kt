@@ -47,7 +47,8 @@ internal object JsonFormatter {
   private const val UNDECODABLE_BYTES_MESSAGE = "[BINARY_DATA]"
   private const val UNPARSEABLE_JSON_MESSAGE = "[UNPARSEABLE_JSON_BLOB]"
   private const val REDACTED_TEXT_MESSAGE = "[REDACTED_SENSITIVE_TEXT]"
-  private const val MAX_TRUNCATE_DEPTH = 200
+  /** Nesting depth past which [smartTruncate] replaces a value with a marker. */
+  internal const val MAX_TRUNCATE_DEPTH = 200
   // Longer JSON held in a string is never parsed, whatever the content budget.
   private const val MAX_JSON_INSPECT_CHARS = 4_000_000
 

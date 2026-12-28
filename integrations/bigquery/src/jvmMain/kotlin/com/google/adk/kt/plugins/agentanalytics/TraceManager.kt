@@ -98,6 +98,10 @@ internal class TraceManager(private val maxTrackedInvocations: Int = MAX_TRACKED
     val identity: Any,
   ) {
     val stacksByBranch = mutableMapOf<String, ArrayDeque<SpanRecord>>()
+    // The agent span each context pushed, weakly keyed so a dropped context is not kept alive.
+    val agentSpans = HashMap<WeakIdentity, SpanRecord>()
+    // Where the keys of agentSpans go once their contexts are garbage collected.
+    val collectedAgentContexts = ReferenceQueue<Any>()
     // Identity-keyed: a ToolContext without a function call id is one call, however it compares.
     val toolCallIds = IdentityHashMap<ToolContext, String>()
     // Tool calls closed by their error row, so that a recovered call logs no second closing row.
@@ -301,6 +305,51 @@ internal class TraceManager(private val maxTrackedInvocations: Int = MAX_TRACKED
   }
 
   /**
+   * Pushes an agent span of [kind] that [context] owns and returns its id.
+   *
+   * The span nests under the newest span on the branch, even that of an agent of the same name.
+   */
+  fun pushAgentSpan(context: InvocationContext, kind: String): String = locked {
+    val state = getOrCreateState(context)
+    state.forgetCollectedAgentContexts()
+    val branch = branchKey(context)
+    val parentSpanId = state.findParentSpanId(branch, skipConcurrentKind = null)
+    val record = SpanRecord(newSpanId(), kind, operationId = null, parentSpanId)
+    state.stackFor(branch).addLast(record)
+    state.agentSpans[WeakIdentity(context, state.collectedAgentContexts)] = record
+    record.spanId
+  }
+
+  /**
+   * Pops the agent span that [context] pushed, together with every span above it, or returns null
+   * if that span was already unwound with an enclosing one.
+   *
+   * A context that pushed no span pops nothing if [requireOwned], and otherwise unwinds the newest
+   * span of [kind] as [unwindSpan] does.
+   */
+  fun unwindAgentSpan(
+    context: InvocationContext,
+    kind: String,
+    requireOwned: Boolean = false,
+  ): RecordData? = locked {
+    val state = findState(context) ?: return@locked null
+    state.forgetCollectedAgentContexts()
+    val branch = branchKey(context)
+    val owned = state.agentSpans.remove(WeakIdentity(context))
+    if (owned == null) {
+      return@locked if (requireOwned) null else state.unwindKind(branch, kind)
+    }
+    for (stack in state.branchChain(branch)) {
+      val index = stack.indexOfLast { it === owned }
+      if (index < 0) continue
+      while (stack.size > index) stack.removeLast()
+      return@locked owned.toRecordData()
+    }
+    logger.debug { "Agent span of kind '$kind' was already unwound." }
+    null
+  }
+
+  /**
    * Pops the newest span of [kind] on the context's branch.
    *
    * Without [operationId] only the top of the stack is eligible, so a caller never pops a span it
@@ -339,15 +388,7 @@ internal class TraceManager(private val maxTrackedInvocations: Int = MAX_TRACKED
    */
   fun unwindSpan(context: InvocationContext, kind: String): RecordData? = locked {
     val state = findState(context) ?: return@locked null
-    for (stack in state.branchChain(branchKey(context))) {
-      val index = stack.indexOfLast { it.kind == kind }
-      if (index < 0) continue
-      val record = stack[index]
-      while (stack.size > index) stack.removeLast()
-      return@locked record.toRecordData()
-    }
-    logger.debug { "No span of kind '$kind' to unwind." }
-    null
+    state.unwindKind(branchKey(context), kind)
   }
 
   fun getCurrentSpanAndParent(context: InvocationContext): SpanIds = locked {
@@ -495,6 +536,27 @@ internal class TraceManager(private val maxTrackedInvocations: Int = MAX_TRACKED
 
   private fun InvocationState.stackFor(branch: String): ArrayDeque<SpanRecord> {
     return stacksByBranch.getOrPut(branch) { ArrayDeque() }
+  }
+
+  // Forgets the agent spans of the contexts that are garbage collected.
+  private fun InvocationState.forgetCollectedAgentContexts() {
+    while (true) {
+      val collected = collectedAgentContexts.poll() ?: break
+      agentSpans.remove(collected)
+    }
+  }
+
+  // Pops the newest span of [kind] on [branch] or an enclosing branch, with every span above it.
+  private fun InvocationState.unwindKind(branch: String, kind: String): RecordData? {
+    for (stack in branchChain(branch)) {
+      val index = stack.indexOfLast { it.kind == kind }
+      if (index < 0) continue
+      val record = stack[index]
+      while (stack.size > index) stack.removeLast()
+      return record.toRecordData()
+    }
+    logger.debug { "No span of kind '$kind' to unwind." }
+    return null
   }
 
   private fun InvocationState.findParentSpanId(

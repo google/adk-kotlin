@@ -122,6 +122,7 @@ class BigQueryUtilsTest {
     val viewNames = queries.map {
       Regex("""VIEW `test-project\.test_dataset\.(\w+)`""").find(it)!!.groupValues[1]
     }
+    assertEquals(23, viewNames.size)
     assertEquals(viewNames.size, viewNames.toSet().size)
     assertTrue("v_llm_request" in viewNames)
     assertTrue("v_tool_completed" in viewNames)
@@ -234,7 +235,7 @@ class BigQueryUtilsTest {
       }
 
     assertEquals(2, mostAtOnce)
-    assertEquals(19, capturedViewQueries().size)
+    assertEquals(23, capturedViewQueries().size)
   }
 
   @Test
@@ -264,7 +265,7 @@ class BigQueryUtilsTest {
       thread.shutdown()
     }
 
-    assertEquals(19 - 2, capturedViewQueries().size)
+    assertEquals(23 - 2, capturedViewQueries().size)
   }
 
   @Test
@@ -440,10 +441,62 @@ class BigQueryUtilsTest {
           "JSON_VALUE(attributes, '$.adk.function_call_id') AS function_call_id",
         "v_invocation_error" to "JSON_VALUE(content, '$.error_traceback') AS error_traceback",
         "v_a2a_interaction" to "AS a2a_response",
+        "v_agent_error" to "JSON_VALUE(content, '$.error_traceback') AS error_traceback",
+        "v_agent_transfer" to "JSON_VALUE(content, '$.to_agent') AS to_agent",
+        "v_event_compaction" to "JSON_QUERY(content, '$.compacted_content') AS compacted_content",
+        "v_agent_state_checkpoint" to "JSON_QUERY(content, '$.agent_state') AS agent_state",
       )) {
       assertTrue(column in queries.single { "$view`" in it }, view)
     }
   }
+
+  @Test
+  fun createAnalyticsViews_agentEventViews_selectTheirColumnsAfterTheCommonOnes(): Unit =
+    runBlocking {
+      BigQueryUtils.createAnalyticsViews(mockBigQuery, config)
+
+      val queries = capturedViewQueries()
+      val columnsByView =
+        mapOf(
+          EventType.AGENT_ERROR to
+            listOf(
+              "CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms",
+              "JSON_VALUE(content, '$.error_traceback') AS error_traceback",
+            ),
+          EventType.AGENT_TRANSFER to
+            listOf(
+              "JSON_VALUE(content, '$.from_agent') AS from_agent",
+              "JSON_VALUE(content, '$.to_agent') AS to_agent",
+              "JSON_VALUE(attributes, '$.adk.source_event_id') AS source_event_id",
+            ),
+          EventType.EVENT_COMPACTION to
+            listOf(
+              "CAST(JSON_VALUE(content, '$.start_timestamp') AS FLOAT64) AS start_seconds",
+              "CAST(JSON_VALUE(content, '$.end_timestamp') AS FLOAT64) AS end_seconds",
+              "TIMESTAMP_MICROS(CAST(CAST(JSON_VALUE(content, '$.start_timestamp') AS FLOAT64)" +
+                " * 1000000 AS INT64)) AS window_start",
+              "TIMESTAMP_MICROS(CAST(CAST(JSON_VALUE(content, '$.end_timestamp') AS FLOAT64)" +
+                " * 1000000 AS INT64)) AS window_end",
+              "JSON_QUERY(content, '$.compacted_content') AS compacted_content",
+            ),
+          EventType.AGENT_STATE_CHECKPOINT to
+            listOf(
+              "JSON_QUERY(content, '$.agent_state') AS agent_state",
+              "JSON_TYPE(JSON_QUERY(content, '$.agent_state')) AS agent_state_type",
+              "SAFE_CAST(JSON_VALUE(content, '$.end_of_agent') AS BOOL) AS end_of_agent",
+              "JSON_VALUE(attributes, '$.adk.source_event_id') AS source_event_id",
+            ),
+        )
+
+      for ((eventType, columns) in columnsByView) {
+        val view = "v_${eventType.lowercase()}"
+        val query = queries.single { "$view`" in it }
+        assertEquals(COMMON_VIEW_COLUMNS + columns, selectedColumns(query), view)
+        assertTrue(query.trimEnd().endsWith("event_type = '$eventType'"), view)
+      }
+      // Fractional seconds of a compaction window survive, which TIMESTAMP_SECONDS would drop.
+      assertFalse("TIMESTAMP_SECONDS" in queries.single { "v_event_compaction`" in it })
+    }
 
   @Test
   fun createAnalyticsViews_domainScopedProjectId_createsViews(): Unit = runBlocking {
@@ -553,6 +606,10 @@ class BigQueryUtilsTest {
 
   private fun desiredFields(): List<Field> = BigQuerySchema.getEventsSchema().fields.toList()
 
+  // The columns that a view query selects, in order.
+  private fun selectedColumns(query: String): List<String> =
+    query.substringAfter("SELECT").substringBefore("FROM").split(",\n").map { it.trim() }
+
   /** Returns the WARNING messages [BigQueryUtils] logs while [block] runs. */
   private fun warningsDuring(block: () -> Unit): List<String> {
     val messages = mutableListOf<String>()
@@ -604,5 +661,24 @@ class BigQueryUtilsTest {
     whenever(builder.setLabels(any())).thenReturn(builder)
     whenever(builder.build()).thenReturn(updated)
     return MockedTable(table, builder, updated)
+  }
+
+  private companion object {
+    val COMMON_VIEW_COLUMNS =
+      listOf(
+        "timestamp",
+        "event_id",
+        "event_type",
+        "agent",
+        "session_id",
+        "invocation_id",
+        "user_id",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "status",
+        "error_message",
+        "is_truncated",
+      )
   }
 }
