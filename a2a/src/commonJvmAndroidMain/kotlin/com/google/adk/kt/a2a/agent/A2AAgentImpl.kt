@@ -33,19 +33,34 @@ import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BiConsumer
 import java.util.function.Consumer
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.a2aproject.sdk.client.Client
 import org.a2aproject.sdk.client.ClientEvent
 import org.a2aproject.sdk.client.MessageEvent
@@ -74,6 +89,13 @@ internal class A2AAgentImpl(
   subAgents: List<BaseAgent> = emptyList(),
   beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  @Suppress("GlobalCoroutineDispatchers")
+  ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val cancelTaskTimeout: Duration = DEFAULT_CANCEL_TASK_TIMEOUT,
+  private val closeDispatcher: CoroutineDispatcher = defaultCloseDispatcherFor(ioDispatcher),
+  private val cancelDispatcher: CoroutineDispatcher = defaultCancelDispatcherFor(ioDispatcher),
+  private val sendDispatcher: CoroutineDispatcher = defaultSendDispatcherFor(ioDispatcher),
+  private val sendSemaphore: Semaphore? = defaultSendSemaphoreFor(ioDispatcher),
 ) :
   BaseRemoteA2AAgent(
     name = name,
@@ -82,7 +104,21 @@ internal class A2AAgentImpl(
     beforeAgentCallbacks = beforeAgentCallbacks,
     afterAgentCallbacks = afterAgentCallbacks,
   ) {
+  private sealed interface TaskOutcome {
+    data object Empty : TaskOutcome
+
+    data class Observed(val task: Task) : TaskOutcome
+
+    data object Released : TaskOutcome
+  }
+
   private val logger = LoggerFactory.getLogger(A2AAgentImpl::class)
+
+  init {
+    require(cancelTaskTimeout.isPositive() && cancelTaskTimeout.isFinite()) {
+      "cancelTaskTimeout must be positive and finite, was $cancelTaskTimeout"
+    }
+  }
 
   override val description: String
     get() = userDescription ?: agentCard.description() ?: ""
@@ -97,17 +133,7 @@ internal class A2AAgentImpl(
   override fun createA2aCallbackFlow(
     context: InvocationContext,
     outboundEvent: Event,
-  ): Flow<Event> = callbackFlow {
-    val activeTaskId = AtomicReference<String>()
-    val isTaskTerminal = AtomicReference<Boolean>(false)
-
-    // Bridges the non-suspendable Java client handler to suspendable coroutines.
-    // Note: Channel integration asynchronously defers processing, which removes natural
-    // backpressure.
-    // We use an UNLIMITED channel because local processing should outpace remote A2A network
-    // responses, which are bounded by LLM limits.
-    // Alternatively, block the thread using: runBlocking { eventChannel.send(responseEvent) }
-    val eventChannel = Channel<ClientEvent>(Channel.UNLIMITED)
+  ): Flow<Event> = channelFlow {
     val message = outboundEvent.toA2aMessage()
     val debugRequest = serializeMessageToJson(message)
 
@@ -120,86 +146,190 @@ internal class A2AAgentImpl(
         throw e
       } catch (e: Exception) {
         send(reportFailure(context, "Failed to initialize remote A2A agent", e, request = null))
-        close()
-        return@callbackFlow
+        return@channelFlow
       }
 
-    // Suppress because processing is serialized via eventChannel, avoiding concurrent execution.
-    @Suppress("UnsafeCoroutineCrossing")
-    val processorJob = launch {
-      val a2aAggregator = A2AStreamingResponseAggregator(context.invocationId, name)
-      var lastTask: Task? = null
+    // Bridges non-suspendable SDK callbacks into this coroutine. UNLIMITED because local
+    // processing outpaces remote A2A network responses and callbacks must not block or drop.
+    val responses = Channel<ClientEvent>(Channel.UNLIMITED)
+    val taskOutcome = AtomicReference<TaskOutcome>(TaskOutcome.Empty)
+    val sdkCancellation = AtomicReference<CancellationException?>(null)
+    var lastTask: Task? = null
+    runPreservingPrimaryFailure(
+      block = {
+        // Returns only once sendMessage() has returned, so teardown below never races it.
+        // A transport that ignores interrupts, or a stream whose SDK never reports its end,
+        // waits here.
+        coroutineScope {
+          val scopeJob = coroutineContext[Job]
+          val streamEnded = AtomicBoolean(false)
+          @Suppress("UnsafeCoroutineCrossing")
+          val sendJob =
+            launch(CoroutineName("a2a-send")) {
+              sendMessage(
+                a2aClient,
+                message,
+                responses,
+                streaming,
+                taskOutcome,
+                sdkCancellation,
+                scopeJob,
+                streamEnded,
+              )
+            }
 
-      try {
-        for (responseEvent in eventChannel) {
-          val result = processClientEvent(responseEvent, context, a2aAggregator)
+          val a2aAggregator = A2AStreamingResponseAggregator(context.invocationId, name)
+          try {
+            for (responseEvent in responses) {
+              responseEvent.taskOrNull?.let { lastTask = it }
+              val result = processClientEvent(responseEvent, context, a2aAggregator)
 
-          result.taskId?.let { activeTaskId.set(it) }
-          result.isTerminal?.let { isTaskTerminal.set(it) }
-          responseEvent.taskOrNull?.let { lastTask = it }
+              // After aggregation, so a merged event also records the response that flushed it.
+              val debugResponse by lazy { serializeResponse(responseEvent) }
+              for (event in result.eventsToEmit) {
+                send(addA2AMetadata(event, debugRequest, debugResponse))
+              }
 
-          // After aggregation, so a merged event also records the response that flushed it.
-          val debugResponse by lazy { serializeResponse(responseEvent) }
-          for (event in result.eventsToEmit) {
-            send(addA2AMetadata(event, debugRequest, debugResponse))
+              if (result.shouldClose) {
+                break
+              }
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            streamEnded.set(true)
+            sendJob.cancel()
+            send(reportFailure(context, "A2A request failed", e, debugRequest))
+            return@coroutineScope
+          } finally {
+            if (streaming) {
+              streamEnded.set(true)
+              sendJob.cancel()
+            }
           }
 
-          if (result.shouldClose) {
-            break
+          // Report an unfinished task as ADK Python does, but keep its context for the next turn.
+          val unfinishedTask = lastTask?.takeUnless { isTerminal(it.status.state()) }
+          if (unfinishedTask != null) {
+            val errorMessage = "A2A response ended before the remote task reached a terminal state"
+            send(failedTurnEvent(context, errorMessage, debugRequest, unfinishedTask.contextId))
           }
         }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        send(reportFailure(context, "A2A request failed", e, debugRequest))
-        close()
-        return@launch
-      }
-      // Report an unfinished task as ADK Python does, but keep its context for the next turn.
-      if (lastTask != null && !isTerminal(lastTask.status.state())) {
-        val errorMessage = "A2A response ended before the remote task reached a terminal state"
-        send(failedTurnEvent(context, errorMessage, debugRequest, lastTask.contextId))
-      }
-      close()
-    }
+        sdkCancellation.get()?.let { throw it }
+      },
+      cleanup = {
+        responses.cancel()
+        release(a2aClient, taskOutcome, coroutineContext)
+      },
+    )
+  }
 
-    // This handler may be called multiple times for each response from A2A.
+  /**
+   * Runs the blocking SDK send on [sendDispatcher] and always closes [responses] when it ends:
+   * normally once a blocking send returns (its response is already queued), or with the failure. A
+   * streaming send only opens the stream; the SDK's error handler closes [responses] when it ends.
+   */
+  private suspend fun sendMessage(
+    a2aClient: Client,
+    message: Message,
+    responses: SendChannel<ClientEvent>,
+    streaming: Boolean,
+    taskOutcome: AtomicReference<TaskOutcome>,
+    sdkCancellation: AtomicReference<CancellationException?>,
+    scopeJob: Job?,
+    streamEnded: AtomicBoolean,
+  ) {
+    val sendJob = currentCoroutineContext()[Job]
     val handler =
       BiConsumer<ClientEvent, AgentCard> { responseEvent, _ ->
-        // UNLIMITED channel: trySend only fails once the flow is closed; dropping a late event then
-        // is fine.
-        eventChannel.trySend(responseEvent).getOrNull()
+        responseEvent.taskOrNull?.let { task ->
+          taskOutcome.updateAndGet { prev ->
+            when (prev) {
+              TaskOutcome.Released -> prev
+              TaskOutcome.Empty -> TaskOutcome.Observed(task)
+              is TaskOutcome.Observed ->
+                // Sticky once terminal (final or INPUT_REQUIRED/AUTH_REQUIRED): each message/send
+                // tracks a single task, so trailing callbacks after a terminal or paused state
+                // cannot reopen remote cancellation.
+                if (isTerminal(prev.task.status.state())) {
+                  prev
+                } else {
+                  TaskOutcome.Observed(task)
+                }
+            }
+          }
+        }
+        val isTerminalStreamEvent = streaming && responseEvent.isCompleted()
+        if (isTerminalStreamEvent) {
+          // Mark before trySend so a concurrent errorHandler cannot record a trailing
+          // CancellationException if the consumer exits or sendJob already completed.
+          streamEnded.set(true)
+        }
+        // UNLIMITED channel: trySend only fails once closed/cancelled; dropping a late event is
+        // fine.
+        responses.trySend(responseEvent)
+        if (isTerminalStreamEvent) {
+          sendJob?.cancel()
+        }
       }
-
-    // A cancellation closes the flow directly; other failures become an error event.
-    fun failRequest(e: Throwable) {
-      if (e is CancellationException) close(e) else eventChannel.close(e)
-    }
-
     val errorHandler =
       Consumer<Throwable> { ex ->
         val e: Throwable? = ex
-        if (e != null) failRequest(e) else eventChannel.close()
+        if (
+          e is CancellationException &&
+            !streamEnded.get() &&
+            scopeJob?.isCancelled != true &&
+            sendJob?.isCancelled != true
+        ) {
+          // Record genuine callback-delivered cancellation so it still propagates even if the
+          // consumer broke out on a terminal event and will not read responses' close cause.
+          sdkCancellation.compareAndSet(null, e)
+        }
+        responses.close(e)
+        if (streaming) {
+          streamEnded.set(true)
+          sendJob?.cancel()
+        }
       }
 
-    // A synchronous throw goes through failRequest, so awaitClose below still does the cleanup.
     try {
-      a2aClient.sendMessage(message, listOf(handler), errorHandler, null)
+      // runInterruptible converts every InterruptedException into CancellationException. Return it
+      // instead so an interrupt we did not cause is reported as a failure, as on main.
+      val interrupted =
+        if (sendSemaphore != null) {
+          sendSemaphore.withPermit {
+            runInterruptibleSend(a2aClient, message, handler, errorHandler)
+          }
+        } else {
+          runInterruptibleSend(a2aClient, message, handler, errorHandler)
+        }
+      if (interrupted != null) throw interrupted
       // A blocking send hands its one response to the handler before it returns.
-      if (!streaming) eventChannel.close()
-    } catch (e: Exception) {
-      failRequest(e)
-    }
-
-    awaitClose {
-      eventChannel.close()
-      processorJob.cancel()
-      val abandonedTaskId = if (!isTaskTerminal.get()) activeTaskId.get() else null
-      if (abandonedTaskId != null) {
-        cancelAndClose(a2aClient, abandonedTaskId, coroutineContext)
-      } else {
-        a2aClient.close()
+      if (!streaming) responses.close()
+    } catch (e: CancellationException) {
+      if (streamEnded.get()) {
+        // Deliberate stream-end stop; responses already carries the terminal event or error cause.
+        throw e
       }
+      if (currentCoroutineContext().isActive) {
+        // Genuine CancellationException thrown by the SDK while sendJob itself was not cancelled.
+        sdkCancellation.compareAndSet(null, e)
+      }
+      // Wake the reader if the SDK itself threw CancellationException; harmless if we are already
+      // cancelling.
+      responses.close(e)
+      throw e
+    } catch (e: Exception) {
+      if (streamEnded.get()) {
+        // Transport wrapped an interrupt from our deliberate stream-end stop (e.g.
+        // A2AClientException).
+        throw CancellationException("Streaming send stopped after stream end", e)
+      }
+      // Real transports (e.g. JSONRPCTransport) catch InterruptedException from HttpClient.send
+      // and wrap it in A2AClientException. When cancelled, rethrow cancellation instead of
+      // emitting a spurious A2A error event.
+      currentCoroutineContext().ensureActive()
+      responses.close(e)
     }
   }
 
@@ -288,22 +418,169 @@ internal class A2AAgentImpl(
       ?.code
 
   /**
-   * Cancels [taskId] and closes [a2aClient] on `Dispatchers.IO` without [callerContext]'s [Job], so
-   * both calls still run after the abandoned flow is cancelled. Keeps the rest of [callerContext],
-   * such as MDC, so logs carry the caller's context.
+   * Releases [a2aClient] after the send has exited. Normally closes it on [closeDispatcher] before
+   * the flow finishes; if [taskOutcome] holds an unfinished remote task (neither final nor paused
+   * in `INPUT_REQUIRED`/`AUTH_REQUIRED`), detaches cancellation and close onto [callerContext]
+   * without its [Job] so both calls outlive a cancelled flow while preserving caller context such
+   * as MDC.
+   *
+   * Because `a2a-java-sdk` 1.3.2 exposes no handler-unsubscribe API and `JSONRPCTransport.close()`
+   * is a no-op, once [taskOutcome] transitions to `TaskOutcome.Released` immediately before
+   * `cancelTask()` or `close()`, any late callback arriving after release is best-effort and cannot
+   * be cancelled through the closed client. Tasks that transition to `INPUT_REQUIRED` or
+   * `AUTH_REQUIRED` before cleanup claims release are intentionally left uncancelled so the user
+   * can resume them.
    */
-  private fun cancelAndClose(a2aClient: Client, taskId: String, callerContext: CoroutineContext) {
-    @Suppress("GlobalCoroutineDispatchers", "UnsafeCoroutineCrossing")
+  private suspend fun release(
+    a2aClient: Client,
+    taskOutcome: AtomicReference<TaskOutcome>,
+    callerContext: CoroutineContext,
+  ) {
+    val initialTask = (taskOutcome.get() as? TaskOutcome.Observed)?.task
+    val needsRemoteCancel = initialTask != null && !isTerminal(initialTask.status.state())
+    if (!needsRemoteCancel) {
+      val sawLateWorking =
+        withContext(NonCancellable) {
+          withContext(closeDispatcher) {
+            val prev = taskOutcome.getAndUpdate { cur ->
+              val t = (cur as? TaskOutcome.Observed)?.task
+              if (t != null && !isTerminal(t.status.state())) {
+                cur // keep Observed so detached cleanup can still observe a late terminal state
+              } else {
+                TaskOutcome.Released
+              }
+            }
+            val lateTask =
+              (prev as? TaskOutcome.Observed)?.task?.takeUnless { isTerminal(it.status.state()) }
+            if (lateTask != null) {
+              true
+            } else {
+              closeQuietly(a2aClient)
+              false
+            }
+          }
+        }
+      if (sawLateWorking) {
+        launchDetachedCancelAndClose(a2aClient, taskOutcome, callerContext)
+      }
+      return
+    }
+
+    launchDetachedCancelAndClose(a2aClient, taskOutcome, callerContext)
+  }
+
+  private suspend fun runInterruptibleSend(
+    a2aClient: Client,
+    message: Message,
+    handler: BiConsumer<ClientEvent, AgentCard>,
+    errorHandler: Consumer<Throwable>,
+  ): InterruptedException? =
+    runInterruptible(sendDispatcher) {
+      try {
+        a2aClient.sendMessage(message, listOf(handler), errorHandler, null)
+        null
+      } catch (e: InterruptedException) {
+        e
+      }
+    }
+
+  private fun launchDetachedCancelAndClose(
+    a2aClient: Client,
+    taskOutcome: AtomicReference<TaskOutcome>,
+    callerContext: CoroutineContext,
+  ) {
+    @Suppress("UnsafeCoroutineCrossing")
     val unusedJob =
-      CoroutineScope(callerContext.minusKey(Job) + Dispatchers.IO).launch {
-        try {
-          a2aClient.cancelTask(CancelTaskParams(taskId))
-        } catch (e: Exception) {
-          logger.warn(e) { "Failed to cancel task $taskId" }
-        } finally {
-          a2aClient.close()
+      CoroutineScope(callerContext.minusKey(Job) + cancelDispatcher).launch {
+        runPreservingPrimaryFailure(
+          block = {
+            // Atomically claim cancellation immediately before the RPC so a late terminal or
+            // paused callback (e.g. INPUT_REQUIRED or COMPLETED) arriving while this coroutine was
+            // queued prevents cancelling a resumable or completed task.
+            val claimed = taskOutcome.getAndSet(TaskOutcome.Released)
+            val taskIdToCancel =
+              (claimed as? TaskOutcome.Observed)
+                ?.task
+                ?.takeUnless { isTerminal(it.status.state()) }
+                ?.id
+            if (taskIdToCancel != null) {
+              cancelTaskBounded(a2aClient, taskIdToCancel)
+            }
+          },
+          cleanup = { closeQuietly(a2aClient) },
+        )
+      }
+  }
+
+  private inline fun runPreservingPrimaryFailure(block: () -> Unit, cleanup: () -> Unit) {
+    var primaryFailure: Throwable? = null
+    try {
+      block()
+    } catch (t: Throwable) {
+      primaryFailure = t
+      throw t
+    } finally {
+      try {
+        cleanup()
+      } catch (t: Throwable) {
+        val primary = primaryFailure
+        when {
+          primary == null -> throw t
+          t === primary -> Unit
+          primary is CancellationException && t !is CancellationException -> {
+            t.addSuppressed(primary)
+            throw t
+          }
+          else -> primary.addSuppressed(t)
         }
       }
+    }
+  }
+
+  private suspend fun cancelTaskBounded(a2aClient: Client, taskId: String) {
+    try {
+      // JdkA2AHttpClient has no default request timeout; bound best-effort cancelTask (for
+      // transports that honor interrupts) so a stalled remote endpoint cannot pin an IO thread
+      // indefinitely.
+      val completed =
+        withTimeoutOrNull(cancelTaskTimeout) {
+          try {
+            runInterruptible {
+              a2aClient.cancelTask(CancelTaskParams(taskId))
+              Unit
+            }
+          } catch (e: CancellationException) {
+            // runInterruptible converts raw InterruptedException into a plain
+            // CancellationException; ensureActive() rethrows TimeoutCancellationException
+            // when timed out so withTimeoutOrNull returns null.
+            currentCoroutineContext().ensureActive()
+            throw e
+          } catch (e: Exception) {
+            // Real transports (e.g. JSONRPCTransport) wrap InterruptedException in
+            // A2AClientException; rethrow timeout cancellation so withTimeoutOrNull returns
+            // null instead of misreporting a timeout as a generic cancel failure.
+            currentCoroutineContext().ensureActive()
+            throw e
+          }
+        }
+      if (completed == null) {
+        logger.warn { "Timed out after $cancelTaskTimeout cancelling task $taskId" }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      logger.warn { "Failed to cancel task $taskId (${e::class.simpleName})" }
+    }
+  }
+
+  private fun closeQuietly(a2aClient: Client) {
+    try {
+      a2aClient.close()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      logger.warn { "Failed to close A2A client (${e::class.simpleName})" }
+    }
   }
 
   // Debug metadata via the SDK's reflection-free JsonUtil so it also works under Android R8.
@@ -332,4 +609,48 @@ internal class A2AAgentImpl(
         is TaskEvent -> task
         is TaskUpdateEvent -> task
       }
+
+  companion object {
+    private val DEFAULT_CANCEL_TASK_TIMEOUT: Duration = 5.seconds
+    private const val DEFAULT_CLOSE_PARALLELISM = 64
+    private const val DEFAULT_SEND_PARALLELISM = 64
+
+    // Elastic view independent of Dispatchers.IO's default parallelism so synchronous client closes
+    // cannot starve behind unrelated blocked sendMessage() calls.
+    @Suppress("GlobalCoroutineDispatchers")
+    private val DEFAULT_CLOSE_DISPATCHER: CoroutineDispatcher =
+      Dispatchers.IO.limitedParallelism(DEFAULT_CLOSE_PARALLELISM)
+
+    // Separate elastic view from DEFAULT_CLOSE_DISPATCHER so bounded 5s cancelTask() RPCs cannot
+    // starve fast synchronous client closes or queue behind blocked sendMessage() calls.
+    @Suppress("GlobalCoroutineDispatchers")
+    private val DEFAULT_CANCEL_DISPATCHER: CoroutineDispatcher =
+      Dispatchers.IO.limitedParallelism(DEFAULT_CLOSE_PARALLELISM)
+
+    // Dedicated view paired with DEFAULT_SEND_SEMAPHORE so at most DEFAULT_SEND_PARALLELISM sends
+    // enter runInterruptible concurrently; excess callers suspend cancellably before dispatching.
+    @Suppress("GlobalCoroutineDispatchers")
+    private val DEFAULT_SEND_DISPATCHER: CoroutineDispatcher =
+      Dispatchers.IO.limitedParallelism(DEFAULT_SEND_PARALLELISM)
+
+    private val DEFAULT_SEND_SEMAPHORE: Semaphore = Semaphore(DEFAULT_SEND_PARALLELISM)
+
+    @Suppress("GlobalCoroutineDispatchers")
+    internal fun defaultCloseDispatcherFor(ioDispatcher: CoroutineDispatcher): CoroutineDispatcher =
+      if (ioDispatcher === Dispatchers.IO) DEFAULT_CLOSE_DISPATCHER else ioDispatcher
+
+    @Suppress("GlobalCoroutineDispatchers")
+    internal fun defaultCancelDispatcherFor(
+      ioDispatcher: CoroutineDispatcher
+    ): CoroutineDispatcher =
+      if (ioDispatcher === Dispatchers.IO) DEFAULT_CANCEL_DISPATCHER else ioDispatcher
+
+    @Suppress("GlobalCoroutineDispatchers")
+    internal fun defaultSendDispatcherFor(ioDispatcher: CoroutineDispatcher): CoroutineDispatcher =
+      if (ioDispatcher === Dispatchers.IO) DEFAULT_SEND_DISPATCHER else ioDispatcher
+
+    @Suppress("GlobalCoroutineDispatchers")
+    internal fun defaultSendSemaphoreFor(ioDispatcher: CoroutineDispatcher): Semaphore? =
+      if (ioDispatcher === Dispatchers.IO) DEFAULT_SEND_SEMAPHORE else null
+  }
 }

@@ -764,8 +764,7 @@ internal fun TaskState.isFinalState(): Boolean {
     TaskState.TASK_STATE_COMPLETED,
     TaskState.TASK_STATE_CANCELED,
     TaskState.TASK_STATE_FAILED,
-    TaskState.TASK_STATE_REJECTED,
-    TaskState.TASK_STATE_UNSPECIFIED -> true
+    TaskState.TASK_STATE_REJECTED -> true
     else -> false
   }
 }
