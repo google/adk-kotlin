@@ -16,35 +16,49 @@
 
 package com.google.adk.firebase.utils
 
+import android.graphics.Bitmap
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.types.Blob
+import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.ExecutableCode
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
 import com.google.adk.kt.types.FunctionCallingConfig
 import com.google.adk.kt.types.FunctionCallingConfigMode
+import com.google.adk.kt.types.FunctionDeclaration
 import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.FunctionResponseBlob
 import com.google.adk.kt.types.FunctionResponseFileData
 import com.google.adk.kt.types.FunctionResponsePart as AdkFunctionResponsePart
 import com.google.adk.kt.types.GenerateContentConfig
+import com.google.adk.kt.types.GoogleMaps
+import com.google.adk.kt.types.GoogleSearch
 import com.google.adk.kt.types.HarmBlockMethod
 import com.google.adk.kt.types.HarmBlockThreshold
 import com.google.adk.kt.types.HarmCategory
+import com.google.adk.kt.types.Language
+import com.google.adk.kt.types.Outcome
 import com.google.adk.kt.types.Part
+import com.google.adk.kt.types.Retrieval
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SafetySetting
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.ThinkingConfig
 import com.google.adk.kt.types.ThinkingLevel
+import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.ToolCall
+import com.google.adk.kt.types.ToolCodeExecution
 import com.google.adk.kt.types.ToolConfig
 import com.google.adk.kt.types.ToolType
 import com.google.adk.kt.types.Type
+import com.google.adk.kt.types.UrlContext
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import com.google.firebase.ai.type.CodeExecutionResultPart
 import com.google.firebase.ai.type.Content as FirebaseContent
+import com.google.firebase.ai.type.ExecutableCodePart
 import com.google.firebase.ai.type.FileDataPart
 import com.google.firebase.ai.type.FinishReason as FirebaseFinishReason
 import com.google.firebase.ai.type.FunctionCallPart
@@ -52,18 +66,23 @@ import com.google.firebase.ai.type.FunctionResponsePart
 import com.google.firebase.ai.type.HarmBlockMethod as FirebaseHarmBlockMethod
 import com.google.firebase.ai.type.HarmBlockThreshold as FirebaseHarmBlockThreshold
 import com.google.firebase.ai.type.HarmCategory as FirebaseHarmCategory
+import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.Part as FirebasePart
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.TextPart
 import com.google.firebase.ai.type.ThinkingLevel as FirebaseThinkingLevel
+import com.google.firebase.ai.type.Tool as FirebaseTool
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
+import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.mock
 
 @RunWith(JUnit4::class)
 class ConversionsTest {
@@ -1824,5 +1843,414 @@ class ConversionsTest {
       )
 
     assertThat(actual).containsExactly("key")
+  }
+
+  private fun FirebaseTool.declaredField(name: String): Any? =
+    FirebaseTool::class.java.getDeclaredField(name).apply { isAccessible = true }.get(this)
+
+  private fun FirebaseTool.populatedFieldNames(): List<String> =
+    listOf("googleSearch", "googleMaps", "urlContext", "codeExecution", "functionDeclarations")
+      .filter { declaredField(it) != null }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun toAdkPart_executableCodePart_returnsPart() {
+    val conversions = Conversions()
+    val firebasePart =
+      ExecutableCodePart.createWithThinking(
+        language = "PYTHON",
+        code = "print(1 + 1)",
+        isThought = false,
+        thoughtSignature = null,
+      )
+
+    val actual = conversions.toAdkPart(firebasePart)
+
+    assertThat(actual)
+      .isEqualTo(
+        Part(executableCode = ExecutableCode(code = "print(1 + 1)", language = Language.PYTHON))
+      )
+  }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun toAdkPart_executableCodePart_unknownLanguage_fallsBackToUnspecified() {
+    val conversions = Conversions()
+    val firebasePart =
+      ExecutableCodePart.createWithThinking(
+        language = "RUST",
+        code = "fn main() {}",
+        isThought = false,
+        thoughtSignature = null,
+      )
+
+    val actual = conversions.toAdkPart(firebasePart)
+
+    assertThat(actual.executableCode)
+      .isEqualTo(ExecutableCode(code = "fn main() {}", language = Language.LANGUAGE_UNSPECIFIED))
+  }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun toAdkPart_executableCodePart_preservesThoughtAndSignature() {
+    val conversions = Conversions()
+    val firebasePart =
+      ExecutableCodePart.createWithThinking(
+        language = "PYTHON",
+        code = "x = 2",
+        isThought = true,
+        thoughtSignature = "AQID",
+      )
+
+    val actual = conversions.toAdkPart(firebasePart)
+
+    assertThat(actual.executableCode)
+      .isEqualTo(ExecutableCode(code = "x = 2", language = Language.PYTHON))
+    assertThat(actual.thought).isTrue()
+    assertThat(actual.thoughtSignature).isEqualTo(byteArrayOf(1, 2, 3))
+  }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun toAdkPart_codeExecutionResultPart_returnsPartForKnownOutcomes() {
+    val conversions = Conversions()
+    val cases =
+      listOf(
+        "OUTCOME_OK" to Outcome.OUTCOME_OK,
+        "OUTCOME_FAILED" to Outcome.OUTCOME_FAILED,
+        "OUTCOME_DEADLINE_EXCEEDED" to Outcome.OUTCOME_DEADLINE_EXCEEDED,
+      )
+    for ((rawOutcome, expectedOutcome) in cases) {
+      val firebasePart =
+        CodeExecutionResultPart.createWithThinking(
+          outcome = rawOutcome,
+          output = "out",
+          isThought = false,
+          thoughtSignature = null,
+        )
+
+      val actual = conversions.toAdkPart(firebasePart)
+
+      assertThat(actual)
+        .isEqualTo(
+          Part(codeExecutionResult = CodeExecutionResult(outcome = expectedOutcome, output = "out"))
+        )
+    }
+  }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun toAdkPart_codeExecutionResultPart_unknownOutcome_fallsBackToUnspecified() {
+    val conversions = Conversions()
+    val firebasePart =
+      CodeExecutionResultPart.createWithThinking(
+        outcome = "OUTCOME_FUTURE",
+        output = "mystery",
+        isThought = false,
+        thoughtSignature = null,
+      )
+
+    val actual = conversions.toAdkPart(firebasePart)
+
+    assertThat(actual.codeExecutionResult)
+      .isEqualTo(CodeExecutionResult(outcome = Outcome.OUTCOME_UNSPECIFIED, output = "mystery"))
+  }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun toAdkPart_codeExecutionResultPart_preservesThoughtAndSignature() {
+    val conversions = Conversions()
+    val firebasePart =
+      CodeExecutionResultPart.createWithThinking(
+        outcome = "OUTCOME_OK",
+        output = "42",
+        isThought = true,
+        thoughtSignature = "AQID",
+      )
+
+    val actual = conversions.toAdkPart(firebasePart)
+
+    assertThat(actual.codeExecutionResult)
+      .isEqualTo(CodeExecutionResult(outcome = Outcome.OUTCOME_OK, output = "42"))
+    assertThat(actual.thought).isTrue()
+    assertThat(actual.thoughtSignature).isEqualTo(byteArrayOf(1, 2, 3))
+  }
+
+  @Test
+  fun executableCode_roundTripsWithThinking() {
+    val conversions = Conversions()
+    val adkPart =
+      Part(
+        executableCode = ExecutableCode(code = "print('hi')", language = Language.PYTHON, id = "1"),
+        thought = true,
+        thoughtSignature = byteArrayOf(1, 2, 3),
+      )
+
+    val firebasePart = conversions.toFirebasePart(adkPart)
+    assertThat(firebasePart).isInstanceOf(ExecutableCodePart::class.java)
+    val codePart = firebasePart as ExecutableCodePart
+    assertThat(codePart.language).isEqualTo("PYTHON")
+    assertThat(codePart.code).isEqualTo("print('hi')")
+    assertThat(codePart.isThought).isTrue()
+    assertThat(codePart.thoughtSignature).isEqualTo("AQID")
+
+    val roundTripped = conversions.toAdkPart(codePart)
+    assertThat(roundTripped.executableCode)
+      .isEqualTo(ExecutableCode(code = "print('hi')", language = Language.PYTHON, id = null))
+    assertThat(roundTripped.thought).isTrue()
+    assertThat(roundTripped.thoughtSignature).isEqualTo(byteArrayOf(1, 2, 3))
+  }
+
+  @Test
+  fun toFirebasePart_executableCode_nullFields_usesDefaults() {
+    val conversions = Conversions()
+    val adkPart = Part(executableCode = ExecutableCode())
+
+    val codePart = conversions.toFirebasePart(adkPart) as ExecutableCodePart
+
+    assertThat(codePart.language).isEqualTo("LANGUAGE_UNSPECIFIED")
+    assertThat(codePart.code).isEmpty()
+    assertThat(codePart.isThought).isFalse()
+    assertThat(codePart.thoughtSignature).isNull()
+  }
+
+  @Test
+  fun codeExecutionResult_roundTripsWithThinking() {
+    val conversions = Conversions()
+    val adkPart =
+      Part(
+        codeExecutionResult =
+          CodeExecutionResult(outcome = Outcome.OUTCOME_FAILED, output = "err", id = "1"),
+        thought = true,
+        thoughtSignature = byteArrayOf(9, 8, 7),
+      )
+
+    val firebasePart = conversions.toFirebasePart(adkPart)
+    assertThat(firebasePart).isInstanceOf(CodeExecutionResultPart::class.java)
+    val resultPart = firebasePart as CodeExecutionResultPart
+    assertThat(resultPart.outcome).isEqualTo("OUTCOME_FAILED")
+    assertThat(resultPart.output).isEqualTo("err")
+    assertThat(resultPart.isThought).isTrue()
+    assertThat(resultPart.thoughtSignature).isEqualTo("CQgH")
+
+    val roundTripped = conversions.toAdkPart(resultPart)
+    assertThat(roundTripped.codeExecutionResult)
+      .isEqualTo(CodeExecutionResult(outcome = Outcome.OUTCOME_FAILED, output = "err", id = null))
+    assertThat(roundTripped.thought).isTrue()
+    assertThat(roundTripped.thoughtSignature).isEqualTo(byteArrayOf(9, 8, 7))
+  }
+
+  @Test
+  fun toFirebasePart_codeExecutionResult_nullFields_usesDefaults() {
+    val conversions = Conversions()
+    val adkPart = Part(codeExecutionResult = CodeExecutionResult())
+
+    val resultPart = conversions.toFirebasePart(adkPart) as CodeExecutionResultPart
+
+    assertThat(resultPart.outcome).isEqualTo("OUTCOME_UNSPECIFIED")
+    assertThat(resultPart.output).isEmpty()
+    assertThat(resultPart.isThought).isFalse()
+    assertThat(resultPart.thoughtSignature).isNull()
+  }
+
+  @Test
+  fun toFirebaseContent_keepsUnsignedCodeExecutionParts() {
+    val conversions = Conversions()
+    val content =
+      Content(
+        role = Role.MODEL,
+        parts =
+          listOf(
+            Part(executableCode = ExecutableCode(code = "1 + 1", language = Language.PYTHON)),
+            Part(
+              codeExecutionResult = CodeExecutionResult(outcome = Outcome.OUTCOME_OK, output = "2")
+            ),
+          ),
+      )
+
+    val firebaseContent = conversions.toFirebaseContent(content)
+
+    assertThat(firebaseContent.parts).hasSize(2)
+    assertThat(firebaseContent.parts[0]).isInstanceOf(ExecutableCodePart::class.java)
+    assertThat(firebaseContent.parts[1]).isInstanceOf(CodeExecutionResultPart::class.java)
+  }
+
+  @Test
+  fun toFirebaseContent_keepsSignedCodeExecutionParts() {
+    val conversions = Conversions()
+    val content =
+      Content(
+        role = Role.MODEL,
+        parts =
+          listOf(
+            Part(
+              executableCode = ExecutableCode(code = "1 + 1", language = Language.PYTHON),
+              thoughtSignature = byteArrayOf(1, 2, 3),
+            ),
+            Part(
+              codeExecutionResult = CodeExecutionResult(outcome = Outcome.OUTCOME_OK, output = "2"),
+              thoughtSignature = byteArrayOf(9, 8, 7),
+            ),
+          ),
+      )
+
+    val firebaseContent = conversions.toFirebaseContent(content)
+
+    assertThat(firebaseContent.parts).hasSize(2)
+    val codePart = firebaseContent.parts[0] as ExecutableCodePart
+    assertThat(codePart.code).isEqualTo("1 + 1")
+    assertThat(codePart.thoughtSignature).isEqualTo("AQID")
+    val resultPart = firebaseContent.parts[1] as CodeExecutionResultPart
+    assertThat(resultPart.output).isEqualTo("2")
+    assertThat(resultPart.thoughtSignature).isEqualTo("CQgH")
+  }
+
+  @OptIn(PublicPreviewAPI::class)
+  @Test
+  fun firebaseThoughtSignature_returnsSignatureForImageAndCodeExecutionParts() {
+    assertThat(Conversions.firebaseThoughtSignature(ImagePart(mock<Bitmap>()))).isNull()
+    assertThat(
+        Conversions.firebaseThoughtSignature(
+          ImagePart.createWithThinking(mock<Bitmap>(), null, false, "AQID")
+        )
+      )
+      .isEqualTo("AQID")
+    assertThat(
+        Conversions.firebaseThoughtSignature(
+          ExecutableCodePart.createWithThinking("PYTHON", "x", false, "CQgH")
+        )
+      )
+      .isEqualTo("CQgH")
+    assertThat(
+        Conversions.firebaseThoughtSignature(
+          CodeExecutionResultPart.createWithThinking("OUTCOME_OK", "1", false, "BAUG")
+        )
+      )
+      .isEqualTo("BAUG")
+  }
+
+  @Test
+  fun toAdkPart_imagePart_recycledBitmap_throwsIllegalStateException() {
+    val conversions = Conversions()
+    val recycledBitmap = mock<Bitmap> { on { isRecycled } doReturn true }
+
+    assertFailsWith<IllegalStateException> { conversions.toAdkPart(ImagePart(recycledBitmap)) }
+  }
+
+  @Test
+  fun toAdkPart_imagePart_compressReturnsFalse_throwsIllegalStateException() {
+    val conversions = Conversions()
+    // Mockito defaults give isRecycled == false and compress(...) == false.
+    val bitmap = mock<Bitmap>()
+
+    assertFailsWith<IllegalStateException> { conversions.toAdkPart(ImagePart(bitmap)) }
+  }
+
+  @Test
+  fun toFirebaseTools_emptyTool_throwsIllegalArgumentException() {
+    val conversions = Conversions()
+
+    assertFailsWith<IllegalArgumentException> { conversions.toFirebaseTools(Tool()) }
+  }
+
+  @Test
+  fun toFirebaseTools_standaloneTools_returnsSingleFirebaseTool() {
+    val conversions = Conversions()
+    val declaration = FunctionDeclaration(name = "get_weather", description = "Gets weather")
+    val cases =
+      listOf(
+        Tool(googleSearch = GoogleSearch()) to "googleSearch",
+        Tool(googleMaps = GoogleMaps()) to "googleMaps",
+        Tool(urlContext = UrlContext()) to "urlContext",
+        Tool(codeExecution = ToolCodeExecution()) to "codeExecution",
+        Tool(functionDeclarations = listOf(declaration)) to "functionDeclarations",
+      )
+
+    for ((tool, expectedField) in cases) {
+      val result = conversions.toFirebaseTools(tool)
+      assertThat(result).hasSize(1)
+      assertThat(result.single().populatedFieldNames()).containsExactly(expectedField)
+    }
+  }
+
+  @Test
+  fun toFirebaseTools_multiFieldTool_flattensInDeterministicOrder() {
+    val conversions = Conversions()
+    val declaration = FunctionDeclaration(name = "lookup", description = "Looks up data")
+    val tool =
+      Tool(
+        functionDeclarations = listOf(declaration),
+        googleSearch = GoogleSearch(),
+        googleMaps = GoogleMaps(),
+        urlContext = UrlContext(),
+        codeExecution = ToolCodeExecution(),
+      )
+
+    val result = conversions.toFirebaseTools(tool)
+
+    assertThat(result.map { it.populatedFieldNames().single() })
+      .containsExactly(
+        "googleSearch",
+        "googleMaps",
+        "urlContext",
+        "codeExecution",
+        "functionDeclarations",
+      )
+      .inOrder()
+  }
+
+  @Test
+  fun toFirebaseTools_emptyFunctionDeclarationsAlone_returnsEmptyList() {
+    val conversions = Conversions()
+
+    assertThat(conversions.toFirebaseTools(Tool(functionDeclarations = emptyList()))).isEmpty()
+  }
+
+  @Test
+  fun toFirebaseTools_emptyFunctionDeclarationsWithGoogleSearch_omitsEmptyDeclarations() {
+    val conversions = Conversions()
+
+    val result =
+      conversions.toFirebaseTools(
+        Tool(googleSearch = GoogleSearch(), functionDeclarations = emptyList())
+      )
+
+    assertThat(result).hasSize(1)
+    assertThat(result.single().populatedFieldNames()).containsExactly("googleSearch")
+  }
+
+  @Test
+  fun toFirebaseTools_retrievalUnderPlainJunit4_returnsEmptyList() {
+    val conversions = Conversions()
+
+    assertThat(conversions.toFirebaseTools(Tool(retrieval = Retrieval()))).isEmpty()
+  }
+
+  @Test
+  fun requestConverter_tools_flattensMultipleToolsAndPreservesNull() {
+    val conversions = Conversions()
+    assertThat(conversions.forRequest(LlmRequest()).tools()).isNull()
+
+    val request =
+      LlmRequest(
+        config =
+          GenerateContentConfig(
+            tools =
+              listOf(
+                Tool(googleSearch = GoogleSearch(), urlContext = UrlContext()),
+                Tool(codeExecution = ToolCodeExecution()),
+              )
+          )
+      )
+
+    val result = conversions.forRequest(request).tools()
+    assertThat(result?.map { it.populatedFieldNames().single() })
+      .containsExactly("googleSearch", "urlContext", "codeExecution")
+      .inOrder()
+  }
+
+  @Test
+  fun toolSerializer_fieldCount_matchesToFirebaseTools() {
+    assertEquals(6, Tool.serializer().descriptor.elementsCount)
   }
 }

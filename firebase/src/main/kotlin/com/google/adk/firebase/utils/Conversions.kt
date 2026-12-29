@@ -16,6 +16,7 @@
 
 package com.google.adk.firebase.utils
 
+import android.graphics.Bitmap
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
@@ -24,7 +25,9 @@ import com.google.adk.kt.models.TrackingHeaders
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Citation
 import com.google.adk.kt.types.CitationMetadata
+import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
+import com.google.adk.kt.types.ExecutableCode
 import com.google.adk.kt.types.FileData
 import com.google.adk.kt.types.FinishReason
 import com.google.adk.kt.types.FunctionCall
@@ -41,6 +44,8 @@ import com.google.adk.kt.types.GroundingMetadata
 import com.google.adk.kt.types.HarmBlockMethod
 import com.google.adk.kt.types.HarmBlockThreshold
 import com.google.adk.kt.types.HarmCategory
+import com.google.adk.kt.types.Language
+import com.google.adk.kt.types.Outcome
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.SafetySetting
 import com.google.adk.kt.types.Schema
@@ -52,7 +57,9 @@ import com.google.adk.kt.types.UsageMetadata
 import com.google.firebase.ai.type.BlockReason as FirebaseBlockReason
 import com.google.firebase.ai.type.Citation as FirebaseCitation
 import com.google.firebase.ai.type.CitationMetadata as FirebaseCitationMetadata
+import com.google.firebase.ai.type.CodeExecutionResultPart
 import com.google.firebase.ai.type.Content as FirebaseContent
+import com.google.firebase.ai.type.ExecutableCodePart
 import com.google.firebase.ai.type.FileDataPart
 import com.google.firebase.ai.type.FinishReason as FirebaseFinishReason
 import com.google.firebase.ai.type.FunctionCallPart
@@ -67,6 +74,7 @@ import com.google.firebase.ai.type.GroundingMetadata as FirebaseGroundingMetadat
 import com.google.firebase.ai.type.HarmBlockMethod as FirebaseHarmBlockMethod
 import com.google.firebase.ai.type.HarmBlockThreshold as FirebaseHarmBlockThreshold
 import com.google.firebase.ai.type.HarmCategory as FirebaseHarmCategory
+import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.Part as FirebasePart
 import com.google.firebase.ai.type.PublicPreviewAPI
@@ -82,6 +90,7 @@ import com.google.firebase.ai.type.ThinkingLevel as FirebaseThinkingLevel
 import com.google.firebase.ai.type.Tool as FirebaseTool
 import com.google.firebase.ai.type.ToolConfig
 import com.google.firebase.ai.type.UsageMetadata as FirebaseUsageMetadata
+import java.io.ByteArrayOutputStream
 import java.util.Base64
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -133,9 +142,12 @@ internal class Conversions {
       when (part) {
         is TextPart -> part.thoughtSignature
         is InlineDataPart -> part.thoughtSignature
+        is ImagePart -> part.thoughtSignature
         is FileDataPart -> part.thoughtSignature
         is FunctionCallPart -> part.thoughtSignature
         is FunctionResponsePart -> part.thoughtSignature
+        is ExecutableCodePart -> part.thoughtSignature
+        is CodeExecutionResultPart -> part.thoughtSignature
         else -> null
       }
   }
@@ -369,9 +381,9 @@ internal class Conversions {
 
   fun toFirebaseContent(content: Content): FirebaseContent =
     with(content) {
-      // History now keeps parts a server-side tool minted, which Firebase cannot express. Drop a
-      // part only when nothing else on it is expressible, so a thought signature riding on a tool
-      // call still reaches the model instead of leaving with the part that carried it.
+      // History can keep server-side toolCall and toolResponse parts that Firebase cannot express.
+      // Drop a part only when nothing else on it is expressible, so a thought signature riding on
+      // one still reaches the model instead of leaving with the part that carried it.
       FirebaseContent(
         role = inspectRole(role),
         parts = parts.filter { it.isExpressibleInFirebase() }.map { toFirebasePart(it) },
@@ -385,6 +397,8 @@ internal class Conversions {
       fileData != null ||
       functionCall != null ||
       functionResponse != null ||
+      executableCode != null ||
+      codeExecutionResult != null ||
       thoughtSignature != null
 
   fun toAdkContent(content: FirebaseContent): Content =
@@ -395,9 +409,12 @@ internal class Conversions {
       when (part) {
         is TextPart -> Part(text = part.text)
         is InlineDataPart -> Part(inlineData = toAdkInlineData(part))
+        is ImagePart -> Part(inlineData = toAdkImageData(part))
         is FileDataPart -> Part(fileData = toAdkFileData(part))
         is FunctionCallPart -> Part(functionCall = toAdkFunctionCall(part))
         is FunctionResponsePart -> Part(functionResponse = toAdkFunctionResponse(part))
+        is ExecutableCodePart -> Part(executableCode = toAdkExecutableCode(part))
+        is CodeExecutionResultPart -> Part(codeExecutionResult = toAdkCodeExecutionResult(part))
         else -> throw IllegalArgumentException("Unsupported part type: ${part::class.simpleName}")
       }
     return base.copy(
@@ -413,12 +430,16 @@ internal class Conversions {
     val fileData = part.fileData
     val functionCall = part.functionCall
     val functionResponse = part.functionResponse
+    val executableCode = part.executableCode
+    val codeExecutionResult = part.codeExecutionResult
     return when {
       text != null -> applyThinking(toFirebaseText(text), part)
       inlineData != null -> applyThinking(toFirebaseInlineData(inlineData), part)
       fileData != null -> applyThinking(toFirebaseFileData(fileData), part)
       functionCall != null -> applyThinking(toFirebaseFunctionCall(functionCall), part)
       functionResponse != null -> applyThinking(toFirebaseFunctionResponse(functionResponse), part)
+      executableCode != null -> toFirebaseExecutableCode(executableCode, part)
+      codeExecutionResult != null -> toFirebaseCodeExecutionResult(codeExecutionResult, part)
       // A thought signature arrives on a part holding nothing else; Firebase carries it as an
       // empty text part so the model still gets its own state back.
       part.thoughtSignature != null -> applyThinking(toFirebaseText(""), part)
@@ -509,6 +530,56 @@ internal class Conversions {
 
   fun toAdkInlineData(inlineDataPart: InlineDataPart): Blob =
     with(inlineDataPart) { Blob(data = inlineData, mimeType = mimeType, displayName = displayName) }
+
+  fun toAdkImageData(imagePart: ImagePart): Blob {
+    val bitmap = imagePart.image
+    check(!bitmap.isRecycled) { "Cannot convert a recycled Bitmap from ImagePart" }
+    // PNG encoding runs synchronously on the collector's dispatcher (no dispatcher switch).
+    val output = ByteArrayOutputStream()
+    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+      "Failed to compress ImagePart bitmap to PNG"
+    }
+    return Blob(
+      data = output.toByteArray(),
+      mimeType = "image/png",
+      displayName = imagePart.displayName,
+    )
+  }
+
+  fun toAdkExecutableCode(part: ExecutableCodePart): ExecutableCode =
+    ExecutableCode(code = part.code, language = toAdkLanguage(part.language))
+
+  fun toAdkCodeExecutionResult(part: CodeExecutionResultPart): CodeExecutionResult =
+    CodeExecutionResult(outcome = toAdkOutcome(part.outcome), output = part.output)
+
+  fun toAdkLanguage(language: String): Language =
+    Language.entries.firstOrNull { it.name == language } ?: Language.LANGUAGE_UNSPECIFIED
+
+  fun toAdkOutcome(outcome: String): Outcome =
+    Outcome.entries.firstOrNull { it.name == outcome } ?: Outcome.OUTCOME_UNSPECIFIED
+
+  @OptIn(PublicPreviewAPI::class)
+  fun toFirebaseExecutableCode(executableCode: ExecutableCode, part: Part): ExecutableCodePart =
+    // id is omitted because firebase-ai:18.0.0 does not support it on ExecutableCodePart.
+    ExecutableCodePart.createWithThinking(
+      language = executableCode.language?.name ?: Language.LANGUAGE_UNSPECIFIED.name,
+      code = executableCode.code.orEmpty(),
+      isThought = part.thought ?: false,
+      thoughtSignature = encodeThoughtSignature(part.thoughtSignature),
+    )
+
+  @OptIn(PublicPreviewAPI::class)
+  fun toFirebaseCodeExecutionResult(
+    codeExecutionResult: CodeExecutionResult,
+    part: Part,
+  ): CodeExecutionResultPart =
+    // id is omitted because firebase-ai:18.0.0 does not support it on CodeExecutionResultPart.
+    CodeExecutionResultPart.createWithThinking(
+      outcome = codeExecutionResult.outcome?.name ?: Outcome.OUTCOME_UNSPECIFIED.name,
+      output = codeExecutionResult.output.orEmpty(),
+      isThought = part.thought ?: false,
+      thoughtSignature = encodeThoughtSignature(part.thoughtSignature),
+    )
 
   fun toFirebaseFileData(fileData: FileData): FileDataPart =
     with(fileData) {
@@ -622,22 +693,35 @@ internal class Conversions {
     }
   }
 
-  fun toFirebaseTool(tool: Tool): FirebaseTool? =
+  fun toFirebaseTools(tool: Tool): List<FirebaseTool> =
     with(tool) {
-      // saving the fields in local vals to enable smart casts
-      val localGoogleSearch = googleSearch
-      val localFunctionDeclarations = functionDeclarations
-      val localGoogleMaps = googleMaps
-      when {
-        localGoogleSearch != null ->
-          FirebaseTool.googleSearch(toFirebaseGoogleSearch(localGoogleSearch))
-        localGoogleMaps != null -> FirebaseTool.googleMaps(toFirebaseGoogleMaps(localGoogleMaps))
-        retrieval != null -> null.also { warnToolNotSupported("Retrieval") }
-        localFunctionDeclarations != null ->
-          FirebaseTool.functionDeclarations(
-            localFunctionDeclarations.map { toFirebaseFunctionDeclaration(it) }
-          )
-        else -> throw IllegalArgumentException("Unsupported tool type: $tool")
+      if (
+        googleSearch == null &&
+          googleMaps == null &&
+          urlContext == null &&
+          codeExecution == null &&
+          retrieval == null &&
+          functionDeclarations == null
+      ) {
+        throw IllegalArgumentException("Unsupported tool type: $tool")
+      }
+      buildList {
+        googleSearch?.let { add(FirebaseTool.googleSearch(toFirebaseGoogleSearch(it))) }
+        googleMaps?.let { add(FirebaseTool.googleMaps(toFirebaseGoogleMaps(it))) }
+        urlContext?.let { add(FirebaseTool.urlContext()) }
+        codeExecution?.let { add(FirebaseTool.codeExecution()) }
+        if (retrieval != null) {
+          warnToolNotSupported("Retrieval")
+        }
+        functionDeclarations
+          ?.takeIf { it.isNotEmpty() }
+          ?.let { declarations ->
+            add(
+              FirebaseTool.functionDeclarations(
+                declarations.map { toFirebaseFunctionDeclaration(it) }
+              )
+            )
+          }
       }
     }
 
@@ -1025,7 +1109,7 @@ internal class Conversions {
         ?.mapNotNull { toFirebaseSafetySetting(it) }
         ?.takeIf { it.isNotEmpty() }
 
-    fun tools(): List<FirebaseTool>? = request.config.tools?.mapNotNull { toFirebaseTool(it) }
+    fun tools(): List<FirebaseTool>? = request.config.tools?.flatMap { toFirebaseTools(it) }
 
     fun toolConfig(): ToolConfig? =
       request.config.toolConfig?.functionCallingConfig?.let {
