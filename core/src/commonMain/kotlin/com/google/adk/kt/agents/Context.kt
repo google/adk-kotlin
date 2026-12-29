@@ -516,15 +516,30 @@ open class Context(
    * @throws IllegalStateException if the invocation has no artifact service configured.
    */
   suspend fun saveArtifact(name: String, artifact: Part): Int {
-    val service =
-      invocationContext.artifactService
-        ?: throw IllegalStateException(
-          "artifactService not configured on invocation; cannot save an artifact."
-        )
-    val version = service.saveArtifact(invocationContext.session.key, name, artifact)
+    val version =
+      requireArtifactService().saveArtifact(invocationContext.session.key, name, artifact)
     actions.artifactDelta[name] = version
     return version
   }
+
+  /**
+   * Saves [artifact] under [name] with [customMetadata], as the two-argument [saveArtifact] does.
+   * The metadata is stored only if the artifact service supports it; see [ArtifactService].
+   *
+   * @throws IllegalStateException if the invocation has no artifact service configured.
+   */
+  suspend fun saveArtifact(name: String, artifact: Part, customMetadata: Map<String, Any?>): Int {
+    val version =
+      requireArtifactService()
+        .saveArtifact(invocationContext.session.key, name, artifact, customMetadata)
+    actions.artifactDelta[name] = version
+    return version
+  }
+
+  private fun requireArtifactService(): ArtifactService =
+    checkNotNull(invocationContext.artifactService) {
+      "artifactService not configured on invocation; cannot save an artifact."
+    }
 
   /**
    * Triggers memory generation for the current session.

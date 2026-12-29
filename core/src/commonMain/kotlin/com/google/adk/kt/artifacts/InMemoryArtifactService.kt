@@ -22,6 +22,9 @@ import com.google.adk.kt.types.Part
 import kotlin.time.Clock
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 /**
  * A thread-safe in-memory implementation of the [ArtifactService].
@@ -31,6 +34,8 @@ import kotlinx.coroutines.sync.withLock
  * share their name; [listArtifactKeys] merges the two scopes and returns them sorted. A null
  * [SessionKey.id] is rejected for a session-scoped name, since there is no session to store it
  * under; user-scoped names and [listArtifactKeys] accept one and address the user scope alone.
+ *
+ * Custom metadata keeps the value types it was saved with and is not checked to be JSON-native.
  */
 class InMemoryArtifactService internal constructor(private val clock: Clock) : ArtifactService {
 
@@ -44,7 +49,17 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
     mutableMapOf()
 
   override suspend fun saveArtifact(sessionKey: SessionKey, filename: String, artifact: Part): Int =
-    mutex.withLock {
+    saveArtifact(sessionKey, filename, artifact, emptyMap())
+
+  override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int {
+    // Copied before locking or mutating the store, so a failing copy leaves no empty artifact.
+    val copiedMetadata = copyOf(customMetadata)
+    return mutex.withLock {
       val versions = store(sessionKey, filename).getOrPut(filename) { mutableListOf() }
       val version = versions.size
       val metadata =
@@ -53,10 +68,12 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
           canonicalUri = canonicalUri(sessionKey, filename, version),
           createTime = clock.now(),
           mimeType = mimeTypeOf(artifact),
+          customMetadata = copiedMetadata,
         )
       versions.add(StoredVersion(artifact, metadata))
       version
     }
+  }
 
   override suspend fun loadArtifact(
     sessionKey: SessionKey,
@@ -96,17 +113,24 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
   override suspend fun listArtifactVersions(
     sessionKey: SessionKey,
     filename: String,
-  ): List<ArtifactVersion> = mutex.withLock {
-    existingStore(sessionKey, filename)?.get(filename)?.map { it.metadata } ?: emptyList()
+  ): List<ArtifactVersion> {
+    val stored = mutex.withLock {
+      existingStore(sessionKey, filename)?.get(filename)?.map { it.metadata }.orEmpty()
+    }
+    return stored.map { it.snapshot() }
   }
 
   override suspend fun getArtifactVersion(
     sessionKey: SessionKey,
     filename: String,
     version: Int?,
-  ): ArtifactVersion? = mutex.withLock {
-    val versions = existingStore(sessionKey, filename)?.get(filename) ?: return@withLock null
-    if (version == null) versions.lastOrNull()?.metadata else versions.getOrNull(version)?.metadata
+  ): ArtifactVersion? {
+    val stored = mutex.withLock {
+      val versions = existingStore(sessionKey, filename)?.get(filename) ?: return@withLock null
+      if (version == null) versions.lastOrNull()?.metadata
+      else versions.getOrNull(version)?.metadata
+    }
+    return stored?.snapshot()
   }
 
   /** User-scoped names keep their `user:` prefix in the URI and have no session segment. */
@@ -123,6 +147,26 @@ class InMemoryArtifactService internal constructor(private val clock: Clock) : A
       part.text != null -> "text/plain"
       // Kept for compatibility: any other part is still saved, with a null MIME type.
       else -> part.fileData?.mimeType
+    }
+
+  /**
+   * Deep-copies JSON-native containers ([Map], [List], [JsonObject] and [JsonArray]), keeping
+   * immutable primitives as-is, so caller edits cannot change a stored version.
+   */
+  private fun copyOf(metadata: Map<String, Any?>): Map<String, Any?> =
+    if (metadata.isEmpty()) emptyMap() else metadata.mapValues { deepCopy(it.value) }
+
+  private fun ArtifactVersion.snapshot(): ArtifactVersion =
+    copy(customMetadata = copyOf(customMetadata))
+
+  private fun deepCopy(value: Any?): Any? =
+    when (value) {
+      // Rebuilt as their own types, which the Map and List branches would lose.
+      is JsonObject -> JsonObject(value.mapValues { deepCopy(it.value) as JsonElement })
+      is JsonArray -> JsonArray(value.map { deepCopy(it) as JsonElement })
+      is Map<*, *> -> value.mapValues { deepCopy(it.value) }
+      is List<*> -> value.map { deepCopy(it) }
+      else -> value
     }
 
   /**

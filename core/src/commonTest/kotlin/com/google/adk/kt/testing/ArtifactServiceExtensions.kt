@@ -47,4 +47,14 @@ class SaveHookArtifactService(
     onSave(saves++)
     return inner.saveArtifact(sessionKey, filename, artifact)
   }
+
+  override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int {
+    onSave(saves++)
+    return inner.saveArtifact(sessionKey, filename, artifact, customMetadata)
+  }
 }

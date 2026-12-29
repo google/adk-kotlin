@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.collections.concurrentMutableMapOf
 import com.google.adk.kt.events.Event
@@ -229,6 +230,37 @@ class CallbackContextTest {
     val unused = callbackContext.saveArtifact("a", Part(text = "hello"))
 
     assertEquals(Part(text = "hello"), callbackContext.loadArtifact("a"))
+  }
+
+  @Test
+  fun saveArtifact_withCustomMetadata_storesItAndRecordsDelta() = runBlocking {
+    val service = InMemoryArtifactService()
+    val context = testInvocationContext(artifactService = service)
+    val callbackContext = context.toCallbackContext()
+
+    val version = callbackContext.saveArtifact("a", Part(text = "hello"), mapOf("stage" to "draft"))
+
+    assertEquals(
+      mapOf("stage" to "draft"),
+      service.getArtifactVersion(context.session.key, "a", version)?.customMetadata,
+    )
+    assertEquals(mapOf("a" to version), callbackContext.actions.artifactDelta.toMap())
+  }
+
+  @Test
+  fun saveArtifact_withoutCustomMetadata_callsThreeArgumentServiceSave() = runBlocking {
+    // A wrapper overriding only the three-argument save must still see plain saves.
+    val service =
+      object : ArtifactService by InMemoryArtifactService() {
+        override suspend fun saveArtifact(
+          sessionKey: SessionKey,
+          filename: String,
+          artifact: Part,
+        ): Int = 42
+      }
+    val callbackContext = testInvocationContext(artifactService = service).toCallbackContext()
+
+    assertEquals(42, callbackContext.saveArtifact("a", Part(text = "hello")))
   }
 
   @Test

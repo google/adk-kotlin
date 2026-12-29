@@ -26,9 +26,10 @@ import kotlinx.coroutines.future.await
 
 /**
  * Java-friendly base for implementing an [ArtifactService]: the engine's methods are `suspend`, and
- * a Java subclass returns [CompletableFuture]s instead. [listArtifactVersionsAsync] returns a
- * failed future unless overridden; [getArtifactVersionAsync] defaults to deriving from it. Return
- * each future promptly and do any blocking work inside it, not before returning it.
+ * a Java subclass returns [CompletableFuture]s instead. Optional hooks: the four-argument
+ * [saveArtifactAsync] drops custom metadata by default, [listArtifactVersionsAsync] returns a
+ * failed future unless overridden, and [getArtifactVersionAsync] derives from it. Return each
+ * future promptly and do any blocking work inside it, not before returning it.
  */
 @AdkJavaInteropApi
 abstract class BaseFutureArtifactService : ArtifactService {
@@ -38,6 +39,13 @@ abstract class BaseFutureArtifactService : ArtifactService {
     filename: String,
     artifact: Part,
   ): Int = saveArtifactAsync(sessionKey, filename, artifact).await()
+
+  final override suspend fun saveArtifact(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, Any?>,
+  ): Int = saveArtifactAsync(sessionKey, filename, artifact, customMetadata).await()
 
   final override suspend fun saveAndReloadArtifact(
     sessionKey: SessionKey,
@@ -104,6 +112,17 @@ abstract class BaseFutureArtifactService : ArtifactService {
     filename: String,
     artifact: Part,
   ): CompletableFuture<Part>
+
+  /**
+   * Override to store [customMetadata] with the saved version; the default ignores it and calls the
+   * three-argument [saveArtifactAsync].
+   */
+  protected open fun saveArtifactAsync(
+    sessionKey: SessionKey,
+    filename: String,
+    artifact: Part,
+    customMetadata: Map<String, @JvmSuppressWildcards Any?>,
+  ): CompletableFuture<Int> = saveArtifactAsync(sessionKey, filename, artifact)
 
   /**
    * Override to support version metadata; the default returns a failed future with
