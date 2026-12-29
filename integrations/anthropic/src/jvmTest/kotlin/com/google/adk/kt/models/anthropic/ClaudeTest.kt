@@ -21,10 +21,14 @@ import com.anthropic.errors.BadRequestException
 import com.anthropic.errors.RateLimitException
 import com.anthropic.models.messages.OutputConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
+import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.models.CascadeLive
 import com.google.adk.kt.models.LlmRequest
+import com.google.adk.kt.models.SpeechToText
 import com.google.adk.kt.models.TrackingHeaders
 import com.google.adk.kt.models.VertexCredentials
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
@@ -47,6 +51,7 @@ import java.io.IOException
 import java.time.Instant
 import java.util.Date
 import kotlin.test.assertFailsWith
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -450,6 +455,59 @@ class ClaudeTest {
       val call = final.content!!.parts.single().functionCall!!
       assertThat(call.name).isEqualTo("ping")
       assertThat(call.args).isEmpty()
+    }
+
+  @OptIn(ExperimentalCascadeLiveApi::class)
+  @Test
+  fun cascadeLive_userTurnBeforeACallsResult_answersTheToolUseOnceThenSendsTheResultAsText() =
+    runBlocking<Unit> {
+      server.enqueue(
+        streamedReply("""{"type":"tool_use","id":"toolu_1","name":"f","input":{}}""", "tool_use")
+      )
+      for (text in listOf("Still checking.", "Sunny.")) {
+        server.enqueue(streamedReply("""{"type":"text","text":"$text"}""", "end_turn"))
+      }
+      val declaration =
+        FunctionDeclaration(name = "f", description = "", behavior = Behavior.NON_BLOCKING)
+      val connection =
+        CascadeLive(claude, SpeechToText { audio -> flow { audio.collect {} } }, tts = null)
+          .connect(
+            LlmRequest(
+              config =
+                GenerateContentConfig(
+                  tools = listOf(Tool(functionDeclarations = listOf(declaration)))
+                )
+            )
+          )
+      val result =
+        FunctionResponse(name = "f", response = mapOf("result" to "sunny"), id = "toolu_1")
+      val inputs =
+        listOf(
+          Content.fromText(Role.USER, "Weather?"),
+          Content.fromText(Role.USER, "And tomorrow?"),
+          Content(role = Role.USER, parts = listOf(Part(functionResponse = result))),
+        )
+      for (input in inputs) {
+        connection.sendContent(input)
+        // Each receive() ends with its turn.
+        assertThat(connection.receive().toList().last().turnComplete).isTrue()
+      }
+      connection.closeSession()
+
+      repeat(2) { server.takeRequest() }
+      val messages = recordedBody()["messages"]!!.jsonArray.map { it.jsonObject }
+      assertThat(messages.map { it["role"]!!.jsonPrimitive.content })
+        .containsExactly("user", "assistant", "user", "user", "assistant", "user")
+        .inOrder()
+      val toolResult = messages[2]["content"]!!.jsonArray.single().jsonObject
+      assertThat(toolResult["type"]!!.jsonPrimitive.content).isEqualTo("tool_result")
+      assertThat(toolResult["tool_use_id"]!!.jsonPrimitive.content).isEqualTo("toolu_1")
+      assertThat(toolResult["content"]!!.jsonPrimitive.content)
+        .isEqualTo("""{"status":"pending"}""")
+      val lateResult = messages.last()["content"]!!.jsonArray.single().jsonObject
+      assertThat(lateResult["type"]!!.jsonPrimitive.content).isEqualTo("text")
+      assertThat(lateResult["text"]!!.jsonPrimitive.content)
+        .isEqualTo("""`f` tool (call toolu_1) returned result: {"result":"sunny"}""")
     }
 
   @Test
@@ -1196,6 +1254,23 @@ class ClaudeTest {
       """"content":$content,"stop_reason":$reason,"stop_sequence":null,""" +
       """"usage":{"input_tokens":3,"output_tokens":$outputTokens}}"""
   }
+
+  /** A streamed reply of one content [block], ending with [stopReason]. */
+  private fun streamedReply(block: String, stopReason: String): MockResponse =
+    MockResponse(
+      headers = Headers.headersOf("content-type", "text/event-stream"),
+      body =
+        sse(
+          "message_start" to
+            """{"type":"message_start","message":${message(content = "[]", stopReason = null)}}""",
+          "content_block_start" to
+            """{"type":"content_block_start","index":0,"content_block":$block}""",
+          "content_block_stop" to """{"type":"content_block_stop","index":0}""",
+          "message_delta" to
+            """{"type":"message_delta","delta":{"stop_reason":"$stopReason","stop_sequence":null},"usage":{"output_tokens":2}}""",
+          "message_stop" to """{"type":"message_stop"}""",
+        ),
+    )
 
   private fun sse(vararg events: Pair<String, String>): String =
     events.joinToString(separator = "") { (event, data) -> "event: $event\ndata: $data\n\n" }

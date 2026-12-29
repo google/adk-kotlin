@@ -92,14 +92,19 @@ internal class FakeTts(private val failOn: String? = null) : TextToSpeech {
 
 /**
  * A text model that replays one scripted response list per request, in order, and records its
- * requests and whether each response stream was closed.
+ * requests and whether each response stream was closed. Unless told otherwise, it reports
+ * [LlmCapabilities.deferredFunctionResponses], as Gemini does.
  */
 internal class ScriptedReasoner(
   private val turns: List<List<LlmResponse>> = emptyList(),
   override val name: String = "scripted",
+  private val deferredFunctionResponses: Boolean = true,
 ) : Model {
   val requests = mutableListOf<LlmRequest>()
   var closedStreams = 0
+
+  override val capabilities: LlmCapabilities
+    get() = super.capabilities.copy(deferredFunctionResponses = deferredFunctionResponses)
 
   override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
     requests += request

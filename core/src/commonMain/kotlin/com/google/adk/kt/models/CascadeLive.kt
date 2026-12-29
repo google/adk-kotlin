@@ -38,10 +38,10 @@ import kotlinx.coroutines.flow.Flow
  * of a reply that answers only their own input or an interrupting response, that reply also waits,
  * with no 15-second limit.
  *
- * @param model The text model that performs reasoning. It must accept a function call followed by
- *   other input before the call's response (which happens when the user speaks while a long-running
- *   or non-blocking call is running); Gemini accepts this, while Claude and OpenAI models reject
- *   it.
+ * @param model The text model that performs reasoning. Other input can follow a function call
+ *   before its response, as when the user speaks while a long-running or non-blocking call runs.
+ *   Unless the model reports [LlmCapabilities.deferredFunctionResponses], each request answers such
+ *   a call with a pending response and sends the real one later as user text, without its media.
  * @param stt Turns the user's audio into text; when [tts] is set, the start of speech interrupts an
  *   in-progress reply.
  * @param tts Converts the model's text to audio. With `null`, the agent listens without speaking:

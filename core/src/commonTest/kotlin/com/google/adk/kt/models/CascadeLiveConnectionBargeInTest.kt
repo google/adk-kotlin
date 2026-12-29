@@ -2856,6 +2856,11 @@ class CascadeLiveConnectionBargeInTest {
   ) : Model {
     override val name = "gated"
     val requests = mutableListOf<LlmRequest>()
+
+    // Replays histories the way Gemini takes them, as ScriptedReasoner does.
+    override val capabilities: LlmCapabilities
+      get() = super.capabilities.copy(deferredFunctionResponses = true)
+
     val thinking = CompletableDeferred<Unit>()
     val release = CompletableDeferred<Unit>()
     var canceled = false

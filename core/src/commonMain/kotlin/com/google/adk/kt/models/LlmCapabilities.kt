@@ -44,6 +44,9 @@ import kotlin.jvm.JvmStatic
  *   [LiveConnection.sendContextUpdate]. When false, ADK's Gemini live connections throw
  *   [UnsupportedOperationException] instead of sending an update the server would end the session
  *   over.
+ * @property deferredFunctionResponses Whether the model takes a function call followed by other
+ *   turns before the call's response. See [CascadeLive] for how it adapts its requests when this is
+ *   false.
  */
 data class LlmCapabilities
 @JvmOverloads
@@ -54,6 +57,7 @@ constructor(
   val liveRealtimeText: Boolean = false,
   val liveMediaByMimeType: Boolean = false,
   val liveContextUpdates: Boolean = true,
+  val deferredFunctionResponses: Boolean = false,
 ) {
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -69,6 +73,7 @@ constructor(
       .liveRealtimeText(liveRealtimeText)
       .liveMediaByMimeType(liveMediaByMimeType)
       .liveContextUpdates(liveContextUpdates)
+      .deferredFunctionResponses(deferredFunctionResponses)
 
   /**
    * Fluent builder for [LlmCapabilities], provided primarily for Java callers. Any property left
@@ -83,6 +88,7 @@ constructor(
     private var liveRealtimeText: Boolean = false
     private var liveMediaByMimeType: Boolean = false
     private var liveContextUpdates: Boolean = true
+    private var deferredFunctionResponses: Boolean = false
 
     fun outputSchemaAndTools(outputSchemaAndTools: Boolean): Builder = apply {
       this.outputSchemaAndTools = outputSchemaAndTools
@@ -109,6 +115,10 @@ constructor(
       this.liveContextUpdates = liveContextUpdates
     }
 
+    fun deferredFunctionResponses(deferredFunctionResponses: Boolean): Builder = apply {
+      this.deferredFunctionResponses = deferredFunctionResponses
+    }
+
     fun build(): LlmCapabilities =
       LlmCapabilities(
         outputSchemaAndTools = outputSchemaAndTools,
@@ -117,6 +127,7 @@ constructor(
         liveRealtimeText = liveRealtimeText,
         liveMediaByMimeType = liveMediaByMimeType,
         liveContextUpdates = liveContextUpdates,
+        deferredFunctionResponses = deferredFunctionResponses,
       )
   }
 

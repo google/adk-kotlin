@@ -15,9 +15,13 @@
  */
 package com.google.adk.kt.models.openai
 
+import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.logging.Level
 import com.google.adk.kt.logging.SafeLogger
+import com.google.adk.kt.models.CascadeLive
 import com.google.adk.kt.models.LlmRequest
+import com.google.adk.kt.models.SpeechToText
+import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
@@ -1380,6 +1384,58 @@ class ChatCompletionsTest {
     assertThat(exception).hasCauseThat().isSameInstanceAs(quotaError)
   }
 
+  @OptIn(ExperimentalCascadeLiveApi::class)
+  @Test
+  fun cascadeLive_userTurnBeforeACallsResult_answersTheCallOnceThenSendsTheResultAsText() =
+    runBlocking<Unit> {
+      fun reply(delta: ChatMessage, finishReason: String) =
+        chunk(ChatChoice(delta = delta, finishReason = finishReason))
+      val call = ChatToolCall(index = 0, id = "call_1", function = ChatFunctionCall("f", "{}"))
+      val client =
+        ScriptedChatCompletionsClient(
+          reply(ChatMessage(toolCalls = listOf(call)), "tool_calls"),
+          reply(ChatMessage(content = JsonPrimitive("Still checking.")), "stop"),
+          reply(ChatMessage(content = JsonPrimitive("Sunny.")), "stop"),
+        )
+      val declaration =
+        FunctionDeclaration(name = "f", description = "", behavior = Behavior.NON_BLOCKING)
+      // ChatCompletions does not report deferred responses, even for a Gemini model name.
+      val model = ChatCompletions(client, "google/gemini-3.8-flash")
+      val connection =
+        CascadeLive(model, SpeechToText { audio -> flow { audio.collect {} } }, tts = null)
+          .connect(
+            LlmRequest(
+              config =
+                GenerateContentConfig(
+                  tools = listOf(Tool(functionDeclarations = listOf(declaration)))
+                )
+            )
+          )
+      val result =
+        FunctionResponse(name = "f", response = mapOf("result" to "sunny"), id = "call_1")
+      val inputs =
+        listOf(
+          Content.fromText(Role.USER, "Weather?"),
+          Content.fromText(Role.USER, "And tomorrow?"),
+          Content(role = Role.USER, parts = listOf(Part(functionResponse = result))),
+        )
+      for (input in inputs) {
+        connection.sendContent(input)
+        // Each receive() ends with its turn.
+        assertThat(connection.receive().toList().last().turnComplete).isTrue()
+      }
+      connection.closeSession()
+
+      val messages = client.requests.last().messages
+      assertThat(messages.map { it.role })
+        .containsExactly("user", "assistant", "tool", "user", "assistant", "user")
+        .inOrder()
+      assertThat(messages[2].toolCallId).isEqualTo("call_1")
+      assertThat(messages[2].contentText()).isEqualTo("""{"status":"pending"}""")
+      assertThat(messages.last().contentText())
+        .isEqualTo("""`f` tool (call call_1) returned result: {"result":"sunny"}""")
+    }
+
   /** The messages one content becomes, converted the way a request converts its history. */
   private fun Content.toMessages(): List<ChatMessage> =
     LlmRequest(contents = listOf(this)).toChatCompletionRequest("gpt-4o").messages
@@ -1412,6 +1468,20 @@ class ChatCompletionsTest {
 
   private fun chunk(choice: ChatChoice): ChatCompletionResponse =
     ChatCompletionResponse(model = "gpt-4o", choices = listOf(choice))
+}
+
+/** In-memory [ChatCompletionsClient] that streams one of [replies] per request, in order. */
+private class ScriptedChatCompletionsClient(private vararg val replies: ChatCompletionResponse) :
+  ChatCompletionsClient {
+  val requests = mutableListOf<ChatCompletionRequest>()
+
+  override suspend fun create(request: ChatCompletionRequest): ChatCompletionResponse =
+    throw UnsupportedOperationException()
+
+  override fun createStream(request: ChatCompletionRequest): Flow<ChatCompletionResponse> = flow {
+    requests += request
+    emit(replies[requests.size - 1])
+  }
 }
 
 /** In-memory [ChatCompletionsClient] that returns canned responses or chunks, or throws [error]. */

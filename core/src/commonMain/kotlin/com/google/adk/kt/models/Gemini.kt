@@ -97,14 +97,16 @@ internal constructor(
    * and the Gemini models seen to skip tool calls when a request also sets a response schema, such
    * as `gemini-3.8-flash`. On the Gemini API it never does, as in Python ADK.
    *
-   * Its live capabilities follow from [name].
+   * Its live capabilities follow from [name], and it always reports
+   * [LlmCapabilities.deferredFunctionResponses].
    */
   override val capabilities: LlmCapabilities =
     capabilitiesForName(
-      name,
-      outputSchemaAndTools =
-        client.enterprise && !needsSetModelResponseOnVertexAi(name.substringAfterLast('/')),
-    )
+        name,
+        outputSchemaAndTools =
+          client.enterprise && !needsSetModelResponseOnVertexAi(name.substringAfterLast('/')),
+      )
+      .copy(deferredFunctionResponses = true)
 
   /**
    * How live sessions are opened. A settable property, not a constructor parameter, because tests

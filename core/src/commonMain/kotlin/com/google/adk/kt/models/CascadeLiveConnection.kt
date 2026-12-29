@@ -21,6 +21,7 @@ import com.google.adk.kt.agents.TaskAgentTool
 import com.google.adk.kt.annotations.ExperimentalCascadeLiveApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.types.Behavior
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Content
@@ -118,6 +119,12 @@ internal class CascadeLiveConnection(
    * support.
    */
   private val reasoningConfig = request.config.withoutToolBehaviors()
+
+  /**
+   * Whether [model] takes a call followed by other turns before its response; if not, each request
+   * answers every call in the turn right after it.
+   */
+  private val takesDeferredResponses = model.resolvedCapabilities.deferredFunctionResponses
 
   /**
    * Names of functions that [request] declares as [Behavior.NON_BLOCKING], as a live run does for
@@ -610,7 +617,7 @@ internal class CascadeLiveConnection(
    * otherwise.
    */
   private fun Content.scheduling(): FunctionResponseScheduling? {
-    if (parts.isEmpty() || parts.any { it.functionResponse == null }) return null
+    if (!holdsOnlyResponses()) return null
     val schedulings = parts.map { part ->
       part.functionResponse?.takeIf { it.name in nonBlockingTools }?.scheduling
     }
@@ -656,9 +663,7 @@ internal class CascadeLiveConnection(
    * call does not answer a newer one.
    */
   private fun takeAwaitedCall(response: FunctionResponse): Boolean {
-    val index = awaitedCalls.indexOfFirst {
-      it.name == response.name && (response.id.isNullOrEmpty() || it.id == response.id)
-    }
+    val index = awaitedCalls.indexOfFirst { response.answers(it.name, it.id) }
     if (index < 0) return false
     awaitedCalls.removeAt(index)
     return true
@@ -965,7 +970,12 @@ internal class CascadeLiveConnection(
           request.copy(
             model = model,
             config = reasoningConfig,
-            contents = contents.withCallTurnsSplit(),
+            contents =
+              if (takesDeferredResponses) {
+                contents.withCallTurnsSplit()
+              } else {
+                contents.withDeferredResponsesPaired()
+              },
           ),
           pendingCall,
         )
@@ -1420,7 +1430,7 @@ private class FinishedInputSpeech(
    * ignores content made only of tool responses.
    */
   fun onSent(content: Content) {
-    if (content.parts.isNotEmpty() && content.parts.all { it.functionResponse != null }) return
+    if (content.holdsOnlyResponses()) return
     expire()
   }
 
@@ -1557,6 +1567,91 @@ private fun List<Content>.withCallTurnsSplit(): List<Content> =
       others + callParts.map { content.copy(parts = listOf(it)) }
     }
   }
+
+/**
+ * Returns [this] with every call answered once in the turn right after it, for a model that
+ * requires that: a call not answered there gets a pending response, and every other response goes
+ * as user text. Response-only turns with nothing between them count as one.
+ */
+private fun List<Content>.withDeferredResponsesPaired(): List<Content> {
+  val turns = withResponseTurnsJoined()
+  return turns.withIndex().flatMap { (i, content) ->
+    val unanswered =
+      turns.getOrNull(i - 1)?.parts.orEmpty().mapNotNull { it.functionCall }.toMutableList()
+    val answered = content.parts.answeredCalls(unanswered)
+    val answers = mutableListOf<Part>()
+    val others = mutableListOf<Part>()
+    for ((part, call) in content.parts.zip(answered)) {
+      val response = part.functionResponse
+      when {
+        response == null -> others += part
+        call == null -> others += response.asLateResult()
+        // An ID-less response takes its call's ID, by which backends pair the two.
+        else -> answers += part.copy(functionResponse = response.copy(id = call.id))
+      }
+    }
+    val pending = unanswered.map { call ->
+      Part(
+        functionResponse =
+          FunctionResponse(name = call.name, response = PENDING_RESPONSE, id = call.id)
+      )
+    }
+    if (answers.isEmpty() && pending.isNotEmpty()) {
+      listOf(Content(role = Role.USER, parts = pending), content.copy(parts = others))
+    } else {
+      listOf(content.copy(parts = answers + pending + others))
+    }
+  }
+}
+
+/**
+ * Returns the call each of these parts answers, removed from [unanswered], or null for a part that
+ * answers none. Responses with an ID match first, so an ID-less one cannot take a call that a later
+ * response names.
+ */
+private fun List<Part>.answeredCalls(unanswered: MutableList<FunctionCall>): List<FunctionCall?> {
+  val calls = MutableList<FunctionCall?>(size) { null }
+  for (i in indices.sortedBy { this[it].functionResponse?.id.isNullOrEmpty() }) {
+    val response = this[i].functionResponse ?: continue
+    val index = unanswered.indexOfFirst { response.answers(it.name, it.id) }
+    if (index >= 0) calls[i] = unanswered.removeAt(index)
+  }
+  return calls
+}
+
+/**
+ * Returns [this] with each run of turns holding only function responses joined into one, so
+ * responses that arrive apart with no other turn between them still answer the calls before them.
+ */
+private fun List<Content>.withResponseTurnsJoined(): List<Content> = buildList {
+  for (content in this@withResponseTurnsJoined) {
+    val last = lastOrNull()
+    if (last != null && last.holdsOnlyResponses() && content.holdsOnlyResponses()) {
+      set(lastIndex, last.copy(parts = last.parts + content.parts))
+    } else {
+      add(content)
+    }
+  }
+}
+
+private fun Content.holdsOnlyResponses(): Boolean =
+  parts.isNotEmpty() && parts.all { it.functionResponse != null }
+
+/** Whether this response answers the call to [name] with [id]: by name, and by ID if it has one. */
+private fun FunctionResponse.answers(name: String, id: String?): Boolean =
+  this.name == name && (this.id.isNullOrEmpty() || this.id == id)
+
+/** What stands in for the response to a call still running. */
+private val PENDING_RESPONSE = mapOf("status" to "pending")
+
+/**
+ * This response as user text naming its tool and call, for one with no call to answer. Media in its
+ * parts is left out, because backends reject some media in user turns that they take in responses.
+ */
+private fun FunctionResponse.asLateResult(): Part {
+  val callSuffix = if (id.isNullOrEmpty()) "" else " (call $id)"
+  return Part(text = "`$name` tool$callSuffix returned result: ${Json.toJsonString(response)}")
+}
 
 /**
  * Returns [this] without function declaration behaviors, which only live connections support. The

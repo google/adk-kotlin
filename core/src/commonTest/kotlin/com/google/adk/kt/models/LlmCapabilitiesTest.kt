@@ -18,6 +18,7 @@ package com.google.adk.kt.models
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 
 @OptIn(AdkJavaInteropApi::class)
 class LlmCapabilitiesTest {
@@ -33,6 +34,7 @@ class LlmCapabilitiesTest {
         liveRealtimeText = true,
         liveMediaByMimeType = true,
         liveContextUpdates = false,
+        deferredFunctionResponses = true,
       )
 
     // Act & Assert
@@ -42,5 +44,13 @@ class LlmCapabilitiesTest {
   @Test
   fun builder_build_equalsTheDefaultConstructor() {
     assertEquals(LlmCapabilities(), LlmCapabilities.builder().build())
+  }
+
+  @Test
+  fun deferredFunctionResponses_geminiLikeName_isOffByDefault() {
+    // An OpenAI-compatible endpoint can serve a Gemini model under its name.
+    assertFalse(
+      capabilitiesForName("gemini-3.8-flash", outputSchemaAndTools = true).deferredFunctionResponses
+    )
   }
 }
