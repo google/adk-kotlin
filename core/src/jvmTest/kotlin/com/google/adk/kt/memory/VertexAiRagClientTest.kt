@@ -24,6 +24,7 @@ import com.google.adk.kt.memory.dto.VertexRagStoreDto
 import com.google.auth.oauth2.AccessToken
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.common.truth.Truth.assertThat
+import io.ktor.client.HttpClient
 import java.io.IOException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -48,15 +49,19 @@ import org.junit.runners.JUnit4
 class VertexAiRagClientTest {
 
   private lateinit var server: MockWebServer
+  private lateinit var httpClient: HttpClient
   private lateinit var client: VertexAiRagClient
 
   @Before
   fun setUp() {
     server = MockWebServer()
     server.start()
+    // Use an isolated per-test client so a closed MockWebServer's CLOSE_WAIT socket cannot be
+    // reused from sharedConnectionPool on ephemeral port reuse (GET skips extensive health checks).
+    httpClient = GoogleApiClient.defaultHttpClient()
     client =
       VertexAiRagClient(
-        apiClient = GoogleApiClient(credentials = fakeCredentials()),
+        apiClient = GoogleApiClient(httpClient = httpClient, credentials = fakeCredentials()),
         project = "test-project",
         location = "test-location",
         baseUrlOverride = server.url("/").toString(),
@@ -65,6 +70,7 @@ class VertexAiRagClientTest {
 
   @After
   fun tearDown() {
+    httpClient.close()
     server.close()
   }
 

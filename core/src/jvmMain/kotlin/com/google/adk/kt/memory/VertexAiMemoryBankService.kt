@@ -18,7 +18,6 @@ package com.google.adk.kt.memory
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
-import com.google.adk.kt.clients.closingHttpClientOnFailure
 import com.google.adk.kt.clients.validateSegment
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.gcp.GoogleApiClient
@@ -75,25 +74,23 @@ class VertexAiMemoryBankService internal constructor(private val client: VertexA
    *   `"1234567890"`.
    * @param credentials Credentials for the Vertex AI API; defaults to application-default
    *   credentials scoped for Google Cloud Platform.
-   * @param httpClient The underlying Ktor [HttpClient], by default one on the OkHttp engine; it is
-   *   closed (and the failure rethrown) if the arguments are invalid, so a bad project/location/
-   *   engine id never leaves a client behind.
+   * @param httpClient The underlying Ktor [HttpClient]. Defaults to a process-shared OkHttp client
+   *   using daemon threads and an isolated connection pool; when you pass your own [HttpClient],
+   *   you retain ownership and it is not closed if construction fails.
    */
   constructor(
     project: String,
     location: String,
     agentEngineId: String,
     credentials: GoogleCredentials = GoogleApiClient.defaultCredentials(),
-    httpClient: HttpClient = GoogleApiClient.defaultHttpClient(),
+    httpClient: HttpClient = GoogleApiClient.sharedHttpClient,
   ) : this(
-    closingHttpClientOnFailure(httpClient) {
-      VertexAiMemoryBankClient(
-        GoogleApiClient(httpClient, credentials),
-        validateSegment(project, "project"),
-        validateSegment(location, "location"),
-        validateAgentEngineId(agentEngineId),
-      )
-    }
+    VertexAiMemoryBankClient(
+      GoogleApiClient(httpClient, credentials),
+      validateSegment(project, "project"),
+      validateSegment(location, "location"),
+      validateAgentEngineId(agentEngineId),
+    )
   )
 
   override suspend fun addSessionToMemory(session: Session) {
@@ -304,7 +301,7 @@ class VertexAiMemoryBankService internal constructor(private val client: VertexA
             "VertexAiMemoryBankService.Builder requires agentEngineId to be set."
           },
         credentials = credentials ?: GoogleApiClient.defaultCredentials(),
-        httpClient = httpClient ?: GoogleApiClient.defaultHttpClient(),
+        httpClient = httpClient ?: GoogleApiClient.sharedHttpClient,
       )
   }
 

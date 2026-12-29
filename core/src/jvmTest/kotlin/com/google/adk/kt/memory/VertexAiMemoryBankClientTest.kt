@@ -29,6 +29,7 @@ import com.google.adk.kt.memory.dto.SimilaritySearchParamsDto
 import com.google.auth.oauth2.AccessToken
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.common.truth.Truth.assertThat
+import io.ktor.client.HttpClient
 import java.io.IOException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -53,15 +54,19 @@ import org.junit.runners.JUnit4
 class VertexAiMemoryBankClientTest {
 
   private lateinit var server: MockWebServer
+  private lateinit var httpClient: HttpClient
   private lateinit var client: VertexAiMemoryBankClient
 
   @Before
   fun setUp() {
     server = MockWebServer()
     server.start()
+    // Use an isolated per-test client so a closed MockWebServer's CLOSE_WAIT socket cannot be
+    // reused from sharedConnectionPool on ephemeral port reuse (GET skips extensive health checks).
+    httpClient = GoogleApiClient.defaultHttpClient()
     client =
       VertexAiMemoryBankClient(
-        apiClient = GoogleApiClient(credentials = fakeCredentials()),
+        apiClient = GoogleApiClient(httpClient = httpClient, credentials = fakeCredentials()),
         project = "test-project",
         location = "test-location",
         agentEngineId = "456",
@@ -71,6 +76,7 @@ class VertexAiMemoryBankClientTest {
 
   @After
   fun tearDown() {
+    httpClient.close()
     server.close()
   }
 

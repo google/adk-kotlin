@@ -51,12 +51,14 @@ import kotlinx.serialization.DeserializationStrategy
  * with the underlying cause. Errors are never swallowed; it is the caller's choice whether to
  * surface or ignore them.
  *
- * @property apiClient The authenticated transport shared with other Google Cloud clients.
+ * @property apiClient The authenticated transport used for RAG read calls (`retrieveContexts`).
  * @property project The Google Cloud project id.
  * @property location The Google Cloud location. The special value `"global"` selects the global,
  *   non-region-prefixed endpoint.
  * @property baseUrlOverride Optional host override for testing (e.g. `http://localhost:8080`). It
  *   must be the host root only; the API version and resource path segments are appended here.
+ * @property uploadApiClient The authenticated transport used for long-running multipart uploads
+ *   (`uploadRagFile`); defaults to [apiClient].
  */
 @OptIn(FrameworkInternalApi::class)
 internal open class VertexAiRagClient(
@@ -64,6 +66,7 @@ internal open class VertexAiRagClient(
   private val project: String,
   private val location: String,
   private val baseUrlOverride: String? = null,
+  private val uploadApiClient: GoogleApiClient = apiClient,
 ) {
 
   private val host: String =
@@ -135,7 +138,7 @@ internal open class VertexAiRagClient(
       )
     }
     val url = "$host/upload/$API_VERSION/$corpusName/ragFiles:upload"
-    val response = apiClient.execute {
+    val response = uploadApiClient.execute {
       method = HttpMethod.Post
       url(url)
       header(UPLOAD_PROTOCOL_HEADER, UPLOAD_PROTOCOL_MULTIPART)

@@ -23,6 +23,7 @@ import com.google.adk.kt.platform.getEnv
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Role
+import com.google.auth.oauth2.GoogleCredentials
 import io.ktor.client.request.setBody
 import io.ktor.client.request.url
 import io.ktor.client.statement.bodyAsText
@@ -61,10 +62,7 @@ internal constructor(private val searchUrl: String, private val apiClient: Googl
     exampleStoreName: String
   ) : this(
     exampleStoreSearchUrl(exampleStoreName, ::getEnv),
-    GoogleApiClient(
-      credentials = GoogleApiClient.defaultCredentials(),
-      httpClient = GoogleApiClient.defaultHttpClient(),
-    ),
+    defaultApiClient(GoogleApiClient.defaultCredentials()),
   )
 
   @Suppress("UnusedException") // Chaining the cause would quote the response.
@@ -129,6 +127,10 @@ internal constructor(private val searchUrl: String, private val apiClient: Googl
 
     // Unlike `validateSegment`, allows a domain-scoped project such as `example.com:my-project`.
     private val PROJECT_PATTERN = Regex("^[a-zA-Z0-9_-]+([.:][a-zA-Z0-9_-]+)*$")
+
+    /** Builds the shared-client transport used by the public [VertexAiExampleStore] constructor. */
+    internal fun defaultApiClient(credentials: GoogleCredentials): GoogleApiClient =
+      GoogleApiClient(credentials = credentials, httpClient = GoogleApiClient.sharedHttpClient)
 
     /**
      * The `searchExamples` URL for [exampleStoreName], whose project, location and id are each

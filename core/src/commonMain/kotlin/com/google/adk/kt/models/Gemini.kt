@@ -67,6 +67,18 @@ import kotlinx.coroutines.launch
  * and streaming responses. It can be configured to use either a Google AI API key or Vertex AI
  * credentials for authentication.
  *
+ * On the JVM, instances created through ADK's `apiKey` or `vertexCredentials` constructors share
+ * isolated daemon OkHttp thread pools and a connection pool, so creating multiple [Gemini]
+ * instances allocates no extra threads and daemon threads do not delay JVM exit. HTTP request
+ * dispatch queues beyond 256 concurrent calls across ADK-constructed clients, and Live WebSocket
+ * admission fails fast with an `IOException` beyond 256 concurrent upgrades and open sessions (with
+ * a 10-second TCP connect timeout and 60-second handshake call timeout; established sessions keep
+ * infinite read/write timeouts and no ping interval, so silently dropped half-open TCP connections
+ * without FIN/RST can hold a permit in the shared 256-session pool until the peer resets or the OS
+ * TCP retransmit timeout fires; adding a finite write timeout and ping interval after verifying
+ * Live backend `PING` support is deferred to a follow-up). Callers that need custom pooling, higher
+ * concurrency, or explicit transport teardown can pass their own [Client].
+ *
  * GenAI SDK based [Gemini] currently prevents usage of `API_KEY` and `GoogleCredentials` on
  * Android. Use Firebase AI instead.
  */
@@ -293,12 +305,7 @@ internal constructor(
     name: String,
     apiKey: String? = null,
     speechConfig: SpeechConfig? = null,
-  ) : this(
-    Client(apiKey = apiKey, httpOptions = adkHttpOptions()),
-    name,
-    speechConfig,
-    requestHttpOptions = null,
-  )
+  ) : this(createAdkClient(apiKey = apiKey), name, speechConfig, requestHttpOptions = null)
 
   /**
    * Creates a [Gemini] instance using Vertex AI credentials for authentication. Its client retries
@@ -316,13 +323,7 @@ internal constructor(
     vertexCredentials: VertexCredentials,
     speechConfig: SpeechConfig? = null,
   ) : this(
-    Client(
-      project = vertexCredentials.project,
-      location = vertexCredentials.location,
-      credentials = vertexCredentials.credentials?.toGenaiSdk(),
-      enterprise = true,
-      httpOptions = adkHttpOptions(),
-    ),
+    createAdkClient(vertexCredentials = vertexCredentials),
     name,
     speechConfig,
     requestHttpOptions = null,
@@ -571,11 +572,55 @@ internal constructor(
       env: (String) -> String? = ::getEnv,
     ): Gemini =
       Gemini(
-        Client(apiKey = apiKey, httpOptions = adkHttpOptions(baseUrl, env)),
+        createAdkClient(apiKey = apiKey, baseUrl = baseUrl, env = env),
         name,
         speechConfig = null,
         requestHttpOptions = null,
       )
+
+    /**
+     * Test-only factory that targets [baseUrl] with [vertexCredentials] through the same
+     * [createAdkClient] funnel as the public `vertexCredentials` constructor.
+     */
+    internal fun withVertexBaseUrl(
+      name: String,
+      vertexCredentials: VertexCredentials,
+      baseUrl: String,
+      env: (String) -> String? = ::getEnv,
+    ): Gemini =
+      Gemini(
+        createAdkClient(vertexCredentials = vertexCredentials, baseUrl = baseUrl, env = env),
+        name,
+        speechConfig = null,
+        requestHttpOptions = null,
+      )
+
+    /**
+     * Single construction funnel for ADK-owned GenAI SDK [Client]s so all public constructors and
+     * test factories share identical [defaultGenAiClientOptions] and retry/tracking options.
+     */
+    private fun createAdkClient(
+      apiKey: String? = null,
+      vertexCredentials: VertexCredentials? = null,
+      baseUrl: String? = null,
+      env: (String) -> String? = ::getEnv,
+    ): Client =
+      if (vertexCredentials != null) {
+        Client(
+          project = vertexCredentials.project,
+          location = vertexCredentials.location,
+          credentials = vertexCredentials.credentials?.toGenaiSdk(),
+          enterprise = true,
+          httpOptions = adkHttpOptions(baseUrl, env),
+          clientOptions = defaultGenAiClientOptions(),
+        )
+      } else {
+        Client(
+          apiKey = apiKey,
+          httpOptions = adkHttpOptions(baseUrl, env),
+          clientOptions = defaultGenAiClientOptions(),
+        )
+      }
 
     /**
      * Test-only factory for a caller-built [client] with the same request options as the public
