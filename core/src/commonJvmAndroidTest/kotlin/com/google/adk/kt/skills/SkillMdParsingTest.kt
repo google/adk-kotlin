@@ -17,6 +17,20 @@
 package com.google.adk.kt.skills
 
 import com.google.common.truth.Truth.assertThat
+import java.io.IOException
+import java.io.UncheckedIOException
+import java.nio.channels.ClosedByInterruptException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -398,5 +412,201 @@ class SkillMdParsingTest {
       }
 
     assertThat(thrown.message).isEqualTo("not a skill error")
+  }
+
+  // ---------------------------------------------------------------------------
+  // sourceRunCatchingIo
+  // ---------------------------------------------------------------------------
+
+  @Test
+  fun sourceRunCatchingIo_successfulBlock_returnsSuccess() = runBlocking {
+    val result: Result<Int> = sourceRunCatchingIo(Dispatchers.IO) { 42 }
+
+    assertThat(result.isSuccess).isTrue()
+    assertThat(result.getOrThrow()).isEqualTo(42)
+  }
+
+  @Test
+  fun sourceRunCatchingIo_skillSourceException_returnsFailure() = runBlocking {
+    val result: Result<Int> =
+      sourceRunCatchingIo(Dispatchers.IO) { throw SkillSourceException("bad skill") }
+
+    assertThat(result.isFailure).isTrue()
+    assertThat(result.exceptionOrNull()).isInstanceOf(SkillSourceException::class.java)
+    assertThat(result.exceptionOrNull()!!.message).isEqualTo("bad skill")
+  }
+
+  @Test
+  fun sourceRunCatchingIo_unexpectedException_propagates() = runBlocking {
+    var caught: Throwable? = null
+    try {
+      sourceRunCatchingIo<Int>(Dispatchers.IO) { throw IllegalStateException("not a skill error") }
+    } catch (e: IllegalStateException) {
+      caught = e
+    }
+
+    assertThat(caught).isInstanceOf(IllegalStateException::class.java)
+    assertThat(caught!!.message).isEqualTo("not a skill error")
+  }
+
+  @Test
+  fun sourceRunCatchingIo_cancelledDuringBlockingWait_interruptsAndPropagatesCancellation() =
+    runBlocking {
+      val started = CompletableDeferred<Unit>()
+      val releaseOnFallback = CountDownLatch(1)
+      val interrupted = AtomicBoolean(false)
+      val boundaryOutcome = AtomicReference<String>()
+
+      val job =
+        launch(Dispatchers.Default) {
+          try {
+            sourceRunCatchingIo<Int>(Dispatchers.IO) {
+              started.complete(Unit)
+              try {
+                releaseOnFallback.await(5, TimeUnit.SECONDS)
+              } catch (_: InterruptedException) {
+                interrupted.set(true)
+                throw SkillSourceException("interrupted", ClosedByInterruptException())
+              }
+              1
+            }
+            boundaryOutcome.set("returned")
+          } catch (e: CancellationException) {
+            boundaryOutcome.set("cancelled")
+            throw e
+          }
+        }
+
+      try {
+        withTimeout(5.seconds) { started.await() }
+        val cancelStartNanos = System.nanoTime()
+        job.cancel()
+        withTimeout(5.seconds) { job.join() }
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNanos)
+
+        assertThat(interrupted.get()).isTrue()
+        assertThat(elapsedMs).isLessThan(3_000L)
+        assertThat(boundaryOutcome.get()).isEqualTo("cancelled")
+      } finally {
+        releaseOnFallback.countDown()
+        job.cancel()
+      }
+    }
+
+  @Test
+  fun sourceRunCatchingIo_activeUnwrappedIoException_propagates() = runBlocking {
+    var caught: IOException? = null
+    try {
+      sourceRunCatchingIo<Int>(Dispatchers.IO) { throw IOException("disk error") }
+    } catch (e: IOException) {
+      caught = e
+    }
+
+    assertThat(caught).isNotNull()
+    assertThat(caught!!.message).isEqualTo("disk error")
+  }
+
+  @Test
+  fun sourceRunCatchingIo_cancelledUnwrappedIoException_propagatesCancellation() = runBlocking {
+    val started = CompletableDeferred<Unit>()
+    val allowContinue = CountDownLatch(1)
+    val boundaryOutcome = AtomicReference<String>()
+
+    val job =
+      launch(Dispatchers.Default) {
+        try {
+          sourceRunCatchingIo<Int>(Dispatchers.IO) {
+            started.complete(Unit)
+            awaitIgnoringInterrupts(allowContinue)
+            Thread.interrupted()
+            throw IOException("aborted during cancel")
+          }
+          boundaryOutcome.set("returned")
+        } catch (e: CancellationException) {
+          boundaryOutcome.set("cancelled")
+          throw e
+        } catch (e: IOException) {
+          boundaryOutcome.set("io_exception:${e.message}")
+        }
+      }
+
+    try {
+      withTimeout(5.seconds) { started.await() }
+      job.cancel()
+      allowContinue.countDown()
+      withTimeout(5.seconds) { job.join() }
+
+      assertThat(boundaryOutcome.get()).isEqualTo("cancelled")
+    } finally {
+      allowContinue.countDown()
+      job.cancel()
+    }
+  }
+
+  @Test
+  fun sourceRunCatchingIo_activeUnwrappedUncheckedIoException_propagates() = runBlocking {
+    var caught: UncheckedIOException? = null
+    try {
+      sourceRunCatchingIo<Int>(Dispatchers.IO) {
+        throw UncheckedIOException(IOException("walk error"))
+      }
+    } catch (e: UncheckedIOException) {
+      caught = e
+    }
+
+    assertThat(caught).isNotNull()
+    assertThat(caught!!.cause).isInstanceOf(IOException::class.java)
+    assertThat(caught.cause!!.message).isEqualTo("walk error")
+  }
+
+  @Test
+  fun sourceRunCatchingIo_cancelledUnwrappedUncheckedIoException_propagatesCancellation() =
+    runBlocking {
+      val started = CompletableDeferred<Unit>()
+      val allowContinue = CountDownLatch(1)
+      val boundaryOutcome = AtomicReference<String>()
+
+      val job =
+        launch(Dispatchers.Default) {
+          try {
+            sourceRunCatchingIo<Int>(Dispatchers.IO) {
+              started.complete(Unit)
+              awaitIgnoringInterrupts(allowContinue)
+              Thread.interrupted()
+              throw UncheckedIOException(IOException("walk aborted"))
+            }
+            boundaryOutcome.set("returned")
+          } catch (e: CancellationException) {
+            boundaryOutcome.set("cancelled")
+            throw e
+          } catch (e: UncheckedIOException) {
+            boundaryOutcome.set("unchecked_io_exception:${e.message}")
+          }
+        }
+
+      try {
+        withTimeout(5.seconds) { started.await() }
+        job.cancel()
+        allowContinue.countDown()
+        withTimeout(5.seconds) { job.join() }
+
+        assertThat(boundaryOutcome.get()).isEqualTo("cancelled")
+      } finally {
+        allowContinue.countDown()
+        job.cancel()
+      }
+    }
+
+  private fun awaitIgnoringInterrupts(latch: CountDownLatch, timeoutMs: Long = 5_000L): Boolean {
+    val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (true) {
+      val remainingNanos = deadlineNanos - System.nanoTime()
+      if (remainingNanos <= 0L) return false
+      try {
+        return latch.await(remainingNanos, TimeUnit.NANOSECONDS)
+      } catch (_: InterruptedException) {
+        // Ignore interrupt so cancellation must be observed via ensureActive().
+      }
+    }
   }
 }

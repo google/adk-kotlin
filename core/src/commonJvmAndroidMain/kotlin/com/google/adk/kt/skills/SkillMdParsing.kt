@@ -16,6 +16,14 @@
 
 package com.google.adk.kt.skills
 
+import java.io.IOException
+import java.io.UncheckedIOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
@@ -39,6 +47,52 @@ internal inline fun <R> sourceRunCatching(block: () -> R): Result<R> =
     Result.success(block())
   } catch (e: SkillSourceException) {
     Result.failure(e)
+  }
+
+/**
+ * Runs blocking skill I/O [block] interruptibly on [ioDispatcher] with [sourceRunCatching]
+ * semantics.
+ *
+ * Passes a narrow `checkCancelled` callback (bound to [CoroutineScope.ensureActive]) so multi-entry
+ * loops can stop cooperatively without exposing a [CoroutineScope] to blocking code.
+ *
+ * Semantics:
+ * - [SkillSourceException] is caught and returned as [Result.failure].
+ * - Unwrapped [IOException] or [UncheckedIOException] escaping [block] (for example, from lazy NIO
+ *   stream open, iteration, or close) re-checks [ensureActive] so a cancellation-induced I/O error
+ *   propagates as [CancellationException] rather than an unrelated I/O failure; when still active,
+ *   the original exception propagates.
+ * - Any other non-[SkillSourceException] exception propagates (preserving type and message; under
+ *   `-ea`, `kotlinx.coroutines` stack-trace recovery across [withContext] may wrap or clone the
+ *   throwable). Note that [runInterruptible] maps a raw [InterruptedException] to
+ *   [CancellationException] even when the job is active; neither [NewFileSystemSource] nor
+ *   `AssetSkillSource` declares or throws [InterruptedException].
+ * - The post-[runInterruptible] [ensureActive] is defensive: [withContext] already finalizes a
+ *   cancelled job as [CancellationException], and this line ensures wrapped `Result.failure` or
+ *   partial listings are never returned after an interrupted I/O call was caught inside [block].
+ * - No `Thread.interrupted()` guard is added: an external (non-cancellation) interrupt preserves
+ *   existing `Result.failure(SkillSourceException)` behavior without inferring coroutine
+ *   cancellation from the worker thread's interrupt flag.
+ */
+@JvmSynthetic
+internal suspend fun <R> sourceRunCatchingIo(
+  ioDispatcher: CoroutineDispatcher,
+  block: (checkCancelled: () -> Unit) -> R,
+): Result<R> =
+  withContext(ioDispatcher) {
+    val checkCancelled: () -> Unit = { ensureActive() }
+    val result =
+      try {
+        runInterruptible { sourceRunCatching { block(checkCancelled) } }
+      } catch (e: IOException) {
+        ensureActive()
+        throw e
+      } catch (e: UncheckedIOException) {
+        ensureActive()
+        throw e
+      }
+    ensureActive()
+    result
   }
 
 /**

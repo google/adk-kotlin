@@ -24,88 +24,128 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.name
 import kotlin.io.path.readText
 import kotlin.streams.asSequence
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 
-class NewFileSystemSource(private val skillsBaseDir: String) : SkillSource {
+/**
+ * Filesystem-backed [SkillSource] rooted at the configured base directory.
+ *
+ * All `suspend` methods are main-safe: blocking filesystem I/O and YAML parsing run on
+ * [Dispatchers.IO], with interrupt requests on cancellation and cooperative checks between scan
+ * entries.
+ */
+class NewFileSystemSource
+private constructor(
+  private val skillsBaseDir: String,
+  private val ioDispatcher: CoroutineDispatcher,
+  private val onScanEntry: () -> Unit,
+) : SkillSource {
 
-  override suspend fun listFrontmatters(): Result<List<Frontmatter>> = sourceRunCatching {
-    val baseDirPath = Paths.get(skillsBaseDir)
-    val baseDirStream =
-      try {
-        Files.list(baseDirPath)
-      } catch (e: java.nio.file.NoSuchFileException) {
-        throw SkillSourceException("Configured skills base directory does not exist.", e)
-      } catch (e: java.nio.file.NotDirectoryException) {
-        throw SkillSourceException("Configured skills base path is not a directory.", e)
-      }
-    baseDirStream.use { stream ->
-      Sequence { stream.iterator() }
-        .filter { Files.isDirectory(it) }
-        .map { skillDir ->
-          try {
-            parseSkillFromDir(skillDir).first
-          } catch (e: SkillSourceException) {
-            throw SkillSourceException("One of the skills is invalid: ${e.message}", e)
-          }
-        }
-        .toList()
-    }
+  @Suppress("GlobalCoroutineDispatchers") // Blocking filesystem I/O must run on Dispatchers.IO.
+  constructor(skillsBaseDir: String) : this(skillsBaseDir, Dispatchers.IO, {})
+
+  internal companion object {
+    @JvmSynthetic
+    internal fun createForTest(
+      skillsBaseDir: String,
+      ioDispatcher: CoroutineDispatcher,
+      onScanEntry: () -> Unit = {},
+    ): NewFileSystemSource = NewFileSystemSource(skillsBaseDir, ioDispatcher, onScanEntry)
   }
+
+  override suspend fun listFrontmatters(): Result<List<Frontmatter>> =
+    sourceRunCatchingIo(ioDispatcher) { checkCancelled ->
+      val baseDirPath = Paths.get(skillsBaseDir)
+      val baseDirStream =
+        try {
+          Files.list(baseDirPath)
+        } catch (e: java.nio.file.NoSuchFileException) {
+          throw SkillSourceException("Configured skills base directory does not exist.", e)
+        } catch (e: java.nio.file.NotDirectoryException) {
+          throw SkillSourceException("Configured skills base path is not a directory.", e)
+        }
+      baseDirStream.use { stream ->
+        Sequence { stream.iterator() }
+          .onEach {
+            checkCancelled()
+            onScanEntry()
+          }
+          .filter { Files.isDirectory(it) }
+          .map { skillDir ->
+            try {
+              parseSkillFromDir(skillDir).first
+            } catch (e: SkillSourceException) {
+              throw SkillSourceException("One of the skills is invalid: ${e.message}", e)
+            }
+          }
+          .toList()
+      }
+    }
 
   override suspend fun listResources(
     skillName: String,
     resourceDirectoryPath: String,
-  ): Result<List<String>> = sourceRunCatching {
-    validateBaseDir()
-    val skillDirPath = resolveSkillDir(skillName)
-    // Validates the skill.
-    val unused = parseSkillFromDir(skillDirPath)
+  ): Result<List<String>> =
+    sourceRunCatchingIo(ioDispatcher) { checkCancelled ->
+      validateBaseDir()
+      val skillDirPath = resolveSkillDir(skillName)
+      // Validates the skill.
+      val unused = parseSkillFromDir(skillDirPath)
 
-    val normalizedPath = Paths.get(resourceDirectoryPath).normalize()
-    if (normalizedPath.isAbsolute || normalizedPath.startsWith(Paths.get(".."))) {
-      throw SkillSourceException("Invalid resource path: $resourceDirectoryPath")
-    }
+      val normalizedPath = Paths.get(resourceDirectoryPath).normalize()
+      if (normalizedPath.isAbsolute || normalizedPath.startsWith(Paths.get(".."))) {
+        throw SkillSourceException("Invalid resource path: $resourceDirectoryPath")
+      }
 
-    val isRoot = normalizedPath.toString().isEmpty()
-    if (!isRoot && normalizedPath.getName(0).toString() !in SkillSource.VALID_RESOURCE_DIRS) {
-      throw SkillSourceException(
-        "$resourceDirectoryPath must be empty, root (.), or within 'references/', 'assets/', or 'scripts/'"
-      )
-    }
+      val isRoot = normalizedPath.toString().isEmpty()
+      if (!isRoot && normalizedPath.getName(0).toString() !in SkillSource.VALID_RESOURCE_DIRS) {
+        throw SkillSourceException(
+          "$resourceDirectoryPath must be empty, root (.), or within 'references/', 'assets/', or 'scripts/'"
+        )
+      }
 
-    val fullResourceDirPath = if (isRoot) skillDirPath else skillDirPath.resolve(normalizedPath)
-    if (!Files.exists(fullResourceDirPath)) {
-      throw SkillSourceException("Resource not found: $resourceDirectoryPath")
-    }
+      val fullResourceDirPath = if (isRoot) skillDirPath else skillDirPath.resolve(normalizedPath)
+      if (!Files.exists(fullResourceDirPath)) {
+        throw SkillSourceException("Resource not found: $resourceDirectoryPath")
+      }
 
-    val targets = if (isRoot) SkillSource.VALID_RESOURCE_DIRS else listOf(normalizedPath.toString())
-    buildList {
-      for (target in targets) {
-        val targetPath = skillDirPath.resolve(target)
-        if (Files.exists(targetPath)) {
-          Files.walk(targetPath).use { stream ->
-            stream
-              .asSequence()
-              .filter { Files.isRegularFile(it) }
-              .map { skillDirPath.relativize(it).toString().replace(java.io.File.separator, "/") }
-              .forEach { add(it) }
+      val targets =
+        if (isRoot) SkillSource.VALID_RESOURCE_DIRS else listOf(normalizedPath.toString())
+      buildList {
+        for (target in targets) {
+          checkCancelled()
+          val targetPath = skillDirPath.resolve(target)
+          if (Files.exists(targetPath)) {
+            Files.walk(targetPath).use { stream ->
+              stream
+                .asSequence()
+                .onEach {
+                  checkCancelled()
+                  onScanEntry()
+                }
+                .filter { Files.isRegularFile(it) }
+                .map { skillDirPath.relativize(it).toString().replace(java.io.File.separator, "/") }
+                .forEach { add(it) }
+            }
           }
         }
       }
     }
-  }
 
-  override suspend fun loadFrontmatter(skillName: String): Result<Frontmatter> = sourceRunCatching {
-    validateBaseDir()
-    parseSkillFromDir(resolveSkillDir(skillName)).first
-  }
+  override suspend fun loadFrontmatter(skillName: String): Result<Frontmatter> =
+    sourceRunCatchingIo(ioDispatcher) {
+      validateBaseDir()
+      parseSkillFromDir(resolveSkillDir(skillName)).first
+    }
 
-  override suspend fun loadInstructions(skillName: String): Result<String> = sourceRunCatching {
-    validateBaseDir()
-    parseSkillFromDir(resolveSkillDir(skillName)).second
-  }
+  override suspend fun loadInstructions(skillName: String): Result<String> =
+    sourceRunCatchingIo(ioDispatcher) {
+      validateBaseDir()
+      parseSkillFromDir(resolveSkillDir(skillName)).second
+    }
 
   override suspend fun loadResource(skillName: String, resourcePath: String): Result<ByteArray> =
-    sourceRunCatching {
+    sourceRunCatchingIo(ioDispatcher) {
       validateBaseDir()
       val skillDirPath = resolveSkillDir(skillName)
       // Validates the skill.
