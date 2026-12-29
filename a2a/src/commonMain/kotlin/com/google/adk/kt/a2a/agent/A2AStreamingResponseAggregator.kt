@@ -34,7 +34,9 @@ internal class A2AStreamingResponseAggregator(
   private val invocationId: String,
   private val agentName: String,
 ) {
-  private val aggregatedParts = mutableListOf<Part>()
+  private class BufferedTextPart(val template: Part, val text: StringBuilder)
+
+  private val aggregatedParts = mutableListOf<BufferedTextPart>()
   // Metadata of the chunks in aggregatedParts: the latest of each field, custom metadata merged.
   private var bufferedGrounding: GroundingMetadata? = null
   private var bufferedUsage: UsageMetadata? = null
@@ -66,7 +68,7 @@ internal class A2AStreamingResponseAggregator(
     if (isCompleted && hasBufferedContent && adkEvent.content?.parts.isNullOrEmpty()) {
       add(
         adkEvent.copy(
-          content = Content(role = Role.MODEL, parts = aggregatedParts.toList()),
+          content = Content(role = Role.MODEL, parts = buildAggregatedParts()),
           groundingMetadata = adkEvent.groundingMetadata ?: bufferedGrounding,
           usageMetadata = adkEvent.usageMetadata ?: bufferedUsage,
           errorCode = adkEvent.errorCode ?: bufferedErrorCode,
@@ -84,7 +86,7 @@ internal class A2AStreamingResponseAggregator(
     if (adkEvent.partial) {
       val addedToBuffer = bufferContent(adkEvent, shouldBuffer)
 
-      if (isLastChunk && hasBufferedContent) {
+      if (isLastChunk && aggregatedParts.isNotEmpty()) {
         // Emit the partial last chunk, then the merged event. A partial last chunk with no text
         // still adds its metadata.
         if (!addedToBuffer) bufferMetadata(adkEvent)
@@ -117,10 +119,10 @@ internal class A2AStreamingResponseAggregator(
     for (part in event.content?.parts.orEmpty()) {
       part.text?.let { text ->
         val lastPart = aggregatedParts.lastOrNull()
-        if (lastPart != null && lastPart.thought == part.thought) {
-          aggregatedParts[aggregatedParts.size - 1] = lastPart.copy(text = lastPart.text + text)
+        if (lastPart != null && lastPart.template.thought == part.thought) {
+          lastPart.text.append(text)
         } else {
-          aggregatedParts.add(part.copy(text = text))
+          aggregatedParts.add(BufferedTextPart(template = part, text = StringBuilder(text)))
         }
         updated = true
       }
@@ -128,6 +130,9 @@ internal class A2AStreamingResponseAggregator(
     if (updated) bufferMetadata(event)
     return updated
   }
+
+  private fun buildAggregatedParts(): List<Part> =
+    aggregatedParts.map { it.template.copy(text = it.text.toString()) }
 
   private fun bufferMetadata(event: Event) {
     event.groundingMetadata?.let { bufferedGrounding = it }
@@ -157,7 +162,7 @@ internal class A2AStreamingResponseAggregator(
         invocationId = invocationId,
         author = agentName,
         branch = flushedBy.branch,
-        content = Content(role = Role.MODEL, parts = aggregatedParts.toList()),
+        content = Content(role = Role.MODEL, parts = buildAggregatedParts()),
         turnComplete = false,
         groundingMetadata = bufferedGrounding,
         usageMetadata = bufferedUsage,
