@@ -16,10 +16,13 @@
 
 package com.google.adk.kt.artifacts
 
+import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.sessions.State
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.simplifyEvents
@@ -45,13 +48,21 @@ import kotlin.time.toJavaInstant
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.stub
+import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
 
@@ -120,6 +131,147 @@ class GcsArtifactServiceTest {
     }
 
     assertThat(service.saveArtifact(SESSION_KEY, FILENAME, artifact)).isEqualTo(1)
+  }
+
+  @Test
+  fun saveArtifact_customMetadata_isStoredAsStringsWithoutReservedKeys(): Unit = runBlocking {
+    stubList()
+    val savedBlob = mock<GcsBlob>()
+    storage.stub {
+      on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
+        savedBlob
+    }
+    val metadata =
+      mapOf(
+        "type" to "video_frame_sequence",
+        "frameCount" to 2,
+        "estimatedFps" to 1.5,
+        "complete" to true,
+        "note" to null,
+        "tags" to listOf("a"),
+        "source" to mapOf("kind" to "camera"),
+      ) + RESERVED_KEYS.associateWith { "spoofed" }
+
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("b"))
+    val reservedOnly = RESERVED_KEYS.associateWith { "spoofed" }
+    val unused2 = service.saveArtifact(SESSION_KEY, FILENAME, part("c"), reservedOnly)
+
+    val infos = argumentCaptor<BlobInfo>()
+    verify(storage, times(3))
+      .create(infos.capture(), any<ByteArray>(), any<Storage.BlobTargetOption>())
+    assertThat(infos.firstValue.metadata)
+      .containsExactly(
+        "type",
+        "video_frame_sequence",
+        "frameCount",
+        "2",
+        "estimatedFps",
+        "1.5",
+        "complete",
+        "true",
+        "note",
+        "null",
+        "tags",
+        "[\"a\"]",
+        "source",
+        "{\"kind\":\"camera\"}",
+      )
+    assertThat(infos.secondValue.metadata).isNull()
+    assertThat(infos.thirdValue.metadata).isNull()
+  }
+
+  @Test
+  fun listArtifactVersions_blobMetadata_isReportedWithoutReservedKeys(): Unit = runBlocking {
+    val metadata = mapOf("frameCount" to "2") + RESERVED_KEYS.associateWith { "x" }
+    // Built before stubbing: Mockito rejects creating a mock inside another mock's stubbing.
+    val listed = blob("$PREFIX/0", metadata = metadata)
+    val fetched = blob("$PREFIX/0", metadata = metadata)
+    stubList(listed)
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn fetched }
+
+    assertThat(service.listArtifactVersions(SESSION_KEY, FILENAME).single().customMetadata)
+      .containsExactly("frameCount", "2")
+    assertThat(service.getArtifactVersion(SESSION_KEY, FILENAME, 0)?.customMetadata)
+      .containsExactly("frameCount", "2")
+  }
+
+  @Test
+  fun saveArtifact_jsonElementCustomMetadata_isStoredAsJson(): Unit = runBlocking {
+    stubList()
+    val savedBlob = mock<GcsBlob>()
+    storage.stub {
+      on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
+        savedBlob
+    }
+    val metadata =
+      mapOf(
+        "null" to JsonNull,
+        "flag" to JsonPrimitive(true),
+        "off" to JsonPrimitive(false),
+        "count" to JsonPrimitive(2),
+        "text" to JsonPrimitive("a"),
+        "obj" to JsonObject(mapOf("kind" to JsonPrimitive("camera"))),
+        "arr" to JsonArray(listOf(JsonPrimitive(1))),
+      )
+
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+
+    val info = argumentCaptor<BlobInfo>()
+    verify(storage).create(info.capture(), any<ByteArray>(), any<Storage.BlobTargetOption>())
+    assertThat(info.firstValue.metadata)
+      .containsExactly(
+        "null",
+        "null",
+        "flag",
+        "true",
+        "off",
+        "false",
+        "count",
+        "2",
+        "text",
+        "a",
+        "obj",
+        "{\"kind\":\"camera\"}",
+        "arr",
+        "[1]",
+      )
+  }
+
+  @Test
+  @OptIn(ExperimentalAuthApi::class)
+  fun saveArtifact_customMetadataNotJsonNative_throwsBeforeAnyRequest(): Unit = runBlocking {
+    val values =
+      listOf(
+        Double.NaN,
+        JsonPrimitive(Double.NaN),
+        // Unquoted literals that are no JSON value, as lenient parsing produces.
+        lenientLiteral("secret"),
+        lenientLiteral("1f"),
+        lenientLiteral("0x1p0"),
+        lenientLiteral("TRUE"),
+        lenientLiteral("01"),
+        lenientLiteral("1e400"),
+        JsonObject(mapOf("n" to JsonPrimitive(Double.POSITIVE_INFINITY))),
+        Part(text = "secret"),
+        AuthCredential.ApiKey.of("secret"),
+        State.REMOVED,
+        mapOf(1 to "secret"),
+      )
+    // Rejected under a reserved key too, before that key is dropped.
+    for (value in values) for (key in listOf("secret", "adkDisplayName")) {
+      val error =
+        assertFailsWith<IllegalArgumentException> {
+          service.saveArtifact(SESSION_KEY, FILENAME, part("a"), mapOf(key to value))
+        }
+
+      // Coroutine stack-trace recovery may wrap the error in a copy of itself, so check the chain.
+      val chain = generateSequence<Throwable>(error) { it.cause }.toList()
+      assertThat(chain.map { it::class }.distinct())
+        .containsExactly(IllegalArgumentException::class)
+      assertThat(chain.none { it.message.orEmpty().contains("secret") }).isTrue()
+    }
+    verifyNoInteractions(storage)
   }
 
   @Test
@@ -417,9 +569,7 @@ class GcsArtifactServiceTest {
       Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -438,9 +588,7 @@ class GcsArtifactServiceTest {
   fun loadArtifact_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -602,14 +750,10 @@ class GcsArtifactServiceTest {
   fun deleteArtifact_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
-      assertFailsWith<IllegalStateException> {
-        service.deleteArtifact(SESSION_KEY, FILENAME)
-      }
+      assertFailsWith<IllegalStateException> { service.deleteArtifact(SESSION_KEY, FILENAME) }
     assertThat(error).hasMessageThat().contains("HTTP 500")
     assertThat(error).hasMessageThat().doesNotContain(FILENAME)
     assertThat(error).hasMessageThat().doesNotContain(USER_ID)
@@ -621,8 +765,7 @@ class GcsArtifactServiceTest {
   @Test
   fun listVersions_listFailsWith404_returnsEmptyList() = runTest {
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow
-        StorageException(404, "Not Found")
+      on { list(eq(bucketName), any<BlobListOption>()) } doThrow StorageException(404, "Not Found")
     }
 
     val versions = service.listVersions(SESSION_KEY, FILENAME)
@@ -634,14 +777,10 @@ class GcsArtifactServiceTest {
   fun listVersions_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
-      assertFailsWith<IllegalStateException> {
-        service.listVersions(SESSION_KEY, FILENAME)
-      }
+      assertFailsWith<IllegalStateException> { service.listVersions(SESSION_KEY, FILENAME) }
     assertThat(error).hasMessageThat().contains("HTTP 500")
     assertThat(error).hasMessageThat().doesNotContain(FILENAME)
     assertThat(error).hasMessageThat().doesNotContain(USER_ID)
@@ -656,9 +795,7 @@ class GcsArtifactServiceTest {
       Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
     val storageException = listFailure()
 
-    storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException
-    }
+    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -695,13 +832,23 @@ class GcsArtifactServiceTest {
     storage.stub { on { list(bucketName, BlobListOption.prefix(prefix)) } doReturn page }
   }
 
-  private fun blob(blobName: String, created: Instant = Instant.fromEpochSeconds(0)): GcsBlob =
-    mock {
-      on { name } doReturn blobName
-      on { contentType } doReturn "text/plain"
-      on { createTimeOffsetDateTime } doReturn
-        OffsetDateTime.ofInstant(created.toJavaInstant(), ZoneOffset.UTC)
-    }
+  private fun blob(
+    blobName: String,
+    created: Instant = Instant.fromEpochSeconds(0),
+    metadata: Map<String, String>? = null,
+  ): GcsBlob = mock {
+    on { name } doReturn blobName
+    on { contentType } doReturn "text/plain"
+    on { createTimeOffsetDateTime } doReturn
+      OffsetDateTime.ofInstant(created.toJavaInstant(), ZoneOffset.UTC)
+    on { this.metadata } doReturn metadata
+  }
+
+  private fun lenientLiteral(content: String) =
+    Json { isLenient = true }.parseToJsonElement("{\"v\":$content}").jsonObject.getValue("v")
+
+  private fun part(content: String): Part =
+    Part(inlineData = Blob(data = content.toByteArray(), mimeType = "text/plain"))
 
   private companion object {
     const val APP_NAME = "test-app"
@@ -712,5 +859,7 @@ class GcsArtifactServiceTest {
     const val PREFIX = "$SESSION_SCOPE/$FILENAME"
     const val USER_SCOPE = "$APP_NAME/$USER_ID/user"
     val SESSION_KEY = SessionKey(appName = APP_NAME, userId = USER_ID, id = SESSION_ID)
+    val RESERVED_KEYS =
+      listOf("adkDisplayName", "adkIsText", "adkFileUri", "adkFileMimeType", "file_uri")
   }
 }

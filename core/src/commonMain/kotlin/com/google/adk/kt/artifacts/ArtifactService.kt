@@ -15,9 +15,17 @@
  */
 package com.google.adk.kt.artifacts
 
+import com.google.adk.kt.SchemaUtils
+import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.serialization.jsonElementToAny
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Blob
 import com.google.adk.kt.types.Part
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Base interface for artifact services.
@@ -51,7 +59,10 @@ interface ArtifactService {
    * @param filename the artifact filename; a `user:` prefix addresses the user scope instead.
    * @param artifact the artifact
    * @param customMetadata JSON-native values (strings, numbers, booleans, null, lists and maps).
+   *   The types reported back depend on the service; see each implementation.
    * @return the revision ID (version) of the saved artifact.
+   * @throws IllegalArgumentException if the service stores metadata as JSON and a value is not
+   *   JSON-native, or is NaN or infinite.
    */
   suspend fun saveArtifact(
     sessionKey: SessionKey,
@@ -158,3 +169,56 @@ internal val REWIND_TOMBSTONE: Part =
 
 /** Returns true when [this] is the marker saved as [REWIND_TOMBSTONE]. */
 internal fun Part.isRewindTombstone(): Boolean = this == REWIND_TOMBSTONE
+
+/**
+ * Returns the JSON form of [customMetadata] for a service that stores it as JSON. Throws
+ * [IllegalArgumentException], naming no key or value, if a key or value is not JSON-native.
+ */
+internal fun customMetadataToJson(customMetadata: Map<*, *>): JsonObject =
+  JsonObject(
+    customMetadata.entries.associate { (key, value) ->
+      require(key is String) { "Custom metadata keys must be strings." }
+      key to customMetadataValueToJson(value)
+    }
+  )
+
+/** Stricter than `anyToJsonElement`, which writes a credential without its secrets, for example. */
+private fun customMetadataValueToJson(value: Any?): JsonElement =
+  when (value) {
+    null -> JsonNull
+    is String -> JsonPrimitive(value)
+    is Boolean -> JsonPrimitive(value)
+    is Byte,
+    is Short,
+    is Int,
+    is Long,
+    is Float,
+    is Double -> customMetadataValueToJson(JsonPrimitive(value))
+    is JsonPrimitive -> {
+      require(SchemaUtils.isStrictJson(value)) {
+        "Custom metadata holds an invalid JSON literal or a non-finite number."
+      }
+      value
+    }
+    is Map<*, *> -> customMetadataToJson(value)
+    is List<*> -> JsonArray(value.map { customMetadataValueToJson(it) })
+    else -> {
+      val type = value::class.simpleName ?: "value of an unnamed type"
+      throw IllegalArgumentException("Custom metadata cannot hold a $type; use JSON values.")
+    }
+  }
+
+/** Reverses [customMetadataToJson], reading integers as [Long] and other numbers as [Double]. */
+internal fun customMetadataFromJson(json: Map<String, JsonElement>): Map<String, Any?> =
+  json.mapValues {
+    customMetadataValueFromJson(it.value)
+  }
+
+@OptIn(FrameworkInternalApi::class)
+private fun customMetadataValueFromJson(element: JsonElement): Any? =
+  when (element) {
+    // jsonElementToAny would read a map shaped like the state removal marker as State.REMOVED.
+    is JsonObject -> customMetadataFromJson(element)
+    is JsonArray -> element.map { customMetadataValueFromJson(it) }
+    is JsonPrimitive -> jsonElementToAny(element)
+  }

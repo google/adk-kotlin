@@ -16,10 +16,13 @@
 
 package com.google.adk.kt.artifacts
 
+import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
+import com.google.adk.kt.sessions.State
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.types.Blob
@@ -776,6 +779,95 @@ class FileArtifactServiceTest {
       assertEquals(listOf("text/plain", "text/plain"), versions.map { it.mimeType })
       assertTrue(versions.all { it.customMetadata.isEmpty() })
     }
+
+  @Test
+  fun saveArtifact_customMetadata_roundTripsThroughTheSidecar(): Unit = runBlocking {
+    val metadata =
+      mapOf(
+        "type" to "video_frame_sequence",
+        "frameCount" to 2,
+        "estimatedFps" to 1.5,
+        "offset" to -3,
+        "large" to 1e10,
+        "byte" to 1.toByte(),
+        "short" to 2.toShort(),
+        "long" to 3L,
+        "float" to 0.5f,
+        "complete" to true,
+        "tags" to listOf("a", null),
+        "source" to mapOf("kind" to "camera"),
+      )
+    val unused0 = service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+    val unused1 = service.saveArtifact(SESSION_KEY, FILENAME, part("b"))
+
+    val versions = FileArtifactService(baseDir.path).listArtifactVersions(SESSION_KEY, FILENAME)
+
+    // JSON keeps no integer width, so integers read back as Long.
+    assertEquals(
+      listOf(
+        metadata +
+          mapOf("frameCount" to 2L, "offset" to -3L, "byte" to 1L, "short" to 2L, "float" to 0.5),
+        emptyMap(),
+      ),
+      versions.map { it.customMetadata },
+    )
+    assertContains(sidecar(0).readText(), "\"customMetadata\":{\"type\":\"video_frame_sequence\"")
+    assertFalse(sidecar(1).readText().contains("customMetadata"))
+    assertEquals(part("a"), service.loadArtifact(SESSION_KEY, FILENAME, 0))
+  }
+
+  @Test
+  fun saveArtifact_customMetadataShapedLikeTheRemovalMarker_readsBackAsAMap(): Unit = runBlocking {
+    val metadata = mapOf("source" to mapOf("__ADK_SENTINEL_REMOVED__" to true))
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+
+    assertEquals(metadata, service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata)
+  }
+
+  @Test
+  @OptIn(ExperimentalAuthApi::class)
+  fun saveArtifact_customMetadataNotJsonNative_throwsBeforeWriting(): Unit = runBlocking {
+    val values =
+      listOf(
+        Clock.System,
+        Double.NaN,
+        Float.NaN,
+        listOf(Double.POSITIVE_INFINITY),
+        Part(text = "secret"),
+        AuthCredential.ApiKey.of("secret"),
+        State.REMOVED,
+        mapOf(1 to "secret"),
+      )
+    for (value in values) {
+      val metadata = mapOf("secret-key" to "secret-value", "secret-bad" to value)
+      val error =
+        assertFailsWith<IllegalArgumentException> {
+          service.saveArtifact(SESSION_KEY, FILENAME, part("a"), metadata)
+        }
+
+      // Coroutine stack-trace recovery may wrap the error in a copy of itself, so check the chain.
+      val chain = generateSequence<Throwable>(error) { it.cause }.toList()
+      val type = value::class.simpleName
+      assertTrue(chain.all { it::class == IllegalArgumentException::class }, "value: $type")
+      assertTrue(chain.none { it.message.orEmpty().contains("secret") }, "value: $type")
+    }
+    assertFalse(File(baseDir, "users").exists())
+  }
+
+  @Test
+  fun getArtifactVersion_sidecarWithCustomMetadata_readsIt(): Unit = runBlocking {
+    val unused = service.saveArtifact(SESSION_KEY, FILENAME, part("a"))
+    sidecar(0)
+      .writeText(
+        """{"version":0,"canonicalUri":"x","customMetadata":{"frameCount":2,"type":"zip"},""" +
+          """"createTime":1.5,"mimeType":"text/plain","fileName":"$FILENAME"}"""
+      )
+
+    assertEquals(
+      mapOf("frameCount" to 2L, "type" to "zip"),
+      service.getArtifactVersion(SESSION_KEY, FILENAME)?.customMetadata,
+    )
+  }
 
   @Test
   fun listArtifactVersions_userScoped_returnsUserUri(): Unit = runBlocking {
