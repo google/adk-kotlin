@@ -17,6 +17,7 @@
 package com.google.adk.firebase.utils
 
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.logging.Logger
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
@@ -50,6 +51,7 @@ import com.google.adk.kt.types.Tool
 import com.google.adk.kt.types.Type
 import com.google.adk.kt.types.UsageMetadata
 import com.google.firebase.ai.type.BlockReason as FirebaseBlockReason
+import com.google.firebase.ai.type.Candidate as FirebaseCandidate
 import com.google.firebase.ai.type.Citation as FirebaseCitation
 import com.google.firebase.ai.type.CitationMetadata as FirebaseCitationMetadata
 import com.google.firebase.ai.type.Content as FirebaseContent
@@ -87,15 +89,15 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 
-internal class Conversions {
+internal class Conversions(private val logger: Logger = defaultLogger) {
 
   internal companion object {
-    private val logger = LoggerFactory.getLogger(Conversions::class)
+    private val defaultLogger = LoggerFactory.getLogger(Conversions::class)
 
     private val allowedRoles = setOf("user", "model")
 
     private fun warnToolNotSupported(toolName: String) {
-      logger.warn { "$toolName tool is not supported in Firebase" }
+      defaultLogger.warn { "$toolName tool is not supported in Firebase" }
     }
 
     fun deserializeResponse(responseObject: JsonObject): Map<String, Any?> =
@@ -144,31 +146,154 @@ internal class Conversions {
     return forRequest(request).convert(block)
   }
 
-  fun convertResponse(response: GenerateContentResponse): LlmResponse {
-    val candidate = response.candidates.firstOrNull()
-    if (response.candidates.size > 1) {
-      logger.warn { "Multiple candidates found in the response, only the first one will be used" }
-    }
+  fun convertResponse(
+    response: GenerateContentResponse,
+    warnOnMultipleCandidates: Boolean = true,
+  ): LlmResponse {
+    val candidate = firstCandidate(response, warnOnMultipleCandidates)
 
     // Mirror Gemini's LlmResponse.from(): fall back to the block reason when there is no candidate,
     // so a blocked response still carries a finish reason (and therefore an error code).
     val finishReason =
       candidate?.finishReason?.let { toAdkFinishReason(it) }
         ?: response.promptFeedback?.blockReason?.let { blockReasonToAdkFinishReason(it) }
-    return LlmResponse(
+    return buildLlmResponse(
+      response = response,
+      candidate = candidate,
       content = candidate?.content?.let { toAdkContent(it) },
-      usageMetadata = response.usageMetadata?.let { toAdkUsageMetadata(it) },
+      finishReason = finishReason,
+      message = candidate?.finishMessage ?: response.promptFeedback?.blockReasonMessage,
+    )
+  }
+
+  /**
+   * Converts the [response] carried by a Firebase stop or prompt-block exception into an
+   * [LlmResponse].
+   *
+   * When [isPromptBlocked] is `true`, `content` is always `null` (without converting candidate
+   * parts, so unsupported parts or malformed signatures cannot throw and a blocked prompt never
+   * retains or dispatches content or function calls), and `promptFeedback.blockReason` takes
+   * precedence over candidate 0's `finishReason` (even when candidate 0 is `STOP` or `null`),
+   * falling back to candidate 0's non-`STOP` finish reason and then [FinishReason.OTHER].
+   *
+   * When [isPromptBlocked] is `false` (a stop exception), follows first-candidate parity with
+   * Gemini: if candidate 0 finished with [FinishReason.STOP], candidate 0's successful `STOP`
+   * response (`errorCode = null`) is returned. Otherwise, resolves the reason from candidate 0's
+   * non-`STOP` finish reason, then [FinishReason.OTHER]. When candidate 0 has `finishReason ==
+   * null` (for example, `[null, MAX_TOKENS]` mid-stream), uses a message naming the first
+   * non-`STOP` finish reason found on another candidate when present rather than presenting `STOP`
+   * or `null` as the cause.
+   *
+   * On recovered error responses (`finishReason != FinishReason.STOP`),
+   * [FinishReason.FINISH_REASON_UNSPECIFIED] is normalized to [FinishReason.OTHER] (preferring
+   * [fallbackMessage] before `"Unknown error."` when `finishMessage` and `blockReasonMessage` are
+   * null), and empty `content.parts` is normalized to `null` (matching `LlmResponse.from` and
+   * `StreamingResponseAggregator` when the Firebase SDK substitutes an empty `Content` shell).
+   */
+  fun toErrorLlmResponse(
+    response: GenerateContentResponse?,
+    fallbackMessage: String?,
+    isPromptBlocked: Boolean,
+    warnOnMultipleCandidates: Boolean = true,
+  ): LlmResponse {
+    val candidate = response?.let { firstCandidate(it, warnOnMultipleCandidates) }
+    val blockFeedback = response?.promptFeedback
+    val candidateFinishReason = candidate?.finishReason?.let { toAdkFinishReason(it) }
+    val candidateNonStopReason = candidateFinishReason?.takeIf { it != FinishReason.STOP }
+
+    val (reason, message) =
+      if (isPromptBlocked) {
+        val blockFinishReason = blockFeedback?.blockReason?.let { blockReasonToAdkFinishReason(it) }
+        when {
+          blockFinishReason != null -> blockFinishReason to blockFeedback?.blockReasonMessage
+          candidateNonStopReason != null ->
+            candidateNonStopReason to
+              (candidate?.finishMessage ?: blockFeedback?.blockReasonMessage)
+          else -> FinishReason.OTHER to (blockFeedback?.blockReasonMessage ?: fallbackMessage)
+        }
+      } else {
+        when {
+          candidateFinishReason == FinishReason.STOP -> FinishReason.STOP to null
+          candidateNonStopReason != null ->
+            candidateNonStopReason to
+              (candidate?.finishMessage ?: blockFeedback?.blockReasonMessage)
+          else -> {
+            val otherCandidateReason =
+              response?.candidates?.drop(1)?.firstNotNullOfOrNull { other ->
+                other.finishReason?.takeIf { it != FirebaseFinishReason.STOP }
+              }
+            val candidateFinishMessage = candidate?.finishMessage?.takeIf { it.isNotEmpty() }
+            val cause =
+              when {
+                otherCandidateReason != null ->
+                  "Generation stopped before the first candidate finished (another candidate " +
+                    "stopped with reason: ${otherCandidateReason.name})."
+                candidateFinishMessage != null -> candidateFinishMessage
+                blockFeedback?.blockReasonMessage != null -> blockFeedback.blockReasonMessage
+                else -> fallbackMessage
+              }
+            FinishReason.OTHER to cause
+          }
+        }
+      }
+
+    val isUnspecified = reason == FinishReason.FINISH_REASON_UNSPECIFIED
+    val resolvedReason = if (isUnspecified) FinishReason.OTHER else reason
+    val resolvedMessage = if (isUnspecified) message ?: fallbackMessage else message
+
+    // Skip candidate content conversion on a prompt block so unsupported parts or malformed
+    // signatures cannot throw before the content is discarded. On recovered errors, normalize
+    // empty SDK content shells to null to match LlmResponse.from and StreamingResponseAggregator.
+    val content =
+      if (isPromptBlocked) {
+        null
+      } else {
+        val converted = candidate?.content?.let { toAdkContent(it) }
+        if (resolvedReason == FinishReason.STOP) {
+          converted
+        } else {
+          converted?.takeIf { it.parts.isNotEmpty() }
+        }
+      }
+
+    return buildLlmResponse(
+      response = response,
+      candidate = candidate,
+      content = content,
+      finishReason = resolvedReason,
+      message = resolvedMessage,
+    )
+  }
+
+  private fun firstCandidate(
+    response: GenerateContentResponse,
+    warnOnMultipleCandidates: Boolean,
+  ): FirebaseCandidate? {
+    if (warnOnMultipleCandidates && response.candidates.size > 1) {
+      logger.warn {
+        "Multiple candidates (${response.candidates.size}) found in the response; " +
+          "only the first one will be used"
+      }
+    }
+    return response.candidates.firstOrNull()
+  }
+
+  private fun buildLlmResponse(
+    response: GenerateContentResponse?,
+    candidate: FirebaseCandidate?,
+    content: Content?,
+    finishReason: FinishReason?,
+    message: String?,
+  ): LlmResponse =
+    LlmResponse(
+      content = content,
+      usageMetadata = response?.usageMetadata?.let { toAdkUsageMetadata(it) },
       finishReason = finishReason,
       errorCode = finishReason?.takeIf { it != FinishReason.STOP }?.name,
       citationMetadata = candidate?.citationMetadata?.let { toAdkCitationMetadata(it) },
       groundingMetadata = candidate?.groundingMetadata?.let { toAdkGroundingMetadata(it) },
-      errorMessage =
-        toErrorMessage(
-          finishReason,
-          candidate?.finishMessage ?: response.promptFeedback?.blockReasonMessage,
-        ),
+      errorMessage = toErrorMessage(finishReason, message),
     )
-  }
 
   /**
    * Returns the error message for a response, or `null` if it is not an error. Only a finish reason
@@ -215,7 +340,7 @@ internal class Conversions {
       FirebaseBlockReason.BLOCKLIST -> FinishReason.BLOCKLIST
       FirebaseBlockReason.PROHIBITED_CONTENT -> FinishReason.PROHIBITED_CONTENT
       FirebaseBlockReason.OTHER -> FinishReason.OTHER
-      else -> FinishReason.FINISH_REASON_UNSPECIFIED
+      else -> FinishReason.OTHER
     }
 
   fun toAdkUsageMetadata(usageMetadata: FirebaseUsageMetadata): UsageMetadata =

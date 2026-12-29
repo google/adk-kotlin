@@ -390,6 +390,31 @@ class FirebaseIntegrationTest {
   }
 
   /**
+   * A non-streaming turn truncated at `MAX_TOKENS` completes with a single non-partial error
+   * [LlmResponse] (`finishReason` and `errorCode` = `MAX_TOKENS`) instead of throwing.
+   */
+  @Test
+  fun generateContent_nonStreamingTruncatedAtMaxTokens_emitsErrorResponse(): Unit = runBlocking {
+    val question = "Write a detailed 500-word essay about the history of the ocean."
+    log.info { "Sending non-streaming question with a 1-token output budget: $question" }
+
+    val request =
+      LlmRequest(
+        contents = listOf(Content.fromText(role = "user", text = question)),
+        config = GenerateContentConfig(maxOutputTokens = 1),
+      )
+
+    val responses = firebaseModel.generateContent(request, stream = false).toList()
+    responses.forEachIndexed { index, response -> log.info { "Response[$index]: $response" } }
+
+    assertThat(responses).hasSize(1)
+    val finalResponse = responses.single()
+    assertThat(finalResponse.partial).isFalse()
+    assertThat(finalResponse.finishReason).isEqualTo(FinishReason.MAX_TOKENS)
+    assertThat(finalResponse.errorCode).isEqualTo(FinishReason.MAX_TOKENS.name)
+  }
+
+  /**
    * Checks that a tool is called once when streaming. Firebase sends a function call whole in one
    * chunk and the aggregator repeats it in the final response, so the same call reaches the agent
    * twice: once in a partial event and once in the non-partial one that may execute it.
