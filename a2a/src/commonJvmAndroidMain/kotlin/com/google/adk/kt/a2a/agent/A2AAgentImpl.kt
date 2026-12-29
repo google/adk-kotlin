@@ -139,9 +139,29 @@ internal class A2AAgentImpl(
           responseEvent.taskOrNull?.let { lastTask = it }
 
           // After aggregation, so a merged event also records the response that flushed it.
-          val debugResponse by lazy { serializeResponse(responseEvent) }
+          // Partial events are never persisted, so skip response serialization and parsing for them
+          // to avoid O(N^2) work over cumulative Task snapshots.
+          val debugResponse =
+            if (result.eventsToEmit.any { !it.partial }) serializeResponse(responseEvent) else null
           for (event in result.eventsToEmit) {
-            send(addA2AMetadata(event, debugRequest, debugResponse))
+            val metadata = event.customMetadata
+            val sanitizedEvent =
+              if (event.partial && metadata != null && A2AMetadata.RESPONSE in metadata) {
+                event.copy(customMetadata = metadata - A2AMetadata.RESPONSE)
+              } else {
+                event
+              }
+            if (sanitizedEvent.partial && !sanitizedEvent.turnComplete) {
+              send(sanitizedEvent)
+            } else {
+              send(
+                addA2AMetadata(
+                  sanitizedEvent,
+                  debugRequest,
+                  if (sanitizedEvent.partial) null else debugResponse,
+                )
+              )
+            }
           }
 
           if (result.shouldClose) {
