@@ -72,6 +72,7 @@ private constructor(val generativeModel: GenerativeModel, override val name: Str
   }
 
   private suspend fun generateContentNonStreaming(request: LlmRequest): LlmResponse {
+    logger.trace { "request: ${format(request)}, stream: false" }
     val genRequest = request.toGenerateContentRequest()
     logger.trace { format(genRequest) }
     val genResponse = generativeModel.generateContent(genRequest)
@@ -82,6 +83,7 @@ private constructor(val generativeModel: GenerativeModel, override val name: Str
   /** Emits every chunk as a partial [LlmResponse], then the aggregated final one. */
   @OptIn(FrameworkInternalApi::class)
   private fun generateContentStreaming(request: LlmRequest): Flow<LlmResponse> = flow {
+    logger.trace { "request: ${format(request)}, stream: true" }
     val aggregator = StreamingResponseAggregator()
     val genRequest = request.toGenerateContentRequest()
     val includeThoughts = request.includeThoughts()
@@ -103,12 +105,10 @@ private constructor(val generativeModel: GenerativeModel, override val name: Str
     }
   }
 
-  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
-    logger.trace { "request: ${format(request)}, stream: $stream" }
-    return if (stream) {
+  override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> =
+    if (stream) {
       generateContentStreaming(request)
     } else {
       flow { emit(generateContentNonStreaming(request)) }
     }
-  }
 }
