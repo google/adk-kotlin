@@ -33,6 +33,7 @@ import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.models.FileUriPolicy
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BiConsumer
 import java.util.function.Consumer
@@ -74,6 +75,7 @@ internal class A2AAgentImpl(
   subAgents: List<BaseAgent> = emptyList(),
   beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  internal val fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
 ) :
   BaseRemoteA2AAgent(
     name = name,
@@ -86,6 +88,11 @@ internal class A2AAgentImpl(
 
   override val description: String
     get() = userDescription ?: agentCard.description() ?: ""
+
+  // A non-PLACEHOLDER policy can drop or reject a response, so recorded history can't be trusted to
+  // resume a paused task from it (see BaseRemoteA2AAgent.responsePersistenceReliable).
+  override val responsePersistenceReliable: Boolean
+    get() = fileUriPolicy.onDisallowed == FileUriPolicy.DisallowedAction.PLACEHOLDER
 
   // Whether streaming is possible at all: the transport supports it and the remote advertises it.
   // The actual per-turn mode also depends on the invocation's RunConfig -- see
@@ -124,6 +131,14 @@ internal class A2AAgentImpl(
         return@callbackFlow
       }
 
+    // Bind the policy to the invoking session once; the key is immutable, so every streamed chunk
+    // shares this binding (ADK Java binds it once per call too). An unkeyed session (null id)
+    // leaves
+    // it unbound, as ADK Java does.
+    val key = context.session.key
+    val boundPolicy =
+      key.id?.let { fileUriPolicy.forSession(key.appName, key.userId, it) } ?: fileUriPolicy
+
     // Suppress because processing is serialized via eventChannel, avoiding concurrent execution.
     @Suppress("UnsafeCoroutineCrossing")
     val processorJob = launch {
@@ -132,11 +147,16 @@ internal class A2AAgentImpl(
 
       try {
         for (responseEvent in eventChannel) {
-          val result = processClientEvent(responseEvent, context, a2aAggregator)
+          // Record task id and terminal state from the raw event before converting it, so a REJECT
+          // thrown during conversion still updates them; awaitClose uses them to cancel a running
+          // remote task and leave a terminal one alone.
+          responseEvent.taskOrNull?.let {
+            activeTaskId.set(it.id)
+            isTaskTerminal.set(isTerminal(it.status.state()))
+            lastTask = it
+          }
 
-          result.taskId?.let { activeTaskId.set(it) }
-          result.isTerminal?.let { isTaskTerminal.set(it) }
-          responseEvent.taskOrNull?.let { lastTask = it }
+          val result = processClientEvent(responseEvent, context, a2aAggregator, boundPolicy)
 
           // After aggregation, so a merged event also records the response that flushed it.
           val debugResponse by lazy { serializeResponse(responseEvent) }
@@ -207,10 +227,10 @@ internal class A2AAgentImpl(
     responseEvent: ClientEvent,
     context: InvocationContext,
     a2aAggregator: A2AStreamingResponseAggregator,
+    policy: FileUriPolicy,
   ): EventProcessResult {
-    val task = responseEvent.taskOrNull
     val events = mutableListOf<Event>()
-    val adkEvent = responseEvent.toAdkEvent(context)
+    val adkEvent = responseEvent.toAdkEvent(context, policy)
     if (adkEvent != null) {
       events.addAll(
         a2aAggregator.processEvent(
@@ -224,10 +244,12 @@ internal class A2AAgentImpl(
       )
     }
 
+    // Task state is recorded by the caller from the raw event; taskId/isTerminal stay null here and
+    // exist only for binary compatibility of the protected EventProcessResult.
     return EventProcessResult(
       eventsToEmit = events,
-      taskId = task?.id,
-      isTerminal = if (task != null) isTerminal(task.status.state()) else null,
+      taskId = null,
+      isTerminal = null,
       shouldClose = responseEvent.isCompleted(),
     )
   }
