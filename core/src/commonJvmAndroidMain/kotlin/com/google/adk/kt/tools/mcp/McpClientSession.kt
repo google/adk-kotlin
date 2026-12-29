@@ -101,6 +101,15 @@ internal interface McpClientSessionManager {
   val hasProgressConsumers: Boolean
     get() = false
 
+  /**
+   * Whether concurrent dynamic-header discovery calls may run without external serialization.
+   *
+   * Defaults to `false` so single-session adapters (such as Android) serialize dynamic-header
+   * discovery instead of racing on shared session headers.
+   */
+  val supportsConcurrentDynamicHeaders: Boolean
+    get() = false
+
   /** Listener a platform adapter should receive for progress emitted by the current invocation. */
   val onProgress: ((McpProgressUpdate) -> Unit)?
     get() = null
@@ -110,6 +119,16 @@ internal interface McpClientSessionManager {
     headers: Map<String, String>? = null,
     stale: McpClientSession? = null,
   ): McpClientSession
+
+  /**
+   * Executes [block] with a session for [headers], allowing pooled implementations to hold an
+   * active-use lease for the duration of the RPC and release it automatically in `finally`.
+   */
+  suspend fun <T> withSession(
+    headers: Map<String, String>? = null,
+    stale: McpClientSession? = null,
+    block: suspend (McpClientSession) -> T,
+  ): T = block(getSession(headers, stale))
 
   /** Whether a failed operation makes its [McpClientSession] unsafe to reuse on the next retry. */
   fun shouldInvalidateSession(error: Throwable): Boolean = true

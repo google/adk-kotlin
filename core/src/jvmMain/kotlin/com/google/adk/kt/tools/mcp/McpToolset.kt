@@ -57,6 +57,9 @@ import kotlin.jvm.JvmStatic
  * A configured `headerProvider` is invoked before tool discovery and again before each tool call
  * (matching ADK Python). An [IllegalArgumentException] from that provider or from a
  * [ToolFilter.Predicate] during [getTools] is wrapped in [McpToolLoadingException].
+ *
+ * [close] is terminal: once closed (including via `Runner.close()`), subsequent calls fail with
+ * [IllegalStateException] rather than reopening a session, matching Android.
  */
 class McpToolset
 internal constructor(
@@ -116,6 +119,12 @@ internal constructor(
       throw McpToolLoadingException(LOAD_TOOLS_FAILURE_MESSAGE, error.cause ?: error)
     }
 
+  /**
+   * Closes this toolset and its underlying session pool.
+   *
+   * Closing is terminal: once closed (including via `Runner.close()`), subsequent calls fail with
+   * [IllegalStateException] rather than reopening a session, matching Android.
+   */
   override fun close() {
     sharedCore.close()
   }
@@ -159,15 +168,27 @@ internal constructor(
    *   Defaults to `false`.
    * @property maxMcpResourceLength Maximum length, in characters, of a single resource payload
    *   returned by `load_mcp_resource`. Longer payloads are truncated.
+   * @property maxSessions Maximum number of idle header-keyed MCP sessions retained in the JVM
+   *   session pool, and also the cap on concurrent in-flight `initialize()` handshakes. Live open
+   *   sessions can temporarily exceed [maxSessions] while more than [maxSessions] distinct keys
+   *   have active in-flight leases or handshakes; idle overflow is evicted in least-recently-used
+   *   order as leases release. Defaults to 128.
    */
-  data class McpToolsetConfig(
+  data class McpToolsetConfig
+  @JvmOverloads
+  constructor(
     val stdioConnectionParams: McpConnectionParameters.Stdio? = null,
     val sseConnectionParams: McpConnectionParameters.Sse? = null,
     val streamableHttpConnectionParams: McpConnectionParameters.StreamableHttp? = null,
     val toolFilter: ToolFilter? = null,
     val useMcpResources: Boolean = false,
     val maxMcpResourceLength: Int = DEFAULT_MAX_MCP_RESOURCE_LENGTH,
+    val maxSessions: Int = DEFAULT_MAX_MCP_SESSIONS,
   ) {
+    init {
+      require(maxSessions > 0) { "maxSessions must be positive, got $maxSessions" }
+    }
+
     /**
      * Creates an [McpToolset] from this configuration.
      *
@@ -180,6 +201,10 @@ internal constructor(
      *
      * An [IllegalArgumentException] thrown by [headerProvider] or by a [ToolFilter.Predicate]
      * during [McpToolset.getTools] is wrapped in [McpToolLoadingException].
+     *
+     * Calling [McpToolset.close] on the returned instance is terminal: once closed (including via
+     * `Runner.close()`), subsequent calls fail with [IllegalStateException] rather than reopening
+     * a session, matching Android.
      *
      * @param headerProvider Optional suspending callback that, given a [ReadonlyContext], returns a
      *   map of HTTP headers to attach to each MCP session.
@@ -204,7 +229,12 @@ internal constructor(
       val connectionParams = params.first()
 
       return McpToolset(
-        McpSessionManager(connectionParams, progressConsumers = progressConsumers),
+        McpSessionManager(
+          connectionParams,
+          progressConsumers = progressConsumers,
+          maxSessions = maxSessions,
+          closeIsTerminal = true,
+        ),
         toolFilter,
         headerProvider,
         useMcpResources,
@@ -233,6 +263,7 @@ internal constructor(
         .toolFilter(toolFilter)
         .useMcpResources(useMcpResources)
         .maxMcpResourceLength(maxMcpResourceLength)
+        .maxSessions(maxSessions)
 
     /**
      * Fluent builder for [McpToolsetConfig], provided primarily for Java callers. Any property left
@@ -246,6 +277,7 @@ internal constructor(
       private var toolFilter: ToolFilter? = null
       private var useMcpResources: Boolean = false
       private var maxMcpResourceLength: Int = DEFAULT_MAX_MCP_RESOURCE_LENGTH
+      private var maxSessions: Int = DEFAULT_MAX_MCP_SESSIONS
 
       fun stdioConnectionParams(params: McpConnectionParameters.Stdio?): Builder = apply {
         this.stdioConnectionParams = params
@@ -270,6 +302,8 @@ internal constructor(
         this.maxMcpResourceLength = maxMcpResourceLength
       }
 
+      fun maxSessions(maxSessions: Int): Builder = apply { this.maxSessions = maxSessions }
+
       fun build(): McpToolsetConfig =
         McpToolsetConfig(
           stdioConnectionParams = stdioConnectionParams,
@@ -278,6 +312,7 @@ internal constructor(
           toolFilter = toolFilter,
           useMcpResources = useMcpResources,
           maxMcpResourceLength = maxMcpResourceLength,
+          maxSessions = maxSessions,
         )
     }
 
