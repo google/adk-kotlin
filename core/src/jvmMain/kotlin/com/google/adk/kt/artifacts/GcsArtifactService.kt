@@ -156,13 +156,20 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     version: Int?,
   ): Part? =
     withContext(Dispatchers.IO) {
-      val versionToLoad =
-        version ?: listVersionsSync(sessionKey, filename).maxOrNull() ?: return@withContext null
+      val listedBlob =
+        if (version == null) {
+          listVersionBlobs(sessionKey, filename).lastOrNull()?.blob ?: return@withContext null
+        } else {
+          null
+        }
 
       try {
         val blob =
-          storageClient.get(BlobId.of(bucketName, getBlobName(sessionKey, filename, versionToLoad)))
-        if (blob?.exists() != true) return@withContext null
+          listedBlob
+            ?: storageClient.get(
+              BlobId.of(bucketName, getBlobName(sessionKey, filename, checkNotNull(version)))
+            )
+            ?: return@withContext null
         val part = Part(inlineData = Blob(data = blob.getContent(), mimeType = blob.contentType))
         if (part.isRewindTombstone()) null else part
       } catch (e: StorageException) {
