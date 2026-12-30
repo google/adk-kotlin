@@ -168,3 +168,12 @@ tasks.register<JavaExec>("runLiveWorkflowJava") {
   mainClass.set("com.google.adk.kt.examples.live.LiveWorkflowJava")
   classpath = sourceSets["main"].runtimeClasspath
 }
+
+// e.g. GOOGLE_API_KEY=... \
+//     ./gradlew :google-adk-kotlin-examples-java:runGeminiDecisionsWorkflowDemoJava
+tasks.register<JavaExec>("runGeminiDecisionsWorkflowDemoJava") {
+  group = "application"
+  description = "Runs the Gemini Decisions batch classification and ClassifierNode workflow demo."
+  mainClass.set("com.google.adk.kt.examples.classifiers.GeminiDecisionsWorkflowDemoJava")
+  classpath = sourceSets["main"].runtimeClasspath
+}
