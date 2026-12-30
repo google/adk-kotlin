@@ -16,11 +16,14 @@
 
 package com.google.adk.kt.webserver.routes
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.ArtifactVersion
+import com.google.adk.kt.serialization.jsonElementToAny
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.webserver.models.ArtifactVersionDto
+import com.google.adk.kt.webserver.models.SaveArtifactRequest
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
@@ -30,6 +33,14 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import java.lang.invoke.MethodHandles
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
 import org.slf4j.LoggerFactory
 
 private val logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass())
@@ -50,6 +61,12 @@ internal object ArtifactRoutesErrors {
   // A fixed body, because a third-party service's exception message could quote caller data.
   val ERR_VERSION_METADATA_UNSUPPORTED =
     ArtifactRoutesError("Artifact version metadata is not supported", HttpStatusCode.NotImplemented)
+  // Fixed too: a service's rejection message could quote the filename or metadata.
+  val ERR_INVALID_ARTIFACT = ArtifactRoutesError("Invalid artifact", HttpStatusCode.BadRequest)
+  val ERR_SAVE_FAILED =
+    ArtifactRoutesError("Failed to save artifact", HttpStatusCode.InternalServerError)
+  val ERR_ARTIFACT_METADATA_UNAVAILABLE =
+    ArtifactRoutesError("Artifact metadata unavailable", HttpStatusCode.InternalServerError)
 }
 
 /** The version id meaning "no preference", which the artifact service spells as a null version. */
@@ -125,6 +142,113 @@ private suspend inline fun <T> ApplicationCall.withMetadataSupport(
     onUnsupported()
   }
 
+/**
+ * Runs [save]. If it fails, answers with a fixed error, logs only the exception's type because its
+ * message could quote caller data, and calls [onFailed].
+ */
+private suspend inline fun <T> ApplicationCall.withSaveErrors(
+  onFailed: () -> Nothing,
+  save: () -> T,
+): T =
+  try {
+    save()
+  } catch (e: CancellationException) {
+    throw e
+  } catch (e: Exception) {
+    // SerializationException is an IllegalArgumentException, but means encoding failed.
+    if (e is IllegalArgumentException && e !is SerializationException) {
+      logger.debug("Artifact save rejected: {}", e.typeName)
+      respondDetail(ArtifactRoutesErrors.ERR_INVALID_ARTIFACT)
+    } else {
+      logger.warn("Saving an artifact failed: {}", e.typeName)
+      respondDetail(ArtifactRoutesErrors.ERR_SAVE_FAILED)
+    }
+    onFailed()
+  }
+
+/** Deeper metadata is rejected, so no later recursive copy or encoding can exhaust the stack. */
+private const val MAX_CUSTOM_METADATA_DEPTH = 200
+
+/** A JSON number literal, which has no plus sign, extra leading zero, whitespace or suffix. */
+private val JSON_NUMBER = Regex("""-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?""")
+
+/**
+ * Returns [element] as the plain value an [ArtifactService] stores. Throws
+ * [IllegalArgumentException], naming no value, for nesting deeper than [MAX_CUSTOM_METADATA_DEPTH],
+ * a non-finite number, or an unquoted literal other than `true`, `false` or a JSON number.
+ */
+@OptIn(FrameworkInternalApi::class)
+private fun customMetadataValue(element: JsonElement, depth: Int = 1): Any? =
+  when (element) {
+    // jsonElementToAny would read a map shaped like the state removal marker as State.REMOVED.
+    is JsonObject -> {
+      require(depth <= MAX_CUSTOM_METADATA_DEPTH) { "Custom metadata nests too deeply." }
+      element.mapValues { customMetadataValue(it.value, depth + 1) }
+    }
+    is JsonArray -> {
+      require(depth <= MAX_CUSTOM_METADATA_DEPTH) { "Custom metadata nests too deeply." }
+      element.map { customMetadataValue(it, depth + 1) }
+    }
+    is JsonPrimitive -> {
+      require(
+        element is JsonNull ||
+          element.isString ||
+          element.content.toBooleanStrictOrNull() != null ||
+          (JSON_NUMBER.matches(element.content) && element.doubleOrNull?.isFinite() == true)
+      ) {
+        "Custom metadata holds a non-finite number or an unquoted literal."
+      }
+      jsonElementToAny(element)
+    }
+  }
+
+/**
+ * Saves [request]'s artifact and answers with the saved version's metadata. A request with no
+ * custom metadata takes the three-argument save, so a wrapper that overrides only that one sees it.
+ */
+private suspend fun ApplicationCall.saveAndRespondVersion(
+  artifactService: ArtifactService,
+  sessionKey: SessionKey,
+  request: SaveArtifactRequest,
+) {
+  val customMetadata = request.customMetadata
+  val version =
+    withSaveErrors(
+      onFailed = {
+        return
+      }
+    ) {
+      if (customMetadata.isNullOrEmpty()) {
+        artifactService.saveArtifact(sessionKey, request.filename, request.artifact)
+      } else {
+        artifactService.saveArtifact(
+          sessionKey,
+          request.filename,
+          request.artifact,
+          customMetadata.mapValues { customMetadataValue(it.value) },
+        )
+      }
+    }
+  val artifactVersion =
+    withMetadataSupport(
+      onUnsupported = {
+        return
+      }
+    ) {
+      try {
+        artifactService.getArtifactVersion(sessionKey, request.filename, version)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: UnsupportedOperationException) {
+        throw e
+      } catch (e: Exception) {
+        logger.warn("Reading a saved artifact's metadata failed: {}", e.typeName)
+        null
+      }
+    } ?: return respondDetail(ArtifactRoutesErrors.ERR_ARTIFACT_METADATA_UNAVAILABLE)
+  respond(artifactVersion.toDto())
+}
+
 internal fun Route.artifactRoutes(artifactService: ArtifactService) {
 
   route("/apps/{appName}/users/{userId}/sessions/{sessionId}/artifacts") {
@@ -153,11 +277,15 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
             return@post call.respond(result.error.code, result.error.message)
           }
         }
-      val appName = params.appName
-      val userId = params.userId
-      val sessionId = params.sessionId
+      val sessionKey = SessionKey(params.appName, params.userId, params.sessionId)
 
-      val part = call.receiveRequiredBodyOrRespond<Part>() ?: return@post
+      // Both keys select the request shape, so a bare part with one stray key still saves.
+      val json = call.receiveRequiredJson()
+      if (json is JsonObject && "filename" in json && "artifact" in json) {
+        val request = call.decodeBodyOrRespond<SaveArtifactRequest>(json) ?: return@post
+        return@post call.saveAndRespondVersion(artifactService, sessionKey, request)
+      }
+      val part = call.decodeBodyOrRespond<Part>(json) ?: return@post
       val artifactName =
         part.fileData?.displayName
           ?: part.inlineData?.displayName
@@ -169,11 +297,13 @@ internal fun Route.artifactRoutes(artifactService: ArtifactService) {
       }
 
       val savedPart =
-        artifactService.saveAndReloadArtifact(
-          SessionKey(appName, userId, sessionId),
-          artifactName,
-          part,
-        )
+        call.withSaveErrors(
+          onFailed = {
+            return@post
+          }
+        ) {
+          artifactService.saveAndReloadArtifact(sessionKey, artifactName, part)
+        }
       call.respond(HttpStatusCode.OK, savedPart)
     }
 
