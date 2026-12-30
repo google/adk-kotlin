@@ -42,9 +42,9 @@ object SessionJson {
 
   /**
    * Returns [event] as JSON, as ADK's session services store it: typed credentials keep their
-   * secrets in sign-in parts, state deltas, outputs and requested auth configs, and lose them
-   * elsewhere. Top-level `temp:` keys in `event.actions.stateDelta` are omitted without mutating
-   * [event].
+   * secrets in sign-in requests and responses, state deltas, outputs and requested auth configs,
+   * and lose them elsewhere. Top-level `temp:` keys in `event.actions.stateDelta` are omitted
+   * without mutating [event].
    *
    * @throws IllegalArgumentException if a free-form value in [event] has no JSON form. The message
    *   quotes none of it.
