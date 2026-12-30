@@ -17,6 +17,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -84,6 +85,71 @@ class BaseAgentTest {
     val state = agent.loadState(context)
 
     assertEquals(TestAgentState(testField = "resumed"), state)
+  }
+
+  /** Mirrors Python's `test_set_and_load_agent_state_keyed_by_node_path`. */
+  @Test
+  fun loadAgentState_sameAgentInTwoWorkflowNodes_keepsEachNodesState() {
+    val agent = StateTestAgent(name = "helper")
+    val context =
+      testInvocationContext(
+        agent = agent,
+        resumabilityConfig = ResumabilityConfig(isResumable = true),
+      )
+    val first = context.inNode("wf@1/helper@1")
+    val second = context.inNode("wf@1/helper@2")
+    val firstState = TestAgentState(testField = "step 1")
+
+    first.setAgentState("helper", firstState.toStateValue())
+    second.setAgentState("helper", endOfAgent = true)
+
+    assertEquals<Map<String, TypedData>>(
+      mapOf("wf@1/helper@1" to firstState.toStateValue()),
+      context.agentStates,
+    )
+    assertEquals(mapOf("wf@1/helper@1" to false, "wf@1/helper@2" to true), context.endOfAgents)
+    assertEquals(firstState, agent.loadState(first))
+    assertNull(agent.loadState(second))
+  }
+
+  @Test
+  fun loadAgentState_inWorkflowNodeWithStateUnderItsName_loadsThatState() {
+    val agent = StateTestAgent(name = "helper")
+    val context = testInvocationContext(agent = agent).inNode("wf@1/helper@1")
+    context.agentStates["helper"] = TestAgentState(testField = "by name").toStateValue()
+
+    val state = agent.loadState(context)
+
+    assertEquals(TestAgentState(testField = "by name"), state)
+  }
+
+  @Test
+  fun loadAgentState_inEndedWorkflowNodeWithStateUnderItsName_returnsNull() {
+    val agent = StateTestAgent(name = "helper")
+    val context = testInvocationContext(agent = agent).inNode("wf@1/helper@1")
+    context.agentStates["helper"] = TestAgentState(testField = "stale").toStateValue()
+    context.setAgentState("helper", endOfAgent = true)
+
+    val state = agent.loadState(context)
+
+    assertNull(state)
+  }
+
+  @Test
+  fun setAgentState_nullInWorkflowNode_clearsNodePathEntry() {
+    val agent = StateTestAgent(name = "helper")
+    val context =
+      testInvocationContext(
+        agent = agent,
+        resumabilityConfig = ResumabilityConfig(isResumable = true),
+      )
+    val node = context.inNode("wf@1/helper@1")
+    node.setAgentState("helper", TestAgentState(testField = "step 1").toStateValue())
+
+    node.setAgentState("helper")
+
+    assertNull(context.agentStates["wf@1/helper@1"])
+    assertNull(context.endOfAgents["wf@1/helper@1"])
   }
 
   @Test
@@ -646,3 +712,8 @@ private class LiveTestAgent(
     val SPOKEN = modelMessage("spoken")
   }
 }
+
+/** Returns a copy of this context for an agent that runs as the workflow node at [nodePath]. */
+@OptIn(FrameworkInternalApi::class)
+private fun InvocationContext.inNode(nodePath: String): InvocationContext =
+  copy(frameworkData = frameworkData.copy(nodePath = nodePath))

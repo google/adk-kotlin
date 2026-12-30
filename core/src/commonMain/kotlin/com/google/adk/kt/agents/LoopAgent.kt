@@ -80,7 +80,7 @@ class LoopAgent(
   override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
     if (subAgents.isEmpty()) return@flow
 
-    val agentState = context.agentStates[name] as? TypedData.MapValue
+    val agentState = loadAgentState(context) { it as? TypedData.MapValue }
     val loopState = agentState?.let { LoopAgentState.fromValue(it) }
 
     var timesLooped = loopState?.timesLooped ?: 0

@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmResponse
@@ -38,6 +39,8 @@ import com.google.adk.kt.types.Role
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
 /**
@@ -99,6 +102,38 @@ class ResumableLlmAgentTest {
       ),
       resumeAndSimplify(rootAgent, ctx),
     )
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun resumeFromTransferResponse_inWorkflowNode_readsAndEndsNodePathState() = runBlocking {
+    val subAgent1 = llmAgent("sub_agent_1", "response from sub_agent_1")
+    val rootAgent = llmAgent("root_agent", "response from root", subAgents = listOf(subAgent1))
+    val base =
+      resumableContext(
+        rootAgent,
+        listOf(
+          Event(
+            author = "root_agent",
+            invocationId = INVOCATION_ID,
+            content = modelMessage(TRANSFER_TO_AGENT_RESPONSE_PART),
+            actions = EventActions(transferToAgent = "sub_agent_1"),
+          )
+        ),
+      )
+    val ctx = base.copy(frameworkData = base.frameworkData.copy(nodePath = "wf@1/root_agent@1"))
+    ctx.agentStates["wf@1/root_agent@1"] = baseAgentState()
+
+    assertEquals(
+      listOf(
+        "sub_agent_1" to "response from sub_agent_1",
+        "sub_agent_1" to END_OF_AGENT,
+        "root_agent" to END_OF_AGENT,
+      ),
+      resumeAndSimplify(rootAgent, ctx),
+    )
+    assertEquals(true, ctx.endOfAgents["wf@1/root_agent@1"])
+    assertNull(ctx.endOfAgents["root_agent"])
   }
 
   @Test

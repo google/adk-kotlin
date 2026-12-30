@@ -67,7 +67,7 @@ class SequentialAgent(
   override fun runAsyncImpl(context: InvocationContext): Flow<Event> = flow {
     if (subAgents.isEmpty()) return@flow
 
-    val agentState = context.agentStates[name] as? TypedData.MapValue
+    val agentState = loadAgentState(context) { it as? TypedData.MapValue }
     val sequentialState = agentState?.let { SequentialAgentState.fromValue(it) }
 
     val startSubAgentName = sequentialState?.currentSubAgent

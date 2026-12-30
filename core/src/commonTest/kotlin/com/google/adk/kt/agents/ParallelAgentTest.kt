@@ -19,7 +19,9 @@ package com.google.adk.kt.agents
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.testing.DummyAgent
+import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.testInvocationContext
+import com.google.adk.kt.testing.testSession
 import com.google.adk.kt.testing.userMessage
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -29,6 +31,7 @@ import kotlin.test.fail
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
 class ParallelAgentTest {
@@ -160,7 +163,8 @@ class ParallelAgentTest {
     val parallelAgent = ParallelAgent(name = "parallel", subAgents = listOf(subAgent1, subAgent2))
     val context = createTestContext(parallelAgent)
 
-    // Mark sub1 as completed in context
+    // A resumed run has the checkpoint the parallel agent saved, and sub1 completed in it.
+    context.agentStates["parallel"] = TypedData.MapValue(emptyMap())
     context.endOfAgents["sub1"] = true
 
     val events = parallelAgent.runAsync(context).toList()
@@ -171,6 +175,76 @@ class ParallelAgentTest {
     val subAgentEvents = events.filter { it.author == "sub1" || it.author == "sub2" }
     assertEquals(1, subAgentEvents.size)
     assertEquals("sub2", subAgentEvents[0].author)
+  }
+
+  /** A fresh run, such as a workflow node's second run, runs sub-agents an earlier run ended. */
+  @Test
+  fun runAsync_freshRunAfterSubAgentEnded_runsItAgain() = runBlocking {
+    var sub1Runs = 0
+    val subAgent1 = DummyAgent("sub1", onRunAsync = { sub1Runs++ })
+    val parallelAgent = ParallelAgent(name = "parallel", subAgents = listOf(subAgent1))
+    val context = createTestContext(parallelAgent)
+    context.endOfAgents["sub1"] = true
+
+    parallelAgent.runAsync(context).toList()
+
+    assertEquals(1, sub1Runs)
+  }
+
+  /**
+   * Resuming an invocation interrupted after a [ParallelAgent] step ended (before the parent saved
+   * its next step) must still skip the sub-agents that already ended.
+   */
+  @Test
+  fun runAsync_reenteredAfterParallelAgentAlreadyEnded_skipsCompletedSubAgents() = runBlocking {
+    var sub1Runs = 0
+    var afterRuns = 0
+    val sub1 = DummyAgent("sub1", onRunAsync = { sub1Runs++ })
+    val par = ParallelAgent(name = "par", subAgents = listOf(sub1))
+    val after = DummyAgent("after", onRunAsync = { afterRuns++ })
+    val seq = SequentialAgent(name = "seq", subAgents = listOf(par, after))
+    val session = testSession()
+    session.events.addAll(
+      listOf(
+        Event(
+          invocationId = "inv-1",
+          author = "seq",
+          actions = EventActions(agentState = SequentialAgentState("par").toStateValue()),
+        ),
+        Event(
+          invocationId = "inv-1",
+          author = "par",
+          actions = EventActions(agentState = TypedData.MapValue(emptyMap())),
+        ),
+        Event(invocationId = "inv-1", author = "sub1", content = modelMessage("done")),
+        Event(invocationId = "inv-1", author = "sub1", actions = EventActions(endOfAgent = true)),
+        Event(invocationId = "inv-1", author = "par", actions = EventActions(endOfAgent = true)),
+      )
+    )
+    val context =
+      testInvocationContext(
+        agent = seq,
+        session = session,
+        invocationId = "inv-1",
+        resumabilityConfig = ResumabilityConfig(isResumable = true),
+      )
+    context.populateInvocationAgentStates()
+
+    seq.runAsync(context).toList()
+
+    assertEquals(0, sub1Runs)
+    assertEquals(1, afterRuns)
+  }
+
+  @Test
+  fun runAsync_sameNameSubAgent_doesNotStackOverflow() = runBlocking {
+    var subRuns = 0
+    val child = DummyAgent("p", onRunAsync = { subRuns++ })
+    val parallelAgent = ParallelAgent(name = "p", subAgents = listOf(child))
+
+    parallelAgent.runAsync(createTestContext(parallelAgent)).toList()
+
+    assertEquals(1, subRuns)
   }
 
   /**
