@@ -29,6 +29,8 @@ import com.google.cloud.storage.Storage.BlobListOption
 import com.google.cloud.storage.StorageException
 import kotlin.time.toKotlinInstant
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -179,7 +181,7 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
       fun getFilenames(prefix: String, errorMessage: String): Set<String> =
         try {
           storageClient
-            .list(bucketName, BlobListOption.prefix(prefix))
+            .list(bucketName, BlobListOption.prefix(prefix), NAME_ONLY_FIELDS)
             .iterateAll()
             .asSequence()
             .mapNotNull { blob ->
@@ -196,18 +198,21 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
           throw IllegalStateException(errorMessage, e)
         }
 
-      val sessionFiles =
-        getFilenames(
-          "${sessionKey.appName}/${sessionKey.userId}/$sessionId/",
-          "Failed to list session artifacts from GCS",
-        )
-      val userFiles =
-        getFilenames(
-          "${sessionKey.appName}/${sessionKey.userId}/user/",
-          "Failed to list user artifacts from GCS",
-        )
-
-      (sessionFiles + userFiles).sorted()
+      coroutineScope {
+        val sessionFiles = async {
+          getFilenames(
+            "${sessionKey.appName}/${sessionKey.userId}/$sessionId/",
+            "Failed to list session artifacts from GCS",
+          )
+        }
+        val userFiles = async {
+          getFilenames(
+            "${sessionKey.appName}/${sessionKey.userId}/user/",
+            "Failed to list user artifacts from GCS",
+          )
+        }
+        (sessionFiles.await() + userFiles.await()).sorted()
+      }
     }
 
   override suspend fun deleteArtifact(sessionKey: SessionKey, filename: String): Unit =
@@ -237,7 +242,9 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     filename: String,
   ): List<ArtifactVersion> =
     withContext(Dispatchers.IO) {
-      listVersionBlobs(sessionKey, filename).map { it.blob.toArtifactVersion(it.version) }
+      listVersionBlobs(sessionKey, filename, VERSION_METADATA_FIELDS).map {
+        it.blob.toArtifactVersion(it.version)
+      }
     }
 
   override suspend fun getArtifactVersion(
@@ -292,15 +299,22 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
     )
 
   private fun listVersionsSync(sessionKey: SessionKey, filename: String): List<Int> =
-    listVersionBlobs(sessionKey, filename).map { it.version }
+    listVersionBlobs(sessionKey, filename, NAME_ONLY_FIELDS).map { it.version }
 
-  private fun listVersionBlobs(sessionKey: SessionKey, filename: String): List<VersionedBlob> {
+  private fun listVersionBlobs(
+    sessionKey: SessionKey,
+    filename: String,
+    fields: BlobListOption,
+  ): List<VersionedBlob> {
     val prefix = getBlobPrefix(sessionKey, filename)
     return try {
       storageClient
-        .list(bucketName, BlobListOption.prefix(prefix))
+        .list(bucketName, BlobListOption.prefix(prefix), BlobListOption.delimiter("/"), fields)
         .iterateAll()
-        .mapNotNull { blob -> parseVersion(blob.name, prefix)?.let { VersionedBlob(blob, it) } }
+        .mapNotNull { blob ->
+          if (blob.isDirectory) return@mapNotNull null
+          parseVersion(blob.name, prefix)?.let { VersionedBlob(blob, it) }
+        }
         .sortedBy { it.version }
     } catch (e: StorageException) {
       if (e.code == 404) {
@@ -310,6 +324,17 @@ class GcsArtifactService(private val bucketName: String, private val storageClie
         throw IllegalStateException("Failed to list artifact versions from GCS (HTTP ${e.code})", e)
       }
     }
+  }
+
+  private companion object {
+    val NAME_ONLY_FIELDS = BlobListOption.fields(Storage.BlobField.NAME)
+    val VERSION_METADATA_FIELDS =
+      BlobListOption.fields(
+        Storage.BlobField.NAME,
+        Storage.BlobField.CONTENT_TYPE,
+        Storage.BlobField.TIME_CREATED,
+        Storage.BlobField.METADATA,
+      )
   }
 }
 

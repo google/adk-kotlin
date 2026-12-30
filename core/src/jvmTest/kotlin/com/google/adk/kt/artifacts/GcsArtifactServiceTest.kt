@@ -40,6 +40,10 @@ import com.google.cloud.storage.StorageException
 import com.google.common.truth.Truth.assertThat
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
@@ -55,7 +59,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.mockito.kotlin.any
+import org.mockito.kotlin.anyVararg
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
@@ -88,7 +94,7 @@ class GcsArtifactServiceTest {
     val mockBlob = mock<GcsBlob>()
 
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doReturn mockPage
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doReturn mockPage
       on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
         mockBlob
     }
@@ -109,7 +115,7 @@ class GcsArtifactServiceTest {
     val mockBlob = mock<GcsBlob>()
 
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doReturn mockPage
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doReturn mockPage
       on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
         mockBlob
     }
@@ -434,7 +440,9 @@ class GcsArtifactServiceTest {
   @Test
   fun listArtifactVersions_storageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
     val storageException = listFailure()
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow storageException
+    }
 
     val error =
       assertFailsWith<IllegalStateException> { service.listArtifactVersions(SESSION_KEY, FILENAME) }
@@ -514,7 +522,7 @@ class GcsArtifactServiceTest {
     val mockPage = mock<Page<GcsBlob>> { on { iterateAll() } doReturn emptyList() }
 
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doReturn mockPage
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doReturn mockPage
       on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doReturn
         mockBlob
     }
@@ -550,7 +558,7 @@ class GcsArtifactServiceTest {
     val storageException = StorageException(412, "Precondition Failed: $FILENAME")
 
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doReturn mockPage
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doReturn mockPage
       on { create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>()) } doThrow
         storageException
     }
@@ -569,7 +577,9 @@ class GcsArtifactServiceTest {
       Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
     val storageException = listFailure()
 
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow storageException
+    }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -588,7 +598,9 @@ class GcsArtifactServiceTest {
   fun loadArtifact_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow storageException
+    }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -750,7 +762,9 @@ class GcsArtifactServiceTest {
   fun deleteArtifact_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow storageException
+    }
 
     val error =
       assertFailsWith<IllegalStateException> { service.deleteArtifact(SESSION_KEY, FILENAME) }
@@ -765,7 +779,8 @@ class GcsArtifactServiceTest {
   @Test
   fun listVersions_listFailsWith404_returnsEmptyList() = runTest {
     storage.stub {
-      on { list(eq(bucketName), any<BlobListOption>()) } doThrow StorageException(404, "Not Found")
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow
+        StorageException(404, "Not Found")
     }
 
     val versions = service.listVersions(SESSION_KEY, FILENAME)
@@ -777,7 +792,9 @@ class GcsArtifactServiceTest {
   fun listVersions_listFailsWithNon404_propagatesError() = runTest {
     val storageException = listFailure()
 
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow storageException
+    }
 
     val error =
       assertFailsWith<IllegalStateException> { service.listVersions(SESSION_KEY, FILENAME) }
@@ -795,7 +812,9 @@ class GcsArtifactServiceTest {
       Part(inlineData = Blob(data = "test content".toByteArray(), mimeType = "text/plain"))
     val storageException = listFailure()
 
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doThrow storageException }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doThrow storageException
+    }
 
     val error =
       assertFailsWith<IllegalStateException> {
@@ -811,6 +830,158 @@ class GcsArtifactServiceTest {
       .create(any<BlobInfo>(), any<ByteArray>(), any<Storage.BlobTargetOption>())
   }
 
+  @Test
+  fun listArtifactKeys_passesPrefixAndNameFieldsWithoutDelimiter(): Unit = runBlocking {
+    val capturedOptions = Collections.synchronizedList(mutableListOf<List<BlobListOption>>())
+    val sessionBlob = blob("$SESSION_SCOPE/dir/sub/file.txt/0")
+    val userBlob = blob("$USER_SCOPE/user:dir/doc.txt/0")
+    val sessionPage = mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(sessionBlob) }
+    val userPage = mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(userBlob) }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doAnswer
+        { invocation ->
+          val options = invocation.arguments.drop(1).map { it as BlobListOption }
+          capturedOptions.add(options)
+          if (BlobListOption.prefix("$USER_SCOPE/") in options) userPage else sessionPage
+        }
+    }
+
+    val keys = service.listArtifactKeys(SESSION_KEY)
+
+    assertThat(keys).containsExactly("dir/sub/file.txt", "user:dir/doc.txt").inOrder()
+    val expectedNameFields = BlobListOption.fields(Storage.BlobField.NAME)
+    assertThat(capturedOptions).hasSize(2)
+    val byPrefix =
+      capturedOptions.associateBy { options ->
+        options.single {
+          it == BlobListOption.prefix("$SESSION_SCOPE/") ||
+            it == BlobListOption.prefix("$USER_SCOPE/")
+        }
+      }
+    assertThat(byPrefix[BlobListOption.prefix("$SESSION_SCOPE/")])
+      .containsExactly(BlobListOption.prefix("$SESSION_SCOPE/"), expectedNameFields)
+    assertThat(byPrefix[BlobListOption.prefix("$USER_SCOPE/")])
+      .containsExactly(BlobListOption.prefix("$USER_SCOPE/"), expectedNameFields)
+    capturedOptions.forEach { options ->
+      assertThat(options).doesNotContain(BlobListOption.delimiter("/"))
+    }
+  }
+
+  @Test
+  fun listArtifactKeys_listsSessionAndUserScopesConcurrently(): Unit = runBlocking {
+    val bothStarted = CountDownLatch(2)
+    val overlapped = AtomicBoolean(true)
+    val sessionBlob = blob("$SESSION_SCOPE/s.txt/0")
+    val userBlob = blob("$USER_SCOPE/user:u.txt/0")
+    val sessionPage = mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(sessionBlob) }
+    val userPage = mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(userBlob) }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doAnswer
+        { invocation ->
+          bothStarted.countDown()
+          if (!bothStarted.await(5, TimeUnit.SECONDS)) {
+            overlapped.set(false)
+          }
+          val options = invocation.arguments.drop(1).map { it as BlobListOption }
+          if (BlobListOption.prefix("$USER_SCOPE/") in options) userPage else sessionPage
+        }
+    }
+
+    val keys = service.listArtifactKeys(SESSION_KEY)
+
+    assertThat(overlapped.get()).isTrue()
+    assertThat(keys).containsExactly("s.txt", "user:u.txt").inOrder()
+  }
+
+  @Test
+  fun listVersions_passesDelimiterAndNameFields_andSkipsDirectories(): Unit = runBlocking {
+    val capturedOptions = mutableListOf<List<BlobListOption>>()
+    val nestedDir =
+      mock<GcsBlob> {
+        on { isDirectory } doReturn true
+        on { name } doReturn "$PREFIX/nested/"
+      }
+    // Digit-named directory blob ensures isDirectory is checked rather than only trailing slash.
+    val numericDir =
+      mock<GcsBlob> {
+        on { isDirectory } doReturn true
+        on { name } doReturn "$PREFIX/2"
+      }
+    val v0 = blob("$PREFIX/0")
+    val v1 = blob("$PREFIX/1")
+    val page =
+      mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(v0, v1, nestedDir, numericDir) }
+    storage.stub {
+      on { list(eq(bucketName), anyVararg<BlobListOption>()) } doAnswer
+        { invocation ->
+          capturedOptions.add(invocation.arguments.drop(1).map { it as BlobListOption })
+          page
+        }
+    }
+
+    val versions = service.listVersions(SESSION_KEY, FILENAME)
+
+    assertThat(versions).containsExactly(0, 1).inOrder()
+    assertThat(capturedOptions).hasSize(1)
+    assertThat(capturedOptions.single())
+      .containsExactly(
+        BlobListOption.prefix("$PREFIX/"),
+        BlobListOption.delimiter("/"),
+        BlobListOption.fields(Storage.BlobField.NAME),
+      )
+  }
+
+  @Test
+  fun listArtifactVersions_passesDelimiterAndMetadataFields_andSkipsDirectories(): Unit =
+    runBlocking {
+      val capturedOptions = mutableListOf<List<BlobListOption>>()
+      val created = Instant.fromEpochSeconds(42)
+      val nestedDir =
+        mock<GcsBlob> {
+          on { isDirectory } doReturn true
+          on { name } doReturn "$PREFIX/nested/"
+        }
+      val numericDir =
+        mock<GcsBlob> {
+          on { isDirectory } doReturn true
+          on { name } doReturn "$PREFIX/2"
+        }
+      val v0 = blob("$PREFIX/0", created)
+      val page =
+        mock<Page<GcsBlob>> { on { iterateAll() } doReturn listOf(v0, nestedDir, numericDir) }
+      storage.stub {
+        on { list(eq(bucketName), anyVararg<BlobListOption>()) } doAnswer
+          { invocation ->
+            capturedOptions.add(invocation.arguments.drop(1).map { it as BlobListOption })
+            page
+          }
+      }
+
+      val versions = service.listArtifactVersions(SESSION_KEY, FILENAME)
+
+      assertThat(versions)
+        .containsExactly(
+          ArtifactVersion(
+            version = 0,
+            canonicalUri = "gs://$bucketName/$PREFIX/0",
+            createTime = created,
+            mimeType = "text/plain",
+          )
+        )
+      assertThat(capturedOptions).hasSize(1)
+      assertThat(capturedOptions.single())
+        .containsExactly(
+          BlobListOption.prefix("$PREFIX/"),
+          BlobListOption.delimiter("/"),
+          BlobListOption.fields(
+            Storage.BlobField.NAME,
+            Storage.BlobField.CONTENT_TYPE,
+            Storage.BlobField.TIME_CREATED,
+            Storage.BlobField.METADATA,
+          ),
+        )
+    }
+
   private fun listFailure(): StorageException =
     StorageException(500, "Internal Server Error: $USER_ID/$SESSION_ID/$FILENAME")
 
@@ -824,12 +995,15 @@ class GcsArtifactServiceTest {
 
   private fun stubList(vararg blobs: GcsBlob) {
     val page = mock<Page<GcsBlob>> { on { iterateAll() } doReturn blobs.toList() }
-    storage.stub { on { list(eq(bucketName), any<BlobListOption>()) } doReturn page }
+    storage.stub { on { list(eq(bucketName), anyVararg<BlobListOption>()) } doReturn page }
   }
 
   private fun stubList(prefix: String, vararg blobs: GcsBlob) {
     val page = mock<Page<GcsBlob>> { on { iterateAll() } doReturn blobs.toList() }
-    storage.stub { on { list(bucketName, BlobListOption.prefix(prefix)) } doReturn page }
+    storage.stub {
+      on { list(eq(bucketName), eq(BlobListOption.prefix(prefix)), anyVararg<BlobListOption>()) }
+        .doReturn(page)
+    }
   }
 
   private fun blob(
