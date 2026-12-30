@@ -547,6 +547,58 @@ class IsolationScopeTest {
     assertEquals("go", summarizerRequest[0].texts().first())
     assertEquals("go", approverModel.requests.last()[0].texts().first())
   }
+
+  @Test
+  fun runAsync_resumedHistoryFreeScopedNode_restoresItsInputBeforeItsCall() = runBlocking {
+    // Arrange: history-free by default; the worker pauses on a long-running call.
+    val pausingCall =
+      Content(
+        role = Role.MODEL,
+        parts = listOf(Part(functionCall = FunctionCall("approve", emptyMap(), id = "call-1"))),
+      )
+    val model = ScopeRecordingModel(turns = listOf(pausingCall), reply = "resumed done")
+    val worker =
+      LlmAgent(
+        name = "worker",
+        model = model,
+        tools = listOf(DummyTool("approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+      )
+    val dispatcher =
+      ScopedDispatcher("coordinator", worker, scope = "task-1", childInput = "worker input")
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            "app",
+            rootNode = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher))),
+            resumabilityConfig = ResumabilityConfig(isResumable = true),
+          )
+      )
+    val unusedFirst =
+      runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "root msg")).toList()
+    val answer =
+      Content(
+        role = Role.USER,
+        parts =
+          listOf(
+            Part(
+              functionResponse =
+                FunctionResponse(id = "call-1", name = "approve", response = mapOf("ok" to true))
+            )
+          ),
+      )
+
+    // Act
+    val unusedSecond = runner.runAsync("u", "s", newMessage = answer).toList()
+
+    // Assert: as in Python, the input comes back right before the call, then the answer.
+    val second = model.requests[1]
+    val input = second.indexOfFirst { it.texts() == listOf("worker input") }
+    assertTrue(input >= 0, "input missing from ${second.size} contents")
+    assertEquals("call-1", second[input + 1].parts.single().functionCall?.id)
+    assertEquals("call-1", second[input + 2].parts.single().functionResponse?.id)
+    assertEquals(input + 3, second.size)
+  }
 }
 
 /** A value with no JSON form, as only a programmatic caller can put in call arguments. */

@@ -32,9 +32,11 @@ import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.models.Model
 import com.google.adk.kt.runners.InMemoryRunner
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
 import com.google.adk.kt.testing.testInvocationContext
+import com.google.adk.kt.testing.testSession
 import com.google.adk.kt.types.CodeExecutionResult
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
@@ -48,7 +50,9 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -202,6 +206,72 @@ private class ScriptedModel(private vararg val responses: Content) : Model {
     val content = responses.getOrElse(requests.size - 1) { Content.fromText(Role.MODEL, "extra") }
     return flowOf(LlmResponse(content = content))
   }
+}
+
+/** A model turn that calls the long-running `approve` tool with call [id]. */
+private fun approveCall(id: String) =
+  Content(
+    role = Role.MODEL,
+    parts = listOf(Part(functionCall = FunctionCall("approve", emptyMap(), id = id))),
+  )
+
+/** The user's answer to the long-running `approve` call [id]. */
+private fun approveAnswer(id: String): Content {
+  val answer = FunctionResponse(id = id, name = "approve", response = mapOf("ok" to true))
+  return Content(role = Role.USER, parts = listOf(Part(functionResponse = answer)))
+}
+
+/**
+ * Runs single-turn `worker_a` and `worker_b` at once on `INPUT_A` and `INPUT_B`, both pausing on a
+ * long-running call, resumes them, and returns each worker's model requests.
+ */
+private suspend fun resumedParallelWorkerRequests(
+  useSubBranch: Boolean
+): Pair<List<LlmRequest>, List<LlmRequest>> {
+  val modelA = ScriptedModel(approveCall("call_a"), Content.fromText(Role.MODEL, "done-a"))
+  val modelB = ScriptedModel(approveCall("call_b"), Content.fromText(Role.MODEL, "done-b"))
+  val gate = DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })
+  val workerA =
+    LlmAgent(name = "worker_a", model = modelA, mode = AgentMode.SINGLE_TURN, tools = listOf(gate))
+  val workerB =
+    LlmAgent(name = "worker_b", model = modelB, mode = AgentMode.SINGLE_TURN, tools = listOf(gate))
+  val fanOut =
+    FanOutNode("fanout") {
+      coroutineScope {
+        awaitAll(
+          async { runNode(workerA, "INPUT_A", runId = "a", useSubBranch = useSubBranch) },
+          async { runNode(workerB, "INPUT_B", runId = "b", useSubBranch = useSubBranch) },
+        )
+      }
+    }
+  val runner =
+    InMemoryRunner(
+      app =
+        App(
+          "app",
+          rootNode = Workflow("wf", listOf(Edge(Start, fanOut))),
+          resumabilityConfig = ResumabilityConfig(isResumable = true),
+        )
+    )
+  val unused = runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
+  val answers =
+    Content(
+      role = Role.USER,
+      parts = (approveAnswer("call_a").parts + approveAnswer("call_b").parts),
+    )
+  val unusedResumed = runner.runAsync("u", "s", newMessage = answers).toList()
+  return modelA.requests to modelB.requests
+}
+
+/**
+ * Checks that a worker's resumed request opens with [own] and holds neither [other] nor the user
+ * message.
+ */
+private fun assertOwnInputOnResume(requests: List<LlmRequest>, own: String, other: String) {
+  assertEquals(2, requests.size, own)
+  assertEquals(listOf(own), requests[1].contents.first().parts.mapNotNull { it.text }, own)
+  assertTrue(other !in textsOf(requests[1]), own)
+  assertTrue("go" !in textsOf(requests[1]), own)
 }
 
 /** The texts of every part of every content in [request]. */
@@ -1105,16 +1175,107 @@ class LlmAgentAsNodeTest {
   }
 
   @Test
-  fun runAsync_resumedNodeAfterLongRunningCall_seesItsCallAndAnswer() = runBlocking {
-    // Arrange: `prep -> agent`; the agent calls a long-running tool, which pauses turn 1.
-    val model =
-      ScriptedModel(
-        Content(
-          role = Role.MODEL,
-          parts = listOf(Part(functionCall = FunctionCall("approve", emptyMap(), id = "call_1"))),
-        ),
-        Content.fromText(Role.MODEL, "approved"),
+  fun runAsync_resumedFirstNodeWithFullHistory_seesTheUserMessageOnce() = runBlocking {
+    // Arrange: the first node's input is the user message the runner recorded.
+    val model = ScriptedModel(approveCall("call_1"), Content.fromText(Role.MODEL, "approved"))
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model = model,
+        includeContents = LlmAgent.IncludeContents.DEFAULT,
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
       )
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            "app",
+            rootNode = Workflow("wf", listOf(Edge(Start, agent))),
+            resumabilityConfig = ResumabilityConfig(isResumable = true),
+          )
+      )
+    val unused = runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
+
+    // Act
+    val unusedResumed = runner.runAsync("u", "s", newMessage = approveAnswer("call_1")).toList()
+
+    // Assert: unlike Python, which adds it again, the recorded message is not restored twice.
+    assertEquals(listOf("go"), textsOf(model.requests[0]))
+    assertEquals(listOf("go"), textsOf(model.requests[1]))
+  }
+
+  @Test
+  fun runNode_resumedNodeAfterARewind_restoresItsInputBeforeItsActiveEvent() = runBlocking {
+    // Arrange: as in Python's test, an earlier event of the node in this invocation was rewound.
+    val path = "root@1/worker@1"
+    val session = testSession()
+    val ic = testInvocationContext(session = session, invocationId = "inv-2")
+    val rewound =
+      Event(
+        invocationId = "inv-2",
+        author = "worker",
+        content = Content.fromText(Role.MODEL, "old"),
+        nodeInfo = NodeInfo(path),
+        timestamp = 10,
+      )
+    val marker =
+      Event(
+        invocationId = "inv-rewind",
+        author = Role.USER,
+        actions = EventActions(rewindBeforeInvocationId = "inv-2"),
+        timestamp = 15,
+      )
+    val active =
+      Event(
+        invocationId = "inv-2",
+        author = "worker",
+        content = Content.fromText(Role.MODEL, "active"),
+        nodeInfo = NodeInfo(path),
+        timestamp = 25,
+      )
+    val answer =
+      Event(
+        invocationId = "inv-2",
+        author = Role.USER,
+        content = approveAnswer("fc-1"),
+        timestamp = 30,
+      )
+    session.events += listOf(rewound, marker, active, answer)
+    var seen = emptyList<Event>()
+    val model =
+      object : Model {
+        override val name = "snapshot"
+
+        override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
+          seen = session.events.toList()
+          return flowOf(LlmResponse(content = Content.fromText(Role.MODEL, "resumed done")))
+        }
+      }
+    val agent = LlmAgent(name = "worker", model = model, mode = AgentMode.SINGLE_TURN)
+    val context =
+      Context(
+        ic,
+        agent,
+        EventSink { _, _ -> },
+        resumeInputs = mapOf("fc-1" to mapOf("ok" to true)),
+        nodePath = path,
+      )
+
+    // Act
+    val unused = agent.runNode(context, "restored").toList()
+
+    // Assert: as in Python, the input goes before the active event, at its timestamp.
+    val restored = seen.indexOfFirst { it.contentText() == "restored" }
+    assertEquals(2, restored)
+    assertSame(active, seen[3])
+    assertEquals(25L, seen[restored].timestamp)
+    assertTrue(session.events.none { it.contentText() == "restored" })
+  }
+
+  @Test
+  fun runAsync_resumedNodeAfterLongRunningCall_seesItsInputCallAndAnswer() = runBlocking {
+    // Arrange: `prep -> agent`; the agent calls a long-running tool, which pauses turn 1.
+    val model = ScriptedModel(approveCall("call_1"), Content.fromText(Role.MODEL, "approved"))
     val agent =
       LlmAgent(
         name = "agent",
@@ -1132,42 +1293,28 @@ class LlmAgentAsNodeTest {
           )
       )
     val unused = runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
-    val answer =
-      Content(
-        role = Role.USER,
-        parts =
-          listOf(
-            Part(
-              functionResponse =
-                FunctionResponse(id = "call_1", name = "approve", response = mapOf("ok" to true))
-            )
-          ),
-      )
+    val answer = approveAnswer("call_1")
 
     // Act
     val resumed = runner.runAsync("u", "s", newMessage = answer).toList()
 
-    // Assert: the resumed turn starts at the user message, not the node input.
+    // Assert: as in Python, the input comes back before the call, and the user message stays out.
     assertEquals(2, model.requests.size)
     assertEquals(listOf("the task"), textsOf(model.requests[0]))
     val second = model.requests[1].contents
-    assertEquals(listOf("go"), second.first().parts.mapNotNull { it.text })
+    assertEquals(listOf("the task"), second.first().parts.mapNotNull { it.text })
+    assertTrue("go" !in textsOf(model.requests[1]))
     assertTrue(second.any { c -> c.parts.any { it.functionCall?.id == "call_1" } })
     assertTrue(second.any { c -> c.parts.any { it.functionResponse?.id == "call_1" } })
     assertTrue(resumed.none { it.author == Role.USER && it.contentText() == "the task" })
+    val stored = assertNotNull(runner.sessionService.getSession(SessionKey("app", "u", "s")))
+    assertTrue(stored.events.none { it.contentText() == "the task" })
   }
 
   @Test
-  fun runAsync_resumedNodeAfterAnsweredRequest_seesItsCallAndAnswer() = runBlocking {
+  fun runAsync_resumedNodeAfterAnsweredRequest_seesItsInputCallAndAnswer() = runBlocking {
     // Arrange: `ask -> agent`; the agent's own history sees the answer to `ask` without its call.
-    val model =
-      ScriptedModel(
-        Content(
-          role = Role.MODEL,
-          parts = listOf(Part(functionCall = FunctionCall("approve", emptyMap(), id = "call_1"))),
-        ),
-        Content.fromText(Role.MODEL, "approved"),
-      )
+    val model = ScriptedModel(approveCall("call_1"), Content.fromText(Role.MODEL, "approved"))
     val agent =
       LlmAgent(
         name = "agent",
@@ -1187,27 +1334,192 @@ class LlmAgentAsNodeTest {
     val unused = runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
     val unusedAnswered =
       runner.runAsync("u", "s", newMessage = inputAnswer("ask_1", mapOf("name" to "John"))).toList()
-    val answer =
-      Content(
-        role = Role.USER,
-        parts =
-          listOf(
-            Part(
-              functionResponse =
-                FunctionResponse(id = "call_1", name = "approve", response = mapOf("ok" to true))
-            )
-          ),
-      )
+    val answer = approveAnswer("call_1")
 
     // Act
     val unusedResumed = runner.runAsync("u", "s", newMessage = answer).toList()
 
-    // Assert
+    // Assert: as in Python, the input (the answer to `ask`) comes back before the call.
     assertEquals(2, model.requests.size)
     val second = model.requests[1].contents
-    assertEquals(listOf("go"), second.firstOrNull()?.parts?.mapNotNull { it.text })
+    assertEquals(listOf("""{"name":"John"}"""), second.firstOrNull()?.parts?.mapNotNull { it.text })
+    assertTrue("go" !in textsOf(model.requests[1]))
     assertTrue(second.any { c -> c.parts.any { it.functionCall?.id == "call_1" } })
     assertTrue(second.any { c -> c.parts.any { it.functionResponse?.id == "call_1" } })
+  }
+
+  @Test
+  fun runAsync_nodeResumedTwice_keepsOneLeadingInput() = runBlocking {
+    // Arrange: `prep -> agent`; the agent pauses on two long-running calls in turn.
+    val model =
+      ScriptedModel(
+        approveCall("call_1"),
+        approveCall("call_2"),
+        Content.fromText(Role.MODEL, "all done"),
+      )
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model = model,
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+      )
+    val prep = Emitter("prep", "two sums")
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            "app",
+            rootNode = Workflow("wf", listOf(Edge(Start, prep), Edge(prep, agent))),
+            resumabilityConfig = ResumabilityConfig(isResumable = true),
+          )
+      )
+    val unused = runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "go")).toList()
+    val unusedFirst = runner.runAsync("u", "s", newMessage = approveAnswer("call_1")).toList()
+
+    // Act
+    val resumed = runner.runAsync("u", "s", newMessage = approveAnswer("call_2")).toList()
+
+    // Assert: as in Python, every request opens with the input once, and the answers pile up.
+    assertTrue(resumed.any { it.contentText() == "all done" })
+    assertEquals(3, model.requests.size)
+    for (request in model.requests) {
+      assertEquals(listOf("two sums"), request.contents.first().parts.mapNotNull { it.text })
+      assertEquals(
+        1,
+        request.contents.count { c -> c.parts.mapNotNull { it.text } == listOf("two sums") },
+      )
+      assertTrue("go" !in textsOf(request))
+    }
+    val answered =
+      model.requests[2].contents.flatMap { it.parts }.mapNotNull { it.functionResponse?.id }
+    assertEquals(listOf("call_1", "call_2"), answered)
+    val stored = assertNotNull(runner.sessionService.getSession(SessionKey("app", "u", "s")))
+    assertTrue(stored.events.none { it.contentText() == "two sums" })
+  }
+
+  @Test
+  fun runAsync_parallelNodesResumedOnOneBranch_eachGetsItsOwnInput() = runBlocking {
+    // Act
+    val (requestsA, requestsB) = resumedParallelWorkerRequests(useSubBranch = false)
+
+    // Assert: as in Python, each worker gets back only its own input.
+    assertOwnInputOnResume(requestsA, own = "INPUT_A", other = "INPUT_B")
+    assertOwnInputOnResume(requestsB, own = "INPUT_B", other = "INPUT_A")
+  }
+
+  @Test
+  fun runAsync_parallelNodesResumedOnSubBranches_eachGetsItsOwnInput() = runBlocking {
+    // Act
+    val (requestsA, requestsB) = resumedParallelWorkerRequests(useSubBranch = true)
+
+    // Assert: as in Python, each worker gets back only its own input.
+    assertOwnInputOnResume(requestsA, own = "INPUT_A", other = "INPUT_B")
+    assertOwnInputOnResume(requestsB, own = "INPUT_B", other = "INPUT_A")
+  }
+
+  @Test
+  fun runNode_resumedNodeWhoseChildRanFirst_restoresItsInputBeforeTheChild() = runBlocking {
+    // Arrange: as in Python, which anchors on the run's descendants, a child's event comes first.
+    val path = "root@1/worker@1"
+    val session = testSession()
+    val ic = testInvocationContext(session = session, invocationId = "inv-1")
+    val child =
+      Event(
+        invocationId = "inv-1",
+        author = "child",
+        content = Content.fromText(Role.MODEL, "child turn"),
+        nodeInfo = NodeInfo("$path/child@1"),
+        timestamp = 20,
+      )
+    val own =
+      Event(
+        invocationId = "inv-1",
+        author = "worker",
+        content = approveCall("call_1"),
+        nodeInfo = NodeInfo(path),
+        timestamp = 25,
+      )
+    val answer =
+      Event(
+        invocationId = "inv-1",
+        author = Role.USER,
+        content = approveAnswer("call_1"),
+        timestamp = 30,
+      )
+    session.events += listOf(child, own, answer)
+    var seen = emptyList<Event>()
+    val model =
+      object : Model {
+        override val name = "snapshot"
+
+        override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
+          seen = session.events.toList()
+          return flowOf(LlmResponse(content = Content.fromText(Role.MODEL, "resumed done")))
+        }
+      }
+    val agent = LlmAgent(name = "worker", model = model, mode = AgentMode.SINGLE_TURN)
+    val context =
+      Context(
+        ic,
+        agent,
+        EventSink { _, _ -> },
+        resumeInputs = mapOf("call_1" to mapOf("ok" to true)),
+        nodePath = path,
+      )
+
+    // Act
+    val unused = agent.runNode(context, "restored").toList()
+
+    // Assert
+    assertEquals(0, seen.indexOfFirst { it.contentText() == "restored" })
+    assertSame(child, seen[1])
+  }
+
+  @Test
+  fun runAsync_nodeResumedInALaterInvocation_getsThatInvocationsInput() = runBlocking {
+    // Arrange: `prep -> agent` runs twice; the second run pauses on a long-running call.
+    val model =
+      ScriptedModel(
+        Content.fromText(Role.MODEL, "first reply"),
+        approveCall("call_1"),
+        Content.fromText(Role.MODEL, "second reply"),
+      )
+    val agent =
+      LlmAgent(
+        name = "agent",
+        model = model,
+        tools = listOf(DummyTool(name = "approve", isLongRunning = true, onRun = { _, _ -> Unit })),
+      )
+    val inputs = ArrayDeque(listOf("first node input", "second node input"))
+    val prep = node<Any?, String>("prep") { _, _ -> inputs.removeFirst() }
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            "app",
+            rootNode = Workflow("wf", listOf(Edge(Start, prep), Edge(prep, agent))),
+            resumabilityConfig = ResumabilityConfig(isResumable = true),
+          )
+      )
+    val unusedFirst =
+      runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "first message")).toList()
+    val unusedSecond =
+      runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "second message")).toList()
+
+    // Act
+    val resumed = runner.runAsync("u", "s", newMessage = approveAnswer("call_1")).toList()
+
+    // Assert: as in Python, the input of the paused run comes back, nothing of the first run.
+    assertTrue(resumed.any { it.contentText() == "second reply" })
+    assertEquals(3, model.requests.size)
+    val texts = textsOf(model.requests[2])
+    assertEquals(
+      listOf("second node input"),
+      model.requests[2].contents.first().parts.mapNotNull { it.text },
+    )
+    assertTrue("first reply" !in texts)
+    assertTrue("first node input" !in texts)
+    assertTrue("second message" !in texts)
   }
 
   @Test
