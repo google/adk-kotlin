@@ -322,17 +322,66 @@ class GcsArtifactServiceTest {
 
   @Test
   fun loadArtifact_latest_skipsNestedArtifactBlob(): Unit = runBlocking {
-    stubList(blob("$PREFIX/0"), blob("$PREFIX/nested/3"))
-    val storedBlob =
+    val v0 =
       mock<GcsBlob> {
-        on { exists() } doReturn true
+        on { name } doReturn "$PREFIX/0"
+        on { contentType } doReturn "text/plain"
         on { getContent() } doReturn "version 0".toByteArray()
       }
-    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn storedBlob }
+    stubList(v0, blob("$PREFIX/nested/3"))
 
     val loaded = service.loadArtifact(SESSION_KEY, FILENAME)
 
     assertThat(loaded?.inlineData?.data?.decodeToString()).isEqualTo("version 0")
+    assertThat(loaded?.inlineData?.mimeType).isEqualTo("text/plain")
+    verify(storage, never()).get(any<BlobId>())
+    verify(v0, never()).exists()
+  }
+
+  @Test
+  fun loadArtifact_latest_reusesHighestVersionBlobWithoutGetOrExists(): Unit = runBlocking {
+    val v0 = mock<GcsBlob> { on { name } doReturn "$PREFIX/0" }
+    val v2 =
+      mock<GcsBlob> {
+        on { name } doReturn "$PREFIX/2"
+        on { contentType } doReturn "text/plain"
+        on { getContent() } doReturn "version 2".toByteArray()
+      }
+    stubList(v2, v0)
+
+    val loaded = service.loadArtifact(SESSION_KEY, FILENAME, version = null)
+
+    assertThat(loaded)
+      .isEqualTo(Part(inlineData = Blob(data = "version 2".toByteArray(), mimeType = "text/plain")))
+    verify(storage, never()).get(any<BlobId>())
+    verify(v0, never()).exists()
+    verify(v0, never()).getContent()
+    verify(v2, never()).exists()
+  }
+
+  @Test
+  fun loadArtifact_explicitVersion_loadsWithoutCallingExists(): Unit = runBlocking {
+    val storedBlob =
+      mock<GcsBlob> {
+        on { contentType } doReturn "text/plain"
+        on { getContent() } doReturn "explicit".toByteArray()
+      }
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn storedBlob }
+
+    val loaded = service.loadArtifact(SESSION_KEY, FILENAME, version = 0)
+
+    assertThat(loaded)
+      .isEqualTo(Part(inlineData = Blob(data = "explicit".toByteArray(), mimeType = "text/plain")))
+    verify(storedBlob, never()).exists()
+  }
+
+  @Test
+  fun loadArtifact_missingBlob_returnsNull(): Unit = runBlocking {
+    storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn null }
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = 0)).isNull()
+
+    stubList()
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = null)).isNull()
   }
 
   @Test
@@ -594,7 +643,9 @@ class GcsArtifactServiceTest {
       assertFailsWith<IllegalStateException> {
         service.loadArtifact(SESSION_KEY, FILENAME, version = null)
       }
-    assertThat(error).hasMessageThat().contains("HTTP 500")
+    assertThat(error)
+      .hasMessageThat()
+      .isEqualTo("Failed to list artifact versions from GCS (HTTP 500)")
     assertThat(error).hasMessageThat().doesNotContain(FILENAME)
     assertThat(error).hasMessageThat().doesNotContain(USER_ID)
     assertThat(error).hasMessageThat().doesNotContain(SESSION_ID)
@@ -618,24 +669,32 @@ class GcsArtifactServiceTest {
   @Test
   fun loadArtifact_getContentNotFound_returnsNull(): Unit = runBlocking {
     val storedBlob =
-      mock<GcsBlob> {
-        on { exists() } doReturn true
-        on { getContent() } doThrow StorageException(404, "Not Found")
-      }
+      mock<GcsBlob> { on { getContent() } doThrow StorageException(404, "Not Found") }
     storage.stub { on { get(any<BlobId>()) } doReturn storedBlob }
 
     assertThat(service.loadArtifact(SESSION_KEY, FILENAME, 0)).isNull()
+    verify(storedBlob, never()).exists()
+  }
+
+  @Test
+  fun loadArtifact_latestGetContentNotFound_returnsNull(): Unit = runBlocking {
+    val listedBlob =
+      mock<GcsBlob> {
+        on { name } doReturn "$PREFIX/0"
+        on { getContent() } doThrow StorageException(404, "Not Found")
+      }
+    stubList(listedBlob)
+
+    assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = null)).isNull()
+    verify(storage, never()).get(any<BlobId>())
+    verify(listedBlob, never()).exists()
   }
 
   @Test
   fun loadArtifact_getContentStorageFailure_throwsWithoutTheFilename(): Unit = runBlocking {
     val storageException =
       StorageException(503, "Service Unavailable: $USER_ID/$SESSION_ID/$FILENAME")
-    val storedBlob =
-      mock<GcsBlob> {
-        on { exists() } doReturn true
-        on { getContent() } doThrow storageException
-      }
+    val storedBlob = mock<GcsBlob> { on { getContent() } doThrow storageException }
     storage.stub { on { get(any<BlobId>()) } doReturn storedBlob }
 
     val error =
@@ -652,7 +711,6 @@ class GcsArtifactServiceTest {
     fun stored(version: Int, type: String?, content: ByteArray) {
       val storedBlob =
         mock<GcsBlob> {
-          on { exists() } doReturn true
           on { contentType } doReturn type
           on { getContent() } doReturn content
         }
@@ -680,36 +738,30 @@ class GcsArtifactServiceTest {
       val v0 =
         mock<GcsBlob> {
           on { name } doReturn "$PREFIX/0"
-          on { exists() } doReturn true
           on { contentType } doReturn "text/plain"
           on { getContent() } doReturn "hello".toByteArray()
         }
       val v1 =
         mock<GcsBlob> {
           on { name } doReturn "$PREFIX/1"
-          on { exists() } doReturn true
           on { contentType } doReturn "application/octet-stream"
           on { getContent() } doReturn ByteArray(0)
         }
       stubList(v0, v1)
-      storage.stub {
-        on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn v0
-        on { get(BlobId.of(bucketName, "$PREFIX/1")) } doReturn v1
-      }
+      storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn v0 }
 
       assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = null)).isNull()
+      verify(storage, never()).get(any<BlobId>())
+      verify(v1, never()).exists()
       assertThat(service.loadArtifact(SESSION_KEY, FILENAME, version = 0))
         .isEqualTo(Part(inlineData = Blob(mimeType = "text/plain", data = "hello".toByteArray())))
+      verify(v0, never()).exists()
     }
 
   @Test
   fun rewindAsync_gcsLoadFailure_propagatesAndAppendsNoEvent(): Unit = runBlocking {
     val storageException = StorageException(503, "Service Unavailable")
-    val storedBlob =
-      mock<GcsBlob> {
-        on { exists() } doReturn true
-        on { getContent() } doThrow storageException
-      }
+    val storedBlob = mock<GcsBlob> { on { getContent() } doThrow storageException }
     storage.stub { on { get(BlobId.of(bucketName, "$PREFIX/0")) } doReturn storedBlob }
 
     val runner = InMemoryRunner(agent = DummyAgent(), appName = APP_NAME, artifactService = service)
