@@ -281,14 +281,10 @@ class ForwardingArtifactServiceTest {
   }
 
   @Test
-  fun getArtifactVersion_throwsWhenParentInvocationHasNoArtifactService(): Unit = runBlocking {
+  fun getArtifactVersion_returnsNullWhenParentInvocationHasNoArtifactService() = runBlocking {
     val toolContext = testToolContext(testInvocationContext(artifactService = null))
     val forwarder = ForwardingArtifactService(toolContext)
 
-    val error =
-      assertFailsWith<IllegalStateException> {
-        forwarder.getArtifactVersion(unusedChildSessionKey, callerFilename)
-      }
-    assertThat(error).hasMessageThat().doesNotContain(callerFilename)
+    assertNull(forwarder.getArtifactVersion(unusedChildSessionKey, callerFilename))
   }
 }

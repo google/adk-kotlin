@@ -80,9 +80,7 @@ internal class ForwardingArtifactService(private val toolContext: ToolContext) :
     sessionKey: SessionKey,
     filename: String,
     version: Int?,
-  ): ArtifactVersion? =
-    parentService("get an artifact version")
-      .getArtifactVersion(toolContext.invocationContext.session.key, filename, version)
+  ): ArtifactVersion? = toolContext.getArtifactVersion(filename, version)
 
   private fun parentService(action: String): ArtifactService =
     checkNotNull(toolContext.invocationContext.artifactService) {

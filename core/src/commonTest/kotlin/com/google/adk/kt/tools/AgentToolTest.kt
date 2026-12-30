@@ -25,6 +25,8 @@ import com.google.adk.kt.agents.SequentialAgent
 import com.google.adk.kt.agents.StreamingMode
 import com.google.adk.kt.agents.ToolExecutionMode
 import com.google.adk.kt.apps.App
+import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.AfterToolCallback
@@ -38,6 +40,7 @@ import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.serialization.Json
 import com.google.adk.kt.sessions.InMemorySessionService
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyAgent
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
@@ -643,6 +646,67 @@ class AgentToolTest {
   }
 
   @Test
+  fun run_wrappedAgentsToolGetsArtifactVersionWithoutArtifactService_getsNull() = runBlocking {
+    assertEquals(listOf<ArtifactVersion?>(null), artifactVersionsSeenByWrappedAgent(null))
+  }
+
+  @Test
+  fun run_wrappedAgentsToolGetsArtifactVersion_getsTheParentSessionsVersion() = runBlocking {
+    val service = InMemoryArtifactService()
+    val parentKey = SessionKey("InMemoryRunner", "user1", "session1")
+    val version =
+      service.saveArtifact(parentKey, "notes", Part(text = "x"), mapOf("stage" to "draft"))
+
+    val seen = artifactVersionsSeenByWrappedAgent(service).single()
+
+    assertEquals(version, seen?.version)
+    assertEquals(mapOf("stage" to "draft"), seen?.customMetadata)
+  }
+
+  /** Returns what `getArtifactVersion` gives a tool of an agent that [AgentTool] wraps. */
+  private suspend fun artifactVersionsSeenByWrappedAgent(
+    artifactService: ArtifactService?
+  ): List<ArtifactVersion?> {
+    val seen = mutableListOf<ArtifactVersion?>()
+    val readVersion =
+      DummyTool(name = "read_version") { context, _ ->
+        seen += context.getArtifactVersion("notes")
+        "done"
+      }
+    val inner =
+      LlmAgent(
+        name = "inner-agent",
+        model =
+          DummyModel.createSequential(
+            "inner-model",
+            listOf(
+              modelFunctionCallResponse("read_version"),
+              LlmResponse(content = modelMessage("read")),
+            ),
+          ),
+        tools = listOf(readVersion),
+      )
+    val mainAgent =
+      LlmAgent(
+        name = "main-agent",
+        model =
+          DummyModel.createSequential(
+            "main-model",
+            listOf(
+              modelFunctionCallResponse("inner-agent", mapOf("request" to "go")),
+              LlmResponse(content = modelMessage("done")),
+            ),
+          ),
+        tools = listOf(AgentTool(inner)),
+      )
+    val unused =
+      InMemoryRunner(agent = mainAgent, artifactService = artifactService)
+        .runAsync(userId = "user1", sessionId = "session1", newMessage = userMessage("hi"))
+        .toList()
+    return seen
+  }
+
+  @Test
   fun run_throughInMemoryRunner_wholeNumberDoubleForIntegerInput_reachesTheAgentAsAnInteger() =
     runTest {
       // Arrange: the parent model sends 1.0, as Gson decodes the JSON number 1 on the JVM.
@@ -1094,8 +1158,8 @@ class AgentToolTest {
     }
 
   /**
-   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records none
-   * of it, and the caller's own `temp:` value is unchanged. Mirrors Python
+   * `temp:` state the wrapped agent writes stays in its own run: the caller's tool call records
+   * none of it, and the caller's own `temp:` value is unchanged. Mirrors Python
    * `test_agent_tool_temp_state_is_not_copied_back_to_caller`, except that the wrapped agent writes
    * new `temp:` keys rather than editing the caller's, since Kotlin does not pass the caller's
    * `temp:` state to it.

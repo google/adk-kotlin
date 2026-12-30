@@ -21,6 +21,7 @@ import com.google.adk.kt.ValueCoercer
 import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.artifacts.ArtifactService
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.auth.Secret
@@ -534,6 +535,24 @@ open class Context(
         .saveArtifact(invocationContext.session.key, name, artifact, customMetadata)
     actions.artifactDelta[name] = version
     return version
+  }
+
+  /**
+   * Gets the metadata of one version of an artifact attached to the current session, such as its
+   * custom metadata and creation time. Returns `null` if no artifact service is configured or the
+   * artifact or version is not found.
+   *
+   * A session rewind marks an artifact absent by saving an empty version without custom metadata.
+   * This method returns that version, although [loadArtifact] returns `null` for it with the
+   * built-in services.
+   *
+   * @param version the version to get, or `null` for the latest.
+   * @throws UnsupportedOperationException if the artifact service does not support version
+   *   metadata.
+   */
+  final override suspend fun getArtifactVersion(name: String, version: Int?): ArtifactVersion? {
+    val service = invocationContext.artifactService ?: return null
+    return service.getArtifactVersion(invocationContext.session.key, name, version)
   }
 
   private fun requireArtifactService(): ArtifactService =

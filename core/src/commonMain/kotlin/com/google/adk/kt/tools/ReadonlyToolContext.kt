@@ -17,6 +17,7 @@
 package com.google.adk.kt.tools
 
 import com.google.adk.kt.agents.ReadonlyContext
+import com.google.adk.kt.artifacts.ArtifactVersion
 import com.google.adk.kt.types.Part
 
 /** A readonly view of the tool context. */
@@ -35,4 +36,13 @@ interface ReadonlyToolContext {
 
   /** Loads a specific artifact from the current session. */
   suspend fun loadArtifact(name: String, version: Int? = null): Part?
+
+  /**
+   * Gets the metadata of one version of an artifact from the current session, or of its latest
+   * version if [version] is `null`. Returns `null` if there is no such artifact or version.
+   *
+   * The default throws [UnsupportedOperationException]; override it to support version metadata.
+   */
+  suspend fun getArtifactVersion(name: String, version: Int? = null): ArtifactVersion? =
+    throw UnsupportedOperationException("Artifact version metadata is not supported.")
 }

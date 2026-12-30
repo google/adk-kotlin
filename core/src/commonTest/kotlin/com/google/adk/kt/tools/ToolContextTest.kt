@@ -16,7 +16,9 @@
 
 package com.google.adk.kt.tools
 
+import com.google.adk.kt.agents.ReadonlyContext
 import com.google.adk.kt.annotations.ExperimentalAuthApi
+import com.google.adk.kt.artifacts.InMemoryArtifactService
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.auth.Secret
 import com.google.adk.kt.events.EventActions
@@ -201,6 +203,43 @@ class ToolContextTest {
     val part = context.loadArtifact("file1.txt")
     assertNull(part)
   }
+
+  @Test
+  fun getArtifactVersion_throughReadonlyToolContext_returnsTheVersionsMetadata() = runBlocking {
+    val context =
+      testToolContext(testInvocationContext(artifactService = InMemoryArtifactService()))
+    val first = context.saveArtifact("file1.txt", Part(text = "a"), mapOf("stage" to "draft"))
+    val latest = context.saveArtifact("file1.txt", Part(text = "b"), mapOf("stage" to "final"))
+    val readonlyContext: ReadonlyToolContext = context
+
+    val firstVersion = readonlyContext.getArtifactVersion("file1.txt", first)
+    val latestVersion = readonlyContext.getArtifactVersion("file1.txt")
+
+    assertEquals(first, firstVersion?.version)
+    assertEquals(mapOf("stage" to "draft"), firstVersion?.customMetadata)
+    assertEquals(latest, latestVersion?.version)
+    assertEquals(mapOf("stage" to "final"), latestVersion?.customMetadata)
+  }
+
+  @Test
+  fun getArtifactVersion_implementationWithoutOverride_throwsUnsupported() =
+    runBlocking<Unit> {
+      // Leaves getArtifactVersion out, as an implementation written before it existed would.
+      val readonlyContext =
+        object : ReadonlyToolContext {
+          override val context: ReadonlyContext = testToolContext()
+          override val functionCallId: String? = null
+          override val eventId: String? = null
+
+          override suspend fun listArtifacts(): List<String> = emptyList()
+
+          override suspend fun loadArtifact(name: String, version: Int?): Part? = null
+        }
+
+      assertFailsWith<UnsupportedOperationException> {
+        readonlyContext.getArtifactVersion("file1.txt")
+      }
+    }
 
   private companion object {
     val API_KEY_CONFIG = testApiKeyConfig(rawKey = "sk-123")
