@@ -258,10 +258,14 @@ internal class CascadeLiveConnection(
    */
   private var deferredKind = TurnKind.WAITABLE
 
-  /** What the turns queued since [inputReady] was last read are for, merged by precedence. */
-  private var queuedTurn = TurnKind.WAITABLE
+  /**
+   * What the turns queued since [runTurns] last took one are for, merged with
+   * [TurnKind.mergedWith]; null if none is queued, which also voids a signal already handed to
+   * [runTurns].
+   */
+  private var queuedTurn: TurnKind? = null
 
-  /** What the running turn is for. */
+  /** What the running turn is for, or the last one, since answers to its calls resume it. */
   private var runningTurn = TurnKind.OTHER
 
   /** Queued once a handover's spoken reply has ended; matched by identity. */
@@ -283,7 +287,10 @@ internal class CascadeLiveConnection(
       contents = history.withoutMedia().toMutableList()
       // A history ending with the user, past any silent answers to non-blocking calls, is answered.
       val last = contents.lastOrNull { it.scheduling() != FunctionResponseScheduling.SILENT }
-      if (last?.role == Role.USER) startReasoning()
+      if (last?.role == Role.USER) {
+        val unanswered = contents.takeLastWhile { it.role == Role.USER }
+        startReasoning(turnKind(unanswered.flatMap { it.parts }))
+      }
     }
 
   /**
@@ -353,7 +360,9 @@ internal class CascadeLiveConnection(
         awaitUtteranceEnd()
         true
       } ?: false
-    if (!finished && turn === speaking && state == TurnState.AGENT_SPEAKING) cutSpokenTurn()
+    if (!finished && turn === speaking && state == TurnState.AGENT_SPEAKING) {
+      val unused = cutSpokenTurn()
+    }
     respond(replyEndMarker)
   }
 
@@ -497,10 +506,10 @@ internal class CascadeLiveConnection(
       when (input.scheduling()) {
         FunctionResponseScheduling.SILENT -> {}
         FunctionResponseScheduling.INTERRUPT -> {
-          interruptForAnswer()
-          startReasoning()
+          val unheard = interruptForAnswer()
+          startReasoning(turnKind(input.parts, unheard))
         }
-        null -> startReasoning()
+        null -> startReasoning(turnKind(input.parts))
         else -> startReasoningAfterUtterance()
       }
       return
@@ -517,13 +526,15 @@ internal class CascadeLiveConnection(
     if (awaitedCalls.isNotEmpty()) return
     // One turn: the API rejects a call turn whose responses are split across turns.
     contents += Content(role = Role.USER, parts = dueAnswers.toList())
+    // The resumed turn also answers the earlier turn's input, so an answer there gets a new cap.
+    val kind = turnKind(dueAnswers + heldInput.flatMap { it.parts }, runningTurn)
     dueAnswers.clear()
     unawaitedCallIds.clear()
     contents += heldInput
     heldInput.clear()
     releaseHeldSpeech()
-    // The responses resume the turn that made the calls, so they do not wait for the user's speech.
-    startReasoning()
+    // The responses resume the turn that made the calls, so speech in progress does not defer it.
+    startReasoning(kind)
   }
 
   /**
@@ -545,7 +556,13 @@ internal class CascadeLiveConnection(
    * its [MAX_SPEECH_DEFERRAL] cap, and an answer joining one for other input adds the cap.
    */
   private fun deferTurn(kind: TurnKind = TurnKind.WAITABLE) {
-    if (handedOver || queuedTurn != TurnKind.WAITABLE) return
+    if (handedOver) return
+    val queued = queuedTurn
+    if (queued != null && queued != TurnKind.WAITABLE) {
+      // The queued turn answers this input too, so it keeps the input's cap if deferred.
+      queuedTurn = queued.mergedWith(kind)
+      return
+    }
     if (deferredTurn != null && (kind == TurnKind.OTHER || deferredKind != TurnKind.OTHER)) return
     deferredSince = now()
     deferredKind = if (kind == TurnKind.OTHER) TurnKind.OTHER else TurnKind.WAITABLE
@@ -630,31 +647,50 @@ internal class CascadeLiveConnection(
   }
 
   /**
+   * The kind of a turn that starts without waiting to answer [parts] and what an earlier turn for
+   * [unanswered] left. If either holds an answer that waits until idle, a deferral is capped.
+   */
+  private fun turnKind(parts: List<Part>, unanswered: TurnKind = TurnKind.OTHER): TurnKind {
+    val capped = unanswered != TurnKind.OTHER || parts.any { it.answersWhenIdle() }
+    return if (capped) TurnKind.MIXED else TurnKind.OTHER
+  }
+
+  /** Whether this part answers a call the model does not wait for, and waits until idle. */
+  private fun Part.answersWhenIdle(): Boolean {
+    val response = functionResponse ?: return false
+    return !answersSoon(response.name) &&
+      Content(parts = listOf(this)).scheduling() == FunctionResponseScheduling.WHEN_IDLE
+  }
+
+  /**
    * Interrupts the current turn when a response requests it: a spoken reply keeps only what the
    * user heard, as when the user starts speaking, and a turn still thinking ends unheard.
-   * Listen-only turns are never interrupted. A turn during a handover is not interrupted either,
-   * because no turn would follow it.
+   * Listen-only turns are never interrupted, nor are turns during a handover, which no turn would
+   * follow. Returns what a turn cut unheard was for, else [TurnKind.OTHER].
    */
-  private fun interruptForAnswer() {
-    if (tts == null || handedOver || state == TurnState.LISTENING) return
+  private fun interruptForAnswer(): TurnKind {
+    if (tts == null || handedOver || state == TurnState.LISTENING) return TurnKind.OTHER
     if (state == TurnState.AGENT_SPEAKING) {
-      cutSpokenTurn()
+      if (cutSpokenTurn()) return TurnKind.OTHER
     } else {
       turn?.cancel()
       state = TurnState.LISTENING
     }
+    return runningTurn
   }
 
   /**
    * Cuts off the speaking turn, keeping only what the user heard, or all its text so far without a
-   * TTS, then emits any speech held during it and reports `interrupted`.
+   * TTS, then emits any speech held during it and reports `interrupted`. Returns whether it kept
+   * any text.
    */
-  private fun cutSpokenTurn() {
+  private fun cutSpokenTurn(): Boolean {
     turn?.cancel()
     state = TurnState.LISTENING
-    val unused = recordSpoken(heardOnly = tts != null)
+    val heard = recordSpoken(heardOnly = tts != null)
     releaseHeldSpeech()
     respond(LlmResponse(interrupted = true))
+    return heard
   }
 
   /**
@@ -857,11 +893,15 @@ internal class CascadeLiveConnection(
 
   /**
    * Interrupts a turn in progress unless the agent is listen-only; a listen-only agent instead
-   * answers speech arriving during a turn afterward. While listening, speech onset only starts a
-   * new turn.
+   * answers speech arriving during a turn afterward. While listening, speech onset defers a queued
+   * turn that has not started, unless it holds an answer whose deferral already reached its cap.
    */
   private fun onSpeechStarted() {
-    if (tts == null || state == TurnState.LISTENING) return
+    if (tts == null) return
+    if (state == TurnState.LISTENING) {
+      if (queuedTurn != TurnKind.CAPPED) dropQueuedTurn()?.let { deferTurn(it) }
+      return
+    }
     turn?.cancel()
     // Record what the user heard before reporting the interrupt, which flushes the client's audio.
     val heard = recordSpoken(heardOnly = true)
@@ -879,21 +919,24 @@ internal class CascadeLiveConnection(
   // ---------------------------------------------------------------------------------------------
 
   /**
-   * Queues a model turn for [kind] of input, which replaces any deferred one. A [TurnKind.WAITABLE]
-   * turn is deferred instead if the user is speaking when it would start.
+   * Queues a model turn for [kind] of input, which replaces any deferred turn. If that turn held an
+   * answer, the queued one is capped too, but deferring it starts a new [MAX_SPEECH_DEFERRAL] wait.
+   * A [TurnKind.WAITABLE] turn is deferred instead if the user is speaking when it would start.
    */
-  private fun startReasoning(kind: TurnKind = TurnKind.OTHER) {
+  private fun startReasoning(kind: TurnKind) {
+    val merged = if (deferredTurn != null) kind.mergedWith(deferredKind) else kind
     cancelDeferredTurn()
     // After a handover, the next agent reads typed input and tool answers from the session.
     if (closed || handedOver) return
-    queuedTurn = maxOf(queuedTurn, kind)
+    queuedTurn = queuedTurn?.mergedWith(merged) ?: merged
     val unused = inputReady.trySend(Unit)
   }
 
   /** Drops a queued turn; returns what it was for, or null if none was queued. */
   private fun dropQueuedTurn(): TurnKind? {
-    val dropped = if (inputReady.tryReceive().isSuccess) queuedTurn else null
-    queuedTurn = TurnKind.WAITABLE
+    val unused = inputReady.tryReceive()
+    val dropped = queuedTurn
+    queuedTurn = null
     return dropped
   }
 
@@ -925,8 +968,9 @@ internal class CascadeLiveConnection(
     for (unused in inputReady) {
       // Do not leave the listening state for a turn signaled just before the handover answer.
       if (handedOver) break
-      val kind = queuedTurn
-      queuedTurn = TurnKind.WAITABLE
+      // Null if the turn was dropped after its signal reached this loop.
+      val kind = queuedTurn ?: continue
+      queuedTurn = null
       // The user may have started speaking after the answers queued this turn.
       if (waitsForSpeech(kind)) {
         deferTurn()
@@ -946,7 +990,7 @@ internal class CascadeLiveConnection(
    */
   private suspend fun runTurn() {
     // Speech since runTurns checked defers the turn too, unless queued input would start one.
-    if (waitsForSpeech(runningTurn) && queuedTurn == TurnKind.WAITABLE) {
+    if (waitsForSpeech(runningTurn) && (queuedTurn == null || queuedTurn == TurnKind.WAITABLE)) {
       state = TurnState.LISTENING
       deferTurn()
       return
@@ -1239,16 +1283,26 @@ internal class CascadeLiveConnection(
   }
 
   /**
-   * What a turn is for. Queued input merges with `maxOf`, so its turn starts unless all of it can
-   * wait; cut or absorbed input merges with `minOf`, so an answer among it keeps its cap.
+   * What a turn is for. Queued input merges with [mergedWith], so its turn starts unless all of it
+   * can wait; cut or absorbed input merges with `minOf`, so an answer among it keeps its cap.
    */
   private enum class TurnKind {
     /** Only answers that wait while the user is mid-utterance. */
     WAITABLE,
-    /** Such answers past the deferral cap, which start without waiting any longer. */
+    /** Such answers with other input, which start without waiting but keep the cap if deferred. */
+    MIXED,
+    /** Answers past the deferral cap, with any other input, which start without waiting again. */
     CAPPED,
     /** Other input, such as a user turn or an answer that interrupts. */
-    OTHER,
+    OTHER;
+
+    /** This kind and [other] queued for one turn, which keeps the cap of any answer among them. */
+    fun mergedWith(other: TurnKind): TurnKind =
+      when {
+        this == other -> this
+        this == CAPPED || other == CAPPED -> CAPPED
+        else -> MIXED
+      }
   }
 
   private sealed interface AudioItem {

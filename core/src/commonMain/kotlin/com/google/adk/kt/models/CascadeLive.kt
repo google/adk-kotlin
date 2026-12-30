@@ -32,11 +32,11 @@ import kotlinx.coroutines.flow.Flow
  * by [tts], if set; tools and instructions apply unchanged. A response to a non-blocking call
  * follows its [scheduling][com.google.adk.kt.types.FunctionResponse.scheduling]: a silent response
  * is only added to the conversation. With [tts] set, an interrupting response stops a reply in
- * progress, and a reply to any other response waits, for at most 15 seconds, until the user stops
- * speaking: their utterance or client activity ends, they send a typed turn, or, outside an
- * activity, 5 seconds pass without a new transcript. If the user starts speaking before hearing any
- * of a reply that answers only their own input or an interrupting response, that reply also waits,
- * with no 15-second limit.
+ * progress, and a reply to any other response waits, for at most 15 seconds each time, until the
+ * user stops speaking: their utterance or client activity ends, they send a typed turn, or, outside
+ * an activity, 5 seconds pass without a new transcript. If the user starts speaking before hearing
+ * any of a reply that answers only their own input or an interrupting response, that reply also
+ * waits, with no 15-second limit.
  *
  * @param model The text model that performs reasoning. Other input can follow a function call
  *   before its response, as when the user speaks while a long-running or non-blocking call runs.
