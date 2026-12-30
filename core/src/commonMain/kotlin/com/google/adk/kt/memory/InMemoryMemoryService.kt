@@ -28,8 +28,8 @@ private const val UNKNOWN_SESSION_ID = "__unknown_session_id__"
 /**
  * An in-memory memory service for prototyping purposes only.
  *
- * Returns up to ten memories sharing the most distinct words with the query. Thought parts are
- * excluded from matching and from the returned content.
+ * Returns up to ten memories sharing the most distinct words with the query, newest first when they
+ * tie. Thought parts are excluded from matching and from the returned content.
  */
 class InMemoryMemoryService : MemoryService {
 
@@ -100,9 +100,9 @@ class InMemoryMemoryService : MemoryService {
     val wordsInQuery = words(query).toSet()
     if (wordsInQuery.isEmpty()) return@withLock SearchMemoryResponse(memories = emptyList())
 
-    val matches = mutableListOf<Pair<Int, MemoryEntry>>()
+    val matches = mutableListOf<ScoredMemory>()
 
-    fun addMatch(content: Content, entry: (Content) -> MemoryEntry) {
+    fun addMatch(content: Content, timestampMillis: Long, entry: (Content) -> MemoryEntry) {
       val visibleWords =
         content.parts
           .asSequence()
@@ -113,12 +113,12 @@ class InMemoryMemoryService : MemoryService {
       val score = wordsInQuery.count { it in visibleWords }
       if (score > 0) {
         val visibleParts = content.parts.filterNot { it.thought == true }
-        matches.add(score to entry(content.copy(parts = visibleParts)))
+        matches.add(ScoredMemory(score, timestampMillis, entry(content.copy(parts = visibleParts))))
       }
     }
 
     for (event in userSessions.values.asSequence().flatten()) {
-      addMatch(event.content ?: continue) { visible ->
+      addMatch(event.content ?: continue, event.timestamp) { visible ->
         MemoryEntry(
           content = visible,
           author = event.author,
@@ -128,11 +128,16 @@ class InMemoryMemoryService : MemoryService {
     }
 
     for (memory in explicitMemoriesList) {
-      addMatch(memory.content) { visible -> memory.copy(content = visible) }
+      addMatch(memory.content, parseTimestampMillis(memory.timestamp)) { visible ->
+        memory.copy(content = visible)
+      }
     }
 
-    matches.sortByDescending { it.first }
-    SearchMemoryResponse(memories = matches.take(MAX_SEARCH_RESULTS).map { it.second })
+    // Best matches first and, on ties, the newest, so old memories cannot hide later ones.
+    matches.sortWith(
+      compareByDescending<ScoredMemory> { it.score }.thenByDescending { it.timestampMillis }
+    )
+    SearchMemoryResponse(memories = matches.take(MAX_SEARCH_RESULTS).map { it.memory })
   }
 
   private fun words(text: String): Sequence<String> =
@@ -140,6 +145,25 @@ class InMemoryMemoryService : MemoryService {
 
   private fun formatTimestamp(timestamp: Long): String =
     Instant.fromEpochMilliseconds(timestamp).toString()
+
+  /**
+   * Reads an explicit memory's timestamp, an ISO-8601 instant with an offset as [Instant.toString]
+   * writes it. A memory without one ties as the oldest.
+   */
+  private fun parseTimestampMillis(timestamp: String?): Long {
+    if (timestamp == null) return Long.MIN_VALUE
+    return try {
+      Instant.parse(timestamp).toEpochMilliseconds()
+    } catch (_: IllegalArgumentException) {
+      Long.MIN_VALUE
+    }
+  }
+
+  private data class ScoredMemory(
+    val score: Int,
+    val timestampMillis: Long,
+    val memory: MemoryEntry,
+  )
 
   private data class UserKey(val appName: String, val userId: String)
 
