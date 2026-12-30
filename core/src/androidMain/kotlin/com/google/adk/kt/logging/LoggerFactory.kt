@@ -26,6 +26,15 @@ private object AndroidLoggerFactory : LoggerFactory {
     object : SafeLogger() {
       override val name: String = kClass.simpleName ?: "Unknown"
 
+      override fun log(level: Level, cause: Throwable?, msg: () -> String) {
+        // Log.isLoggable throws IllegalArgumentException for tags > 23 chars on API <= 25;
+        // default minSdk is 26 (overridable via -PandroidMinSdk). Checked here rather than inside
+        // doLog to skip SafeLogger's wrapper lambda.
+        if (Log.isLoggable(name, level.toAndroidPriority())) {
+          super.log(level, cause, msg)
+        }
+      }
+
       override fun doLog(level: Level, cause: Throwable?, msg: () -> String) {
         when (level) {
           Level.TRACE -> Log.v(name, msg(), cause)
@@ -37,5 +46,14 @@ private object AndroidLoggerFactory : LoggerFactory {
       }
     }
 }
+
+private fun Level.toAndroidPriority(): Int =
+  when (this) {
+    Level.TRACE -> Log.VERBOSE
+    Level.DEBUG -> Log.DEBUG
+    Level.INFO -> Log.INFO
+    Level.WARN -> Log.WARN
+    Level.ERROR -> Log.ERROR
+  }
 
 internal actual fun getLoggerFactory(): LoggerFactory = AndroidLoggerFactory
