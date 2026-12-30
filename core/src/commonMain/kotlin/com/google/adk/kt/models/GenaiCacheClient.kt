@@ -20,6 +20,7 @@ import com.google.genai.kotlin.Caches
 import com.google.genai.kotlin.types.CreateCachedContentConfig
 import com.google.genai.kotlin.types.DeleteCachedContentConfig
 import com.google.genai.kotlin.types.HttpOptions
+import com.google.genai.kotlin.types.HttpRetryOptions
 import kotlin.time.Instant
 
 /**
@@ -36,6 +37,12 @@ internal class GenaiCacheClient(private val caches: Caches, private val apiVersi
   override suspend fun create(
     request: GeminiContextCacheManager.CacheCreateRequest
   ): GeminiContextCacheManager.CreatedCache {
+    // Cache creation is fail-open (the turn proceeds uncached on error/timeout), so make one
+    // attempt like Python's default client instead of inheriting ADK's 5-attempt retry policy.
+    val httpOptions =
+      (request.httpOptions?.toGenaiSdk().withApiVersion(apiVersion) ?: HttpOptions()).copy(
+        retryOptions = HttpRetryOptions(attempts = 1)
+      )
     val config =
       CreateCachedContentConfig(
         contents = request.contents?.map { it.toGenaiSdk() },
@@ -44,7 +51,7 @@ internal class GenaiCacheClient(private val caches: Caches, private val apiVersi
         toolConfig = request.toolConfig?.toGenaiSdk(),
         ttl = request.ttl,
         displayName = request.displayName,
-        httpOptions = request.httpOptions?.toGenaiSdk().withApiVersion(apiVersion),
+        httpOptions = httpOptions,
       )
     val cachedContent = caches.create(request.model, config)
     val name = checkNotNull(cachedContent.name) { "Created cache has no resource name." }
@@ -54,9 +61,16 @@ internal class GenaiCacheClient(private val caches: Caches, private val apiVersi
   }
 
   override suspend fun delete(name: String) {
-    val config = apiVersion?.let {
-      DeleteCachedContentConfig(httpOptions = HttpOptions(apiVersion = it))
-    }
+    // Deletion is best-effort (caches expire with their TTL), so make one attempt without
+    // overriding timeout (keeping any shorter caller Client timeout and sharing its HTTP pool).
+    val config =
+      DeleteCachedContentConfig(
+        httpOptions =
+          HttpOptions(
+            apiVersion = apiVersion,
+            retryOptions = HttpRetryOptions(attempts = 1),
+          )
+      )
     val unused = caches.delete(name, config)
   }
 }

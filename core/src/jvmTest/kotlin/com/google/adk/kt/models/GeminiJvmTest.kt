@@ -47,18 +47,21 @@ import com.google.genai.kotlin.ClientException
 import com.google.genai.kotlin.GenAiApiException
 import com.google.genai.kotlin.ServerException
 import com.google.genai.kotlin.types.HttpOptions
+import com.google.genai.kotlin.types.HttpRetryOptions
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Base64
 import java.util.Date
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertSame
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emptyFlow
@@ -66,6 +69,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
@@ -608,6 +612,56 @@ class GeminiJvmTest {
 
     assertThat(takeRequestPath()).isEqualTo("/v1beta/cachedContents/abc")
   }
+
+  @Test
+  fun genaiCacheClient_createAndDelete_makeOneAttemptAndPreserveClientTimeout(): Unit =
+    runBlocking {
+      val retryingClient =
+        Client(
+          apiKey = "fake-key",
+          httpOptions =
+            HttpOptions(
+              baseUrl = mockServer.url("/").toString(),
+              timeout = 150,
+              retryOptions = HttpRetryOptions(),
+            ),
+        )
+      retryingClient.use { client ->
+        val cacheClient = GenaiCacheClient(client.caches, apiVersion = null)
+        withTimeout(5.seconds) {
+          // Delete makes one attempt on 503 and does not overwrite the caller's 150ms timeout.
+          mockServer.enqueue(MockResponse(code = 503))
+          assertFailsWith<ServerException> { cacheClient.delete("cachedContents/abc") }
+          assertThat(mockServer.requestCount).isEqualTo(1)
+          val deleteReq = mockServer.takeRequest(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+          assertThat(deleteReq?.headers?.get("X-Server-Timeout")).isEqualTo("1")
+
+          // Create also makes one attempt on 503 (fail-open, matching Python's default client).
+          mockServer.enqueue(MockResponse(code = 503))
+          assertFailsWith<ServerException> {
+            cacheClient.create(
+              GeminiContextCacheManager.CacheCreateRequest(
+                model = "gemini-2.5-pro",
+                contents = null,
+                systemInstruction = null,
+                tools = null,
+                toolConfig = null,
+                ttl = 10.minutes,
+                displayName = "test",
+                httpOptions = null,
+              )
+            )
+          }
+          assertThat(mockServer.requestCount).isEqualTo(2)
+          mockServer.takeRequest(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+
+          // A hung delete respects the caller's shorter 150ms timeout rather than waiting 10s.
+          mockServer.enqueue(MockResponse.Builder().headersDelay(10, TimeUnit.SECONDS).build())
+          val timedOut = assertFailsWith<Exception> { cacheClient.delete("cachedContents/abc") }
+          assertThat(timedOut).isNotInstanceOf(CancellationException::class.java)
+        }
+      }
+    }
 
   @Test
   fun genaiCacheClient_createHttpOptionsVersion_winsOverApiVersion(): Unit = runBlocking {
