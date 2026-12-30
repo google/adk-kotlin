@@ -28,6 +28,8 @@ import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.models.FileUriPolicy
+import com.google.adk.kt.models.FileUriPolicy.DisallowedAction
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -412,7 +414,7 @@ class A2AAgentImplTest {
 
   @Test
   fun runAsync_aggregatesFiles() = runTest {
-    val agent = createTestAgent()
+    val agent = createTestAgent(fileUriPolicy = FileUriPolicy.allowStandardUris())
     mockStreamResponse(this) { consumer ->
       consumer.accept(createPartialEvent("Here is a file: ", true, false), agentCard)
       consumer.accept(
@@ -432,6 +434,173 @@ class A2AAgentImplTest {
       .isEqualTo("http://example.com/file.txt")
     assertThat(events[3].content?.parts?.firstOrNull()?.text).isEqualTo("Done")
   }
+
+  @Test
+  fun runAsync_disallowedFileUri_defaultPolicy_replacesWithPlaceholder() =
+    runBlocking<Unit> {
+      val agent =
+        createTestAgent() // Default policy admits only the session's own artifact:// refs.
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(
+          createPartialFileEvent("http://example.com/file.txt", "text/plain"),
+          agentCard,
+        )
+        consumer.accept(createFinalEvent("Done"), agentCard)
+      }
+
+      val events = agent.runAsync(invocationContext).toList()
+
+      val parts = events.flatMap { it.content?.parts.orEmpty() }
+      assertThat(parts.mapNotNull { it.fileData }).isEmpty()
+      assertThat(parts.mapNotNull { it.text }.filter { it.contains("not loaded") }).isNotEmpty()
+    }
+
+  @Test
+  fun runAsync_disallowedFileUri_rejectPolicy_sse_terminatesTurn() =
+    runBlocking<Unit> {
+      // Pins that REJECT ends an SSE turn on the disallowed event and drops trailing events.
+      val agent =
+        createTestAgent(fileUriPolicy = FileUriPolicy(onDisallowed = DisallowedAction.REJECT))
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(
+          createPartialFileEvent("http://example.com/file.txt", "text/plain"),
+          agentCard,
+        )
+        consumer.accept(createFinalEvent("Done"), agentCard)
+      }
+
+      val events = agent.runAsync(invocationContext).toList()
+
+      assertThat(capturedStreaming).isTrue()
+      assertThat(events).hasSize(1)
+      val errorEvent = events.single()
+      assertThat(errorEvent.errorMessage).contains("DisallowedFileUriException")
+      assertThat(errorEvent.content).isNull()
+      assertThat(events.flatMap { it.content?.parts.orEmpty() }.mapNotNull { it.text }).isEmpty()
+    }
+
+  @Test
+  fun runAsync_disallowedFileUri_rejectPolicy_nonStreaming_terminatesTurn() =
+    runBlocking<Unit> {
+      // Pins that REJECT ends a non-streaming turn on the disallowed event and drops trailing
+      // events.
+      val agent =
+        createTestAgent(fileUriPolicy = FileUriPolicy(onDisallowed = DisallowedAction.REJECT))
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(
+          createPartialFileEvent("http://example.com/file.txt", "text/plain"),
+          agentCard,
+        )
+        consumer.accept(createFinalEvent("Done"), agentCard)
+      }
+
+      val events = agent.runAsync(blockingContext()).toList()
+
+      assertThat(capturedStreaming).isFalse()
+      assertThat(events).hasSize(1)
+      val errorEvent = events.single()
+      assertThat(errorEvent.errorMessage).contains("DisallowedFileUriException")
+      assertThat(errorEvent.content).isNull()
+      assertThat(events.flatMap { it.content?.parts.orEmpty() }.mapNotNull { it.text }).isEmpty()
+    }
+
+  @Test
+  fun runAsync_disallowedFileUri_dropPolicy_removesPartWithoutPlaceholder() =
+    runBlocking<Unit> {
+      // Pins that DROP strips only the disallowed file part (no placeholder) while keeping the rest
+      // and NOT failing the turn, so a mutation to REJECT/error (which drops all parts) is caught.
+      val agent =
+        createTestAgent(fileUriPolicy = FileUriPolicy(onDisallowed = DisallowedAction.DROP))
+      val message =
+        Message.builder()
+          .role(Message.Role.ROLE_AGENT)
+          .parts(
+            listOf(
+              TextPart("keep me"),
+              FilePart(FileWithUri("text/plain", "file.txt", "http://example.com/file.txt")),
+            )
+          )
+          .build()
+      mockStreamResponse(this, endsStream = true) { consumer ->
+        consumer.accept(MessageEvent(message), agentCard)
+      }
+
+      val events = agent.runAsync(invocationContext).toList()
+
+      assertThat(events.mapNotNull { it.errorMessage }).isEmpty()
+      val parts = events.flatMap { it.content?.parts.orEmpty() }
+      assertThat(parts.mapNotNull { it.fileData }).isEmpty()
+      assertThat(parts.mapNotNull { it.text }).containsExactly("keep me")
+    }
+
+  @Test
+  fun runAsync_ownArtifactFileUri_admittedViaForSession() =
+    runBlocking<Unit> {
+      // Deny-all except the session's own artifacts; forSession binds the invocation's app/user/id
+      // (demo/user/session-1), so the remote's reference to this session's own artifact is
+      // admitted.
+      val agent =
+        createTestAgent(fileUriPolicy = FileUriPolicy(ownArtifactBuckets = setOf("mybucket")))
+      val uri = "gs://mybucket/demo/user/session-1/report.pdf/0"
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(createPartialFileEvent(uri, "application/pdf"), agentCard)
+        consumer.accept(createFinalEvent("Done"), agentCard)
+      }
+
+      val events = agent.runAsync(invocationContext).toList()
+
+      assertThat(events.flatMap { it.content?.parts.orEmpty() }.mapNotNull { it.fileData?.fileUri })
+        .contains(uri)
+    }
+
+  @Test
+  fun runAsync_otherSessionArtifactFileUri_notAdmitted() =
+    runBlocking<Unit> {
+      // The bound policy admits only THIS session's (session-1) own artifacts; another session's
+      // artifact reference is not admitted and becomes a placeholder.
+      val agent =
+        createTestAgent(fileUriPolicy = FileUriPolicy(ownArtifactBuckets = setOf("mybucket")))
+      val uri = "gs://mybucket/demo/user/session-9/report.pdf/0"
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(createPartialFileEvent(uri, "application/pdf"), agentCard)
+        consumer.accept(createFinalEvent("Done"), agentCard)
+      }
+
+      val events = agent.runAsync(invocationContext).toList()
+
+      val parts = events.flatMap { it.content?.parts.orEmpty() }
+      assertThat(parts.mapNotNull { it.fileData }).isEmpty()
+      assertThat(parts.mapNotNull { it.text }.filter { it.contains("not loaded") }).isNotEmpty()
+    }
+
+  @Test
+  fun runAsync_unkeyedSession_doesNotBindOwnArtifactPolicy() =
+    runBlocking<Unit> {
+      // Pins the key.id?.let { forSession(...) } ?: fileUriPolicy fallback against a key.id!! NPE.
+      val agent =
+        createTestAgent(fileUriPolicy = FileUriPolicy(ownArtifactBuckets = setOf("mybucket")))
+      val unkeyedSession =
+        Session(
+          key = SessionKey(appName = "demo", userId = "user", id = null),
+          events =
+            mutableListOf(
+              Event(invocationId = "invocation-0", author = "user", content = userMessage("hello"))
+            ),
+        )
+      val context = invocationContext.copy(session = unkeyedSession)
+      val uri = "gs://mybucket/demo/user/session-1/report.pdf/0"
+      mockStreamResponse(this) { consumer ->
+        consumer.accept(createPartialFileEvent(uri, "application/pdf"), agentCard)
+        consumer.accept(createFinalEvent("Done"), agentCard)
+      }
+
+      val events = agent.runAsync(context).toList()
+
+      assertThat(events.mapNotNull { it.errorMessage }).isEmpty()
+      val parts = events.flatMap { it.content?.parts.orEmpty() }
+      assertThat(parts.mapNotNull { it.fileData }).isEmpty()
+      assertThat(parts.mapNotNull { it.text }.filter { it.contains("not loaded") }).isNotEmpty()
+    }
 
   @Test
   fun runAsync_taskEventSnapshotResetsBuffer_emptyFinalEvent() = runTest {
@@ -1804,6 +1973,7 @@ class A2AAgentImplTest {
       capturedStreaming = streaming
       mockClient
     },
+    fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
   ): BaseRemoteA2AAgent {
     return A2AAgentImpl(
       name = "remote-agent",
@@ -1812,6 +1982,7 @@ class A2AAgentImplTest {
       transportSupportsStreaming = transportSupportsStreaming,
       beforeAgentCallbacks = beforeCallbacks,
       afterAgentCallbacks = afterCallbacks,
+      fileUriPolicy = fileUriPolicy,
     )
   }
 

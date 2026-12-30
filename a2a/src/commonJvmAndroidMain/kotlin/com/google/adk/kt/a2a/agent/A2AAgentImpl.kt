@@ -33,6 +33,7 @@ import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.models.FileUriPolicy
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BiConsumer
 import java.util.function.Consumer
@@ -74,6 +75,7 @@ internal class A2AAgentImpl(
   subAgents: List<BaseAgent> = emptyList(),
   beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  internal val fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
 ) :
   BaseRemoteA2AAgent(
     name = name,
@@ -124,6 +126,14 @@ internal class A2AAgentImpl(
         return@callbackFlow
       }
 
+    // Bind the policy to the invoking session once; the key is immutable, so every streamed chunk
+    // shares this binding (ADK Java binds it once per call too). An unkeyed session (null id)
+    // leaves
+    // it unbound, as ADK Java does.
+    val key = context.session.key
+    val boundPolicy =
+      key.id?.let { fileUriPolicy.forSession(key.appName, key.userId, it) } ?: fileUriPolicy
+
     // Suppress because processing is serialized via eventChannel, avoiding concurrent execution.
     @Suppress("UnsafeCoroutineCrossing")
     val processorJob = launch {
@@ -132,7 +142,7 @@ internal class A2AAgentImpl(
 
       try {
         for (responseEvent in eventChannel) {
-          val result = processClientEvent(responseEvent, context, a2aAggregator)
+          val result = processClientEvent(responseEvent, context, a2aAggregator, boundPolicy)
 
           result.taskId?.let { activeTaskId.set(it) }
           result.isTerminal?.let { isTaskTerminal.set(it) }
@@ -207,10 +217,11 @@ internal class A2AAgentImpl(
     responseEvent: ClientEvent,
     context: InvocationContext,
     a2aAggregator: A2AStreamingResponseAggregator,
+    policy: FileUriPolicy,
   ): EventProcessResult {
     val task = responseEvent.taskOrNull
     val events = mutableListOf<Event>()
-    val adkEvent = responseEvent.toAdkEvent(context)
+    val adkEvent = responseEvent.toAdkEvent(context, policy)
     if (adkEvent != null) {
       events.addAll(
         a2aAggregator.processEvent(

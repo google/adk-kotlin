@@ -24,6 +24,10 @@ import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.ids.Uuid
+import com.google.adk.kt.models.DisallowedFileUriException
+import com.google.adk.kt.models.FileUriPolicy
+import com.google.adk.kt.models.FileUriPolicy.DisallowedAction
+import com.google.adk.kt.models.FileUriPolicy.FileUriContext
 import com.google.adk.kt.serialization.adkJson
 import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.serialization.jsonElementToAny
@@ -146,12 +150,18 @@ private const val DATA_PART_MIME_TYPE = "text/plain"
 private const val DATA_PART_START_TAG = "<a2a_datapart_json>"
 private const val DATA_PART_END_TAG = "</a2a_datapart_json>"
 
-/** Converts a A2A [ClientEvent] to an ADK [Event]. */
-internal fun ClientEvent.toAdkEvent(invocationContext: InvocationContext): Event? {
+/**
+ * Converts an A2A [ClientEvent] to an ADK [Event], applying [policy] to the file URIs in its parts.
+ * A disallowed URI is replaced, dropped or rejected per the policy; see [FileUriPolicy].
+ */
+internal fun ClientEvent.toAdkEvent(
+  invocationContext: InvocationContext,
+  policy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
+): Event? {
   return when (this) {
-    is MessageEvent -> message.toAdkEvent(invocationContext)
-    is TaskEvent -> task.toAdkEvent(invocationContext)
-    is TaskUpdateEvent -> toAdkEvent(invocationContext)
+    is MessageEvent -> message.toAdkEvent(invocationContext, policy)
+    is TaskEvent -> task.toAdkEvent(invocationContext, policy)
+    is TaskUpdateEvent -> toAdkEvent(invocationContext, policy)
   }
 }
 
@@ -202,8 +212,11 @@ internal fun ClientEvent.isCompleted(): Boolean {
 }
 
 /** Converts an artifact to an ADK event, with null content if none of its parts converted. */
-internal fun Artifact.toAdkEvent(invocationContext: InvocationContext): Event {
-  val converted = parts().convertParts()
+internal fun Artifact.toAdkEvent(
+  invocationContext: InvocationContext,
+  policy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
+): Event {
+  val converted = parts().convertParts(policy)
   return remoteAgentEvent(invocationContext)
     .copy(
       content = converted.parts.ifEmpty { null }?.let { Content(role = Role.MODEL, parts = it) },
@@ -215,8 +228,11 @@ internal fun Artifact.toAdkEvent(invocationContext: InvocationContext): Event {
  * Converts an A2A message to an ADK event, or returns null if none of its parts converted and it
  * reports no error code.
  */
-internal fun Message.toAdkEvent(invocationContext: InvocationContext): Event? {
-  val adkParts = parts.toAdk()
+internal fun Message.toAdkEvent(
+  invocationContext: InvocationContext,
+  policy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
+): Event? {
+  val adkParts = parts.toAdk(policy)
   val errorCode = decodeErrorCode(metadata?.get(MetadataKeys.ERROR_CODE))
   if (adkParts.isEmpty() && errorCode == null) return null
   val event =
@@ -230,8 +246,12 @@ internal fun Message.toAdkEvent(invocationContext: InvocationContext): Event? {
  * parts converted. A pending task's parts become thoughts, and a task waiting on the user keeps the
  * ids of the remote's long-running calls, as [Task.toAdkEvent] does.
  */
-internal fun Message.toAdkEvent(invocationContext: InvocationContext, state: TaskState): Event? {
-  val converted = parts.convertParts()
+internal fun Message.toAdkEvent(
+  invocationContext: InvocationContext,
+  state: TaskState,
+  policy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
+): Event? {
+  val converted = parts.convertParts(policy)
   val adkParts =
     converted.parts.map { if (state in PENDING_STATES) it.copy(thought = true) else it }
   if (adkParts.isEmpty()) return null
@@ -244,19 +264,22 @@ internal fun Message.toAdkEvent(invocationContext: InvocationContext, state: Tas
 }
 
 /** Converts an A2A [Task] to an ADK [Event]. */
-internal fun Task.toAdkEvent(invocationContext: InvocationContext): Event {
+internal fun Task.toAdkEvent(
+  invocationContext: InvocationContext,
+  policy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
+): Event {
   val adkParts = mutableListOf<Part>()
   val longRunningToolIds = mutableSetOf<String>()
 
   for (artifact in artifacts.orEmpty()) {
-    val converted = artifact.parts().convertParts()
+    val converted = artifact.parts().convertParts(policy)
     longRunningToolIds.addAll(converted.longRunningToolIds)
     adkParts.addAll(converted.parts)
   }
 
   var errorMessage: String? = null
   status.message()?.let { msg ->
-    val converted = msg.parts.convertParts()
+    val converted = msg.parts.convertParts(policy)
     val msgParts = converted.parts
     longRunningToolIds.addAll(converted.longRunningToolIds)
     if (
@@ -301,7 +324,9 @@ internal fun Task.toAdkEvent(invocationContext: InvocationContext): Event {
   return event.updateEventMetadata(mergedMetadata, id, contextId, metadataParser)
 }
 
-/** Converts an A2A Part to an ADK Part. */
+/**
+ * Converts an A2A Part to an ADK Part, without applying any file URI policy; see [toAdkChecked].
+ */
 internal fun A2APart<*>.toAdk(): Part {
   return when (this) {
     is TextPart -> Part(text = text, thought = metadata?.get(MetadataKeys.THOUGHT) as? Boolean)
@@ -332,8 +357,109 @@ internal fun A2APart<*>.toAdk(): Part {
   }
 }
 
+/**
+ * Converts [this] to an ADK part, applying [policy] to a file URI a remote agent chose. A model
+ * backend fetches a file URI with the agent's own credentials, so a disallowed URI becomes a text
+ * placeholder ([DisallowedAction.PLACEHOLDER]), is dropped ([DisallowedAction.DROP], null here), or
+ * throws [DisallowedFileUriException] ([DisallowedAction.REJECT]). Any other part converts as
+ * [toAdk] does.
+ */
+private fun A2APart<*>.toAdkChecked(policy: FileUriPolicy): Part? {
+  if (this is FilePart) {
+    val fileContent = file
+    if (fileContent is FileWithUri) {
+      // The SDK is @NullMarked but builds these from untrusted input, so treat them as nullable.
+      val uri: String? = fileContent.uri()
+      val sdkName: String? = fileContent.name()
+      val name = sdkName?.ifEmpty { null }
+      val mimeType: String? = fileContent.mimeType()
+      if (uri == null || !policy.isAllowed(FileUriContext.of(uri, mimeType, name))) {
+        return disallowedFilePart(uri, name, mimeType, policy.onDisallowed, metadata.orEmpty())
+      }
+    }
+  }
+  val part = toAdk()
+  // A `function_response` DataPart can smuggle file URIs in its nested parts, so check those too.
+  val functionResponse = part.functionResponse
+  return if (functionResponse != null) {
+    part.copy(functionResponse = functionResponse.withPolicyCheckedFileParts(policy))
+  } else {
+    part
+  }
+}
+
+/**
+ * Returns this function response with each nested file-data part whose URI [policy] does not admit
+ * removed (PLACEHOLDER and DROP alike: a function-response part carries no text, so there is no
+ * placeholder for it) or rejected (REJECT throws). Mirrors ADK Python's
+ * `_filter_function_response_parts`.
+ */
+private fun FunctionResponse.withPolicyCheckedFileParts(policy: FileUriPolicy): FunctionResponse {
+  if (parts.isEmpty()) return this
+  val kept = parts.filter { responsePart ->
+    val fileData = responsePart.fileData ?: return@filter true
+    val uri = fileData.fileUri ?: return@filter true
+    if (policy.isAllowed(FileUriContext.of(uri, fileData.mimeType, fileData.displayName))) {
+      return@filter true
+    }
+    logDisallowedFileUri(uri, policy.onDisallowed)
+    if (policy.onDisallowed == DisallowedAction.REJECT) throw DisallowedFileUriException()
+    false
+  }
+  return if (kept.size == parts.size) this else copy(parts = kept)
+}
+
+/**
+ * Returns the ADK part that stands for an A2A file URI the policy does not admit, per [action]: a
+ * text placeholder preserving [metadata] (PLACEHOLDER), nothing (DROP, null), or throws
+ * [DisallowedFileUriException] (REJECT). The URI is logged only by scheme, never echoed.
+ */
+private fun disallowedFilePart(
+  uri: String?,
+  name: String?,
+  mimeType: String?,
+  action: DisallowedAction,
+  metadata: Map<String, Any?>,
+): Part? {
+  logDisallowedFileUri(uri, action)
+  return when (action) {
+    DisallowedAction.PLACEHOLDER ->
+      Part(
+        text = FileUriPolicy.placeholderText(FILE_URI_PLACEHOLDER_LABEL, name, mimeType),
+        partMetadata = metadata.ifEmpty { null },
+      )
+    DisallowedAction.DROP -> null
+    DisallowedAction.REJECT -> throw DisallowedFileUriException()
+  }
+}
+
+/** Logs a disallowed A2A file URI by scheme only, never echoing the URI itself. */
+private fun logDisallowedFileUri(uri: String?, action: DisallowedAction) {
+  logger.warn(
+    "A2A file URI not allowed by the file URI policy (scheme: {}); action: {}",
+    FileUriPolicy.loggableScheme(uri),
+    action,
+  )
+}
+
+// The label [disallowedFilePart] gives a PLACEHOLDER, and the source of
+// [FILE_URI_PLACEHOLDER_PREFIX], so the two cannot drift apart. [FileUriPolicy.placeholderText]
+// formats it as "[<label> not loaded: ...".
+private const val FILE_URI_PLACEHOLDER_LABEL = "A2A file reference"
+private const val FILE_URI_PLACEHOLDER_PREFIX = "[$FILE_URI_PLACEHOLDER_LABEL not loaded:"
+
+/**
+ * Whether [part] is a file-URI placeholder this converter wrote for a disallowed file (see
+ * [disallowedFilePart]). Such a part is not a real user-input prompt, so [userInputPrompt] skips
+ * it. Mirrors ADK Python's `is_file_uri_placeholder`.
+ */
+private fun isFileUriPlaceholder(part: Part): Boolean =
+  part.text?.startsWith(FILE_URI_PLACEHOLDER_PREFIX) == true
+
 /** Converts a list of A2A Parts to a list of ADK Parts, skipping any that cannot be converted. */
-internal fun List<A2APart<*>>.toAdk(): List<Part> = convertParts().parts
+internal fun List<A2APart<*>>.toAdk(
+  policy: FileUriPolicy = FileUriPolicy.defaultPolicy()
+): List<Part> = convertParts(policy).parts
 
 /** ADK parts converted from A2A parts, and the ids of the long-running calls among them. */
 private data class ConvertedParts(val parts: List<Part>, val longRunningToolIds: Set<String>)
@@ -342,13 +468,19 @@ private data class ConvertedParts(val parts: List<Part>, val longRunningToolIds:
  * Converts peer-supplied parts, skipping any part that cannot be converted so that one malformed
  * part does not fail the whole event.
  */
-private fun List<A2APart<*>>.convertParts(): ConvertedParts {
+private fun List<A2APart<*>>.convertParts(policy: FileUriPolicy): ConvertedParts {
   val parts = mutableListOf<Part>()
   val longRunningToolIds = mutableSetOf<String>()
   for (a2aPart in this) {
     val part =
       try {
-        a2aPart.toAdk()
+        a2aPart.toAdkChecked(policy)
+      } catch (e: DisallowedFileUriException) {
+        // A REJECT policy fails the whole event rather than silently dropping the part. This
+        // mirrors
+        // ADK Java (ResponseConverter.convertParts) and deliberately differs from ADK Python, which
+        // swallows this on the client path and so treats REJECT like DROP there.
+        throw e
       } catch (e: Exception) {
         // The exception message can quote the peer's bytes, so log only the types.
         logger.warn(
@@ -356,7 +488,7 @@ private fun List<A2APart<*>>.convertParts(): ConvertedParts {
             "${a2aPart::class.simpleName} (${e::class.simpleName})"
         )
         continue
-      }
+      } ?: continue // The policy dropped a disallowed file part (DisallowedAction.DROP).
     parts += part
     if (a2aPart is DataPart && a2aPart.metadata?.get(MetadataKeys.IS_LONG_RUNNING) == true) {
       part.functionCall?.id?.let { longRunningToolIds += it }
@@ -365,7 +497,7 @@ private fun List<A2APart<*>>.convertParts(): ConvertedParts {
   return ConvertedParts(parts, longRunningToolIds)
 }
 
-private fun TaskUpdateEvent.toAdkEvent(context: InvocationContext): Event? {
+private fun TaskUpdateEvent.toAdkEvent(context: InvocationContext, policy: FileUriPolicy): Event? {
   return when (val update = updateEvent) {
     is TaskArtifactUpdateEvent -> {
       val isAppend = update.append == true
@@ -377,7 +509,7 @@ private fun TaskUpdateEvent.toAdkEvent(context: InvocationContext): Event? {
 
       val metadata =
         mergeMetadata(inner = update.artifact.metadata.orEmpty(), outer = update.metadata.orEmpty())
-      val eventPart = update.artifact.toAdkEvent(context)
+      val eventPart = update.artifact.toAdkEvent(context, policy)
       val hasContent = eventPart.content != null
       // With no convertible part, still emit the artifact's error code, as ADK Python does.
       if (!hasContent && !update.artifact.metadata.hasErrorCode()) return null
@@ -403,7 +535,7 @@ private fun TaskUpdateEvent.toAdkEvent(context: InvocationContext): Event? {
               .copy(errorMessage = msg.parts.filterIsInstance<TextPart>().firstOrNull()?.text)
           } else {
             // With no convertible part, still emit the message's error code, as ADK Python does.
-            msg.toAdkEvent(context, taskState)
+            msg.toAdkEvent(context, taskState, policy)
               ?: remoteAgentEvent(context).takeIf { msg.metadata.hasErrorCode() }
           }
         }
@@ -810,7 +942,8 @@ private enum class UserInputCall(val callName: String, val argsKey: String) {
 
 /** Returns the prompt this part carries: its text, or the data of a DataPart carried as JSON. */
 private fun Part.userInputPrompt(): Any? {
-  if (!text.isNullOrEmpty()) return text
+  // A file-URI placeholder is not a real prompt; skip it, as ADK Python does.
+  if (!text.isNullOrEmpty()) return if (isFileUriPlaceholder(this)) null else text
   // On A2A 1.x the JSON is the DataPart's data itself, not the A2A 0.3 part whose `data` entry ADK
   // Python reads, so all of it is the prompt.
   val json = inlineData?.taggedJsonOrNull("Ignoring inline JSON that does not parse as a prompt")
