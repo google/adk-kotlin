@@ -671,9 +671,11 @@ open class Context(
 
   /**
    * Every [LiveRequest] the live run takes off its queue, caller input and tool answers alike,
-   * including this tool's own, from when this flow is collected. Each collection gets its own
+   * including this tool's own, from when this flow is collected. The stream's first collection also
+   * gets what the run took since the tool returned the stream, its own pending answer included,
+   * unless that was over 1000 requests or 1 MiB of media and text. Each collection gets its own
    * buffered copy, which ends when the queue closes, the run ends, or this call's stream ends or is
-   * stopped. It is empty unless collected while the [Flow] a streaming tool returns in a live run
+   * stopped; it is empty unless collected while the [Flow] a streaming tool returns in a live run
    * is running, so callbacks and workflow nodes always see it empty.
    */
   val liveRequests: Flow<LiveRequest>

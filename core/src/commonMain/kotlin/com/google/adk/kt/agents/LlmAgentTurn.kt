@@ -4070,8 +4070,9 @@ private suspend fun LiveConnection.sendAgain(input: LiveInput) =
     is RealtimeInput -> sendRealtime(input)
   }
 
-/** Roughly how much memory keeping this input for a replay holds: its media, text and answers. */
-private fun LiveInput.replayBytes(): Long =
+/** Roughly how much memory keeping this input holds: its media, text and answers. */
+@JvmSynthetic
+internal fun LiveInput.replayBytes(): Long =
   when (this) {
     is RealtimeInput.Audio -> blob.data?.size?.toLong() ?: 0
     is RealtimeInput.Video -> blob.data?.size?.toLong() ?: 0

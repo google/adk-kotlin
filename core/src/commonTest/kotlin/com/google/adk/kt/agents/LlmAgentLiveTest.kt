@@ -70,13 +70,17 @@ import kotlin.test.Test
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -2162,5 +2166,51 @@ class LlmAgentLiveTest {
         runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))?.state?.get("a_done")
       )
       .isEqualTo(true)
+  }
+
+  @Test
+  fun runLive_callerSendsOnAStreamsPendingAnswer_theStreamHearsIt() {
+    runBlocking {
+      val heard = CompletableDeferred<String>()
+      val listener =
+        DeclaredTool("listener", isStreaming = true) { context ->
+          flow<String> {
+            val text =
+              context.liveRequests
+                .mapNotNull { request ->
+                  (request.input as? ContentInput)?.content?.parts?.firstNotNullOfOrNull { it.text }
+                }
+                .first()
+            heard.complete(text)
+          }
+        }
+      val model =
+        DummyLiveModel(
+          listOf(
+            Respond(modelFunctionCallResponse("listener", id = "c1")),
+            AwaitSent("the pending answer", answers("c1", pendingAnswer)),
+          )
+        )
+      val queue = LiveRequestQueue()
+
+      val run = launch {
+        agentRunner(model, listener).runLive("u", "s", queue, null).collect { event ->
+          // Sent before the run queues the pending answer and starts the stream.
+          if (event.functionResponses().any { it.id == "c1" }) {
+            queue.sendContent(userMessage("hello"))
+          }
+        }
+      }
+      val heardText =
+        try {
+          withTimeoutOrNull(5000.milliseconds) { heard.await() }
+        } finally {
+          queue.close()
+          withContext(NonCancellable) { run.join() }
+        }
+
+      model.connections.single().assertAllWaitsMet()
+      assertThat(heardText).isEqualTo("hello")
+    }
   }
 }

@@ -18,10 +18,12 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.RealtimeInput
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyModel
 import com.google.adk.kt.testing.DummyTool
+import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Blob
@@ -57,9 +59,12 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -191,6 +196,197 @@ class LiveStreamingToolsTest {
       .isFalse()
     // Answered as pending by `run`, so `close` still returns a final answer though it never ran.
     assertThat(closed.flatMap { it.parts }.map { it.functionResponse?.id }).containsExactly("c1")
+  }
+
+  private val early = LiveRequest(ContentInput(userMessage("early")))
+  private val late = LiveRequest(ContentInput(userMessage("late")))
+
+  @Test
+  fun liveRequests_inputTakenBeforeTheStreamReads_reachesOnlyItsFirstCollection(): Unit =
+    runBlocking {
+      val tools = toolsFor()
+      val firstHeard = CompletableDeferred<LiveRequest>()
+      val secondReading = CompletableDeferred<Unit>()
+      val secondHeard = CompletableDeferred<LiveRequest>()
+      // Sends a value first, so reading is not the stream's first step.
+      val tool =
+        DummyTool(name = "monitor") { context, _ ->
+          flow {
+            emit("ready")
+            firstHeard.complete(context.liveRequests.first())
+            val second = context.liveRequests.onStart { secondReading.complete(Unit) }.first()
+            secondHeard.complete(second)
+          }
+        }
+
+      val heard =
+        try {
+          val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
+          tools.copyInput(early)
+          tools.onAnswersQueued(answerTo("c1"))
+          withTimeout(5.seconds) { secondReading.await() }
+          tools.copyInput(late)
+          withTimeoutOrNull(5.seconds) { listOf(firstHeard.await(), secondHeard.await()) }
+        } finally {
+          withContext(NonCancellable) { tools.close() }
+        }
+
+      assertThat(heard).containsExactly(early, late).inOrder()
+    }
+
+  @Test
+  fun liveRequests_inputClosedBeforeTheStreamReads_deliversWhatWasTakenThenEnds(): Unit =
+    runBlocking {
+      val tools = toolsFor()
+      val heard = CompletableDeferred<List<LiveRequest>>()
+      val tool =
+        DummyTool(name = "monitor") { context, _ ->
+          flow<String> { heard.complete(context.liveRequests.toList()) }
+        }
+
+      val all =
+        try {
+          val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
+          tools.copyInput(early)
+          tools.closeInput()
+          tools.onAnswersQueued(answerTo("c1"))
+          withTimeoutOrNull(5.seconds) { heard.await() }
+        } finally {
+          withContext(NonCancellable) { tools.close() }
+        }
+
+      assertThat(all).containsExactly(early)
+    }
+
+  /** [count] distinct caller messages, named [prefix] and an index. */
+  private fun requests(prefix: String, count: Int) =
+    List(count) { LiveRequest(ContentInput(userMessage("$prefix $it"))) }
+
+  @Test
+  fun liveRequests_heldUpToTheLimit_firstCollectionHearsItAndAllLaterInput(): Unit = runBlocking {
+    val tools = toolsFor()
+    val limit = LiveStreamingTools.HELD_INPUT_LIMIT
+    val read = CompletableDeferred<Unit>()
+    val reading = CompletableDeferred<Unit>()
+    val heard = CompletableDeferred<List<LiveRequest>>()
+    val tool =
+      DummyTool(name = "monitor") { context, _ ->
+        flow<String> {
+          read.await()
+          val all = context.liveRequests.onStart { reading.complete(Unit) }.take(2 * limit).toList()
+          heard.complete(all)
+        }
+      }
+    val held = requests("held", limit)
+    // Past the limit too, which only the first collection lifts.
+    val later = requests("later", limit)
+
+    val all =
+      try {
+        val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
+        held.forEach(tools::copyInput)
+        tools.onAnswersQueued(answerTo("c1"))
+        read.complete(Unit)
+        withTimeout(5.seconds) { reading.await() }
+        later.forEach(tools::copyInput)
+        withTimeoutOrNull(5.seconds) { heard.await() }
+      } finally {
+        withContext(NonCancellable) { tools.close() }
+      }
+
+    assertThat(all).containsExactlyElementsIn(held + later).inOrder()
+  }
+
+  /** What a stream's first read hears when the run takes `early`, then runs [fill], then `late`. */
+  private fun firstHeardAfter(fill: LiveStreamingTools.() -> Unit): LiveRequest? = runBlocking {
+    val tools = toolsFor()
+    val read = CompletableDeferred<Unit>()
+    val reading = CompletableDeferred<Unit>()
+    val heard = CompletableDeferred<LiveRequest>()
+    val tool =
+      DummyTool(name = "monitor") { context, _ ->
+        flow<String> {
+          read.await()
+          heard.complete(context.liveRequests.onStart { reading.complete(Unit) }.first())
+        }
+      }
+    try {
+      val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
+      tools.copyInput(early)
+      tools.fill()
+      tools.onAnswersQueued(answerTo("c1"))
+      read.complete(Unit)
+      withTimeout(5.seconds) { reading.await() }
+      tools.copyInput(late)
+      withTimeoutOrNull(5.seconds) { heard.await() }
+    } finally {
+      withContext(NonCancellable) { tools.close() }
+    }
+  }
+
+  @Test
+  fun liveRequests_moreRequestsThanTheHoldKeeps_firstReadHearsOnlyInputFromThen() {
+    val first = firstHeardAfter {
+      requests("filler", LiveStreamingTools.HELD_INPUT_LIMIT).forEach(::copyInput)
+    }
+
+    assertThat(first).isSameInstanceAs(late)
+  }
+
+  @Test
+  fun liveRequests_moreBytesThanTheHoldKeeps_firstReadHearsOnlyInputFromThen() {
+    val audio =
+      Blob(mimeType = "audio/pcm", data = ByteArray(LiveStreamingTools.HELD_INPUT_BYTES.toInt()))
+
+    val first = firstHeardAfter { copyInput(LiveRequest(RealtimeInput.Audio(audio))) }
+
+    assertThat(first).isSameInstanceAs(late)
+  }
+
+  @Test
+  fun liveRequests_moreAnswerMediaThanTheHoldKeeps_firstReadHearsOnlyInputFromThen() {
+    val image =
+      FunctionResponseBlob(
+        mimeType = "image/png",
+        data = ByteArray(LiveStreamingTools.HELD_INPUT_BYTES.toInt()),
+      )
+    val answer =
+      FunctionResponse(name = "render", id = "r1", parts = listOf(FunctionResponsePart(image)))
+
+    val first = firstHeardAfter {
+      copyInput(
+        LiveRequest(ContentInput(Content(Role.USER, listOf(Part(functionResponse = answer)))))
+      )
+    }
+
+    assertThat(first).isSameInstanceAs(late)
+  }
+
+  @Test
+  fun liveRequests_streamSendsAnEventBeforeItReads_stillHearsEarlierInput(): Unit = runBlocking {
+    val tools = toolsFor()
+    val heard = CompletableDeferred<LiveRequest>()
+    val listening = Event(content = Content(Role.MODEL, listOf(Part(text = "Listening..."))))
+    val tool =
+      DummyTool(name = "monitor") { context, _ ->
+        flow {
+          emit(listening)
+          heard.complete(context.liveRequests.first())
+        }
+      }
+
+    val first =
+      try {
+        val unused = tools.run(tool, streamingToolContext("c1"), emptyMap())
+        tools.copyInput(early)
+        tools.onAnswersQueued(answerTo("c1"))
+        withTimeout(5.seconds) { tools.nextEvent() }.handled.complete(Unit)
+        withTimeoutOrNull(5.seconds) { heard.await() }
+      } finally {
+        withContext(NonCancellable) { tools.close() }
+      }
+
+    assertThat(first).isSameInstanceAs(early)
   }
 
   @Test

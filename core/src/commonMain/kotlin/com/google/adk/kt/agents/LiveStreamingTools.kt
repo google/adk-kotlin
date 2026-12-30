@@ -21,6 +21,7 @@ package com.google.adk.kt.agents
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.LiveInput
 import com.google.adk.kt.processors.OUT_OF_TURN_ANSWER_KEY
 import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
@@ -33,6 +34,8 @@ import com.google.adk.kt.workflow.InNodeRun
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.adk.kt.workflow.RequestInput
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
@@ -259,29 +262,80 @@ internal class LiveStreamingTools(
    */
   private class InputCollector(val owner: Context, val channel: Channel<LiveRequest>)
 
-  /** The open collections of the run's input, and whether that input has closed. */
-  private class InputState(val collectors: List<InputCollector>, val closed: Boolean)
+  /** A stream's input since its tool returned it, with how much it has taken since. */
+  private class HeldInput(val collector: InputCollector) {
+    val requests = AtomicInt(0)
+    val bytes = AtomicLong(0)
+  }
+
+  /**
+   * The open collections of the run's input, whether that input has closed, and the input held for
+   * each stream until its first collection, its end, or it outgrows the hold limits. One state, so
+   * every request copied to a held channel is also counted.
+   */
+  private class InputState(
+    val collectors: List<InputCollector>,
+    val closed: Boolean,
+    val held: Map<Context, HeldInput> = emptyMap(),
+  )
 
   private val inputState = AtomicReference(InputState(emptyList(), closed = false))
 
   /**
    * The run's input from when this flow is collected until the queue closes, the run ends or
-   * [owner]'s stream ends. Each collection gets its own channel, dropped when the collection stops.
+   * [owner]'s stream ends. The stream's first collection also gets what was taken since its tool
+   * returned it, unless that passed [HELD_INPUT_LIMIT] requests or [HELD_INPUT_BYTES] bytes. Each
+   * collection gets its own channel.
    */
   fun requests(owner: Context): Flow<LiveRequest> = flow {
-    val collector = InputCollector(owner, Channel(Channel.UNLIMITED))
-    while (true) {
-      val current = inputState.load()
-      if (current.closed) return@flow
-      val next = InputState(current.collectors + collector, closed = false)
-      if (inputState.compareAndSet(current, next)) break
-    }
+    val collector = takeHeldInput(owner) ?: addCollector(owner) ?: return@flow
     try {
       // If the owner's stream ended before this registered, closeInputOf has already run.
       if (owner.liveInputSource !== this@LiveStreamingTools) return@flow
       emitAll(collector.channel)
     } finally {
-      inputState.mutate { current -> InputState(current.collectors - collector, current.closed) }
+      inputState.mutate { current ->
+        InputState(current.collectors - collector, current.closed, current.held)
+      }
+    }
+  }
+
+  /**
+   * Starts a copy of the run's input for [owner], held for its stream's first collection if [hold],
+   * or returns null if that input has closed.
+   */
+  private fun addCollector(owner: Context, hold: Boolean = false): InputCollector? {
+    val collector = InputCollector(owner, Channel(Channel.UNLIMITED))
+    val heldInput = if (hold) HeldInput(collector) else null
+    while (true) {
+      val current = inputState.load()
+      if (current.closed) return null
+      val held = if (heldInput == null) current.held else current.held + (owner to heldInput)
+      val next = InputState(current.collectors + collector, closed = false, held)
+      if (inputState.compareAndSet(current, next)) return collector
+    }
+  }
+
+  private fun takeHeldInput(owner: Context): InputCollector? {
+    while (true) {
+      val current = inputState.load()
+      val held = current.held[owner] ?: return null
+      val next = InputState(current.collectors, current.closed, current.held - owner)
+      if (inputState.compareAndSet(current, next)) return held.collector
+    }
+  }
+
+  /** Drops the input held for [owner]'s stream, which no collection took. */
+  private fun dropHeldInput(owner: Context) {
+    while (true) {
+      val current = inputState.load()
+      val held = current.held[owner] ?: return
+      val next =
+        InputState(current.collectors - held.collector, current.closed, current.held - owner)
+      if (inputState.compareAndSet(current, next)) {
+        held.collector.channel.close()
+        return
+      }
     }
   }
 
@@ -291,18 +345,39 @@ internal class LiveStreamingTools(
    * writing it.
    */
   fun copyInput(request: LiveRequest) {
+    val state = inputState.load()
     // A copy to a collection that has stopped is dropped.
-    for (collector in inputState.load().collectors) {
+    for (collector in state.collectors) {
       val unused = collector.channel.trySend(request)
+    }
+    if (state.held.isEmpty()) return
+    // Bounds what a stream that never reads keeps.
+    val size = request.input?.let { it.replayBytes() + it.answerMediaBytes() } ?: 0L
+    for ((owner, held) in state.held) {
+      val over =
+        held.requests.addAndFetch(1) > HELD_INPUT_LIMIT ||
+          held.bytes.addAndFetch(size) > HELD_INPUT_BYTES
+      if (over) dropHeldInput(owner)
     }
   }
 
   /** Completes every collection of the run's input: the caller hung up, or the run is over. */
   fun closeInput() {
-    for (collector in inputState.exchange(InputState(emptyList(), closed = true)).collectors) {
-      collector.channel.close()
+    while (true) {
+      val current = inputState.load()
+      // Held input stays takeable, so a stream's first collection still gets it before ending.
+      if (inputState.compareAndSet(current, InputState(emptyList(), closed = true, current.held))) {
+        for (collector in current.collectors) collector.channel.close()
+        return
+      }
     }
   }
+
+  /** The bytes of media in this input's tool answers, which [replayBytes] leaves out. */
+  private fun LiveInput.answerMediaBytes(): Long =
+    (this as? ContentInput)?.content?.parts.orEmpty().sumOf { part ->
+      part.functionResponse?.parts.orEmpty().sumOf { it.inlineData?.data?.size?.toLong() ?: 0L }
+    }
 
   /** Completes every collection of the run's input made through [owner], whose stream ended. */
   private fun closeInputOf(owner: Context) {
@@ -734,6 +809,8 @@ internal class LiveStreamingTools(
     val job = scope.launch(start = CoroutineStart.LAZY) { relay(tool, callId, context, stream) }
     // A copy, so a caller changing its map cannot change what later calls are compared with.
     val call = StreamingCall(tool, callId, args.toMap(), job, beforeHandover = !handingOver())
+    // Held before the call is listed or can end, so whatever starts or ends it finds the hold.
+    val unused = addCollector(context, hold = true)
     val stale: List<StreamingCall>
     while (true) {
       val calls = active.load()
@@ -742,6 +819,7 @@ internal class LiveStreamingTools(
       if (original != null) {
         original.repeatIds.mutate { ids -> ids + callId }
         call.job.cancel()
+        dropHeldInput(context)
         return false
       }
       // An id answered twice streams once, from the newer call; a background call is not replaced.
@@ -752,6 +830,7 @@ internal class LiveStreamingTools(
       }
     }
     call.job.invokeOnCompletion {
+      dropHeldInput(context)
       finished.mutate { ids -> ids + call.callId }
       active.mutate { calls -> calls - call }
     }
@@ -990,6 +1069,15 @@ internal class LiveStreamingTools(
   companion object {
     private val logger = LoggerFactory.getLogger(LiveStreamingTools::class)
     private val STOP_TIMEOUT = 1.seconds
+
+    /**
+     * How many requests a call holds for its stream's first read before it drops them all: about 20
+     * seconds of realtime audio sent in 20 ms chunks.
+     */
+    internal const val HELD_INPUT_LIMIT = 1000
+
+    /** How many media and text bytes a call holds that way, about 30 seconds of 16 kHz audio. */
+    internal const val HELD_INPUT_BYTES = 1024L * 1024
     private const val STATUS_KEY = "status"
 
     /**
