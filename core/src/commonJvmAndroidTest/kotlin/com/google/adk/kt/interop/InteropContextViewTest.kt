@@ -19,6 +19,8 @@
 package com.google.adk.kt.interop
 
 import com.google.adk.kt.agents.Context
+import com.google.adk.kt.agents.LiveRequestQueue
+import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.ExperimentalAuthApi
@@ -28,17 +30,29 @@ import com.google.adk.kt.auth.AuthConfig
 import com.google.adk.kt.auth.AuthCredential
 import com.google.adk.kt.auth.AuthScheme
 import com.google.adk.kt.auth.Secret
+import com.google.adk.kt.callbacks.AfterToolCallback
+import com.google.adk.kt.callbacks.CallbackChoice
+import com.google.adk.kt.callbacks.OnToolErrorCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.memory.MemoryEntry
 import com.google.adk.kt.memory.MemoryService
+import com.google.adk.kt.models.ContentInput
+import com.google.adk.kt.models.LlmResponse
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.testing.DummyLiveModel
+import com.google.adk.kt.testing.DummyLiveStep.AwaitSent
+import com.google.adk.kt.testing.DummyLiveStep.Respond
 import com.google.adk.kt.testing.DummyMemoryService
+import com.google.adk.kt.testing.DummyModel
+import com.google.adk.kt.testing.modelFunctionCallResponse
+import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.signInResponseStateKey
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.testSession
 import com.google.adk.kt.testing.userFunctionResponse
 import com.google.adk.kt.testing.userMessage
+import com.google.adk.kt.tools.BaseTool
 import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
@@ -95,16 +109,20 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -221,17 +239,50 @@ private class HangingNode(override val name: String) : Node {
   }
 }
 
-/** Suspends in [addSessionToMemory] until cancelled, and then completes [cancelled]. */
+/**
+ * Completes [started] in [addSessionToMemory], suspends there until cancelled, and then completes
+ * [cancelled].
+ */
 private class HangingMemoryService : MemoryService by DummyMemoryService() {
+  val started = CompletableDeferred<Unit>()
   val cancelled = CompletableDeferred<Unit>()
 
   override suspend fun addSessionToMemory(session: Session) {
+    started.complete(Unit)
     try {
       awaitCancellation()
     } finally {
       cancelled.complete(Unit)
     }
   }
+}
+
+/**
+ * A Java-style tool that starts saving the session to memory and answers with the future [answer]
+ * returns for that save.
+ */
+private class SessionSavingTool(
+  private val answer: (save: CompletableFuture<Void?>) -> CompletableFuture<Any>
+) : BaseFutureTool(name = "save_session", description = "Saves the session to memory.") {
+  lateinit var save: CompletableFuture<Void?>
+
+  override fun declaration(): FunctionDeclaration? = null
+
+  override fun runAsync(context: ToolContext, args: Map<String, Any?>): CompletableFuture<Any> {
+    save = InteropContextView.of(context).addSessionToMemory()
+    return answer(save)
+  }
+}
+
+/** A tool that blocks its thread on [child]'s run, as a synchronous Java tool method does. */
+private class BlockingChildRunningTool(
+  private val child: Node,
+  private val awaitChild: (CompletableFuture<Any?>) -> Any? = { it.join() },
+) : BaseTool(name = "run_child", description = "Runs a child node.") {
+  override fun declaration(): FunctionDeclaration? = null
+
+  override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any =
+    mapOf("result" to awaitChild(InteropContextView.of(context).runNode(child)))
 }
 
 class InteropContextViewTest {
@@ -786,6 +837,324 @@ class InteropContextViewTest {
   }
 
   @Test
+  fun runNode_fromJavaToolWhoseRunIsCancelled_cancelsTheChild(): Unit = runBlocking {
+    // Arrange: thenApply hides the child's future from the tool call that awaits the result.
+    val child = HangingNode("child")
+    val agent = toolCallingAgent(JavaChildRunningTool(child), "fc_1")
+    val runner = InMemoryRunner(App(appName = "app", rootNode = agent))
+    val run = launch {
+      runner
+        .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+        .toList()
+    }
+    withTimeout(5.seconds) { child.started.await() }
+
+    // Act
+    run.cancelAndJoin()
+
+    // Assert
+    withTimeout(5.seconds) { child.cancelled.await() }
+  }
+
+  @Test
+  fun runNode_fromJavaToolOnUnconfinedDispatcherWhoseRunIsCancelled_cancelsTheChild(): Unit =
+    runBlocking {
+      // Arrange: unconfined resume runs finally before deferred child-job cancellation propagates.
+      val child = HangingNode("child")
+      val agent = toolCallingAgent(JavaChildRunningTool(child), "fc_1")
+      val runner = InMemoryRunner(App(appName = "app", rootNode = agent))
+      val run =
+        launch(Dispatchers.Unconfined) {
+          runner
+            .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+            .toList()
+        }
+      withTimeout(5.seconds) { child.started.await() }
+
+      // Act
+      run.cancelAndJoin()
+
+      // Assert
+      withTimeout(5.seconds) { child.cancelled.await() }
+    }
+
+  @Test
+  fun runNode_fromJavaToolWhoseRunFails_cancelsTheChild() {
+    // Arrange: a step beside the agent fails the run once the tool's child has started.
+    val child = HangingNode("child")
+    val agent = toolCallingAgent(JavaChildRunningTool(child), "fc_1")
+    val failing =
+      node<Any?, Unit>("failing") { _, _ ->
+        child.started.await()
+        throw TestNodeException("step failed")
+      }
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, agent), Edge(Start, failing)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertIs<TestNodeException>(run.failure)
+    runBlocking { withTimeout(5.seconds) { child.cancelled.await() } }
+  }
+
+  @Suppress("GlobalCoroutineDispatchers")
+  @Test
+  fun runNode_fromBlockingToolWhoseRunIsCancelled_cancelsTheChildAndEndsTheRun(): Unit =
+    runBlocking {
+      // Arrange: the tool blocks its thread in join() until the child ends.
+      val child = HangingNode("child")
+      val agent = toolCallingAgent(BlockingChildRunningTool(child), "fc_1")
+      val runner = InMemoryRunner(App(appName = "app", rootNode = agent))
+      // Not runBlocking's child, so a run stuck on the blocked thread fails the test, not hangs it.
+      val run =
+        CoroutineScope(Dispatchers.IO).launch {
+          runner
+            .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+            .toList()
+        }
+      withTimeout(5.seconds) { child.started.await() }
+
+      // Act
+      run.cancel()
+
+      // Assert
+      withTimeout(5.seconds) {
+        child.cancelled.await()
+        run.join()
+      }
+    }
+
+  @Suppress("GlobalCoroutineDispatchers")
+  @Test
+  fun runNode_fromBlockingToolWithDerivedFutureWhoseRunIsCancelled_skipsErrorCallbacks(): Unit =
+    runBlocking {
+      // Arrange: thenApply().join() wraps the child's cancellation in CompletionException.
+      val child = HangingNode("child")
+      val tool = BlockingChildRunningTool(child) { it.thenApply { out -> "w:$out" }.join() }
+      val seenError = AtomicReference<Throwable?>()
+      val seenAfter = AtomicReference<Any?>()
+      val model =
+        DummyModel.createSequential(
+          "model",
+          listOf(
+            modelFunctionCallResponse(tool.name, id = "fc_1"),
+            LlmResponse(content = modelMessage("Done.")),
+          ),
+        )
+      val agent =
+        LlmAgent(
+          name = "agent",
+          model = model,
+          tools = listOf(tool),
+          onToolErrorCallbacks =
+            listOf(
+              OnToolErrorCallback { _, _, _, error ->
+                seenError.set(error)
+                CallbackChoice.Break(mapOf("recovered" to true))
+              }
+            ),
+          afterToolCallbacks =
+            listOf(
+              AfterToolCallback { _, _, _, response ->
+                seenAfter.set(response)
+                response
+              }
+            ),
+        )
+      val runner = InMemoryRunner(App(appName = "app", rootNode = agent))
+      val run =
+        CoroutineScope(Dispatchers.IO).launch {
+          runner
+            .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+            .toList()
+        }
+      withTimeout(5.seconds) { child.started.await() }
+
+      // Act
+      run.cancel()
+
+      // Assert
+      withTimeout(5.seconds) {
+        child.cancelled.await()
+        run.join()
+      }
+      assertNull(seenError.get())
+      assertNull(seenAfter.get())
+    }
+
+  @Suppress("GlobalCoroutineDispatchers")
+  @Test
+  fun runNode_fromBlockingToolThatRecoversFromCancellation_skipsAfterToolCallbacks(): Unit =
+    runBlocking {
+      // Arrange: exceptionally().join() turns the child's cancellation into a normal return.
+      val child = HangingNode("child")
+      val tool = BlockingChildRunningTool(child) { it.exceptionally { "fallback" }.join() }
+      val seenAfter = AtomicReference<Any?>()
+      val model =
+        DummyModel.createSequential(
+          "model",
+          listOf(
+            modelFunctionCallResponse(tool.name, id = "fc_1"),
+            LlmResponse(content = modelMessage("Done.")),
+          ),
+        )
+      val agent =
+        LlmAgent(
+          name = "agent",
+          model = model,
+          tools = listOf(tool),
+          afterToolCallbacks =
+            listOf(
+              AfterToolCallback { _, _, _, response ->
+                seenAfter.set(response)
+                response
+              }
+            ),
+        )
+      val runner = InMemoryRunner(App(appName = "app", rootNode = agent))
+      val run =
+        CoroutineScope(Dispatchers.IO).launch {
+          runner
+            .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+            .toList()
+        }
+      withTimeout(5.seconds) { child.started.await() }
+
+      // Act
+      run.cancel()
+
+      // Assert
+      withTimeout(5.seconds) {
+        child.cancelled.await()
+        run.join()
+      }
+      assertNull(seenAfter.get())
+    }
+
+  @Suppress("GlobalCoroutineDispatchers")
+  @Test
+  fun call_fromBlockingToolInToolNodeThatTimesOut_failsWithNodeTimeoutException(): Unit =
+    runBlocking {
+      // Arrange
+      val memoryService = HangingMemoryService()
+      val tool =
+        object : BaseTool("save_mem", "Saves memory.") {
+          override fun declaration(): FunctionDeclaration? = null
+
+          override suspend fun run(context: ToolContext, args: Map<String, Any?>): Any {
+            InteropContextView.of(context).addSessionToMemory().thenApply { "ok" }.join()
+            return mapOf("ok" to true)
+          }
+        }
+      val toolNode = tool.asNode(config = NodeConfig(timeout = 200.milliseconds))
+      val runner =
+        InMemoryRunner(
+          App(appName = "app", rootNode = workflowOf(toolNode)),
+          memoryService = memoryService,
+        )
+      val failure = AtomicReference<Throwable?>()
+
+      // Act
+      val run =
+        CoroutineScope(Dispatchers.IO).launch {
+          failure.set(
+            runCatching {
+                runner
+                  .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("{}"))
+                  .toList()
+              }
+              .exceptionOrNull()
+          )
+        }
+
+      // Assert
+      withTimeout(5.seconds) {
+        memoryService.cancelled.await()
+        run.join()
+      }
+      assertIs<NodeTimeoutException>(failure.get())
+    }
+
+  @Test
+  fun unawaitedCall_fromJavaTool_keepsRunningAfterTheRunEnds(): Unit = runBlocking {
+    // Arrange
+    val memoryService = HangingMemoryService()
+    val tool = SessionSavingTool { CompletableFuture.completedFuture("saving") }
+    val runner = InMemoryRunner(toolCallingAgent(tool, "fc_1"), memoryService = memoryService)
+
+    // Act: the run ends although the save it started never does.
+    val events =
+      withTimeout(5.seconds) {
+        runner
+          .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+          .toList()
+      }
+
+    // Assert
+    assertEquals(
+      mapOf("result" to "saving"),
+      events.flatMap { it.functionResponses() }.single().response,
+    )
+    assertFalse(tool.save.isDone)
+    tool.save.cancel(false)
+    withTimeout(5.seconds) { memoryService.cancelled.await() }
+  }
+
+  @Test
+  fun call_fromLiveJavaToolWhoseRunIsCancelled_isCancelled(): Unit = runBlocking {
+    // Arrange: thenApply hides the save's future from the live tool call that awaits the result.
+    val memoryService = HangingMemoryService()
+    val tool = SessionSavingTool { save -> save.thenApply { "saved" } }
+    val model = DummyLiveModel(listOf(Respond(modelFunctionCallResponse(tool.name, id = "fc_1"))))
+    val agent = LlmAgent(name = "agent", model = model, tools = listOf(tool))
+    val runner = InMemoryRunner(agent, memoryService = memoryService)
+    val run = launch { runner.runLive("user", "session", LiveRequestQueue()).toList() }
+    withTimeout(5.seconds) { memoryService.started.await() }
+
+    // Act
+    run.cancelAndJoin()
+
+    // Assert
+    withTimeout(5.seconds) { memoryService.cancelled.await() }
+  }
+
+  @Test
+  fun unawaitedCall_fromLiveJavaToolWhoseOwnFutureIsCancelled_keepsRunning(): Unit = runBlocking {
+    // Arrange: the cancelled answer fails only the call, which the live run answers with an error.
+    val memoryService = HangingMemoryService()
+    val tool = SessionSavingTool { CompletableFuture<Any>().apply { cancel(false) } }
+    val answersTheCall = { sent: Any ->
+      sent is ContentInput && sent.content.parts.any { it.functionResponse?.id == "fc_1" }
+    }
+    val model =
+      DummyLiveModel(
+        listOf(
+          Respond(modelFunctionCallResponse(tool.name, id = "fc_1")),
+          AwaitSent("the call's error answer", answersTheCall),
+          Respond(LlmResponse(turnComplete = true)),
+        )
+      )
+    val agent = LlmAgent(name = "agent", model = model, tools = listOf(tool))
+    val queue = LiveRequestQueue()
+
+    // Act
+    val unused =
+      withTimeout(5.seconds) {
+        InMemoryRunner(agent, memoryService = memoryService)
+          .runLive("user", "session", queue)
+          .onEach { if (it.turnComplete) queue.close() }
+          .toList()
+      }
+
+    // Assert
+    model.connections.single().assertAllWaitsMet()
+    assertFalse(tool.save.isDone)
+    tool.save.cancel(false)
+    withTimeout(5.seconds) { memoryService.cancelled.await() }
+  }
+
+  @Test
   fun jobGivenToOf_cancelsTheCall(): Unit = runBlocking {
     // Arrange
     val memoryService = HangingMemoryService()
@@ -800,6 +1169,42 @@ class InteropContextViewTest {
     // Assert
     withTimeout(5.seconds) { memoryService.cancelled.await() }
     assertFailsWith<CancellationException> { call.await() }
+  }
+
+  @Test
+  fun jobGivenToOf_insideJavaTool_overridesToolCallJob(): Unit = runBlocking {
+    // Arrange
+    val memoryService = HangingMemoryService()
+    val customJob = Job()
+    lateinit var save: CompletableFuture<Void?>
+    val tool =
+      object : BaseFutureTool(name = "save_session", description = "Saves the session to memory.") {
+        override fun declaration(): FunctionDeclaration? = null
+
+        override fun runAsync(
+          context: ToolContext,
+          args: Map<String, Any?>,
+        ): CompletableFuture<Any> {
+          save = InteropContextView.of(context, customJob).addSessionToMemory()
+          return save.thenApply { "saved" }
+        }
+      }
+    val runner = InMemoryRunner(toolCallingAgent(tool, "fc_1"), memoryService = memoryService)
+    val run = launch {
+      runner
+        .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+        .toList()
+    }
+    withTimeout(5.seconds) { memoryService.started.await() }
+
+    // Act
+    run.cancelAndJoin()
+
+    // Assert: cancelling the tool call does not cancel the call tied to customJob.
+    assertFalse(save.isDone)
+    assertFalse(memoryService.cancelled.isCompleted)
+    customJob.cancel()
+    withTimeout(5.seconds) { memoryService.cancelled.await() }
   }
 
   @Test
