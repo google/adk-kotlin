@@ -1,5 +1,48 @@
 # Changelog
 
+## [2.3.0](https://github.com/google/adk-kotlin/compare/v2.2.0...v2.3.0) (2026-12-30)
+
+
+### Features
+
+* **a2a:** apply the file URI policy to a remote agent's file parts ([7020a89](https://github.com/google/adk-kotlin/commit/7020a89a7d30e45749808e4fa8b38eb84a606f0d))
+* add ExampleTool for few-shot examples ([7dff604](https://github.com/google/adk-kotlin/commit/7dff6042a55f6dd95f1a508ccec782cec5d2e05f))
+* add VertexAiExampleStore ([df6a2b4](https://github.com/google/adk-kotlin/commit/df6a2b444fcf4a06b8bea6450fd478509907f2ba))
+* **bigquery:** log agent error, transfer, compaction, and checkpoint events with views ([f8e15cd](https://github.com/google/adk-kotlin/commit/f8e15cd09bad23bf9050ef16f71c4636e7ad36bd))
+* **core:** get an artifact version's metadata from a context ([ffa66a1](https://github.com/google/adk-kotlin/commit/ffa66a15f1dd4077e210386c4edfc494d601b005))
+* **core:** save custom metadata with an artifact version ([3462bc3](https://github.com/google/adk-kotlin/commit/3462bc314138e9bad8ddf14cdb847344ce69dec6))
+* **core:** store artifact custom metadata in file and GCS services ([2d517b7](https://github.com/google/adk-kotlin/commit/2d517b770b279235a17f1c338187d7dd6f468932))
+* **integrations:** add a Responses model backend ([9e05ab7](https://github.com/google/adk-kotlin/commit/9e05ab79efd229a7623ccc9117d9b48c6dcc11e1))
+* let ExampleTool take an ExampleProvider ([24e7aa7](https://github.com/google/adk-kotlin/commit/24e7aa777a6ad386850fdb74ba0e0a597f6830ab))
+* **live:** support non-Gemini text models in CascadeLive ([4097374](https://github.com/google/adk-kotlin/commit/4097374e4a02b602d5cba662677060cd6ed34437))
+* **models:** add FileUriPolicy to ADK Kotlin core ([4f2666e](https://github.com/google/adk-kotlin/commit/4f2666e8bb147db42b761ca5b0fad0b498e95770))
+* **webserver:** save artifact custom metadata through the POST artifact route ([20960b1](https://github.com/google/adk-kotlin/commit/20960b1e429163855ee461faee7a558ce0df2d3e))
+* **workflow:** infer a NodeTool workflow's input schema from its entry nodes ([d6b5931](https://github.com/google/adk-kotlin/commit/d6b59317ca8d9d854b59d2af7b704507e80e8e5c))
+
+
+### Bug Fixes
+
+* **bigquery:** log function_call args, drop invocation placeholders, harden URI redaction ([46ac33a](https://github.com/google/adk-kotlin/commit/46ac33ad5c86dba53f1f03010b13fd0413b54300))
+* **bigquery:** move setup off callbacks and harden write retries ([74204f4](https://github.com/google/adk-kotlin/commit/74204f4564b7f11a0f7f538e9e0d4b10227af677))
+* **live:** answer CascadeLive turns cut off by a wordless barge-in ([ab49006](https://github.com/google/adk-kotlin/commit/ab49006185a3c857d59cc7b8833378c798ed498b))
+* **live:** deliver input sent before a streaming tool reads ([0a2a8dc](https://github.com/google/adk-kotlin/commit/0a2a8dc14a54eb48a54fd37ba94dfba8c5e31d0c))
+* **live:** hold back a queued CascadeLive turn when the user starts speaking ([b838719](https://github.com/google/adk-kotlin/commit/b8387191b5da24d5f0842e257279cc50b21e5539))
+* **live:** keep a parallel task node waiting when a caller hangs up ([100d4a7](https://github.com/google/adk-kotlin/commit/100d4a734c84499b99ecc87c9f0f9cae05cd2a33))
+* **live:** keep a response's tool calls in order around streaming tools ([9a72bd8](https://github.com/google/adk-kotlin/commit/9a72bd88f6d9c5c1a06f26ff3e1811bff0452e77))
+* **live:** keep an agent's speech transcribed after its handover call ([879a3ed](https://github.com/google/adk-kotlin/commit/879a3ed9c049f017fb7f852af4cb7c1fc8ff5dbc))
+* **live:** let a Gemini Live reply finish before a background handover ([c50c10e](https://github.com/google/adk-kotlin/commit/c50c10eb3476ddcd2e83f4c4424da99017a49339))
+* **live:** let a listen-only CascadeLive reply finish at a background handover ([7d99da8](https://github.com/google/adk-kotlin/commit/7d99da867a26b27adcbbe6d14486c9b8aa3e6d02))
+* **live:** save the visual-frame manifest as the archive's custom metadata ([9e2aa7a](https://github.com/google/adk-kotlin/commit/9e2aa7a02831e10cf4c4f34ad3288ab5e36601ed))
+* **live:** send turn before tool response on Vertex AI native-audio models ([f779911](https://github.com/google/adk-kotlin/commit/f7799112f2f401ead5720652da8c05b8040bccf4))
+* skip the few-shot block when there are no examples ([003c660](https://github.com/google/adk-kotlin/commit/003c660cf37d4ac538b646a6d93a15a49f7baee1))
+* **workflow:** replay a finished delegated task's output on the next run ([9f1ae94](https://github.com/google/adk-kotlin/commit/9f1ae943857627443e35ef3158bf66772776cc28))
+* **workflow:** resume a paused single-turn sub-agent alongside its caller's long-running call ([acf1330](https://github.com/google/adk-kotlin/commit/acf1330f3d54e97f353a861889f2ea8faddbf45d))
+
+
+### Documentation
+
+* **examples:** add Responses model demos ([9c0fc84](https://github.com/google/adk-kotlin/commit/9c0fc84902ff9c51fe321a0ecc9f6e974ee862d8))
+
 ## [2.2.0](https://github.com/google/adk-kotlin/compare/v2.1.0...v2.2.0) (2026-12-18)
 
 
