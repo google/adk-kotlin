@@ -16,7 +16,10 @@
 
 package com.google.adk.kt.a2a.jvm
 
+import com.google.adk.kt.a2a.agent.A2AAgentImpl
+import com.google.adk.kt.a2a.agent.BaseRemoteA2AAgent
 import com.google.adk.kt.a2a.agent.BaseRemoteA2AAgent.AgentCardResolutionError
+import com.google.adk.kt.models.FileUriPolicy
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.test.runTest
 import mockwebserver3.MockResponse
@@ -87,6 +90,58 @@ class A2AAgentTest {
       )
 
     assertThat(agent.description).isEqualTo("Custom Description")
+  }
+
+  // The factories build an A2AAgentImpl (internal to this module) and no public accessor exposes the
+  // policy. Pins that each factory forwards it (dropping a `fileUriPolicy = ...` forwarding in
+  // A2AAgent.kt would otherwise fail no test).
+  private fun BaseRemoteA2AAgent.boundFileUriPolicy(): FileUriPolicy =
+    (this as A2AAgentImpl).fileUriPolicy
+
+  @Test
+  fun a2aAgent_forwardsFileUriPolicy_fromDirectParamConfigAndDefault() {
+    val card = agentCard(server.url("/").toString())
+    val custom = FileUriPolicy.allowStandardUris()
+
+    val direct = A2AAgent(name = "remote-agent", agentCard = card, fileUriPolicy = custom)
+    assertThat(direct.boundFileUriPolicy()).isSameInstanceAs(custom)
+
+    val viaConfig =
+      A2AAgent(
+        name = "remote-agent",
+        agentCard = card,
+        config = A2AAgentConfig(fileUriPolicy = custom),
+      )
+    assertThat(viaConfig.boundFileUriPolicy()).isSameInstanceAs(custom)
+
+    val default = A2AAgent(name = "remote-agent", agentCard = card)
+    assertThat(default.boundFileUriPolicy()).isSameInstanceAs(FileUriPolicy.defaultPolicy())
+  }
+
+  @Test
+  fun a2aAgent_fromUrl_forwardsFileUriPolicy_fromDirectParamConfigAndDefault() = runTest {
+    // The suspend (agentCardUrl) factories fetch the card, then forward the policy; each call
+    // fetches
+    // once. Pins the forwarding on those two overloads too.
+    val baseUrl = server.url("/").toString()
+    val custom = FileUriPolicy.allowStandardUris()
+
+    server.enqueue(MockResponse(body = JsonUtil.toJson(agentCard(baseUrl))))
+    val direct = A2AAgent(name = "remote-agent", agentCardUrl = baseUrl, fileUriPolicy = custom)
+    assertThat(direct.boundFileUriPolicy()).isSameInstanceAs(custom)
+
+    server.enqueue(MockResponse(body = JsonUtil.toJson(agentCard(baseUrl))))
+    val viaConfig =
+      A2AAgent(
+        name = "remote-agent",
+        agentCardUrl = baseUrl,
+        config = A2AAgentConfig(fileUriPolicy = custom),
+      )
+    assertThat(viaConfig.boundFileUriPolicy()).isSameInstanceAs(custom)
+
+    server.enqueue(MockResponse(body = JsonUtil.toJson(agentCard(baseUrl))))
+    val default = A2AAgent(name = "remote-agent", agentCardUrl = baseUrl)
+    assertThat(default.boundFileUriPolicy()).isSameInstanceAs(FileUriPolicy.defaultPolicy())
   }
 
   @Test

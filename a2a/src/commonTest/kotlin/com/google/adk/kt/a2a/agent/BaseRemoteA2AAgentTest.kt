@@ -43,7 +43,14 @@ private fun mockInputAnswer(response: Map<String, Any?>) =
 
 class BaseRemoteA2AAgentTest {
 
-  private class TestRemoteAgent(name: String) : BaseRemoteA2AAgent(name = name) {
+  private class TestRemoteAgent(
+    name: String,
+    // Null exercises BaseRemoteA2AAgent's own default getter instead of a hard-coded override.
+    private val persistenceReliable: Boolean? = null,
+  ) : BaseRemoteA2AAgent(name = name) {
+    override val responsePersistenceReliable: Boolean
+      get() = persistenceReliable ?: super.responsePersistenceReliable
+
     override val isStreamingEnabled: Boolean = true
 
     override fun createA2aCallbackFlow(
@@ -356,6 +363,20 @@ class BaseRemoteA2AAgentTest {
       result.customMetadata,
     )
     assertEquals(listOf("Blue"), result.content?.parts?.map { it.text })
+  }
+
+  @Test
+  fun prepareOutboundEvent_textReplyToPausedTask_notResumedWhenPersistenceUnreliable() {
+    // When responses can be suppressed (e.g. a DROP/REJECT policy), a paused task in history may be
+    // stale, so it must not be resumed. Pins the responsePersistenceReliable gate.
+    val agent = TestRemoteAgent("my-agent", persistenceReliable = false)
+    val context = contextReplyingTo(agent, remoteResponse(agent, "TASK_STATE_INPUT_REQUIRED"))
+
+    val result = agent.testPrepareOutboundEvent(context)
+
+    assertNull(result.customMetadata?.get("a2a:task_id"))
+    // The context is still carried; only the stale task resume is dropped (matches ADK Python).
+    assertEquals("ctx-456", result.customMetadata?.get("a2a:context_id"))
   }
 
   @Test

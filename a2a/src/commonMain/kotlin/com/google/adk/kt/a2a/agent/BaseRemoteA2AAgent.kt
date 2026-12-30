@@ -136,11 +136,22 @@ abstract class BaseRemoteA2AAgent(
   }
 
   /**
+   * Whether recorded responses reliably reflect a task's state, so a paused task can be resumed
+   * from history. False when conversion may suppress a terminal response (leaving an older pause in
+   * history), as a non-PLACEHOLDER file URI policy can. Mirrors ADK Python's
+   * `_has_default_response_persistence`.
+   */
+  protected open val responsePersistenceReliable: Boolean
+    get() = true
+
+  /**
    * Returns the id of the task that the remote agent's latest response left waiting on the user, if
    * that response is in [contextId], so a reply that answers no call resumes it. Returns null
-   * otherwise.
+   * otherwise, including when [responsePersistenceReliable] is false.
    */
   private fun resumableTaskId(events: List<Event>, contextId: String): String? {
+    // See [responsePersistenceReliable]: a suppressed response can leave a stale pause in history.
+    if (!responsePersistenceReliable) return null
     for (event in events.asReversed()) {
       if (event.author != name) continue
       val metadata = event.customMetadata.orEmpty()
@@ -189,6 +200,8 @@ abstract class BaseRemoteA2AAgent(
 
   protected data class EventProcessResult(
     val eventsToEmit: List<Event>,
+    // taskId/isTerminal are not read by the framework; kept for binary compatibility (protected API
+    // of this public class). A2AAgentImpl records task state from the raw event instead.
     val taskId: String?,
     val isTerminal: Boolean?,
     val shouldClose: Boolean,
