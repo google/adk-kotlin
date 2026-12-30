@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.tools
 
+import com.google.adk.kt.agents.Instruction
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.examples.Example
 import com.google.adk.kt.examples.ExampleProvider
@@ -138,12 +139,13 @@ class ExampleToolTest {
   }
 
   @Test
-  fun processLlmRequest_noExamples_appendsIntroAndEnd(): Unit = runBlocking {
-    val updated =
-      ExampleTool(emptyList())
-        .processLlmRequest(contextWith(userMessage("hi")), LlmRequest(model = DummyModel(GEMINI)))
+  fun processLlmRequest_noExamples_leavesRequestUnchanged(): Unit = runBlocking {
+    val request = LlmRequest(model = DummyModel(GEMINI))
 
-    assertThat(updated.config.systemInstruction?.text()).isEqualTo(INTRO + END)
+    val updated =
+      ExampleTool(emptyList()).processLlmRequest(contextWith(userMessage("hi")), request)
+
+    assertThat(updated).isEqualTo(request)
   }
 
   @Test
@@ -249,14 +251,13 @@ class ExampleToolTest {
   }
 
   @Test
-  fun processLlmRequest_providerReturnsNoExamples_appendsIntroAndEnd(): Unit = runBlocking {
+  fun processLlmRequest_providerReturnsNoExamples_leavesRequestUnchanged(): Unit = runBlocking {
     val provider = RecordingProvider(emptyList())
+    val request = LlmRequest(model = DummyModel(GEMINI))
 
-    val updated =
-      ExampleTool(provider)
-        .processLlmRequest(contextWith(userMessage("hi")), LlmRequest(model = DummyModel(GEMINI)))
+    val updated = ExampleTool(provider).processLlmRequest(contextWith(userMessage("hi")), request)
 
-    assertThat(updated.config.systemInstruction?.text()).isEqualTo(INTRO + END)
+    assertThat(updated).isEqualTo(request)
     assertThat(provider.queries).containsExactly("hi")
   }
 
@@ -327,6 +328,34 @@ class ExampleToolTest {
 
     assertThat(provider.queries).containsExactly("What error is shown?")
     assertThat(requests.first().config.systemInstruction?.text()).endsWith(EXAMPLES_TEXT)
+  }
+
+  @Test
+  fun runAsync_agentWithEmptyExampleTool_sendsTheSameInstructionAsWithoutIt(): Unit = runBlocking {
+    val withTool = firstSystemInstruction(tools = listOf(ExampleTool(emptyList())))
+    val withoutTool = firstSystemInstruction(tools = emptyList())
+
+    assertThat(withTool).isEqualTo(withoutTool)
+  }
+
+  private suspend fun firstSystemInstruction(tools: List<BaseTool>): Content? {
+    val requests = mutableListOf<LlmRequest>()
+    val model =
+      DummyModel(GEMINI) { request ->
+        requests += request
+        flowOf(LlmResponse(content = modelMessage("ok")))
+      }
+    val agent =
+      LlmAgent(
+        name = "test_agent",
+        model = model,
+        instruction = Instruction("Be brief."),
+        tools = tools,
+      )
+    InMemoryRunner(agent = agent)
+      .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("hi"))
+      .toList()
+    return requests.first().config.systemInstruction
   }
 
   private fun contextWith(userContent: Content?) =

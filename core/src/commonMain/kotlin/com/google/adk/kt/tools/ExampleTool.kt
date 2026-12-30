@@ -19,6 +19,7 @@ package com.google.adk.kt.tools
 import com.google.adk.kt.examples.Example
 import com.google.adk.kt.examples.ExampleProvider
 import com.google.adk.kt.examples.convertExamplesToText
+import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
@@ -27,7 +28,7 @@ import com.google.adk.kt.types.Part
 /**
  * A tool that adds few-shot [Example]s to the system instruction of each model request made for a
  * user message. The model does not call it. A request without a user message, or for one with no
- * parts, is left unchanged; an empty example list still adds the block's intro and end.
+ * parts, is left unchanged, and so is one with no examples to add.
  */
 class ExampleTool
 private constructor(private val examples: List<Example>, private val provider: ExampleProvider?) :
@@ -69,6 +70,14 @@ private constructor(private val examples: List<Example>, private val provider: E
         provider.getExamples(query)
       }
     val text = convertExamplesToText(selected, llmRequest.model?.name)
+    if (text.isEmpty()) {
+      logger.debug { "No few-shot examples; nothing added to the request." }
+      return llmRequest
+    }
     return llmRequest.appendInstructions(Content(parts = listOf(Part(text = text))))
+  }
+
+  private companion object {
+    private val logger = LoggerFactory.getLogger(ExampleTool::class)
   }
 }

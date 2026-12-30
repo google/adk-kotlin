@@ -127,10 +127,10 @@ class ExampleTextTest {
   }
 
   @Test
-  fun convertExamplesToText_noExamples_rendersOnlyTheIntroAndTheEnd() {
+  fun convertExamplesToText_noExamples_rendersEmptyString() {
     val rendered = renderForModels(emptyList())
 
-    assertThat(rendered).containsExactlyEntriesIn(sameForModels(INTRO + END))
+    assertThat(rendered).containsExactlyEntriesIn(sameForModels(""))
   }
 
   @Test
