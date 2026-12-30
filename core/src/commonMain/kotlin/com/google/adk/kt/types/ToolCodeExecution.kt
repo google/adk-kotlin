@@ -23,4 +23,11 @@ import kotlinx.serialization.Serializable
  * generation, on the serving side, and feeds the result back to itself. It carries no
  * configuration. See also [ExecutableCode] and [CodeExecutionResult], the parts it produces.
  */
-@Serializable class ToolCodeExecution
+@Serializable
+class ToolCodeExecution {
+  override fun equals(other: Any?): Boolean = other is ToolCodeExecution
+
+  override fun hashCode(): Int = ToolCodeExecution::class.hashCode()
+
+  override fun toString(): String = "ToolCodeExecution()"
+}

@@ -269,7 +269,8 @@ internal class Conversions {
         FunctionCallingConfigMode.ANY ->
           allowedFunctionNames
             ?.takeIf { it.isNotEmpty() }
-            ?.let { FirebaseFunctionCallingConfig.any(it) } ?: FirebaseFunctionCallingConfig.any()
+            ?.let { FirebaseFunctionCallingConfig.any(it.toList()) }
+            ?: FirebaseFunctionCallingConfig.any()
         FunctionCallingConfigMode.NONE -> FirebaseFunctionCallingConfig.none()
         // An unset or unspecified mode is a valid config (e.g. only allowedFunctionNames set), so
         // it
@@ -753,7 +754,7 @@ internal class Conversions {
         }
         localEnum != null ->
           FirebaseSchema.enumeration(
-            values = localEnum,
+            values = localEnum.toList(),
             description = description,
             nullable = isNullable,
             title = title,
@@ -1008,7 +1009,7 @@ internal class Conversions {
           topK = config.topK
           presencePenalty = config.presencePenalty
           frequencyPenalty = config.frequencyPenalty
-          stopSequences = config.stopSequences
+          stopSequences = config.stopSequences?.toList()
           candidateCount = config.candidateCount
           responseMimeType = config.responseMimeType
           responseSchema = config.responseSchema?.let { toFirebaseResponseSchema(it) }
