@@ -16,7 +16,9 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.platform.storedZip
+import com.google.adk.kt.serialization.anyToJsonElement
 import com.google.adk.kt.types.Blob
 import kotlin.math.round
 import kotlinx.serialization.json.Json
@@ -28,6 +30,9 @@ import kotlinx.serialization.json.putJsonArray
 
 /** One visual frame of a live run and when it was received, in epoch milliseconds. */
 internal data class VisualFrame(val blob: Blob, val timestampMillis: Long)
+
+/** A packed archive and the metadata to save with it: the manifest without its frame list. */
+internal class PackedVisualFrames(val archive: ByteArray, val metadata: Map<String, Any?>)
 
 private const val FORMAT_VERSION = 1
 private const val DEFAULT_MIME_TYPE = "image/jpeg"
@@ -56,12 +61,13 @@ private val MANIFEST_JSON = Json {
 }
 
 /**
- * Writes [frames] as an uncompressed ZIP archive: each frame under `frames/`, then a
- * `metadata.json` manifest in format version 1. List the frames in the order they were received.
- * Throws [IllegalArgumentException] if [frames] is empty, a frame has no bytes, or a timestamp is
- * lower than the one before it.
+ * Writes [frames] as an uncompressed ZIP archive, each frame under `frames/` and then a
+ * `metadata.json` manifest in format version 1, and returns it with the metadata to save with it.
+ * List the frames in the order they were received. Throws [IllegalArgumentException] if [frames] is
+ * empty, a frame has no bytes, or a timestamp is lower than the one before it.
  */
-internal fun packVisualFrames(frames: List<VisualFrame>): ByteArray {
+@OptIn(FrameworkInternalApi::class)
+internal fun packVisualFrames(frames: List<VisualFrame>): PackedVisualFrames {
   require(frames.isNotEmpty()) { "Cannot pack an empty frame list." }
   val payloads: List<ByteArray> = frames.mapIndexed { index, frame ->
     val data = frame.blob.data
@@ -82,18 +88,21 @@ internal fun packVisualFrames(frames: List<VisualFrame>): ByteArray {
   val start = frames.first().timestampMillis
   val end = frames.last().timestampMillis
   val duration = end - start
-  val manifest = buildJsonObject {
-    put("formatVersion", FORMAT_VERSION)
-    put("type", "video_frame_sequence")
-    put("frameCount", frames.size)
-    put("startTimestampMs", start)
-    put("endTimestampMs", end)
-    put("durationMs", duration)
-    // Frame-gap rate (0.0 within 1 ms); intentionally rounds scaled binary Double, not decimal.
-    put(
-      "estimatedFps",
-      if (duration > 0) round((frames.size - 1) * 1000.0 / duration * 100) / 100 else 0.0,
+  // Whole numbers are Long, as they read back from a service that stores the metadata as JSON.
+  val summary: Map<String, Any?> =
+    mapOf(
+      "formatVersion" to FORMAT_VERSION.toLong(),
+      "type" to "video_frame_sequence",
+      "frameCount" to frames.size.toLong(),
+      "startTimestampMs" to start,
+      "endTimestampMs" to end,
+      "durationMs" to duration,
+      // Frame-gap rate (0.0 within 1 ms); intentionally rounds scaled binary Double, not decimal.
+      "estimatedFps" to
+        if (duration > 0) round((frames.size - 1) * 1000.0 / duration * 100) / 100 else 0.0,
     )
+  val manifest = buildJsonObject {
+    for ((key, value) in summary) put(key, anyToJsonElement(value))
     putJsonArray("frames") {
       frames.forEachIndexed { index, frame ->
         addJsonObject {
@@ -107,5 +116,7 @@ internal fun packVisualFrames(frames: List<VisualFrame>): ByteArray {
     }
   }
   val metadata = MANIFEST_JSON.encodeToString(JsonObject.serializer(), manifest)
-  return storedZip(fileNames.zip(payloads) + (METADATA_FILE_NAME to metadata.encodeToByteArray()))
+  val archive =
+    storedZip(fileNames.zip(payloads) + (METADATA_FILE_NAME to metadata.encodeToByteArray()))
+  return PackedVisualFrames(archive, summary)
 }
