@@ -45,6 +45,13 @@ internal fun isGemini3LiveOrAbove(modelName: String?): Boolean {
   return isGeminiId3OrNewer(id) && "-live" in id && "-live-translate" !in id
 }
 
+/** Whether [modelName] names a Gemini native-audio model; tuned endpoints are not recognized. */
+internal fun isGeminiLiveNativeAudio(modelName: String?): Boolean {
+  if (modelName.isNullOrEmpty()) return false
+  val id = extractModelName(modelName)
+  return id.startsWith("gemini-") && '/' !in id && "-native-audio" in id
+}
+
 /** Whether [modelName] names a Gemini Live Translate model of any version. */
 internal fun isGeminiLiveTranslate(modelName: String?): Boolean {
   if (modelName.isNullOrEmpty()) return false

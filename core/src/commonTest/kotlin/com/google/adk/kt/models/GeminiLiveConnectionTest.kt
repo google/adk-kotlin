@@ -384,7 +384,7 @@ class GeminiLiveConnectionTest {
     audioHistoryOnly.sendContent(
       Content(role = "user", parts = listOf(Part(functionResponse = answer)))
     )
-    // Mixed content goes as two messages: the function responses, then the rest.
+    // Mixed content goes as two messages.
     audioHistoryOnly.sendContent(
       Content(role = "user", parts = listOf(Part(functionResponse = answer), Part(text = "and")))
     )

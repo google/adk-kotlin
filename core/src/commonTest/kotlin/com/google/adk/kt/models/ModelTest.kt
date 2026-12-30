@@ -212,6 +212,31 @@ class ModelTest {
   }
 
   @Test
+  fun isGeminiLiveNativeAudio_modelNames_matchNativeAudioIds() {
+    // Arrange
+    val expected =
+      mapOf(
+        "gemini-live-2.5-flash-native-audio" to true,
+        "projects/p/locations/us-central1/publishers/google/models/gemini-live-2.5-flash-native-audio" to
+          true,
+        "gemini-2.5-flash-native-audio-preview-09-2025" to true,
+        "gemini-live-2.5-flash" to false,
+        "gemini-3.8-live" to false,
+        "projects/p/locations/us-central1/endpoints/123" to false,
+        "palm-2.5-native-audio" to false,
+        "projects/x/models/gemini-live-2.5-flash-native-audio" to false,
+        "" to false,
+      )
+
+    // Act
+    val decided = expected.keys.associateWith { isGeminiLiveNativeAudio(it) }
+
+    // Assert
+    assertEquals(expected, decided)
+    assertEquals(false, isGeminiLiveNativeAudio(null))
+  }
+
+  @Test
   fun isGeminiLiveTranslate_modelNames_matchTranslateIdsOfAnyVersion() {
     // Arrange
     val expected =

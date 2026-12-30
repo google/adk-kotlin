@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 
 private const val MODEL = "gemini-live-test"
+private const val NATIVE_AUDIO_MODEL = "gemini-live-2.5-flash-native-audio"
 
 /** Tests a live connection's send path. */
 class GeminiLiveSendTest {
@@ -302,30 +303,49 @@ class GeminiLiveSendTest {
   }
 
   @Test
-  fun sendContent_functionResponseBesideText_goesAsAToolResponseThenOneTurn(): Unit = runBlocking {
-    // Gemini Live ignores a function response inside client content, so it gets its own frame.
-    val (connection, session) = connectionOn(MODEL)
-    val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+  fun sendContent_functionResponseBesideTextOnVertex_goesAsOpenTurnThenToolResponse(): Unit =
+    runBlocking {
+      // The tool response starts the reply, so completing the turn after it would draw a second.
+      val (connection, session) = connectionOn(NATIVE_AUDIO_MODEL, vertexAi = true)
+      val answer = FunctionResponse(name = "GetWeather", id = "call-1")
 
-    connection.sendContent(
-      Content(
-        parts = listOf(Part(text = "first"), Part(functionResponse = answer), Part(text = "second"))
+      connection.sendContent(
+        Content(
+          parts =
+            listOf(Part(text = "first"), Part(functionResponse = answer), Part(text = "second"))
+        )
       )
-    )
 
-    assertThat(session.calls)
-      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
-      .inOrder()
-    assertThat(session.sentTurns.single().single().parts?.map { it.text })
-      .containsExactly("first", "second")
-      .inOrder()
-    assertThat(session.sentTurns.single().single().role).isEqualTo("user")
-  }
+      assertThat(session.calls)
+        .containsExactly("clientContent(turnComplete=false)", "toolResponse(GetWeather#call-1)")
+        .inOrder()
+      assertThat(session.sentTurns.single().single().parts?.map { it.text })
+        .containsExactly("first", "second")
+        .inOrder()
+      assertThat(session.sentTurns.single().single().role).isEqualTo("user")
+    }
 
   @Test
-  fun sendContent_functionResponseBesideTextOnRealtimeTextModel_goesAsToolResponseThenRealtimeText():
+  fun sendContent_functionResponseBesideTextOnGeminiApi_goesAsToolResponseThenOneTurn(): Unit =
+    runBlocking {
+      // The Gemini API holds an open turn until one completes, so the turn goes last there.
+      val (connection, session) = connectionOn(NATIVE_AUDIO_MODEL)
+      val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+
+      connection.sendContent(
+        Content(parts = listOf(Part(functionResponse = answer), Part(text = "hello")))
+      )
+
+      assertThat(session.calls)
+        .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+        .inOrder()
+    }
+
+  @Test
+  fun sendContent_functionResponseBesideTextOnOtherVertexModel_goesAsToolResponseThenOneTurn():
     Unit = runBlocking {
-    val (connection, session) = connectionOn(MODEL, LlmCapabilities(liveRealtimeText = true))
+    // Only native-audio models were seen drawing a second reply, so others keep this order.
+    val (connection, session) = connectionOn(MODEL, vertexAi = true)
     val answer = FunctionResponse(name = "GetWeather", id = "call-1")
 
     connection.sendContent(
@@ -333,8 +353,117 @@ class GeminiLiveSendTest {
     )
 
     assertThat(session.calls)
-      .containsExactly("toolResponse(GetWeather#call-1)", "realtimeText(hello)")
+      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
       .inOrder()
+  }
+
+  @Test
+  fun sendContent_functionResponseWithoutIdBesideTextOnVertex_throwsBeforeSendingAnything(): Unit =
+    runBlocking {
+      val (connection, session) = connectionOn(NATIVE_AUDIO_MODEL, vertexAi = true)
+      val answer = FunctionResponse(name = "GetWeather")
+
+      assertFailsWith<IllegalArgumentException> {
+        connection.sendContent(
+          Content(parts = listOf(Part(text = "hello"), Part(functionResponse = answer)))
+        )
+      }
+
+      assertThat(session.calls).isEmpty()
+      assertThat(connection.sentMessages).isEqualTo(0L)
+    }
+
+  @Test
+  fun sendContent_functionResponseBesideTwoTextsOnRealtimeTextModel_goesAsToolResponseThenOneTurn():
+    Unit = runBlocking {
+    val (connection, session) =
+      connectionOn(NATIVE_AUDIO_MODEL, LlmCapabilities(liveRealtimeText = true), vertexAi = true)
+    val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+
+    connection.sendContent(
+      Content(
+        parts = listOf(Part(functionResponse = answer), Part(text = "one"), Part(text = "two"))
+      )
+    )
+
+    assertThat(session.calls)
+      .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+      .inOrder()
+    assertThat(session.sentTurns.single().single().parts?.map { it.text })
+      .containsExactly("one", "two")
+      .inOrder()
+    assertThat(session.sentTurns.single().single().role).isEqualTo("user")
+  }
+
+  @Test
+  fun sendContent_silentFunctionResponseBesideTextOnVertex_goesAsToolResponseThenOneTurn(): Unit =
+    runBlocking {
+      // A silent answer may start no reply, so the turn after it must complete.
+      val (connection, session) = connectionOn(NATIVE_AUDIO_MODEL, vertexAi = true)
+      val answer =
+        FunctionResponse(
+          name = "GetWeather",
+          id = "call-1",
+          scheduling = FunctionResponseScheduling.SILENT,
+        )
+
+      connection.sendContent(
+        Content(parts = listOf(Part(functionResponse = answer), Part(text = "hello")))
+      )
+
+      assertThat(session.calls)
+        .containsExactly("toolResponse(GetWeather#call-1)", "clientContent(turnComplete=true)")
+        .inOrder()
+    }
+
+  @Test
+  fun sendContent_functionResponseBesideTextOnRealtimeTextModel_goesAsToolResponseThenText(): Unit =
+    runBlocking {
+      val (connection, session) =
+        connectionOn(NATIVE_AUDIO_MODEL, LlmCapabilities(liveRealtimeText = true), vertexAi = true)
+      val answer = FunctionResponse(name = "GetWeather", id = "call-1")
+
+      connection.sendContent(
+        Content(parts = listOf(Part(functionResponse = answer), Part(text = "hello")))
+      )
+
+      assertThat(session.calls)
+        .containsExactly("toolResponse(GetWeather#call-1)", "realtimeText(hello)")
+        .inOrder()
+    }
+
+  @Test
+  fun sendsAnswersLast_onlyForNativeAudioOnVertexWithoutSilentAnswers() {
+    // The replay buffer keeps mixed content in this order, so it must match what sendContent does.
+    fun mixed(scheduling: FunctionResponseScheduling?) =
+      Content(
+        parts =
+          listOf(
+            Part(functionResponse = FunctionResponse(name = "GetWeather", scheduling = scheduling)),
+            Part(text = "hello"),
+          )
+      )
+    val (withoutRealtimeText, _) = connectionOn(NATIVE_AUDIO_MODEL, vertexAi = true)
+    val (realtimeText, _) =
+      connectionOn(NATIVE_AUDIO_MODEL, LlmCapabilities(liveRealtimeText = true), vertexAi = true)
+    val (geminiApi, _) = connectionOn(NATIVE_AUDIO_MODEL)
+    val (otherVertexModel, _) = connectionOn(MODEL, vertexAi = true)
+
+    assertThat(withoutRealtimeText.sendsAnswersLast(mixed(scheduling = null))).isTrue()
+    assertThat(withoutRealtimeText.sendsAnswersLast(mixed(FunctionResponseScheduling.WHEN_IDLE)))
+      .isTrue()
+    assertThat(withoutRealtimeText.sendsAnswersLast(mixed(FunctionResponseScheduling.SILENT)))
+      .isFalse()
+    val silentAndNot =
+      mixed(FunctionResponseScheduling.SILENT).let {
+        it.copy(
+          parts = listOf(Part(functionResponse = FunctionResponse(name = "Other"))) + it.parts
+        )
+      }
+    assertThat(withoutRealtimeText.sendsAnswersLast(silentAndNot)).isFalse()
+    assertThat(realtimeText.sendsAnswersLast(mixed(scheduling = null))).isFalse()
+    assertThat(geminiApi.sendsAnswersLast(mixed(scheduling = null))).isFalse()
+    assertThat(otherVertexModel.sendsAnswersLast(mixed(scheduling = null))).isFalse()
   }
 
   @Test

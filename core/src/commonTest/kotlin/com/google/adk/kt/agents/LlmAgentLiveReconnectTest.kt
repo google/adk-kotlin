@@ -16,6 +16,7 @@
 
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.apps.App
 import com.google.adk.kt.callbacks.AfterModelCallback
 import com.google.adk.kt.callbacks.BeforeModelCallback
 import com.google.adk.kt.callbacks.CallbackChoice
@@ -57,6 +58,9 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
+import com.google.adk.kt.workflow.Edge
+import com.google.adk.kt.workflow.Start
+import com.google.adk.kt.workflow.Workflow
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import com.google.genai.kotlin.GenAiApiException
@@ -107,6 +111,7 @@ class LlmAgentLiveReconnectTest {
     private val beforeFrame: suspend (LlmResponse) -> Unit,
     private val brokenClose: Boolean,
     override val reportsConsumedIndex: Boolean,
+    private val answersLast: Boolean,
   ) : LiveConnection, SentMessageCount {
     // Recorded before the send is passed on, so a send the script fails or the fake rejects still
     // counts.
@@ -129,9 +134,14 @@ class LlmAgentLiveReconnectTest {
 
     fun sentTexts(): List<String> = sentContent.mapNotNull { it.parts.singleOrNull()?.text }
 
+    /** The content inputs that reached the fake, with whether each was partial. */
+    fun sentContentInputs(): List<ContentInput> = inner.sent.filterIsInstance<ContentInput>()
+
     /** Counted once a send returns, as the real connection counts them. */
     override var sentMessages = 0L
       private set
+
+    override fun sendsAnswersLast(content: Content): Boolean = answersLast
 
     /** Texts, tool answers as "answer:<id>", and audio as "audio:<first byte>", in send order. */
     fun sentInOrder(): List<String> =
@@ -153,7 +163,7 @@ class LlmAgentLiveReconnectTest {
     override suspend fun sendContent(content: Content, partial: Boolean) {
       contentSends += content
       inner.sendContent(content, partial)
-      // Like the real connection, mixed content goes as its function responses, then the rest.
+      // Like the real connection, mixed content goes as two messages.
       val answers = content.parts.count { it.functionResponse != null }
       sentMessages += if (answers in 1 until content.parts.size) 2 else 1
       if (content.parts.any { it.functionResponse != null }) answered.complete(Unit)
@@ -246,6 +256,7 @@ class LlmAgentLiveReconnectTest {
     private val beforeFrame: suspend (LlmResponse) -> Unit = {},
     private val brokenClose: Boolean = false,
     private val wrapsConnections: Boolean = false,
+    private val sendsAnswersLast: Boolean = false,
   ) : Model {
     override val name = "scripted-live"
 
@@ -297,7 +308,8 @@ class LlmAgentLiveReconnectTest {
       // As on Vertex AI, only a caller's `transparent = true` gets handles that carry an index.
       val transparent = request.liveConnectConfig.sessionResumption?.transparent == true
       val inner = dummy.connect(request) as DummyLiveConnection
-      val connection = ScriptedConnection(inner, beforeFrame, brokenClose, transparent)
+      val connection =
+        ScriptedConnection(inner, beforeFrame, brokenClose, transparent, sendsAnswersLast)
       if (trailing) {
         trailingConnects++
         // A held handle survives updates without one, so only a hang-up ends the run here.
@@ -1419,18 +1431,26 @@ class LlmAgentLiveReconnectTest {
     assertThat(model.connections[1].sentTexts()).isEqualTo(listOf("third"))
   }
 
-  @Test
-  fun runLive_handleCoveringOnlyTheAnswersOfMixedContent_resendsOnlyTheRest(): Unit = runTest {
-    // Mixed content goes as two messages, its answers first, so a handle can cover only them.
+  private val mixedAnswer =
+    FunctionResponse(name = "get_weather", response = mapOf("tempF" to 72), id = "c1")
+  private val mixedRest = Part(text = "and the wind?")
+
+  /**
+   * Sends content mixing [mixedAnswer] and [mixedRest] just before a drop whose handle covers
+   * [lastConsumed] messages, then resumes. [sendsAnswersLast] picks which of the two messages goes
+   * first.
+   */
+  private suspend fun runMixedContentDrop(
+    lastConsumed: Long?,
+    sendsAnswersLast: Boolean,
+  ): ReconnectingLiveModel {
     val queue = LiveRequestQueue()
-    val answer = FunctionResponse(name = "get_weather", response = mapOf("tempF" to 72), id = "c1")
-    val rest = Part(text = "and the wind?")
     val ask = text("answering")
     val written = CompletableDeferred<Unit>()
     val model =
       ReconnectingLiveModel(
         listOf(
-          dropAfter(ask, indexedHandle("h-1", lastConsumed = 1)),
+          dropAfter(ask, indexedHandle("h-1", lastConsumed = lastConsumed)),
           listOf(listOf(text("resumed"), turnComplete())),
         ),
         onSendContent = { if (it.parts.size == 2) written.complete(Unit) },
@@ -1438,16 +1458,107 @@ class LlmAgentLiveReconnectTest {
         beforeFrame = { frame ->
           if (frame === ask) {
             queue.sendContent(
-              Content(role = Role.USER, parts = listOf(Part(functionResponse = answer), rest))
+              Content(
+                role = Role.USER,
+                parts = listOf(Part(functionResponse = mixedAnswer), mixedRest),
+              )
             )
             written.await()
           }
         },
+        sendsAnswersLast = sendsAnswersLast,
+      )
+    val unused = runnerFor(model).runLive("u", "s", queue, TRANSPARENT).toList()
+    return model
+  }
+
+  @Test
+  fun runLive_handleCoveringOnlyTheAnswersOfMixedContent_resendsOnlyTheRest(): Unit = runTest {
+    // Mixed content goes as two messages, its answers first, so a handle can cover only them.
+    val model = runMixedContentDrop(lastConsumed = 1, sendsAnswersLast = false)
+
+    assertThat(model.connections[1].sentContentInputs())
+      .isEqualTo(listOf(ContentInput(Content(Role.USER, listOf(mixedRest)), partial = false)))
+  }
+
+  @Test
+  fun runLive_handleCoveringOnlyTheTurnOfMixedContentSentAnswersLast_resendsOnlyTheAnswers(): Unit =
+    runTest {
+      val model = runMixedContentDrop(lastConsumed = 1, sendsAnswersLast = true)
+
+      assertThat(model.connections[1].sentContent)
+        .isEqualTo(listOf(Content(Role.USER, listOf(Part(functionResponse = mixedAnswer)))))
+    }
+
+  @Test
+  fun runLive_handleCoveringNoneOfMixedContentSentAnswersLast_resendsAnOpenTurnThenTheAnswers():
+    Unit = runTest {
+    val model = runMixedContentDrop(lastConsumed = null, sendsAnswersLast = true)
+
+    // Re-sent as first written: the turn stays open for the answers that follow it.
+    assertThat(model.connections[1].sentContentInputs())
+      .isEqualTo(
+        listOf(
+          ContentInput(Content(Role.USER, listOf(mixedRest)), partial = true),
+          ContentInput(Content(Role.USER, listOf(Part(functionResponse = mixedAnswer)))),
+        )
+      )
+  }
+
+  @Test
+  fun runLive_failedResendOfStoredMixedAnswersSentLast_failsTheRunAtTheHangUp(): Unit = runTest {
+    val queue = LiveRequestQueue()
+    val approveCall = modelFunctionCallResponse("approve", id = "c1")
+    val approveAnswer =
+      FunctionResponse(name = "approve", response = mapOf("ok" to true), id = "c1")
+    val model =
+      ReconnectingLiveModel(
+        listOf(
+          dropAfter(approveCall, indexedHandle("h-1", lastConsumed = 1)),
+          listOf(listOf(text("resumed"), turnComplete())),
+        ),
+        onSendContent = { content ->
+          // The open turn was covered; failing the re-send of the stored answers must fail the run.
+          if (content.parts.singleOrNull()?.functionResponse?.id == "c1") {
+            queue.close()
+            throw IllegalStateException("socket gone")
+          }
+        },
+        queue = queue,
+        sendsAnswersLast = true,
+      )
+    val approve =
+      DummyTool(name = "approve", isLongRunning = true, declares = true) { _, _ -> Unit }
+    val agent =
+      LlmAgent(name = "live_agent", model = model, mode = AgentMode.CHAT, tools = listOf(approve))
+    val runner =
+      InMemoryRunner(
+        app =
+          App(
+            appName = "app",
+            rootNode = Workflow("wf", listOf(Edge(Start, agent))),
+            resumabilityConfig = ResumabilityConfig(isResumable = true),
+          )
       )
 
-    val unused = runnerFor(model).runLive("u", "s", queue, TRANSPARENT).toList()
+    val error =
+      assertFailsWith<IllegalStateException> {
+        runner
+          .runLive("u", "s", queue, TRANSPARENT)
+          .onEach { event ->
+            if (event.functionCalls().any { it.id == "c1" }) {
+              queue.sendContent(
+                Content(
+                  role = Role.USER,
+                  parts = listOf(Part(functionResponse = approveAnswer), mixedRest),
+                )
+              )
+            }
+          }
+          .toList()
+      }
 
-    assertThat(model.connections[1].sentContent).isEqualTo(listOf(Content(Role.USER, listOf(rest))))
+    assertThat(error).hasMessageThat().isEqualTo("socket gone")
   }
 
   @Test

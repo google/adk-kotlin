@@ -37,12 +37,14 @@ import com.google.adk.kt.models.Model
 import com.google.adk.kt.models.SPEECH_WAIT_TIMEOUT
 import com.google.adk.kt.models.SPOKEN_REPLY_WAIT_TIMEOUT
 import com.google.adk.kt.models.ScriptedReasoner
+import com.google.adk.kt.models.SentMessageCount
 import com.google.adk.kt.models.SingleWordGatedTts
 import com.google.adk.kt.models.SpeechToText
 import com.google.adk.kt.models.SttEvent
 import com.google.adk.kt.models.TextToSpeech
 import com.google.adk.kt.models.audio
 import com.google.adk.kt.models.call
+import com.google.adk.kt.models.mixesAnswers
 import com.google.adk.kt.models.modelText
 import com.google.adk.kt.models.settle
 import com.google.adk.kt.runners.InMemoryRunner
@@ -72,12 +74,14 @@ import com.google.adk.kt.tools.TaskCompletedTool.Companion.TASK_COMPLETED_TOOL_N
 import com.google.adk.kt.tools.TransferToAgentTool.Companion.TRANSFER_TO_AGENT_TOOL_NAME
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionCall
+import com.google.adk.kt.types.FunctionResponse
 import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.SessionResumptionConfig
 import com.google.adk.kt.types.Transcription
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertNotNull
 import kotlin.time.Duration
@@ -2463,5 +2467,83 @@ class LlmAgentLiveTransferTest {
       val state = runner.sessionService.getSession(SessionKey(runner.appName, "u", "s"))?.state
       assertThat(state?.get("order_saved")).isEqualTo(true.takeIf { save in ran })
     }
+  }
+
+  /** [model], whose connections split mixed content with the answers last. */
+  private fun sendingAnswersLast(model: DummyLiveModel): Model =
+    object : Model by model {
+      override suspend fun connect(request: LlmRequest): LiveConnection {
+        val connection = model.connect(request)
+        return object : LiveConnection by connection, SentMessageCount {
+          override var sentMessages = 0L
+            private set
+
+          override val reportsConsumedIndex = false
+
+          override fun sendsAnswersLast(content: Content) = true
+
+          override suspend fun sendContent(content: Content, partial: Boolean) {
+            connection.sendContent(content, partial)
+            val answers = content.parts.count { it.functionResponse != null }
+            sentMessages += if (answers in 1 until content.parts.size) 2 else 1
+          }
+        }
+      }
+    }
+
+  @Test
+  fun runLive_mixedContentSentAnswersLastBeforeTransfer_awaitsSameTurnBackgroundCall() = runTest {
+    val queue = LiveRequestQueue()
+    var lookupFinished = false
+    var lookupCancelled = false
+    val lookup =
+      nonBlockingTool("lookup") {
+        // Sent mid-turn, mixed content with answers last leaves the turn open, not ended.
+        queue.sendContent(
+          Content(
+            role = Role.USER,
+            parts =
+              listOf(
+                Part(
+                  functionResponse =
+                    FunctionResponse(name = "other", response = emptyMap(), id = "c0")
+                ),
+                Part(text = "go on"),
+              ),
+          )
+        )
+        try {
+          delay(1500.milliseconds)
+          lookupFinished = true
+          "found"
+        } catch (e: CancellationException) {
+          lookupCancelled = true
+          throw e
+        }
+      }
+    val inner =
+      DummyLiveModel(
+        listOf(
+          Respond(modelFunctionCallResponse("lookup", id = "l1")),
+          AwaitSent("mixed content") { it is ContentInput && it.mixesAnswers },
+          Respond(modelTransferToAgentResponse("weather_agent", id = "t1")),
+          EndStream,
+        )
+      )
+    val agent =
+      LlmAgent(
+        name = "router",
+        model = sendingAnswersLast(inner),
+        subAgents = listOf(sunnyChild()),
+        tools = listOf(lookup),
+      )
+    val runner = InMemoryRunner(agent = agent)
+
+    val unused = runner.runLive("u", "s", queue).toList()
+
+    assertThat(lookupFinished).isTrue()
+    assertThat(lookupCancelled).isFalse()
+    val answers = runner.storedEvents().flatMap { it.functionResponses() }
+    assertThat(answers.single { it.id == "l1" }.response).isEqualTo(mapOf("result" to "found"))
   }
 }
