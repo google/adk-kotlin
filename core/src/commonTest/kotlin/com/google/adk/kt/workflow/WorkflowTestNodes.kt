@@ -32,6 +32,7 @@ import com.google.adk.kt.testing.modelMessage
 import com.google.adk.kt.testing.testInvocationContext
 import com.google.adk.kt.testing.userMessage
 import com.google.adk.kt.tools.BaseTool
+import com.google.adk.kt.types.Content
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -124,11 +125,36 @@ internal class StateThenFailNode(
   }
 }
 
+/**
+ * Runs [child] through [Context.runNode], optionally in [scope], on [childInput] or, with
+ * [forwardInput], on this node's own input, and emits what it returned.
+ */
+internal class ScopedDispatcher(
+  override val name: String,
+  private val child: Node,
+  private val scope: String? = null,
+  private val childInput: Any? = null,
+  private val forwardInput: Boolean = false,
+) : Node {
+  override val rerunOnResume: Boolean = true
+
+  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+    val input = if (forwardInput) nodeInput else childInput
+    emit(context.runNode(child, nodeInput = input, overrideIsolationScope = scope))
+  }
+}
+
 /** The `yes` tag route, for routing tests. */
 internal fun yes() = Route.Tag("yes")
 
 /** The `no` tag route, for routing tests. */
 internal fun no() = Route.Tag("no")
+
+/** The opening of the note that tells a single-turn agent no user reply will follow. */
+internal const val NO_REPLY_NUDGE = "You will not receive any user replies"
+
+/** The texts of this content's parts. */
+internal fun Content.texts(): List<String> = parts.mapNotNull { it.text }
 
 /** Runs [workflow] as an invocation root and collects the events it emits. */
 internal fun runWorkflow(workflow: Workflow): List<Event> = runBlocking {

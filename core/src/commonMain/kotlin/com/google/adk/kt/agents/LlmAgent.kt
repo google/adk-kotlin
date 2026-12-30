@@ -442,14 +442,21 @@ class LlmAgent(
   }
 
   /**
-   * Runs one turn on [nodeInput], fed to the agent as a user turn. The agent runs history-free
-   * unless [includeContents] was explicitly configured, sees only session events in the node's
-   * isolation scope, and its final model turn is the node's output.
+   * Runs one turn on [nodeInput], fed to the agent as a user turn and as its user content. A node
+   * in an isolation scope without an input has no user content. The agent runs history-free unless
+   * [includeContents] was explicitly configured, sees only session events in the node's isolation
+   * scope, and its final model turn is the node's output.
    */
   private fun runSingleTurn(context: Context, nodeInput: Any?): Flow<Any?> = flow {
     context.eventAuthor = name
     val injected = injectNodeInput(context, nodeInput)
-    val agentContext = agentContext(context, AgentMode.SINGLE_TURN)
+    val userContent =
+      when {
+        nodeInput != null -> nodeInputToUserContent(nodeInput)
+        context.isolationScope != null -> null
+        else -> context.invocationContext.userContent
+      }
+    val agentContext = agentContext(context, AgentMode.SINGLE_TURN).copy(userContent = userContent)
     var outputMarked = false
     var handedOff = false
     try {

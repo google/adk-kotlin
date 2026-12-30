@@ -48,25 +48,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
-/**
- * Runs [child] through [Context.runNode], optionally in [scope], on [childInput] or, with
- * [forwardInput], on this node's own input, and emits what it returned.
- */
-private class ScopedDispatcher(
-  override val name: String,
-  private val child: Node,
-  private val scope: String? = null,
-  private val childInput: Any? = null,
-  private val forwardInput: Boolean = false,
-) : Node {
-  override val rerunOnResume: Boolean = true
-
-  override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
-    val input = if (forwardInput) nodeInput else childInput
-    emit(context.runNode(child, nodeInput = input, overrideIsolationScope = scope))
-  }
-}
-
 /** Runs [first] in scope `task-1`, then [second] in scope `task-2`. */
 private class TwoScopeDispatcher(
   override val name: String,
@@ -115,10 +96,6 @@ private fun delegatingCallEvent(name: String, args: Map<String, Any?>, id: Strin
         parts = listOf(Part(functionCall = FunctionCall(name, args, id = id))),
       ),
   )
-
-private fun Content.texts(): List<String> = parts.mapNotNull { it.text }
-
-private const val NO_REPLY_NUDGE = "You will not receive any user replies"
 
 class IsolationScopeTest {
 
@@ -259,7 +236,7 @@ class IsolationScopeTest {
   }
 
   @Test
-  fun contents_scopedAgentWithoutDelegatingCall_fallsBackToUserMessage() = runBlocking {
+  fun contents_scopedAgentWithoutDelegatingCall_opensWithItsInputOnly() = runBlocking {
     // Arrange: history-free by default, so the current turn starts at the injected node input.
     val session = testSession()
     var injectedScope: String? = null
@@ -279,17 +256,13 @@ class IsolationScopeTest {
     // Act
     val unused = workflow.runAsync(context).toList()
 
-    // Assert: the injected input is scoped, and the user's message stands in for the task.
+    // Assert: as in Python, the injected input is scoped and is the whole history.
     assertEquals("task-1", injectedScope)
-    val contents = model.requests.single()
-    assertEquals(2, contents.size)
-    assertEquals("original question", contents[0].texts()[0])
-    assertContains(contents[0].texts()[1], NO_REPLY_NUDGE)
-    assertEquals(listOf("draft it"), contents[1].texts())
+    assertEquals(listOf(listOf("draft it")), model.requests.single().map { it.texts() })
   }
 
   @Test
-  fun contents_delegatingCallWithoutArgs_fallsBackToUserMessage() = runBlocking {
+  fun contents_delegatingCallWithoutArgs_opensWithNoTask() = runBlocking {
     // Arrange: a delegating call with no arguments carries no task.
     val model = ScopeRecordingModel()
     val writer =
@@ -311,8 +284,8 @@ class IsolationScopeTest {
     // Act
     val unused = workflow.runAsync(context).toList()
 
-    // Assert: the user's message stands in for the task.
-    assertEquals("original question", model.requests.single()[0].texts()[0])
+    // Assert: as in Python, nothing stands in for the task, so the scope's own turn comes first.
+    assertEquals(listOf(listOf("first draft")), model.requests.single().map { it.texts() })
   }
 
   @Test
@@ -440,9 +413,8 @@ class IsolationScopeTest {
   }
 
   @Test
-  fun runAsync_answerWithoutId_opensScopedHistoryWithTheAnswer() = runBlocking {
-    // Arrange: an answer with no id starts a new invocation instead of resuming one. The writer
-    // keeps its history, so its opening turn comes from the user content alone.
+  fun runAsync_answerWithoutId_isDroppedWithNoCallToAnswer() = runBlocking {
+    // Arrange: an answer with no id starts a new invocation, and the writer gets it as input.
     val model = ScopeRecordingModel()
     val writer =
       LlmAgent(name = "writer", model = model, includeContents = LlmAgent.IncludeContents.DEFAULT)
@@ -463,14 +435,12 @@ class IsolationScopeTest {
     // Act
     val unused = runner.runAsync("u", "s", newMessage = answer).toList()
 
-    // Assert: as in Python, the answer is the user content, so it opens the scoped history.
-    val opening = model.requests.single().first()
-    assertEquals("approve", opening.parts.first().functionResponse?.name)
-    assertContains(opening.texts().single(), NO_REPLY_NUDGE)
+    // Assert: as in Python, the input answers no call, so it is dropped and nothing restates it.
+    assertEquals(emptyList(), model.requests.single())
   }
 
   @Test
-  fun runAsync_scopedSingleTurnNodeFedTheUserMessage_seesItInItsScope() = runBlocking {
+  fun runAsync_scopedSingleTurnNodeFedTheUserMessage_seesItOnceInItsScope() = runBlocking {
     // Arrange: the runner records the user message unscoped, so the scoped node needs its own copy.
     val model = ScopeRecordingModel()
     val writer = LlmAgent(name = "writer", model = model)
@@ -482,14 +452,8 @@ class IsolationScopeTest {
     val unused =
       runner.runAsync("u", "s", newMessage = Content.fromText(Role.USER, "write a poem")).toList()
 
-    // Assert: as in Python, the scoped opening carries the user message and the nudge, and the
-    // node's own input follows it.
-    val request = model.requests.single()
-    assertEquals(listOf(Role.USER, Role.USER), request.map { it.role })
-    assertEquals(2, request[0].texts().size)
-    assertEquals("write a poem", request[0].texts()[0])
-    assertContains(request[0].texts()[1], NO_REPLY_NUDGE)
-    assertEquals(listOf("write a poem"), request[1].texts())
+    // Assert: as in Python, the node's own input is the whole history.
+    assertEquals(listOf(listOf("write a poem")), model.requests.single().map { it.texts() })
   }
 
   @Test
@@ -541,11 +505,11 @@ class IsolationScopeTest {
     // Act
     val unusedSecond = runner.runAsync("u", "s", newMessage = answer).toList()
 
-    // Assert: as in Python, both scoped histories open with the user's original message.
+    // Assert: as in Python, each scoped history opens with its own node input.
     val summarizerRequest = summarizerModel.requests.single()
     assertTrue(summarizerRequest.flatMap { it.parts }.none { it.functionResponse != null })
-    assertEquals("go", summarizerRequest[0].texts().first())
-    assertEquals("go", approverModel.requests.last()[0].texts().first())
+    assertEquals(listOf("summarize"), summarizerRequest[0].texts())
+    assertEquals(listOf("approve the plan"), approverModel.requests.last()[0].texts())
   }
 }
 
