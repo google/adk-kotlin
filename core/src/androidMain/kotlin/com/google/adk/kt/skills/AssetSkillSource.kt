@@ -20,6 +20,8 @@ import android.content.Context
 import android.content.res.AssetManager
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android implementation of [SkillSource] backed by an [AssetManager].
@@ -33,6 +35,10 @@ import java.io.IOException
  * descendant file paths relative to the queried directory). Helpers below derive direct children
  * and recursive file listings in a way that works under both.
  *
+ * Because APK assets are immutable, successful metadata reads ([listFrontmatters],
+ * [loadFrontmatter], [listResources], and skill/base-directory validity) are cached in memory per
+ * instance. [loadInstructions], [loadResource] payloads, and failures are not cached.
+ *
  * @param assets the [AssetManager] to load skill files from.
  * @param skillsBaseDir the asset path that contains skill directories. May be `""` to indicate that
  *   skills live directly under the assets root.
@@ -41,17 +47,30 @@ class AssetSkillSource
 internal constructor(private val assets: AssetManager, private val skillsBaseDir: String) :
   SkillSource {
 
+  @Volatile private var baseDirValidated: Boolean = false
+  @Volatile private var cachedFrontmattersList: List<Frontmatter>? = null
+  private val frontmatterCache = ConcurrentHashMap<String, Frontmatter>()
+  private val resourcesCache = ConcurrentHashMap<ResourceDirKey, List<String>>()
+
   override suspend fun listFrontmatters(): Result<List<Frontmatter>> = sourceRunCatching {
+    cachedFrontmattersList?.let {
+      return@sourceRunCatching it
+    }
     val skillNames = listImmediateChildren(skillsBaseDir, requireExists = true)
-    skillNames
-      .filter { isAssetDirectory(joinAssetPath(skillsBaseDir, it)) }
-      .map { skillDirName ->
-        try {
-          parseSkillFromAssets(skillDirName).first
-        } catch (e: SkillSourceException) {
-          throw SkillSourceException("One of the skills is invalid: ${e.message}", e)
+    val result =
+      skillNames
+        .filter { isAssetDirectory(joinAssetPath(skillsBaseDir, it)) }
+        .map { skillDirName ->
+          try {
+            getOrLoadFrontmatter(skillDirName)
+          } catch (e: SkillSourceException) {
+            throw SkillSourceException("One of the skills is invalid: ${e.message}", e)
+          }
         }
-      }
+    baseDirValidated = true
+    val unmodifiable = Collections.unmodifiableList(result)
+    cachedFrontmattersList = unmodifiable
+    unmodifiable
   }
 
   override suspend fun listResources(
@@ -60,7 +79,7 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
   ): Result<List<String>> = sourceRunCatching {
     validateBaseDir()
     // Validates the skill.
-    val unused = parseSkillFromAssets(skillName)
+    val unused = getOrLoadFrontmatter(skillName)
 
     val normalizedPath = normalizeRelativePath(resourceDirectoryPath)
     if (normalizedPath == null) {
@@ -74,6 +93,11 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
       )
     }
 
+    val key = ResourceDirKey(skillName, normalizedPath)
+    resourcesCache[key]?.let {
+      return@sourceRunCatching it
+    }
+
     val skillDirAssetPath = joinAssetPath(skillsBaseDir, skillName)
     val fullResourceDirPath =
       if (isRoot) skillDirAssetPath else joinAssetPath(skillDirAssetPath, normalizedPath)
@@ -82,7 +106,7 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
     }
 
     val targets = if (isRoot) SkillSource.VALID_RESOURCE_DIRS else listOf(normalizedPath)
-    buildList {
+    val result = buildList {
       for (target in targets) {
         val targetAssetPath = joinAssetPath(skillDirAssetPath, target)
         if (isAssetDirectory(targetAssetPath)) {
@@ -92,23 +116,27 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
         }
       }
     }
+    val unmodifiable = Collections.unmodifiableList(result)
+    resourcesCache.putIfAbsent(key, unmodifiable) ?: unmodifiable
   }
 
   override suspend fun loadFrontmatter(skillName: String): Result<Frontmatter> = sourceRunCatching {
     validateBaseDir()
-    parseSkillFromAssets(skillName).first
+    getOrLoadFrontmatter(skillName)
   }
 
   override suspend fun loadInstructions(skillName: String): Result<String> = sourceRunCatching {
     validateBaseDir()
-    parseSkillFromAssets(skillName).second
+    val (frontmatter, instructions) = parseSkillFromAssets(skillName)
+    frontmatterCache.putIfAbsent(skillName, frontmatter)
+    instructions
   }
 
   override suspend fun loadResource(skillName: String, resourcePath: String): Result<ByteArray> =
     sourceRunCatching {
       validateBaseDir()
       // Validates the skill.
-      val unused = parseSkillFromAssets(skillName)
+      val unused = getOrLoadFrontmatter(skillName)
 
       val normalizedPath = normalizeRelativePath(resourcePath)
       if (normalizedPath == null) {
@@ -142,8 +170,8 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
    * [SkillSourceException] otherwise.
    */
   private fun validateBaseDir() {
-    if (skillsBaseDir.isEmpty()) {
-      // The assets root always exists; nothing to validate.
+    if (skillsBaseDir.isEmpty() || baseDirValidated) {
+      // The assets root always exists, and a validated directory is immutable in an APK.
       return
     }
     if (!assetPathExists(skillsBaseDir)) {
@@ -152,6 +180,15 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
     if (!isAssetDirectory(skillsBaseDir)) {
       throw SkillSourceException("Configured skills base path is not a directory.")
     }
+    baseDirValidated = true
+  }
+
+  private fun getOrLoadFrontmatter(skillName: String): Frontmatter {
+    frontmatterCache[skillName]?.let {
+      return it
+    }
+    val parsed = parseSkillFromAssets(skillName).first
+    return frontmatterCache.putIfAbsent(skillName, parsed) ?: parsed
   }
 
   private fun parseSkillFromAssets(skillName: String): Pair<Frontmatter, String> {
@@ -265,6 +302,8 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
   /** Returns whether [assetPath] exists as either a file or a directory. */
   private fun assetPathExists(assetPath: String): Boolean =
     isAssetDirectory(assetPath) || isAssetFile(assetPath)
+
+  private data class ResourceDirKey(val skillName: String, val normalizedDir: String)
 
   companion object {
     /**
