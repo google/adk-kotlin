@@ -26,6 +26,7 @@ import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ForwardingArtifactService
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.normalizedBySchema
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.serialization.Json
@@ -46,13 +47,15 @@ import kotlin.jvm.JvmStatic
  * This tool allows an agent to be called as a tool within a larger application. The agent's input
  * schema is used to define the tool's input parameters, and the agent's output is returned as the
  * tool's result: the text, code and code output of its last event with content or, if that has
- * none, the last error message it reported. An [LlmAgent] whose tree sets an agent mode runs as a
- * workflow node; any other agent keeps the classic flow, so its tree may not set a mode. The agent
- * itself can't be a single-turn or task agent.
+ * none, the last error message it reported. If the agent pauses on an unresolved long-running call,
+ * the tool returns an error message and does not skip summarization, since its nested session can't
+ * resume. An [LlmAgent] whose tree sets an agent mode runs as a workflow node; any other agent
+ * keeps the classic flow, so its tree may not set a mode. The agent itself can't be a single-turn
+ * or task agent.
  *
  * @property agent The agent to wrap.
  * @property skipSummarization Whether to skip summarization of the agent output in the parent
- *   agent.
+ *   agent, unless the agent paused on an unresolved long-running call.
  * @property includePlugins Whether the parent runner's plugins should be propagated to the wrapped
  *   agent's runner. When `true` (the default), the wrapped agent observes the same plugins as the
  *   parent (their plugin callbacks fire for the child invocation). When `false`, the wrapped agent
@@ -152,6 +155,7 @@ open class AgentTool(
     // As in ADK Python, text and grounding come from the last event with content, not a later one.
     var lastContentEvent: Event? = null
     var lastErrorMessage: String? = null
+    val pendingToolIds = mutableSetOf<String>()
     runner
       .runAsync(
         userId = childSession.key.userId,
@@ -160,11 +164,27 @@ open class AgentTool(
         runConfig = createChildRunConfig(context.invocationContext.runConfig),
       )
       .collect {
+        pendingToolIds.addAll(it.longRunningToolIds)
+        for (response in it.functionResponses()) {
+          response.id?.let(pendingToolIds::remove)
+        }
         if (it.content != null) lastContentEvent = it
         if (!it.errorMessage.isNullOrEmpty()) lastErrorMessage = it.errorMessage
         // Every event's state changes reach the caller, as in ADK Python; artifacts go per save.
         context.actions.stateDelta.putAll(it.actions.stateDelta)
       }
+
+    // AgentTool discards its nested session, so an unresolved pause can't resume (Python parity).
+    if (pendingToolIds.isNotEmpty()) {
+      context.actions.skipSummarization = false
+      logger.warn {
+        "Agent '${agent.name}' paused with ${pendingToolIds.size} unresolved long-running tool" +
+          " call(s), which AgentTool cannot resume because its nested session is discarded." +
+          " Add it to a chat agent's subAgents if it needs to pause and resume."
+      }
+      return "Error: agent '${agent.name}' stopped waiting on unresolved long-running tool" +
+        " call(s) (pending call ids: ${pendingToolIds.sorted()}), which AgentTool cannot resume."
+    }
 
     if (propagateGroundingMetadata) {
       lastContentEvent?.groundingMetadata?.let {
@@ -239,6 +259,8 @@ open class AgentTool(
   }
 
   companion object {
+    private val logger = LoggerFactory.getLogger(AgentTool::class)
+
     @AdkJavaInteropApi @JvmStatic fun builder(): Builder = Builder()
 
     internal const val REQUEST_KEY = "request"
