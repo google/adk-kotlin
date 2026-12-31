@@ -25,6 +25,11 @@ interface Toolset : AutoCloseable {
   /**
    * Return all tools in the toolset based on the provided context.
    *
+   * The runtime snapshots the returned list once per prepared model step (or once per live session
+   * until a fresh restart, including across handle reconnects). Tools that depend on per-call state
+   * should read it inside [BaseTool.run] rather than relying on re-listing on each streamed chunk
+   * or live turn.
+   *
    * @param readonlyContext Context used to filter tools available to the agent. Defaults to `null`,
    *   meaning no filtering context is supplied and all tools in the toolset are returned. Toolsets
    *   that do not filter by context may ignore this parameter.

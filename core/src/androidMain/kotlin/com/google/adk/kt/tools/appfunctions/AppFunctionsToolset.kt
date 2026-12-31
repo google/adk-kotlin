@@ -114,10 +114,11 @@ internal constructor(
   /**
    * Discovers the app functions on the device and offers each as a tool.
    *
-   * The result is reused for the rest of the invocation, because this is called again for every
-   * streamed chunk of the model's reply and each discovery is a platform query plus a full schema
-   * conversion. A later turn discovers afresh, which is what picks up an app that has just been
-   * installed, or one that registered a function while it was in the foreground.
+   * The result is reused for the rest of the invocation, because the flow lists the toolset on
+   * every model step and [processLlmRequest] needs the same discovery, and each discovery is a
+   * platform query plus a full schema conversion. A later invocation discovers afresh, which is
+   * what picks up an app that has just been installed, or one that registered a function while it
+   * was in the foreground.
    */
   override suspend fun getTools(readonlyContext: ReadonlyContext?): List<BaseTool> =
     offered(readonlyContext).tools
@@ -370,11 +371,11 @@ internal constructor(
    * Counts the calls to [close], so a discovery already in flight can see one landed behind it and
    * leave [cache] alone. A count rather than a flag, because a toolset shared by two agents
    * outlives the first `Runner.close()` that reaches it, and one that could never cache again would
-   * re-query the platform for every streamed chunk from then on.
+   * re-query the platform on every model step from then on.
    */
   private val closes = AtomicLong()
 
-  /** Both keep their warning to one per toolset, since [getTools] runs for every streamed chunk. */
+  /** Both keep their warning to one per toolset, since [getTools] runs on every model step. */
   private val warnedUnsupported = AtomicBoolean(false)
   private val warnedNoPackages = AtomicBoolean(false)
 

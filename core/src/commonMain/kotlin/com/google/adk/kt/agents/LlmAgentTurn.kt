@@ -169,6 +169,16 @@ internal class LlmAgentTurn(
   private var passOnFailed = false
 
   /**
+   * Tool map resolved once in [prepareLiveSession] for this live session (reused across handle
+   * reconnects; a fresh [restartedTurn] prepares anew). Written once before the sender and receiver
+   * start; they only read it.
+   */
+  @Volatile private var liveToolMap: Map<String, BaseTool>? = null
+
+  private fun requireLiveToolMap(): Map<String, BaseTool> =
+    checkNotNull(liveToolMap) { "liveToolMap read before prepareLiveSession completed" }
+
+  /**
    * Keeps the run's audio when `LiveRunConfig.saveLiveBlob` asks for it; null records nothing. It
    * is also null without an artifact service, which leaves nowhere to save a recording.
    */
@@ -352,11 +362,9 @@ internal class LlmAgentTurn(
     // STAGE 1: Build the request first so request-scoped tools -- notably the `transfer_to_agent`
     // tool added by `AgentTransferProcessor` -- are registered before we choose a resume path.
     // Mirrors Python ADK 1.x `_run_one_step_async`, which always preprocesses before resuming.
-    val requestOrResponse = prepareRequest { emit(it) }
-
-    val request =
-      when (requestOrResponse) {
-        is RequestOrResponse.Request -> requestOrResponse.request
+    val prepared =
+      when (val requestOrResponse = prepareRequest { emit(it) }) {
+        is RequestOrResponse.Request -> requestOrResponse
         is RequestOrResponse.Response -> {
           val response = requestOrResponse.response
           emit(
@@ -397,16 +405,16 @@ internal class LlmAgentTurn(
     // An answer below a paused single-turn tool's branch replays the tool's call.
     val subBranchCall = lastEvent?.let { pausedToolCallToReplay(it, events) }
     if (subBranchCall != null) {
-      emitAll(handleActions(subBranchCall, getToolMap(request)))
+      emitAll(handleActions(subBranchCall, prepared.toolsFor()))
       return@flow
     }
     if (context.isResumable && lastEvent != null && lastEvent.functionCalls().isNotEmpty()) {
-      emitAll(handleActions(lastEvent, getToolMap(request)))
+      emitAll(handleActions(lastEvent, prepared.toolsFor()))
       return@flow
     }
 
     // STAGES 3 & 4: Model Invocation & Post-processing
-    invokeAndProcessModel(request).collect { emit(it) }
+    invokeAndProcessModel(prepared).collect { emit(it) }
   }
 
   /**
@@ -459,20 +467,16 @@ internal class LlmAgentTurn(
         tool.processLlmRequest(toolContext, req)
       }
 
+    val listedToolsetTools = mutableListOf<BaseTool>()
     val finalRequest =
       agent.toolsets.fold(reqAfterCodeExecutor) { req, toolset ->
         val setReq = toolset.processLlmRequest(toolContext, req)
-        toolset.getTools(context.toReadonlyContext()).fold(setReq) { r, tool ->
-          tool.processLlmRequest(toolContext, r)
-        }
+        val tools = toolset.getTools(context.toReadonlyContext())
+        listedToolsetTools.addAll(tools)
+        tools.fold(setReq) { r, tool -> tool.processLlmRequest(toolContext, r) }
       }
-    return RequestOrResponse.Request(finalRequest)
-  }
-
-  private suspend fun getToolMap(request: LlmRequest?): Map<String, BaseTool> {
-    val readonlyCtx = context.toReadonlyContext()
-    val allTools = canonicalDirectTools + agent.toolsets.flatMap { it.getTools(readonlyCtx) }
-    return (allTools + request?.toolsDict.orEmpty()).associateBy { it.name }
+    val fallbackTools = (canonicalDirectTools + listedToolsetTools).associateBy { it.name }
+    return RequestOrResponse.Request(finalRequest, fallbackTools)
   }
 
   /** Returns this request with each tool's [liveBehavior] set on its function declaration. */
@@ -823,16 +827,19 @@ internal class LlmAgentTurn(
    * to connect for: a request processor answered (the answer is emitted) or ended the invocation.
    */
   private suspend fun prepareLiveSession(collector: FlowCollector<Event>): LlmRequest? {
-    val request =
-      when (val prepared = prepareRequest { collector.emit(it) }) {
-        is RequestOrResponse.Request -> prepared.request.withToolBehaviors()
+    val prepared =
+      when (val result = prepareRequest { collector.emit(it) }) {
+        is RequestOrResponse.Request -> result
         is RequestOrResponse.Response -> {
-          collector.emit(createModelResponseEvent().copy(content = prepared.response.content))
+          collector.emit(createModelResponseEvent().copy(content = result.response.content))
           return null
         }
       }
     // A request processor can end the invocation.
     if (context.isEndOfInvocation) return null
+
+    liveToolMap = prepared.toolsFor()
+    val request = prepared.request.withToolBehaviors()
 
     // A non-empty caller handle seeds the first connection, so it resumes and can retry.
     request.liveConnectConfig.sessionResumption
@@ -2133,7 +2140,7 @@ internal class LlmAgentTurn(
   ): Boolean {
     val callbackContext = CallbackContext(context)
     if (screenedOutput != null) {
-      val blockedOutput = screenModelOutput(request, response, screenedOutput, callbackContext)
+      val blockedOutput = screenModelOutput(response, screenedOutput, callbackContext)
       if (blockedOutput != null) {
         emitOrHoldBlockedTurn(blockedOutput, emitEvent)
         return true
@@ -2158,7 +2165,7 @@ internal class LlmAgentTurn(
             // A held transfer wins: it goes once the speech passes, or neither does.
             heldTransfer == null &&
             // A tool-not-found answer to an unoffered task_completed call does not count.
-            TASK_COMPLETED_TOOL_NAME in getToolMap(request))
+            TASK_COMPLETED_TOOL_NAME in requireLiveToolMap())
       // A recorded transfer wins over a held one, so the held one never replaces it later.
       if (transferTo != null) heldTransfer = null
       // Kept before the emit, so a drop mid-emit cannot lose it; runLiveSession emits it if lost.
@@ -3034,7 +3041,14 @@ internal class LlmAgentTurn(
         .copy(author = liveAuthorFor(response))
         .withActionsFrom(callbackContext)
     // Live runs record no call_llm span.
-    processModelResponse(request, response, baseEvent, span = NoOpSpan, emitEvent = emitEvent)
+    processModelResponse(
+      request,
+      response,
+      baseEvent,
+      span = NoOpSpan,
+      toolsDict = requireLiveToolMap(),
+      emitEvent = emitEvent,
+    )
   }
 
   /**
@@ -3071,7 +3085,7 @@ internal class LlmAgentTurn(
         CallbackChoice.Continue(contents.singleOrNull() ?: content)
       }
       is CallbackChoice.Break ->
-        CallbackChoice.Break(blockedTurnEvent(screened, result.value, callbackContext))
+        CallbackChoice.Break(blockedTurnEvent(result.value, callbackContext))
     }
   }
 
@@ -3083,7 +3097,6 @@ internal class LlmAgentTurn(
    * @return the completed turn to emit when a callback returns a different response, else null.
    */
   private suspend fun screenModelOutput(
-    request: LlmRequest,
     response: LlmResponse,
     spoken: String,
     callbackContext: CallbackContext,
@@ -3103,27 +3116,19 @@ internal class LlmAgentTurn(
     }
     // The accumulated transcription is ours: drop it unless the callback replaced it.
     val transcription = processed.outputTranscription.takeIf { it != screened.outputTranscription }
-    return blockedTurnEvent(
-      request,
-      processed.copy(outputTranscription = transcription),
-      callbackContext,
-    )
+    return blockedTurnEvent(processed.copy(outputTranscription = transcription), callbackContext)
   }
 
   /**
    * The completed model turn that stands in for input or output a callback blocked; it is final
    * even when the callback copied a partial chunk, so the caller stores it.
    */
-  private suspend fun blockedTurnEvent(
-    request: LlmRequest,
-    response: LlmResponse,
-    callbackContext: CallbackContext,
-  ): Event =
+  private fun blockedTurnEvent(response: LlmResponse, callbackContext: CallbackContext): Event =
     createModelResponseEvent()
       .withActionsFrom(callbackContext)
       .finalizeModelResponseEvent(
         response.copy(partial = false, turnComplete = true),
-        getToolMap(request),
+        requireLiveToolMap(),
       )
 
   /** Runs [block], setting [passOnFailed] when a failure escapes it. */
@@ -3136,7 +3141,7 @@ internal class LlmAgentTurn(
     }
   }
 
-  private fun invokeAndProcessModel(request: LlmRequest): Flow<Event> =
+  private fun invokeAndProcessModel(prepared: RequestOrResponse.Request): Flow<Event> =
     tracedFlow<Event>(
       "call_llm",
       isOwnFailure = { !passOnFailed },
@@ -3151,6 +3156,7 @@ internal class LlmAgentTurn(
         this[TelemetryAttributes.GCP_VERTEX_AGENT_LLM_RESPONSE] = EMPTY_JSON
       },
     ) { span, spanContext ->
+      val request = prepared.request
       passOnFailed = false
       // One context for this step's before/after-model and on-model-error callbacks; their
       // accumulated actions reach the emitted event via withActionsFrom.
@@ -3174,9 +3180,12 @@ internal class LlmAgentTurn(
         ) {
           is CallbackChoice.Continue -> result.value
           is CallbackChoice.Break -> {
+            val toolsDict = prepared.toolsFor()
             modelResponseEvent = modelResponseEvent.withActionsFrom(callbackContext)
             passOn {
-              processModelResponse(request, result.value, modelResponseEvent, span) { emit(it) }
+              processModelResponse(request, result.value, modelResponseEvent, span, toolsDict) {
+                emit(it)
+              }
             }
             return@tracedFlow
           }
@@ -3194,6 +3203,7 @@ internal class LlmAgentTurn(
       // serialized response) reflect the final value, matching Python's single `trace_call_llm`.
       var lastResponse: LlmResponse? = null
 
+      val toolsDict = prepared.toolsFor(currentRequest)
       val responses =
         invokeModel(currentRequest, callbackContext, span, spanContext, modelResponseEvent.id)
       responses.collect { response ->
@@ -3212,7 +3222,13 @@ internal class LlmAgentTurn(
 
         modelResponseEvent = modelResponseEvent.withActionsFrom(callbackContext)
         passOn {
-          processModelResponse(currentRequest, currentResponse, modelResponseEvent, span) {
+          processModelResponse(
+            currentRequest,
+            currentResponse,
+            modelResponseEvent,
+            span,
+            toolsDict,
+          ) {
             modelResponseEvent =
               modelResponseEvent.copy(
                 // A streamed reply keeps one id until its complete event, as in ADK Python.
@@ -3340,6 +3356,7 @@ internal class LlmAgentTurn(
     response: LlmResponse,
     baseEvent: Event,
     span: Span,
+    toolsDict: Map<String, BaseTool>,
     emitEvent: suspend (Event) -> Unit,
   ) {
     val callbackContext = CallbackContext(context)
@@ -3355,7 +3372,6 @@ internal class LlmAgentTurn(
 
     if (processedResponse.isEmpty()) return
 
-    val toolsDict = getToolMap(request)
     val finalizedEvent = responseEvent.finalizeModelResponseEvent(processedResponse, toolsDict)
     // Last write wins, so a trace lookup by the last saved event's id finds this span.
     span[TelemetryAttributes.GCP_VERTEX_AGENT_EVENT_ID] = finalizedEvent.id
@@ -4386,8 +4402,18 @@ private fun isNonBlocking(tool: BaseTool): Boolean =
  * either continue with a modified request, or break/short-circuit with a final response.
  */
 private sealed class RequestOrResponse {
-  /** Represents a continuing [LlmRequest]. */
-  data class Request(val request: LlmRequest) : RequestOrResponse()
+  /** Represents a continuing [LlmRequest] along with its prepared direct and toolset tools. */
+  class Request(val request: LlmRequest, private val fallbackTools: Map<String, BaseTool>) :
+    RequestOrResponse() {
+    /**
+     * Resolves the tool map for [effectiveRequest], preserving `canonicalDirectTools <
+     * listedToolsetTools < effectiveRequest.tools` precedence (last wins). Processor-only tools
+     * live only in [LlmRequest.tools], so they are absent if a callback builds a fresh
+     * [LlmRequest].
+     */
+    fun toolsFor(effectiveRequest: LlmRequest = request): Map<String, BaseTool> =
+      fallbackTools + effectiveRequest.tools
+  }
 
   /** Represents a short-circuiting or terminal [LlmResponse]. */
   data class Response(val response: LlmResponse) : RequestOrResponse()
