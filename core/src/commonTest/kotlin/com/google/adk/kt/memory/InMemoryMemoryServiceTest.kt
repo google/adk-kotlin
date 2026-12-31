@@ -28,6 +28,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Instant
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 
 class InMemoryMemoryServiceTest {
@@ -86,7 +88,102 @@ class InMemoryMemoryServiceTest {
 
     val results = memoryService.searchMemory("app-1", "user-1", "coffee order").memories
 
+    // The rest tie and share a timestamp, so they keep the order they were added in.
     assertEquals(listOf(best) + weaker.take(9), results.map { it.content.text() })
+  }
+
+  @Test
+  fun searchMemory_equallyGoodMatches_keepsTheNewest(): Unit = runBlocking {
+    for (day in 1..12) {
+      memoryService.addEventsToMemory(
+        "app-1",
+        "user-1",
+        listOf(createEvent("day-$day", "Blood pressure on day $day.", timestamp = day.toLong())),
+        sessionId = "session-day-$day",
+      )
+    }
+
+    val results =
+      memoryService.searchMemory("app-1", "user-1", "What is my latest blood pressure?").memories
+
+    assertEquals(
+      (12 downTo 3).map { "Blood pressure on day $it." },
+      results.map { it.content.text() },
+    )
+  }
+
+  @Test
+  fun searchMemory_equallyGoodMatches_rankByEventTimeNotIngestionOrder(): Unit = runBlocking {
+    for ((day, timestamp) in listOf(2 to 2000L, 1 to 1000L, 3 to 3000L)) {
+      memoryService.addEventsToMemory(
+        "app-1",
+        "user-1",
+        listOf(createEvent("day-$day", "The address from day $day.", timestamp)),
+        sessionId = "session-day-$day",
+      )
+    }
+
+    val results = memoryService.searchMemory("app-1", "user-1", "address").memories
+
+    assertEquals(
+      listOf("The address from day 3.", "The address from day 2.", "The address from day 1."),
+      results.map { it.content.text() },
+    )
+  }
+
+  @Test
+  fun searchMemory_betterMatch_ranksAboveANewerOne(): Unit = runBlocking {
+    memoryService.addEventsToMemory(
+      "app-1",
+      "user-1",
+      listOf(
+        createEvent("new", "The deploy is done.", timestamp = 2000L),
+        createEvent("old", "The deploy key is rotated.", timestamp = 1000L),
+      ),
+    )
+
+    val results = memoryService.searchMemory("app-1", "user-1", "deploy key").memories
+
+    assertEquals(
+      listOf("The deploy key is rotated.", "The deploy is done."),
+      results.map { it.content.text() },
+    )
+  }
+
+  @Test
+  fun searchMemory_equallyGoodExplicitMemories_rankByTheirTimestamp(): Unit = runBlocking {
+    memoryService.addEventsToMemory(
+      "app-1",
+      "user-1",
+      listOf(createEvent("event", "Parking spot from an event.", timestamp = 2000L)),
+    )
+    memoryService.addMemory(
+      "app-1",
+      "user-1",
+      listOf(
+        MemoryEntry(
+          content = Content.fromText(Role.USER, "Parking spot with an invalid timestamp."),
+          timestamp = "not a timestamp",
+        ),
+        MemoryEntry(content = Content.fromText(Role.USER, "Parking spot without a timestamp.")),
+        MemoryEntry(
+          content = Content.fromText(Role.USER, "Parking spot from a newer memory."),
+          timestamp = Instant.fromEpochMilliseconds(3000L).toString(),
+        ),
+      ),
+    )
+
+    val results = memoryService.searchMemory("app-1", "user-1", "parking").memories
+
+    assertEquals(
+      listOf(
+        "Parking spot from a newer memory.",
+        "Parking spot from an event.",
+        "Parking spot with an invalid timestamp.",
+        "Parking spot without a timestamp.",
+      ),
+      results.map { it.content.text() },
+    )
   }
 
   @Test
@@ -245,14 +342,9 @@ class InMemoryMemoryServiceTest {
     assertEquals(2, responseCombined.memories.size)
   }
 
-  private fun createEvent(id: String, text: String): Event {
+  private fun createEvent(id: String, text: String, timestamp: Long = 1L): Event {
     val content = Content(role = null, parts = listOf(Part(text = text)))
-    return Event(
-      id = id,
-      timestamp = Clock.System.now().toEpochMilliseconds(),
-      content = content,
-      author = Role.USER,
-    )
+    return Event(id = id, timestamp = timestamp, content = content, author = Role.USER)
   }
 
   private fun createSession(
