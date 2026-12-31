@@ -156,6 +156,7 @@ internal constructor(
     // Deny cross-user reads as not-found so a session's existence isn't revealed.
     if (sessionDto.userId != key.userId) return null
     val session = sessionDto.toAdk(key.appName, key.userId, sessionId)
+    if (config?.numRecentEvents == 0) return session
 
     val eventsResponse =
       client.listEvents(engine, sessionId, afterTimestampFilter(config)).getOrThrow()

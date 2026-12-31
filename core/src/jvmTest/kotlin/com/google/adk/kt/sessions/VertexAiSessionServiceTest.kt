@@ -480,6 +480,71 @@ class VertexAiSessionServiceTest {
   }
 
   @Test
+  fun getSession_numRecentEventsZero_skipsListEventsAndKeepsState() {
+    val client =
+      mock<VertexAiSessionsClient> {
+        onBlocking { getSession(eq(ENGINE), eq("s1")) } doReturn
+          Result.success(
+            SessionDto(
+              name = "reasoningEngines/123/sessions/s1",
+              userId = "user",
+              updateTime = "2024-12-12T12:00:30Z",
+              sessionState = JsonObject(mapOf("k" to JsonPrimitive("v"))),
+            )
+          )
+      }
+
+    val session = runBlocking {
+      service(client)
+        .getSession(SessionKey("123", "user", "s1"), GetSessionConfig(numRecentEvents = 0))
+    }
+
+    assertThat(session).isNotNull()
+    assertThat(session!!.events).isEmpty()
+    assertThat(session.state).containsEntry("k", "v")
+    verifyBlocking(client, never()) { listEvents(any(), any(), anyOrNull()) }
+  }
+
+  @Test
+  fun getSession_numRecentEventsZeroWithAfterTimestamp_skipsListEvents() {
+    val threshold = Instant.parse("2024-12-12T12:00:10Z")
+    val client =
+      mock<VertexAiSessionsClient> {
+        onBlocking { getSession(eq(ENGINE), eq("s1")) } doReturn
+          Result.success(SessionDto(name = "reasoningEngines/123/sessions/s1", userId = "user"))
+      }
+
+    val session = runBlocking {
+      service(client)
+        .getSession(
+          SessionKey("123", "user", "s1"),
+          GetSessionConfig(numRecentEvents = 0, afterTimestamp = threshold),
+        )
+    }
+
+    assertThat(session).isNotNull()
+    assertThat(session!!.events).isEmpty()
+    verifyBlocking(client, never()) { listEvents(any(), any(), anyOrNull()) }
+  }
+
+  @Test
+  fun getSession_numRecentEventsZeroWrongUser_returnsNullWithoutListingEvents() {
+    val client =
+      mock<VertexAiSessionsClient> {
+        onBlocking { getSession(eq(ENGINE), eq("s1")) } doReturn
+          Result.success(SessionDto(name = "reasoningEngines/123/sessions/s1", userId = "other"))
+      }
+
+    val session = runBlocking {
+      service(client)
+        .getSession(SessionKey("123", "user", "s1"), GetSessionConfig(numRecentEvents = 0))
+    }
+
+    assertThat(session).isNull()
+    verifyBlocking(client, never()) { listEvents(any(), any(), anyOrNull()) }
+  }
+
+  @Test
   fun getSession_afterTimestamp_passesInclusiveServerFilter() = runTest {
     val client =
       mock<VertexAiSessionsClient> {
