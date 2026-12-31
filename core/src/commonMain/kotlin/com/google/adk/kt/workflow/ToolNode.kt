@@ -84,14 +84,14 @@ import kotlinx.coroutines.flow.flow
  * **Errors.** An exception the tool throws fails the node, and the retry policy in `config`
  * applies. State and artifact changes the tool made before it threw ride the node's error event. A
  * child's failure that the tool lets through as a [DynamicNodeFailedException] is different: as for
- * a node body, it fails the node without a retry, and, as in ADK Python, without an error event of
- * the node's own, so the tool's changes are lost. Under a workflow state schema, a write through
- * [Context.updateState] that the schema rejects throws inside the tool; a delta written into the
- * tool's actions directly is checked when the node merges it. A retry runs the tool again, so a
- * tool with side effects should be safe to repeat. A tool may instead report a problem, such as a
- * missing required parameter, by returning an error map for a model to read. In a graph no model
- * reads it: the error map becomes the node's output and reaches the next node like any other value.
- * A tool that returns a [Flow] fails the node as if it had thrown.
+ * a node body, the retry policy matches the child's unwrapped error and, as in ADK Python, no error
+ * event of the node's own is emitted, so the tool's changes are lost. Under a workflow state
+ * schema, a write through [Context.updateState] that the schema rejects throws inside the tool; a
+ * delta written into the tool's actions directly is checked when the node merges it. A retry runs
+ * the tool again, so a tool with side effects should be safe to repeat. A tool may instead report a
+ * problem, such as a missing required parameter, by returning an error map for a model to read. In
+ * a graph no model reads it: the error map becomes the node's output and reaches the next node like
+ * any other value. A tool that returns a [Flow] fails the node as if it had thrown.
  *
  * **Identity.** Each call returns a new node. To use one tool at several places in a graph, convert
  * it once and reuse the returned node: two conversions share the tool's name, and a graph rejects
@@ -144,7 +144,7 @@ internal class ToolNode(internal val tool: BaseTool, name: String, config: NodeC
           mergeToolDeltas(context, toolContext.actions)
           throw pause
         }
-        // A Java future may wrap a child's failure; the runtime must see it to skip the retry.
+        // A Java future may wrap a child's failure; unwrap so NodeRunner adopts it directly.
         val failure =
           thrown.unwrapFutureFailure().takeIf { it is DynamicNodeFailedException } ?: thrown
         // A failed tool's deltas ride the node's error event; a child's failure gets none.

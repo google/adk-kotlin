@@ -225,6 +225,7 @@ internal class Scheduler(
           node,
           recoveredNode,
           cancelledMidRun = context.isCancelledMidRun(childKey),
+          failedThisTurn = context.hasFailedThisTurn(childKey),
         )
       // Follows an agent node's transfer_to_agent too.
       suspend fun dispatch(firstHop: Context?): Context =
@@ -293,6 +294,7 @@ internal class Scheduler(
           graph.node(nodeName),
           recoveredNode,
           cancelledMidRun = context.isCancelledMidRun(childKey),
+          failedThisTurn = context.hasFailedThisTurn(childKey),
         )
       return completesTransfer(interception, recoveredNode)
     }

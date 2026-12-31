@@ -17,7 +17,9 @@
 package com.google.adk.kt.workflow
 
 import com.google.adk.kt.agents.AgentMode
+import com.google.adk.kt.agents.CallbackContext
 import com.google.adk.kt.agents.Context
+import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LiveRequestQueue
 import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.ResumabilityConfig
@@ -29,8 +31,11 @@ import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.models.LlmRequest
 import com.google.adk.kt.models.LlmResponse
+import com.google.adk.kt.models.Model
+import com.google.adk.kt.plugins.Plugin
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.Session
+import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyLiveModel
 import com.google.adk.kt.testing.DummyLiveStep
 import com.google.adk.kt.testing.DummyModel
@@ -49,6 +54,9 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Role
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.reflect.KClass
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -71,8 +79,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 /** A leaf node that interrupts by surfacing a long-running tool id instead of an output. */
 private class InterruptingChild(override val name: String, private val interruptId: String) : Node {
@@ -1027,24 +1037,1076 @@ class DynamicDispatchTest {
   }
 
   @Test
-  fun runNode_childFailsUnderDispatcherRetryPolicy_isNotRetried() {
-    // Arrange: the dispatcher may retry, but a dynamic child's failure is carried up, not retried.
-    val child = ThrowingNode("child") { TestNodeException("child boom") }
-    val retry = RetryConfig(maxAttempts = 2, initialDelay = Duration.ZERO, jitter = 0.0)
-    val dispatcher = Dispatcher("dispatcher", child, config = NodeConfig(retryConfig = retry))
+  fun runNode_childFailsUnderDispatcherRetryPolicy_retriesAndReplaysFinishedChildren() {
+    // Arrange: `flaky` fails on its first two runs, each time after `completed` finished.
+    var completedRuns = 0
+    var flakyRuns = 0
+    val completed =
+      node<Any?, String>("completed") { _, _ ->
+        completedRuns++
+        "step1_ok"
+      }
+    val flaky =
+      node<Any?, String>("flaky") { _, _ ->
+        flakyRuns++
+        if (flakyRuns < 3) throw TestNodeException("flaky failed")
+        "step2_recovered"
+      }
+    val dispatcher =
+      node<Any?, String>(
+        "dispatcher",
+        rerunOnResume = true,
+        config = retrying(maxAttempts = 3, exceptions = listOf("TestNodeException")),
+      ) { context, _ ->
+        "${context.runNode(completed)}:${context.runNode(flaky)}"
+      }
     val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
-    val events = mutableListOf<Event>()
 
     // Act
-    val error =
-      assertFailsWith<TestNodeException> {
-        runBlocking { workflow.runAsync(testInvocationContext()).collect { events.add(it) } }
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: each retry replays `completed` and runs `flaky` again under the same path.
+    assertEquals(1, completedRuns)
+    assertEquals(3, flakyRuns)
+    assertEquals(listOf("wf@1/dispatcher@1/flaky@1"), session.pathsWith("/flaky@"))
+    assertEquals("step1_ok:step2_recovered", session.outputAt("wf@1/dispatcher@1"))
+  }
+
+  @Test
+  fun runNode_nodeInsideWorkflowChildFails_dispatcherRetryReplaysTheRecordedRoute() {
+    // Arrange: the inner workflow routes to `flaky_b`, which fails on its first run.
+    var routerRuns = 0
+    var flakyRuns = 0
+    var otherRuns = 0
+    val router =
+      node<Any?, String>("router") { context, _ ->
+        routerRuns++
+        context.routes = listOf(Route.Tag("go_b"))
+        "routed"
       }
+    val flakyB =
+      node<Any?, String>("flaky_b") { _, _ ->
+        flakyRuns++
+        if (flakyRuns == 1) throw TestNodeException("flaky_b failed")
+        "b_done"
+      }
+    val nodeC =
+      node<Any?, String>("node_c") { _, _ ->
+        otherRuns++
+        "c_done"
+      }
+    val inner =
+      Workflow(
+        name = "inner_wf",
+        edges =
+          listOf(
+            Edge(Start, router),
+            Edge(router, flakyB, Route.Tag("go_b")),
+            Edge(router, nodeC, Route.Tag("go_c")),
+          ),
+      )
+    val driver = Dispatcher("driver", inner, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "outer_wf", edges = listOf(Edge(Start, driver)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: the retry reruns the inner workflow, which replays `router` and its route.
+    assertEquals(listOf(1, 2, 0), listOf(routerRuns, flakyRuns, otherRuns))
+    assertEquals("b_done", session.outputAt("outer_wf@1/driver@1"))
+  }
+
+  @Test
+  fun runNode_childFailsAfterTheDispatcherRejectedItsResult_runsTheChildAgain() {
+    // Arrange: attempt 1 rejects `fetch_1`, attempt 2 fails inside `fetch`, and attempt 3 must run
+    // `fetch` again rather than replay the result attempt 1 rejected.
+    var fetchRuns = 0
+    val fetch =
+      node<Any?, String>("fetch") { _, _ ->
+        fetchRuns++
+        if (fetchRuns == 2) throw TestNodeException("fetch failed")
+        "fetch_$fetchRuns"
+      }
+    val dispatcher =
+      node<Any?, String>("dispatcher", rerunOnResume = true, config = retrying(maxAttempts = 3)) {
+        context,
+        _ ->
+        val result = context.runNode(fetch) as String
+        if (result == "fetch_1") throw TestNodeException("rejected the first result")
+        result
+      }
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: the run that failed keeps its path for the retry; the rejected one does not.
+    assertEquals(3, fetchRuns)
+    assertEquals(
+      listOf("wf@1/dispatcher@1/fetch@1", "wf@1/dispatcher@1/fetch@2"),
+      session.pathsWith("/fetch@"),
+    )
+    assertEquals("fetch_3", session.outputAt("wf@1/dispatcher@1"))
+  }
+
+  @Test
+  fun runNode_childFailsAfterItsOwnChildFinished_dispatcherRetryReplaysTheGrandchild() {
+    // Arrange: `child` has no retry policy and fails once, after `grandchild` finished.
+    var grandchildRuns = 0
+    var childRuns = 0
+    val grandchild =
+      node<Any?, String>("grandchild") { _, _ ->
+        grandchildRuns++
+        "grandchild_done"
+      }
+    val child =
+      node<Any?, String>("child", rerunOnResume = true) { context, _ ->
+        childRuns++
+        val result = context.runNode(grandchild)
+        if (childRuns == 1) throw TestNodeException("child failed after its grandchild")
+        "child:$result"
+      }
+    val parent = Dispatcher("parent", child, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, parent)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert
+    assertEquals(listOf(1, 2), listOf(grandchildRuns, childRuns))
+    assertEquals("child:grandchild_done", session.outputAt("wf@1/parent@1"))
+  }
+
+  @Test
+  fun runNode_parallelNodeItemFailsUnderDispatcherRetryPolicy_rerunsOnlyThatItem() {
+    // Arrange: one item at a time, so `ok1` finishes before `fails` fails and `ok2` never starts.
+    val runs = mutableMapOf<String, Int>()
+    val worker =
+      node<String, String>("worker") { _, item ->
+        val run = (runs[item] ?: 0) + 1
+        runs[item] = run
+        if (item == "fails" && run == 1) throw TestNodeException("fails on its first run")
+        "${item}_done"
+      }
+    val driver =
+      Dispatcher(
+        "driver",
+        parallelNode(worker, maxParallelWorkers = 1),
+        childInput = listOf("ok1", "fails", "ok2"),
+        config = retrying(maxAttempts = 2),
+      )
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, driver)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: the retry reruns the parallel node, which replays `ok1` instead of running it again.
+    assertEquals(mapOf("ok1" to 1, "fails" to 2, "ok2" to 1), runs)
+    assertEquals(listOf("ok1_done", "fails_done", "ok2_done"), session.outputAt("wf@1/driver@1"))
+  }
+
+  @OptIn(ExperimentalAtomicApi::class)
+  @Test
+  fun runNode_parallelNodeItemCancelledByAFailure_dispatcherRetryReplaysItsFinishedWork() =
+    runBlocking {
+      // Arrange: `slow` runs `grandchild` and then waits; `bad` then fails once, cancelling `slow`.
+      withTimeout(10.seconds) {
+        val grandchildRuns = AtomicInt(0)
+        val slowRuns = AtomicInt(0)
+        val badRuns = AtomicInt(0)
+        val slowParked = CompletableDeferred<Unit>()
+        val grandchild =
+          node<Any?, String>("grandchild") { _, _ ->
+            val unused = grandchildRuns.incrementAndFetch()
+            "grandchild_done"
+          }
+        val worker =
+          node<String, String>("worker", rerunOnResume = true) { context, item ->
+            if (item == "slow") {
+              val run = slowRuns.incrementAndFetch()
+              val result = context.runNode(grandchild)
+              if (run == 1) {
+                slowParked.complete(Unit)
+                awaitCancellation()
+              }
+              "slow:$result"
+            } else {
+              if (badRuns.incrementAndFetch() == 1) {
+                slowParked.await()
+                throw TestNodeException("bad fails on its first run")
+              }
+              "bad_done"
+            }
+          }
+        val driver =
+          Dispatcher(
+            "driver",
+            parallelNode(worker),
+            childInput = listOf("slow", "bad"),
+            config = retrying(maxAttempts = 2),
+          )
+        val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, driver)))
+
+        // Act
+        val session = runAppSession(workflow)
+
+        // Assert: retry runs `slow` again, replaying `grandchild` instead of running it again.
+        assertEquals(
+          listOf(1, 2, 2),
+          listOf(grandchildRuns.load(), slowRuns.load(), badRuns.load()),
+        )
+        assertEquals(listOf("slow:grandchild_done", "bad_done"), session.outputAt("wf@1/driver@1"))
+      }
+    }
+
+  @Test
+  fun runNode_childFailureTheRetryPolicyDoesNotList_failsTheDispatcher() {
+    // Arrange: the policy retries only TestNodeException, matched against the child's own error.
+    val child = ThrowingNode("child") { IllegalStateException("child boom") }
+    val config = retrying(maxAttempts = 2, exceptions = listOf("TestNodeException"))
+    val dispatcher = Dispatcher("dispatcher", child, config = config)
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
 
     // Assert: the child ran once, and the run failed with its error.
+    assertIs<IllegalStateException>(run.failure)
+    assertEquals(1, run.session.events.count { it.nodeInfo?.path == "wf@1/dispatcher@1/child@1" })
+  }
+
+  @Test
+  fun runNode_childFailsWithAConfigurationError_failsTheDispatcherWithoutRetry() {
+    // Arrange: a retry can't fix a configuration error, even under a policy that retries anything.
+    val child = ThrowingNode("child") { WorkflowConfigurationException("bad config") }
+    val dispatcher = Dispatcher("dispatcher", child, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertIs<WorkflowConfigurationException>(run.failure)
+    assertEquals(1, run.session.events.count { it.nodeInfo?.path == "wf@1/dispatcher@1/child@1" })
+  }
+
+  @Test
+  fun runNode_childPausesUnderDispatcherRetryPolicy_waitsWithoutRetry() {
+    // Arrange: a pause is not a failure, so the retry policy does not apply to it.
+    val child = InterruptingChild("child", interruptId = "ask-1")
+    val dispatcher = Dispatcher("dispatcher", child, config = retrying(maxAttempts = 3))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: the child asked once, and nothing failed or produced an output.
+    val childEvents = session.events.filter { it.nodeInfo?.path == "wf@1/dispatcher@1/child@1" }
+    assertEquals(listOf(setOf("ask-1")), childEvents.map { it.longRunningToolIds })
+    assertTrue(session.events.none { it.errorCode != null || it.output != null })
+  }
+
+  @Test
+  fun runNode_childExhaustsDispatcherRetryBudget_failsWithChildErrorAndNoDispatcherErrorEvent() {
+    // Arrange: the child always fails, exhausting the dispatcher's retry budget of 2.
+    var childRuns = 0
+    val child =
+      node<Any?, String>("child") { _, _ ->
+        childRuns++
+        throw TestNodeException("child boom")
+      }
+    val dispatcher = Dispatcher("dispatcher", child, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert: child ran twice under one path; dispatcher emitted no error event.
+    val error = assertIs<TestNodeException>(run.failure)
     assertContains(error.message!!, "child boom")
-    val childPaths = events.mapNotNull { it.nodeInfo?.path }.filter { "/child@" in it }.toSet()
-    assertEquals(setOf("wf@1/dispatcher@1/child@1"), childPaths)
+    assertEquals(2, childRuns)
+    val errorPaths = run.session.events.filter { it.errorCode != null }.map { it.nodeInfo?.path }
+    assertEquals(listOf("wf@1/dispatcher@1/child@1", "wf@1/dispatcher@1/child@1"), errorPaths)
+  }
+
+  @Test
+  fun runNode_childFailsWithInvariantErrorEvenWhenListed_failsWithoutRetry() {
+    // Arrange: WorkflowInvariantException is never retried, even when listed in exceptions.
+    val child = ThrowingNode("child") { WorkflowInvariantException("replay diverged") }
+    val config = retrying(maxAttempts = 3, exceptions = listOf("WorkflowInvariantException"))
+    val dispatcher = Dispatcher("dispatcher", child, config = config)
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val run = runWorkflowAsAppCatching(workflow)
+
+    // Assert
+    assertIs<WorkflowInvariantException>(run.failure)
+    assertEquals(1, run.session.events.count { it.nodeInfo?.path == "wf@1/dispatcher@1/child@1" })
+  }
+
+  @Test
+  fun runNode_outerCancellationWhileChildRuns_cancelsWithoutRetry() = runBlocking {
+    // Arrange: cancelling the collector while the child is suspended must not trigger a retry.
+    withTimeout(10.seconds) {
+      var childRuns = 0
+      val childStarted = CompletableDeferred<Unit>()
+      val child =
+        node<Any?, String>("child") { _, _ ->
+          childRuns++
+          childStarted.complete(Unit)
+          awaitCancellation()
+        }
+      val dispatcher = Dispatcher("dispatcher", child, config = retrying(maxAttempts = 3))
+      val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+      val runner = InMemoryRunner(app = App(appName = "workflow_app", rootNode = workflow))
+
+      // Act
+      val job = launch {
+        runner
+          .runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go"))
+          .toList()
+      }
+      childStarted.await()
+      job.cancel()
+      job.join()
+
+      // Assert
+      assertEquals(1, childRuns)
+    }
+  }
+
+  @Test
+  fun runNode_subWorkflowChildFails_dispatcherRetryForwardsReplayedOutput() {
+    // Arrange: linear sub-workflow where `inner_ok` finishes once and `inner_flaky` fails twice.
+    var innerOkRuns = 0
+    var innerFlakyRuns = 0
+    val innerOk =
+      node<Any?, String>("inner_ok") { _, _ ->
+        innerOkRuns++
+        "inner_ok"
+      }
+    val innerFlaky =
+      node<String, String>("inner_flaky") { _, input ->
+        innerFlakyRuns++
+        if (innerFlakyRuns < 3) throw TestNodeException("inner failed")
+        "$input+inner_recovered"
+      }
+    val subWf =
+      Workflow(name = "sub_wf", edges = listOf(Edge(Start, innerOk), Edge(innerOk, innerFlaky)))
+    val dispatcher =
+      Dispatcher(
+        "dispatcher",
+        subWf,
+        config = retrying(maxAttempts = 3, exceptions = listOf("TestNodeException")),
+      )
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, dispatcher)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert
+    assertEquals(1, innerOkRuns)
+    assertEquals(3, innerFlakyRuns)
+    assertEquals("inner_ok+inner_recovered", session.outputAt("wf@1/dispatcher@1"))
+  }
+
+  @Test
+  fun runNode_childEmitsThenFailsViaGrandchild_dispatcherRetryRerunsChildAndReplaysGrandchild() {
+    // Arrange: `child` delegates an output and emits a direct event before `flaky` fails, leaving
+    // no error event on `child`'s own path.
+    var doneRuns = 0
+    var flakyRuns = 0
+    var childRuns = 0
+    val done =
+      node<Any?, String>("done") { _, _ ->
+        doneRuns++
+        "delegated_ok"
+      }
+    val flaky =
+      node<Any?, String>("flaky") { _, _ ->
+        flakyRuns++
+        if (flakyRuns == 1) throw TestNodeException("grandchild failed")
+        "flaky_ok"
+      }
+    val child =
+      node<Any?, String>("child", rerunOnResume = true) { context, _ ->
+        childRuns++
+        emit(Event(author = "", content = Content(parts = listOf(Part(text = "progress")))))
+        val first = context.runNode(done, useAsOutput = true) as String
+        context.runNode(flaky)
+        first
+      }
+    val parent = Dispatcher("parent", child, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, parent)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert: `child` reran (not replayed as succeeded) while `done` replayed once.
+    assertEquals(listOf(1, 2, 2), listOf(doneRuns, flakyRuns, childRuns))
+    assertEquals("delegated_ok", session.outputAt("wf@1/parent@1"))
+  }
+
+  @Test
+  fun runNode_staticChildInsideWorkflowEmitsThenFailsViaGrandchild_dispatcherRetryRerunsIt() {
+    // Arrange: static `step` inside a dynamic sub-workflow emits a message before its grandchild
+    // fails, leaving no error event on `step`'s own path.
+    var flakyRuns = 0
+    var stepRuns = 0
+    val flaky =
+      node<Any?, String>("flaky") { _, _ ->
+        flakyRuns++
+        if (flakyRuns == 1) throw TestNodeException("grandchild failed")
+        "ok"
+      }
+    val step =
+      node<Any?, String>("step", rerunOnResume = true) { context, _ ->
+        stepRuns++
+        emit(Event(author = "", content = Content(parts = listOf(Part(text = "progress")))))
+        context.runNode(flaky) as String
+      }
+    val subWf = Workflow(name = "sub_wf", edges = listOf(Edge(Start, step)))
+    val parent = Dispatcher("parent", subWf, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, parent)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert
+    assertEquals(listOf(2, 2), listOf(flakyRuns, stepRuns))
+    assertEquals("ok", session.outputAt("wf@1/parent@1"))
+  }
+
+  @Test
+  fun runNode_parallelNodeOneItemPausesAndSiblingFails_dispatcherRetryReplaysWaitAndRetriesFailure() =
+    runBlocking {
+      // Arrange: `asker` pauses with an interrupt before `flaky` fails once; retry must rerun
+      // `flaky` and replay `asker`'s pause without duplicating the interrupt event.
+      withTimeout(10.seconds) {
+        var askerRuns = 0
+        var flakyRuns = 0
+        val askerPaused = CompletableDeferred<Unit>()
+        val worker =
+          object : Node {
+            override val name: String = "worker"
+
+            override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+              if (nodeInput == "ask") {
+                askerRuns++
+                emit(Event(author = "", longRunningToolIds = setOf("ask-1")))
+                askerPaused.complete(Unit)
+              } else {
+                flakyRuns++
+                if (flakyRuns == 1) {
+                  askerPaused.await()
+                  throw TestNodeException("flaky failed")
+                }
+                emit("flaky_done")
+              }
+            }
+          }
+        val driver =
+          Dispatcher(
+            "driver",
+            parallelNode(worker),
+            childInput = listOf("ask", "flaky"),
+            config = retrying(maxAttempts = 2),
+          )
+        val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, driver)))
+
+        // Act
+        val session = runAppSession(workflow)
+
+        // Assert
+        assertEquals(listOf(1, 2), listOf(askerRuns, flakyRuns))
+        val interruptEvents = session.events.filter { "ask-1" in it.longRunningToolIds }
+        assertEquals(1, interruptEvents.size)
+        assertEquals("flaky_done", session.outputAt("wf@1/driver@1/worker@1/worker@2"))
+      }
+    }
+
+  @Test
+  fun runNode_siblingOutputQueuedBehindFailure_dispatcherRetryDrainsAndReplaysIt() = runBlocking {
+    // Arrange: `slow` queues its output right behind `bad`'s error event, then gets cancelled while
+    // waiting for persistence; the plugin yields before `slow`'s output is appended so a retry
+    // without a drain barrier would rescan too early and rerun `slow`.
+    withTimeout(10.seconds) {
+      var slowRuns = 0
+      var badRuns = 0
+      val badErrorInPlugin = CompletableDeferred<Unit>()
+      val slowReadyToEmit = CompletableDeferred<Unit>()
+      val plugin =
+        object : Plugin {
+          override val name: String = "delay_sibling_append"
+
+          override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+            if (event.errorCode != null) {
+              badErrorInPlugin.complete(Unit)
+              slowReadyToEmit.await()
+              repeat(5) { yield() }
+            } else if (event.output == "slow_done") {
+              repeat(10) { yield() }
+            }
+            return event
+          }
+        }
+      val worker =
+        node<String, String>("worker") { _, item ->
+          if (item == "slow") {
+            slowRuns++
+            if (slowRuns == 1) {
+              badErrorInPlugin.await()
+              slowReadyToEmit.complete(Unit)
+            }
+            "slow_done"
+          } else {
+            badRuns++
+            if (badRuns == 1) throw TestNodeException("bad failed")
+            "bad_done"
+          }
+        }
+      val driver =
+        Dispatcher(
+          "driver",
+          parallelNode(worker),
+          childInput = listOf("slow", "bad"),
+          config = retrying(maxAttempts = 2),
+        )
+      val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, driver)))
+
+      // Act
+      val session = runAppSession(workflow, plugins = listOf(plugin))
+
+      // Assert: `slow` ran once because the retry waited for its queued output to persist.
+      assertEquals(listOf(1, 2), listOf(slowRuns, badRuns))
+      assertEquals(listOf("slow_done", "bad_done"), session.outputAt("wf@1/driver@1"))
+    }
+  }
+
+  @Test
+  fun runNode_parallelNodeItemFailsThenCancelledWithQueuedOutput_replaysQueuedOutput() =
+    runBlocking {
+      // Arrange: `a` fails attempt 1, queues `a_done` behind `b`'s attempt-2 error before being
+      // cancelled, so attempt 3 must clear the stale failure record and replay `a_done`.
+      withTimeout(10.seconds) {
+        var aRuns = 0
+        var bRuns = 0
+        val bErrorInPlugin = CompletableDeferred<Unit>()
+        val aReadyToEmit = CompletableDeferred<Unit>()
+        val plugin =
+          object : Plugin {
+            override val name: String = "delay_attempt2_sibling"
+
+            override suspend fun onEvent(
+              invocationContext: InvocationContext,
+              event: Event,
+            ): Event {
+              if (event.errorCode != null && event.nodeInfo?.path?.endsWith("/worker@2") == true) {
+                bErrorInPlugin.complete(Unit)
+                aReadyToEmit.await()
+                repeat(5) { yield() }
+              } else if (event.output == "a_done") {
+                repeat(5) { yield() }
+              }
+              return event
+            }
+          }
+        val worker =
+          node<String, String>("worker") { _, item ->
+            if (item == "a") {
+              aRuns++
+              if (aRuns == 1) throw TestNodeException("a fails attempt 1")
+              if (aRuns == 2) {
+                bErrorInPlugin.await()
+                aReadyToEmit.complete(Unit)
+              }
+              "a_done"
+            } else {
+              bRuns++
+              if (bRuns == 1) awaitCancellation()
+              if (bRuns == 2) throw TestNodeException("b fails attempt 2")
+              "b_done"
+            }
+          }
+        val driver =
+          Dispatcher(
+            "driver",
+            parallelNode(worker),
+            childInput = listOf("a", "b"),
+            config = retrying(maxAttempts = 3),
+          )
+        val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, driver)))
+
+        // Act
+        val session = runAppSession(workflow, plugins = listOf(plugin))
+
+        // Assert
+        assertEquals(listOf(2, 3), listOf(aRuns, bRuns))
+        assertEquals(1, session.events.count { it.output == "a_done" })
+        assertEquals(listOf("a_done", "b_done"), session.outputAt("wf@1/driver@1"))
+      }
+    }
+
+  @Test
+  fun runNode_staticNodeRecoveredByOwnRetryWithDelegatedOutput_outerRetryReplaysIt() {
+    // Arrange: `x` fails once, recovers via a `useAsOutput` child (no direct event on `x`), then
+    // `y` fails once; the outer retry must see `x`'s cleared failure record and replay `x`.
+    var doneRuns = 0
+    var xRuns = 0
+    var yRuns = 0
+    val done =
+      node<Any?, String>("done") { _, _ ->
+        doneRuns++
+        "x_ok"
+      }
+    val x =
+      node<Any?, String>("x", rerunOnResume = true, config = retrying(maxAttempts = 2)) { context, _
+        ->
+        xRuns++
+        if (xRuns == 1) throw TestNodeException("x fails once")
+        context.runNode(done, useAsOutput = true) as String
+      }
+    val y =
+      node<String, String>("y") { _, input ->
+        yRuns++
+        if (yRuns == 1) throw TestNodeException("y fails once")
+        "$input+y"
+      }
+    val subWf = Workflow(name = "sub_wf", edges = listOf(Edge(Start, x), Edge(x, y)))
+    val driver = Dispatcher("driver", subWf, config = retrying(maxAttempts = 2))
+    val workflow = Workflow(name = "wf", edges = listOf(Edge(Start, driver)))
+
+    // Act
+    val session = runWorkflowAsApp(workflow)
+
+    // Assert
+    assertEquals(listOf(1, 2, 2), listOf(doneRuns, xRuns, yRuns))
+    assertEquals("x_ok+y", session.outputAt("wf@1/driver@1"))
+  }
+
+  @Test
+  fun runNode_resumedStaticLlmAgentWithOpenCallRetriedAfterFailure_keepsWaiting() = runBlocking {
+    // Arrange: Turn 1 pauses on two long-running calls; Turn 2 answers one and fails once before
+    // the workflow retries the agent.
+    withTimeout(10.seconds) {
+      var agentEntries = 0
+      val failOnceOnResume =
+        object : Plugin {
+          override val name: String = "fail_once_on_resume"
+
+          override suspend fun beforeAgent(
+            context: CallbackContext
+          ): CallbackChoice<EventActions, Content> {
+            if (context.agentName == "agent" && ++agentEntries == 2) {
+              throw TestNodeException("transient resume failure")
+            }
+            return CallbackChoice.Continue(EventActions())
+          }
+        }
+      val agent =
+        LlmAgent(
+          name = "agent",
+          model =
+            scriptedModel(
+              { modelCalls("approve_a" to emptyMap(), "approve_b" to emptyMap()) },
+              { Content(Role.MODEL, listOf(Part(text = "all done"))) },
+            ),
+          tools =
+            listOf(
+              DummyTool("approve_a", isLongRunning = true) { _, _ -> Unit },
+              DummyTool("approve_b", isLongRunning = true) { _, _ -> Unit },
+            ),
+        )
+      var afterRuns = 0
+      val after =
+        node<Any?, String>("after") { _, _ ->
+          afterRuns++
+          "after_done"
+        }
+      val wf =
+        Workflow(
+          name = "wf",
+          edges = listOf(Edge(Start, agent), Edge(agent, after)),
+          config = retrying(maxAttempts = 2),
+        )
+      val runner =
+        InMemoryRunner(
+          app =
+            App(
+              appName = "workflow_app",
+              rootNode = wf,
+              resumabilityConfig = ResumabilityConfig(isResumable = true),
+              plugins = listOf(failOnceOnResume),
+            )
+        )
+
+      // Act
+      val turn1 = runner.runAsync("user", "session", newMessage = userMessage("go")).toList()
+      val callIds = turn1.flatMap { it.functionCalls() }.associate { it.name to it.id }
+      val turn2 =
+        runner
+          .runAsync(
+            "user",
+            "session",
+            newMessage =
+              userFunctionResponse("approve_a", callIds["approve_a"], mapOf("ok" to true)),
+          )
+          .toList()
+
+      // Assert: `approve_b` stays open, so `after` does not run and `wf` does not finish.
+      assertEquals(0, afterRuns)
+      assertTrue(turn2.none { it.author == "wf" && it.actions.endOfAgent })
+    }
+  }
+
+  @Test
+  fun runNode_resumedDynamicLlmAgentWithOpenCallRetriedAfterFailure_keepsWaiting() = runBlocking {
+    // Arrange: dynamic `agent` opens a long-running call and a task sub-agent; Turn 2 replies to
+    // the task sub-agent, which fails once before the dispatcher retries `agent`.
+    withTimeout(10.seconds) {
+      var workerCalls = 0
+      val worker =
+        LlmAgent(
+          name = "worker",
+          description = "Task worker.",
+          mode = AgentMode.TASK,
+          model =
+            scriptedModel(
+              {
+                workerCalls++
+                Content(Role.MODEL, listOf(Part(text = "which one?")))
+              },
+              {
+                workerCalls++
+                throw TestNodeException("transient worker failure")
+              },
+              {
+                workerCalls++
+                modelCalls("finish_task" to mapOf("result" to "done"))
+              },
+            ),
+        )
+      val agent =
+        LlmAgent(
+          name = "agent",
+          subAgents = listOf(worker),
+          tools = listOf(DummyTool("approve", isLongRunning = true) { _, _ -> Unit }),
+          model =
+            scriptedModel(
+              { modelCalls("approve" to emptyMap(), "worker" to mapOf("request" to "do it")) },
+              { Content(Role.MODEL, listOf(Part(text = "all done"))) },
+            ),
+        )
+      var afterRuns = 0
+      val after =
+        node<Any?, String>("after") { _, _ ->
+          afterRuns++
+          "after_done"
+        }
+      val driver = Dispatcher("driver", agent, config = retrying(maxAttempts = 2))
+      val wf = Workflow(name = "wf", edges = listOf(Edge(Start, driver), Edge(driver, after)))
+      val runner =
+        InMemoryRunner(
+          app =
+            App(
+              appName = "workflow_app",
+              rootNode = wf,
+              resumabilityConfig = ResumabilityConfig(isResumable = true),
+            )
+        )
+
+      // Act
+      val turn1 = runner.runAsync("user", "session", newMessage = userMessage("go")).toList()
+      assertTrue(turn1.flatMap { it.functionCalls() }.any { it.name == "approve" })
+      val turn2 =
+        runner.runAsync("user", "session", newMessage = userMessage("the second one")).toList()
+
+      // Assert: `worker` retried, while `approve` stayed open so `after` did not run.
+      assertEquals(3, workerCalls)
+      assertEquals(0, afterRuns)
+      assertTrue(turn2.none { it.author == "wf" && it.actions.endOfAgent })
+    }
+  }
+
+  @Test
+  fun runNode_childEmitsOutputConcurrentlyWithFailingGrandchild_dispatcherRetryRerunsChild() =
+    runBlocking {
+      // Arrange: `flaky`'s error queues before `child`'s concurrent output; retry still reruns it.
+      withTimeout(10.seconds) {
+        var childRuns = 0
+        var flakyRuns = 0
+        val flakyErrorInPlugin = CompletableDeferred<Unit>()
+        val childReadyToEmit = CompletableDeferred<Unit>()
+        val plugin =
+          object : Plugin {
+            override val name: String = "order_concurrent_output"
+
+            override suspend fun onEvent(
+              invocationContext: InvocationContext,
+              event: Event,
+            ): Event {
+              if (event.errorCode != null) {
+                flakyErrorInPlugin.complete(Unit)
+                childReadyToEmit.await()
+                repeat(5) { yield() }
+              } else if (event.output == "child_out_1") {
+                repeat(5) { yield() }
+              }
+              return event
+            }
+          }
+        val flaky =
+          node<Any?, String>("flaky") { _, _ ->
+            flakyRuns++
+            if (flakyRuns == 1) throw TestNodeException("flaky failed")
+            "flaky_ok"
+          }
+        val child =
+          object : Node {
+            override val name: String = "child"
+            override val rerunOnResume: Boolean = true
+
+            override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+              val run = ++childRuns
+              coroutineScope {
+                val childJob = launch { context.runNode(flaky) }
+                if (run == 1) {
+                  flakyErrorInPlugin.await()
+                  childReadyToEmit.complete(Unit)
+                }
+                emit("child_out_$run")
+                childJob.join()
+              }
+            }
+          }
+        val driver = Dispatcher("driver", child, config = retrying(maxAttempts = 2))
+        val session =
+          runAppSession(Workflow("wf", listOf(Edge(Start, driver))), plugins = listOf(plugin))
+
+        assertEquals(listOf(2, 2), listOf(childRuns, flakyRuns))
+        assertEquals("child_out_2", session.outputAt("wf@1/driver@1"))
+      }
+    }
+
+  @Test
+  fun runNode_parallelNodeItemFailsThenCancelledWithDelegatedOutput_replaysDelegatedOutput() =
+    runBlocking {
+      // Arrange: `a` fails attempt 1, delegates `a_done` on attempt 2 behind `b`'s error, cancels.
+      withTimeout(10.seconds) {
+        var aRuns = 0
+        var bRuns = 0
+        var doneRuns = 0
+        val bErrorInPlugin = CompletableDeferred<Unit>()
+        val doneReady = CompletableDeferred<Unit>()
+        val plugin =
+          object : Plugin {
+            override val name: String = "gate_delegated_output"
+
+            override suspend fun onEvent(
+              invocationContext: InvocationContext,
+              event: Event,
+            ): Event {
+              if (event.errorCode != null && event.nodeInfo?.path?.endsWith("/worker@2") == true) {
+                bErrorInPlugin.complete(Unit)
+                doneReady.await()
+                repeat(5) { yield() }
+              } else if (event.output == "a_done") {
+                repeat(5) { yield() }
+              }
+              return event
+            }
+          }
+        val done =
+          node<Any?, String>("done") { _, _ ->
+            doneRuns++
+            bErrorInPlugin.await()
+            doneReady.complete(Unit)
+            "a_done"
+          }
+        val worker =
+          node<String, String>("worker", rerunOnResume = true) { context, item ->
+            if (item == "a") {
+              if (++aRuns == 1) throw TestNodeException("a fails attempt 1")
+              context.runNode(done, useAsOutput = true) as String
+            } else {
+              bRuns++
+              if (bRuns == 1) awaitCancellation()
+              if (bRuns == 2) throw TestNodeException("b fails attempt 2")
+              "b_done"
+            }
+          }
+        val driver =
+          Dispatcher(
+            "driver",
+            parallelNode(worker),
+            childInput = listOf("a", "b"),
+            config = retrying(maxAttempts = 3),
+          )
+        val session =
+          runAppSession(Workflow("wf", listOf(Edge(Start, driver))), plugins = listOf(plugin))
+
+        assertEquals(listOf(2, 3, 1), listOf(aRuns, bRuns, doneRuns))
+        assertEquals(1, session.events.count { it.output == "a_done" })
+        assertEquals(listOf("a_done", "b_done"), session.outputAt("wf@1/driver@1"))
+      }
+    }
+
+  @Test
+  fun runNode_staticNodeInterruptsThenThrowsUnderWorkflowRetry_keepsWaitingOnInterrupt() {
+    // Arrange: a static node with an unresolved interrupt stays waiting on workflow retry.
+    var runs = 0
+    val step =
+      object : Node {
+        override val name: String = "step"
+
+        override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+          runs++
+          emit(Event(author = "", longRunningToolIds = setOf("ask-1")))
+          if (runs == 1) throw TestNodeException("boom after interrupt")
+          emit("step_done")
+        }
+      }
+    val wf = Workflow("wf", listOf(Edge(Start, step)), config = retrying(maxAttempts = 2))
+
+    val session = runWorkflowAsApp(wf)
+
+    assertEquals(1, runs)
+    assertTrue(session.events.none { it.output != null })
+    assertEquals(1, session.events.count { "ask-1" in it.longRunningToolIds })
+  }
+
+  @Test
+  fun runNode_resumedChildFailsViaGrandchild_dispatcherRetryPreservesResumeInputs() = runBlocking {
+    // Arrange: dynamic child asks on Turn 1; on Turn 2 fails via grandchild once before succeeding.
+    withTimeout(10.seconds) {
+      var flakyRuns = 0
+      val seenAnswers = mutableListOf<Any?>()
+      val flaky =
+        node<Any?, String>("flaky") { _, _ ->
+          if (++flakyRuns == 1) throw TestNodeException("transient")
+          "ok"
+        }
+      val child =
+        object : Node {
+          override val name: String = "child"
+          override val rerunOnResume: Boolean = true
+
+          override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+            val answer = context.resumeInputs["ask-1"]
+            if (answer == null) {
+              emit(RequestInput(interruptId = "ask-1").toEvent())
+              return@flow
+            }
+            seenAnswers.add(answer)
+            context.runNode(flaky)
+            emit("answered:$answer")
+          }
+        }
+      val driver = Dispatcher("driver", child, config = retrying(maxAttempts = 2))
+      val wf = Workflow("wf", listOf(Edge(Start, driver)))
+      val runner =
+        InMemoryRunner(
+          App("workflow_app", rootNode = wf, resumabilityConfig = ResumabilityConfig(true))
+        )
+
+      runner.runAsync("user", "session", newMessage = userMessage("go")).toList()
+      val turn2 =
+        runner
+          .runAsync(
+            "user",
+            "session",
+            newMessage =
+              userFunctionResponse(RequestInput.FUNCTION_CALL_NAME, "ask-1", mapOf("v" to "yes")),
+          )
+          .toList()
+
+      assertEquals(2, flakyRuns)
+      assertEquals(listOf<Any?>(mapOf("v" to "yes"), mapOf("v" to "yes")), seenAnswers)
+      assertEquals(
+        "answered:{v=yes}",
+        turn2.single { it.nodeInfo?.path == "wf@1/driver@1" && it.output != null }.output,
+      )
+    }
+  }
+
+  @Test
+  fun runNode_parallelItemFailsThenCancelledFlushingAfterPause_replaysQueuedOutput() = runBlocking {
+    // Arrange: `a` fails attempt 1, assigns output, pauses via raiseOnWait, cancels on flush.
+    withTimeout(10.seconds) {
+      var aRuns = 0
+      var bRuns = 0
+      val bErrorInPlugin = CompletableDeferred<Unit>()
+      val aReadyToFlush = CompletableDeferred<Unit>()
+      val plugin =
+        object : Plugin {
+          override val name: String = "gate_flush_after_pause"
+
+          override suspend fun onEvent(invocationContext: InvocationContext, event: Event): Event {
+            if (event.errorCode != null && event.nodeInfo?.path?.endsWith("/worker@2") == true) {
+              bErrorInPlugin.complete(Unit)
+              aReadyToFlush.await()
+              repeat(5) { yield() }
+            } else if (event.output == "a_done") {
+              repeat(5) { yield() }
+            }
+            return event
+          }
+        }
+      val worker =
+        object : Node {
+          override val name: String = "worker"
+          override val rerunOnResume: Boolean = true
+
+          override fun runNode(context: Context, nodeInput: Any?): Flow<Any?> = flow {
+            if (nodeInput == "a") {
+              if (++aRuns == 1) throw TestNodeException("a fails attempt 1")
+              context.output = "a_done"
+              bErrorInPlugin.await()
+              aReadyToFlush.complete(Unit)
+              context.runNode(WaitingChild("waiter"), raiseOnWait = true)
+            } else {
+              bRuns++
+              if (bRuns == 1) awaitCancellation()
+              if (bRuns == 2) throw TestNodeException("b fails attempt 2")
+              emit("b_done")
+            }
+          }
+        }
+      val driver =
+        Dispatcher(
+          "driver",
+          parallelNode(worker),
+          childInput = listOf("a", "b"),
+          config = retrying(maxAttempts = 3),
+        )
+      val session =
+        runAppSession(Workflow("wf", listOf(Edge(Start, driver))), plugins = listOf(plugin))
+
+      assertEquals(listOf(2, 3), listOf(aRuns, bRuns))
+      assertEquals(1, session.events.count { it.output == "a_done" })
+      assertEquals(listOf("a_done", "b_done"), session.outputAt("wf@1/driver@1"))
+    }
+  }
+
+  @Test
+  fun intercept_staticNodeWithTransferAndFailedThisTurn_clearsTransferToAgent() {
+    val events =
+      listOf(
+        Event(
+          author = "step",
+          invocationId = "inv",
+          nodeInfo = NodeInfo(path = "wf@1/step@1"),
+          actions = EventActions(transferToAgent = "peer"),
+        )
+      )
+    val recovered = ResumeScan.scan(events, basePath = "wf@1", invocationId = "inv")["step@1"]
+
+    val interception =
+      ResumeScan.intercept(StubNode("step"), recovered, dynamic = false, failedThisTurn = true)
+
+    assertTrue(interception.shouldRun)
+    assertNull(interception.transferToAgent)
   }
 
   @Test
@@ -3183,6 +4245,55 @@ class DynamicDispatchTest {
       edges = listOf(Edge(Start, slow), Edge(Start, flaky), Edge(slow, join), Edge(flaky, join)),
     )
   }
+
+  /** Returns a model that serves each handler in turn, repeating the last one. */
+  private fun scriptedModel(vararg handlers: () -> Content): Model =
+    object : Model {
+      override val name: String = "scripted-model"
+      private var calls = 0
+
+      override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> {
+        val handler = handlers.getOrElse(calls++) { handlers.last() }
+        return flow { emit(LlmResponse(content = handler())) }
+      }
+    }
+
+  private fun modelCalls(vararg calls: Pair<String, Map<String, Any?>>): Content =
+    Content(Role.MODEL, calls.map { (name, args) -> Part(functionCall = FunctionCall(name, args)) })
+
+  /**
+   * Runs [workflow] through [InMemoryRunner] inside an existing coroutine and returns the session.
+   */
+  private suspend fun runAppSession(
+    workflow: Workflow,
+    plugins: List<Plugin> = emptyList(),
+  ): Session {
+    val runner =
+      InMemoryRunner(app = App(appName = "workflow_app", rootNode = workflow, plugins = plugins))
+    runner.runAsync(userId = "user", sessionId = "session", newMessage = userMessage("go")).toList()
+    return checkNotNull(
+      runner.sessionService.getSession(SessionKey("workflow_app", "user", "session"))
+    )
+  }
+
+  /** Retries up to [maxAttempts] times without delay, on any failure or only on [exceptions]. */
+  private fun retrying(maxAttempts: Int, exceptions: List<String>? = null) =
+    NodeConfig(
+      RetryConfig(
+        maxAttempts = maxAttempts,
+        initialDelay = Duration.ZERO,
+        jitter = 0.0,
+        exceptions = exceptions,
+      )
+    )
+
+  /** The output the node at [path] stored in this session. */
+  private fun Session.outputAt(path: String): Any? =
+    events.single { it.nodeInfo?.path == path && it.output != null }.output
+
+  /** The distinct node paths containing [segment] that this session's events carry, in order. */
+  private fun Session.pathsWith(segment: String): List<String> =
+    events.mapNotNull { it.nodeInfo?.path }.filter { segment in it }.distinct()
 
   /** Runs [workflow]'s scheduler under a root context and returns that context and its events. */
   private fun runScheduled(
