@@ -158,6 +158,9 @@ data class McpProgressUpdate(val progress: Double, val total: Double?, val messa
  * [ToolFilter.Predicate] during [Toolset.getTools] is wrapped in
  * `McpToolException.McpToolLoadingException`.
  *
+ * [Toolset.close] on the returned toolset is terminal on JVM and Android: once closed, subsequent
+ * calls fail with [IllegalStateException] rather than reopening a session.
+ *
  * ```
  * val toolset =
  *   RemoteMcpToolsetConfig(
@@ -204,6 +207,9 @@ data class RemoteMcpToolsetConfig(
    *
    * On Android, ADK declares the Kotlin MCP SDK and Ktor OkHttp engine as `compileOnly`. An app
    * that uses this toolset must add those dependencies itself.
+   *
+   * Calling [Toolset.close] on the returned instance is terminal on JVM and Android: once closed,
+   * subsequent calls fail with [IllegalStateException] rather than reopening a session.
    */
   @JvmOverloads
   fun toToolset(

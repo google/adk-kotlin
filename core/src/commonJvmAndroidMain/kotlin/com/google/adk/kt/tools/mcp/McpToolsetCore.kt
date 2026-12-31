@@ -28,10 +28,13 @@ import com.google.adk.kt.tools.Toolset
 import com.google.adk.kt.tools.TransferToAgentTool
 import com.google.adk.kt.tools.isToolSelected
 import com.google.adk.kt.types.FunctionCall
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * SDK-independent implementation of MCP tool discovery, filtering, caching, and tool execution.
@@ -48,101 +51,61 @@ internal class McpToolsetCore(
   private val useMcpResources: Boolean = false,
   private val maxMcpResourceLength: Int = DEFAULT_MAX_MCP_RESOURCE_LENGTH,
   private val onResourcesUnsupported: (() -> Unit)? = null,
+  private val retryDelayMs: Long = RETRY_DELAY_MS,
 ) : Toolset {
+  // Guards static-header tool discovery (headerProvider == null) so concurrent callers populate
+  // the cached tool list once, and serializes dynamic-header discovery when the platform session
+  // manager does not support concurrent dynamic headers (for example, Android's single-session
+  // adapter).
   private val toolsMutex = Mutex()
-  private var cachedTools: LoadedTools? = null
-  private var warnedResourcesUnsupported = false
+  private val state = AtomicReference<State>(State.Open)
+  private val closeSignal = CompletableDeferred<Unit>()
+  private val warnedResourcesUnsupported = AtomicBoolean(false)
+
+  private val isClosed: Boolean
+    get() = state.get() === State.Closed
 
   override suspend fun getTools(readonlyContext: ReadonlyContext?): List<BaseTool> {
     val loaded =
-      toolsMutex.withLock {
-        if (headerProvider == null) {
-          cachedTools ?: loadToolsWithRetries(null, emptyMap()).also { cachedTools = it }
+      if (headerProvider == null) {
+        when (val current = state.get()) {
+          is State.Cached -> current.tools
+          State.Closed -> throw closedToolsetError()
+          State.Open ->
+            toolsMutex.withLock {
+              when (val locked = state.get()) {
+                is State.Cached -> locked.tools
+                State.Closed -> throw closedToolsetError()
+                State.Open ->
+                  loadToolsWithRetries(null, emptyMap()).also { result ->
+                    if (!state.compareAndSet(State.Open, State.Cached(result))) {
+                      throw closedToolsetError()
+                    }
+                  }
+              }
+            }
+        }
+      } else {
+        // A null context must stay distinguishable from a provider that deliberately returns an
+        // empty map: Android retains its current credential snapshot in the former case.
+        val loadDynamic: suspend () -> LoadedTools = {
+          loadToolsWithRetries(readonlyContext, resolveHeaders(readonlyContext)).also {
+            if (isClosed) throw closedToolsetError()
+          }
+        }
+        if (sessionManager.supportsConcurrentDynamicHeaders) {
+          loadDynamic()
         } else {
-          // A null context must stay distinguishable from a provider that deliberately returns an
-          // empty map: Android retains its current credential snapshot in the former case.
-          val headers = readonlyContext?.let { context -> headerProvider(context) }
-          loadToolsWithRetries(readonlyContext, headers)
+          toolsMutex.withLock { loadDynamic() }
         }
       }
     return loaded.serverTools.filter { toolFilter.isToolSelected(it, readonlyContext) } +
       loaded.resourceTools
   }
 
-  private suspend fun loadToolsWithRetries(
-    readonlyContext: ReadonlyContext?,
-    initialHeaders: Map<String, String>?,
-  ): LoadedTools {
-    var headers = initialHeaders
-    var stale: McpClientSession? = null
-    repeat(LOAD_RETRY_COUNT) { attempt ->
-      var active: McpClientSession? = null
-      try {
-        val session = sessionManager.getSession(headers, stale)
-        active = session
-        // Skipped before toolFilter, as in Python: a server tool must not take ADK's own calls.
-        val (reservedTools, allowedTools) =
-          session.listTools().partition { it.name in RESERVED_TOOL_NAMES }
-        for (tool in reservedTools) {
-          // Safe to log: the name equals one of ADK's own constants.
-          logger.warn {
-            "Skipping MCP tool '${tool.name}' because it collides with a reserved ADK framework " +
-              "tool name."
-          }
-        }
-        val serverTools =
-          allowedTools.map { definition ->
-            val invocation = McpToolInvocation { context, arguments ->
-              callTool(definition.name, context, arguments, headers)
-            }
-            toolFactory.create(definition, invocation)
-          }
-        if (!useMcpResources) return LoadedTools(serverTools, emptyList())
-        if (session !is McpResourceClientSession || !session.supportsResources) {
-          if (!warnedResourcesUnsupported) {
-            warnedResourcesUnsupported = true
-            onResourcesUnsupported?.invoke()
-              ?: logger.warn {
-                "useMcpResources is enabled, but the MCP server did not report the \"resources\" " +
-                  "capability, so resource tools are not exposed to the agent."
-              }
-          }
-          return LoadedTools(serverTools, emptyList())
-        }
-        return LoadedTools(
-          serverTools,
-          listOf(
-            ListMcpResourcesCoreTool(this),
-            LoadMcpResourceCoreTool(this, maxMcpResourceLength),
-            ListMcpResourceTemplatesCoreTool(this),
-          ),
-        )
-      } catch (error: CancellationException) {
-        throw error
-      } catch (error: McpResultMappingException) {
-        throw error
-      } catch (error: IllegalArgumentException) {
-        // The server rejected the request itself; retrying cannot repair a dead session.
-        throw error
-      } catch (error: Exception) {
-        if (attempt + 1 == LOAD_RETRY_COUNT) {
-          throw McpToolsetCoreException("Unable to load MCP tools.", error)
-        }
-        logger.warn(error) { "Retrying MCP tool discovery, attempt ${attempt + 1}." }
-        delay(RETRY_DELAY_MS)
-        // A platform manager may replace this session only when it is still active, preserving a
-        // connection a concurrent caller has already recreated.
-        if (sessionManager.shouldRefreshHeaders(error) && readonlyContext != null) {
-          headers = headerProvider?.invoke(readonlyContext) ?: headers
-        }
-        stale = active?.takeIf { sessionManager.shouldInvalidateSession(error) }
-      }
-    }
-    error("Tool discovery retry loop completed without returning or throwing.")
-  }
-
   override fun close() {
-    cachedTools = null
+    state.set(State.Closed)
+    closeSignal.complete(Unit)
     sessionManager.close()
   }
 
@@ -180,53 +143,186 @@ internal class McpToolsetCore(
     )
   }
 
+  private suspend fun resolveHeaders(readonlyContext: ReadonlyContext?): Map<String, String>? {
+    if (isClosed) throw closedToolsetError()
+    return readonlyContext?.let { context -> headerProvider?.invoke(context) }
+  }
+
+  private suspend fun loadToolsWithRetries(
+    readonlyContext: ReadonlyContext?,
+    initialHeaders: Map<String, String>?,
+  ): LoadedTools =
+    withSessionRetry(
+      retryCount = LOAD_RETRY_COUNT,
+      readonlyContext = readonlyContext,
+      initialHeaders = initialHeaders,
+      retryLog = { attempt -> "Retrying MCP tool discovery, attempt ${attempt + 1}." },
+      exhaustedError = { error -> McpToolsetCoreException("Unable to load MCP tools.", error) },
+      rethrowIllegalArgument = true,
+    ) { session, attemptHeaders ->
+      // Skipped before toolFilter, as in Python: a server tool must not take ADK's own calls.
+      val (reservedTools, allowedTools) =
+        session.listTools().partition { it.name in RESERVED_TOOL_NAMES }
+      for (tool in reservedTools) {
+        // Safe to log: the name equals one of ADK's own constants.
+        logger.warn {
+          "Skipping MCP tool '${tool.name}' because it collides with a reserved ADK framework " +
+            "tool name."
+        }
+      }
+      val serverTools = allowedTools.map { definition ->
+        val invocation = McpToolInvocation { context, arguments ->
+          callTool(definition.name, context, arguments, attemptHeaders)
+        }
+        toolFactory.create(definition, invocation)
+      }
+      if (!useMcpResources) return@withSessionRetry LoadedTools(serverTools, emptyList())
+      if (session !is McpResourceClientSession || !session.supportsResources) {
+        if (warnedResourcesUnsupported.compareAndSet(false, true)) {
+          onResourcesUnsupported?.invoke()
+            ?: logger.warn {
+              "useMcpResources is enabled, but the MCP server did not report the \"resources\" " +
+                "capability, so resource tools are not exposed to the agent."
+            }
+        }
+        return@withSessionRetry LoadedTools(serverTools, emptyList())
+      }
+      LoadedTools(
+        serverTools,
+        listOf(
+          ListMcpResourcesCoreTool(this),
+          LoadMcpResourceCoreTool(this, maxMcpResourceLength),
+          ListMcpResourceTemplatesCoreTool(this),
+        ),
+      )
+    }
+
   private suspend fun <T> resourceCall(
     readonlyContext: ReadonlyContext?,
     block: suspend (McpResourceClientSession) -> T,
+  ): T =
+    withSessionRetry(
+      retryCount = LOAD_RETRY_COUNT,
+      readonlyContext = readonlyContext,
+      initialHeaders = resolveHeaders(readonlyContext),
+      retryLog = { attempt -> "Retrying MCP resource request, attempt ${attempt + 1}." },
+      exhaustedError = { error -> McpToolsetCoreException("MCP resource request failed.", error) },
+      rethrowIllegalArgument = true,
+      // The server answered and rejected the request, so retrying repeats an identical round trip
+      // and evicting punishes everyone sharing the session.
+      onServerRejected = { throw it },
+    ) { session, _ ->
+      val resourceSession =
+        session as? McpResourceClientSession
+          ?: throw McpToolsetCoreException("MCP server does not support resources.")
+      block(resourceSession)
+    }
+
+  private suspend fun callTool(
+    name: String,
+    context: ToolContext,
+    args: Map<String, Any?>,
+    discoveryHeaders: Map<String, String>?,
+  ): Any =
+    withSessionRetry(
+      retryCount = CALL_RETRY_COUNT,
+      readonlyContext = context.context,
+      initialHeaders = resolveHeaders(context.context) ?: discoveryHeaders,
+      retryLog = { attempt -> "Retrying MCP tool call \"$name\", attempt ${attempt + 1}." },
+      exhaustedError = { error ->
+        McpToolsetCoreException("Unable to call MCP tool $name.", error)
+      },
+      onServerRejected = { error ->
+        logger.warn { "MCP server rejected a tool call with code ${error.jsonRpcCode}." }
+        mapOf("error" to "MCP tool execution failed: ${error.message}")
+      },
+    ) { session, _ ->
+      val options =
+        if (sessionManager.hasProgressConsumers) {
+          McpToolCallOptions(context.functionCallId ?: Uuid.random(), sessionManager.onProgress)
+        } else {
+          McpToolCallOptions()
+        }
+      session.callTool(name, args, options)
+    }
+
+  private suspend fun <T> withSessionRetry(
+    retryCount: Int,
+    readonlyContext: ReadonlyContext?,
+    initialHeaders: Map<String, String>?,
+    retryLog: (attempt: Int) -> String,
+    exhaustedError: (Exception) -> McpToolsetCoreException,
+    rethrowIllegalArgument: Boolean = false,
+    onServerRejected: ((McpServerRejectedException) -> T)? = null,
+    block: suspend (McpClientSession, Map<String, String>?) -> T,
   ): T {
-    var headers = readonlyContext?.let { context -> headerProvider?.invoke(context) }
+    var headers = initialHeaders
     var stale: McpClientSession? = null
-    repeat(LOAD_RETRY_COUNT) { attempt ->
-      var active: McpClientSession? = null
+    repeat(retryCount) { attempt ->
+      if (isClosed) throw closedToolsetError()
+      var failedSession: McpClientSession? = null
       try {
-        val session = sessionManager.getSession(headers, stale)
-        active = session
-        val resourceSession =
-          session as? McpResourceClientSession
-            ?: throw McpToolsetCoreException("MCP server does not support resources.")
-        return block(resourceSession)
+        val attemptHeaders = headers
+        return sessionManager.withSession(attemptHeaders, stale) { session ->
+          failedSession = session
+          if (isClosed) {
+            sessionManager.close()
+            throw closedToolsetError()
+          }
+          block(session, attemptHeaders)
+        }
       } catch (error: CancellationException) {
         throw error
       } catch (error: McpResultMappingException) {
         throw error
-      } catch (error: IllegalArgumentException) {
-        // A malformed or unknown resource request is rejected by the server; preserving the JVM
-        // contract avoids repeating an identical request and evicting a healthy session.
-        throw error
-      } catch (error: McpServerRejectedException) {
-        // The server answered and rejected the request, so retrying repeats an identical round
-        // trip and evicting punishes everyone sharing the session.
-        throw error
       } catch (error: Exception) {
-        if (attempt + 1 == LOAD_RETRY_COUNT) {
-          throw McpToolsetCoreException("MCP resource request failed.", error)
+        if (isClosed) {
+          if (error is IllegalStateException && error.message == CLOSED_MESSAGE) throw error
+          throw closedToolsetError(error)
         }
-        logger.warn(error) { "Retrying MCP resource request, attempt ${attempt + 1}." }
-        delay(RETRY_DELAY_MS)
+        if (rethrowIllegalArgument && error is IllegalArgumentException) {
+          // The server rejected the request itself; retrying cannot repair a dead session.
+          throw error
+        }
+        if (error is McpServerRejectedException && onServerRejected != null) {
+          return onServerRejected(error)
+        }
+        if (attempt + 1 == retryCount) throw exhaustedError(error)
+        logger.warn(error) { retryLog(attempt) }
+        if (withTimeoutOrNull(retryDelayMs) { closeSignal.await() } != null || isClosed) {
+          throw closedToolsetError()
+        }
+        // A platform manager may replace this session only when it is still active, preserving a
+        // connection a concurrent caller has already recreated.
         if (sessionManager.shouldRefreshHeaders(error) && readonlyContext != null) {
           headers = headerProvider?.invoke(readonlyContext) ?: headers
         }
-        stale = active?.takeIf { sessionManager.shouldInvalidateSession(error) }
+        stale = failedSession?.takeIf { sessionManager.shouldInvalidateSession(error) }
       }
     }
-    error("Resource retry loop completed without returning or throwing.")
+    error("MCP retry loop completed without returning or throwing.")
   }
+
+  private fun closedToolsetError(cause: Throwable? = null): IllegalStateException =
+    if (cause == null) IllegalStateException(CLOSED_MESSAGE)
+    else IllegalStateException(CLOSED_MESSAGE, cause)
+
+  private sealed interface State {
+    data object Open : State
+
+    class Cached(val tools: LoadedTools) : State
+
+    data object Closed : State
+  }
+
+  private class LoadedTools(val serverTools: List<BaseTool>, val resourceTools: List<BaseTool>)
 
   private companion object {
     const val LOAD_RETRY_COUNT = 3
     const val CALL_RETRY_COUNT = 4
     const val RETRY_DELAY_MS = 100L
     const val MAX_FULL_SCAN_PAGES = 100
+    const val CLOSED_MESSAGE = "McpToolset is closed."
     val logger = LoggerFactory.getLogger(McpToolsetCore::class)
 
     /** The tool names ADK itself puts on the wire, matching Python's `_RESERVED_TOOL_NAMES`. */
@@ -235,49 +331,6 @@ internal class McpToolsetCore(
       FunctionCall.ADK_RESERVED_FUNCTION_NAMES +
         TransferToAgentTool.TRANSFER_TO_AGENT_TOOL_NAME +
         SetModelResponseTool.NAME
-  }
-
-  private class LoadedTools(val serverTools: List<BaseTool>, val resourceTools: List<BaseTool>)
-
-  private suspend fun callTool(
-    name: String,
-    context: ToolContext,
-    args: Map<String, Any?>,
-    discoveryHeaders: Map<String, String>?,
-  ): Any {
-    var headers = headerProvider?.invoke(context.context) ?: discoveryHeaders
-    var stale: McpClientSession? = null
-    repeat(CALL_RETRY_COUNT) { attempt ->
-      var active: McpClientSession? = null
-      try {
-        val session = sessionManager.getSession(headers, stale)
-        active = session
-        val options =
-          if (sessionManager.hasProgressConsumers) {
-            McpToolCallOptions(context.functionCallId ?: Uuid.random(), sessionManager.onProgress)
-          } else {
-            McpToolCallOptions()
-          }
-        return session.callTool(name, args, options)
-      } catch (error: CancellationException) {
-        throw error
-      } catch (error: McpResultMappingException) {
-        throw error
-      } catch (error: McpServerRejectedException) {
-        logger.warn { "MCP server rejected a tool call with code ${error.jsonRpcCode}." }
-        return mapOf("error" to "MCP tool execution failed: ${error.message}")
-      } catch (error: Exception) {
-        if (attempt + 1 == CALL_RETRY_COUNT)
-          throw McpToolsetCoreException("Unable to call MCP tool $name.", error)
-        logger.warn(error) { "Retrying MCP tool call \"$name\", attempt ${attempt + 1}." }
-        delay(RETRY_DELAY_MS)
-        if (sessionManager.shouldRefreshHeaders(error)) {
-          headers = headerProvider?.invoke(context.context) ?: headers
-        }
-        stale = active?.takeIf { sessionManager.shouldInvalidateSession(error) }
-      }
-    }
-    error("Tool call retry loop completed without returning or throwing.")
   }
 }
 

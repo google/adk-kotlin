@@ -181,6 +181,8 @@ internal class JvmMcpClientSessionManager(private val delegate: SessionManager) 
   override val hasProgressConsumers: Boolean
     get() = delegate.hasProgressConsumers
 
+  override val supportsConcurrentDynamicHeaders: Boolean = true
+
   override suspend fun getSession(
     headers: Map<String, String>?,
     stale: McpClientSession?,
@@ -193,9 +195,35 @@ internal class JvmMcpClientSessionManager(private val delegate: SessionManager) 
         // adapter is deliberately ignored.
         stale = staleClient?.client,
       )
-    return if (staleClient?.isClient(rawSession) == true) staleClient
-    else JvmMcpClientSession(rawSession)
+    return wrapSession(rawSession, staleClient)
   }
+
+  override suspend fun <T> withSession(
+    headers: Map<String, String>?,
+    stale: McpClientSession?,
+    block: suspend (McpClientSession) -> T,
+  ): T {
+    val staleClient = stale as? JvmMcpClientSession
+    val normalizedHeaders = headers.orEmpty()
+    return if (delegate is McpSessionManager) {
+      delegate.withSession(normalizedHeaders, stale = staleClient?.client) { rawSession ->
+        block(wrapSession(rawSession, staleClient))
+      }
+    } else {
+      block(
+        wrapSession(
+          delegate.getSession(normalizedHeaders, stale = staleClient?.client),
+          staleClient,
+        )
+      )
+    }
+  }
+
+  private fun wrapSession(
+    rawSession: McpAsyncClient,
+    staleClient: JvmMcpClientSession?,
+  ): JvmMcpClientSession =
+    if (staleClient?.isClient(rawSession) == true) staleClient else JvmMcpClientSession(rawSession)
 
   override fun close() = delegate.close()
 }
