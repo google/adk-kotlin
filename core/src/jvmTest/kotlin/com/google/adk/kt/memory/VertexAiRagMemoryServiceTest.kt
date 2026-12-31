@@ -301,18 +301,35 @@ class VertexAiRagMemoryServiceTest {
   }
 
   @Test
-  fun constructor_invalidCorpus_closesHttpClient() {
+  fun constructor_invalidCorpus_doesNotCloseHttpClient() {
     val httpClient = HttpClient(Java)
+    try {
+      assertFailsWith<IllegalArgumentException> {
+        VertexAiRagMemoryService(
+          project = "p",
+          location = "l",
+          ragCorpus = "projects/p/locations/l/ragCorpora/c",
+          credentials = fakeCredentials(),
+          httpClient = httpClient,
+        )
+      }
+      assertThat(httpClient.isActive).isTrue()
+    } finally {
+      httpClient.close()
+    }
+  }
+
+  @Test
+  fun constructor_invalidCorpus_leavesSharedUploadHttpClientActive() {
     assertFailsWith<IllegalArgumentException> {
       VertexAiRagMemoryService(
         project = "p",
         location = "l",
         ragCorpus = "projects/p/locations/l/ragCorpora/c",
         credentials = fakeCredentials(),
-        httpClient = httpClient,
       )
     }
-    assertThat(httpClient.isActive).isFalse()
+    assertThat(GoogleApiClient.sharedUploadHttpClient.isActive).isTrue()
   }
 
   /**

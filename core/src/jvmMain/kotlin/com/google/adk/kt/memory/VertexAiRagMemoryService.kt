@@ -18,7 +18,6 @@ package com.google.adk.kt.memory
 
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
-import com.google.adk.kt.clients.closingHttpClientOnFailure
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.gcp.GoogleApiClient
 import com.google.adk.kt.logging.LoggerFactory
@@ -33,7 +32,6 @@ import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
 import com.google.auth.oauth2.GoogleCredentials
 import io.ktor.client.HttpClient
-import java.time.Duration
 import java.util.Base64
 import kotlin.jvm.JvmStatic
 import kotlin.math.roundToLong
@@ -83,10 +81,15 @@ internal constructor(
    *   threshold.
    * @param credentials Credentials for the Vertex AI API; defaults to application-default
    *   credentials scoped for Google Cloud Platform.
-   * @param httpClient The underlying Ktor [HttpClient], by default one on the OkHttp engine that
-   *   waits up to 10 minutes for a response, since an upload answers only after the corpus imports
-   *   the file. It is closed (and the failure rethrown) if the arguments are invalid, so a bad
-   *   corpus/project/location never leaves a client behind.
+   * @param httpClient The underlying Ktor [HttpClient]. By default, `searchMemory` calls use ADK's
+   *   shared 10-minute RAG-read client on a dedicated 64-slot dispatcher bulkhead backed by the
+   *   same daemon executor and isolated connection pool as ADK's other shared Vertex AI clients (no
+   *   extra thread pools or connection pools). This preserves the 10-minute read timeout for large
+   *   or cold corpora while preventing stalled reads from starving 10-second session, memory bank,
+   *   or example store calls and keeping reads isolated from slow uploads. `addSessionToMemory`
+   *   uploads use ADK's dedicated shared 10-minute upload client (also 64 slots on the same
+   *   executor and connection pool). When you pass your own [HttpClient], it is used for both reads
+   *   and uploads, you retain ownership, and it is not closed if construction fails.
    */
   constructor(
     project: String,
@@ -95,14 +98,10 @@ internal constructor(
     similarityTopK: Int? = null,
     vectorDistanceThreshold: Double = DEFAULT_VECTOR_DISTANCE_THRESHOLD,
     credentials: GoogleCredentials = GoogleApiClient.defaultCredentials(),
-    httpClient: HttpClient = GoogleApiClient.defaultHttpClient(UPLOAD_READ_TIMEOUT),
+    httpClient: HttpClient = GoogleApiClient.sharedUploadHttpClient,
   ) : this(
-    // Validate before wrapping httpClient, closing it if the corpus is invalid.
-    corpusName =
-      closingHttpClientOnFailure(httpClient) {
-        normalizeRagCorpusName(ragCorpus, project, location)
-      },
-    client = VertexAiRagClient(GoogleApiClient(httpClient, credentials), project, location),
+    corpusName = normalizeRagCorpusName(ragCorpus, project, location),
+    client = createRagClient(project, location, credentials, httpClient),
     similarityTopK = similarityTopK,
     vectorDistanceThreshold = vectorDistanceThreshold,
   )
@@ -253,7 +252,7 @@ internal constructor(
         similarityTopK = similarityTopK,
         vectorDistanceThreshold = vectorDistanceThreshold,
         credentials = credentials ?: GoogleApiClient.defaultCredentials(),
-        httpClient = httpClient ?: GoogleApiClient.defaultHttpClient(UPLOAD_READ_TIMEOUT),
+        httpClient = httpClient ?: GoogleApiClient.sharedUploadHttpClient,
       )
   }
 
@@ -265,8 +264,35 @@ internal constructor(
     /** Default matches the Python ADK `VertexAiRagMemoryService`. */
     private const val DEFAULT_VECTOR_DISTANCE_THRESHOLD = 10.0
 
-    /** A 3.5 MB upload took 76 seconds in a live test; Python's client sets no limit. */
-    private val UPLOAD_READ_TIMEOUT: Duration = Duration.ofMinutes(10)
+    /**
+     * Routes default RAG reads onto [GoogleApiClient.sharedRagReadHttpClient] and default uploads
+     * onto [GoogleApiClient.sharedUploadHttpClient], while honoring any caller-supplied
+     * [httpClient] for both. Default reads run on a dedicated 64-slot
+     * [GoogleApiClient.sharedRagReadDispatcher] bulkhead with a 10-minute read timeout (keeping
+     * 10-second connect and write timeouts), isolated from both 10-second
+     * [GoogleApiClient.sharedHttpClient] calls and 64-slot uploads while sharing the same daemon
+     * executor and isolated connection pool.
+     */
+    private fun createRagClient(
+      project: String,
+      location: String,
+      credentials: GoogleCredentials,
+      httpClient: HttpClient,
+    ): VertexAiRagClient {
+      val uploadApiClient = GoogleApiClient(httpClient, credentials)
+      val readApiClient =
+        if (httpClient === GoogleApiClient.sharedUploadHttpClient) {
+          GoogleApiClient(GoogleApiClient.sharedRagReadHttpClient, credentials)
+        } else {
+          uploadApiClient
+        }
+      return VertexAiRagClient(
+        apiClient = readApiClient,
+        project = project,
+        location = location,
+        uploadApiClient = uploadApiClient,
+      )
+    }
 
     /**
      * Versioned prefix for the RAG file display name. Everything after it is three

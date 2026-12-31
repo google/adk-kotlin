@@ -364,18 +364,35 @@ class VertexAiMemoryBankServiceTest {
   }
 
   @Test
-  fun constructor_invalidInput_closesHttpClient() {
+  fun constructor_invalidInput_doesNotCloseHttpClient() {
     val httpClient = HttpClient(Java)
+    try {
+      assertFailsWith<IllegalArgumentException> {
+        VertexAiMemoryBankService(
+          project = "p",
+          location = "l",
+          agentEngineId = "not-numeric",
+          credentials = fakeCredentials(),
+          httpClient = httpClient,
+        )
+      }
+      assertThat(httpClient.isActive).isTrue()
+    } finally {
+      httpClient.close()
+    }
+  }
+
+  @Test
+  fun constructor_invalidInput_leavesSharedHttpClientActive() {
     assertFailsWith<IllegalArgumentException> {
       VertexAiMemoryBankService(
         project = "p",
         location = "l",
         agentEngineId = "not-numeric",
         credentials = fakeCredentials(),
-        httpClient = httpClient,
       )
     }
-    assertThat(httpClient.isActive).isFalse()
+    assertThat(GoogleApiClient.sharedHttpClient.isActive).isTrue()
   }
 
   @Test

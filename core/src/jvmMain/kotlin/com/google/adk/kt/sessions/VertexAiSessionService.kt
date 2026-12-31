@@ -78,7 +78,9 @@ internal constructor(
    * @param reasoningEngineId The numeric id of the reasoning engine to address.
    * @param credentials Credentials for the Vertex AI API; defaults to application-default
    *   credentials scoped for Google Cloud Platform.
-   * @param httpClient The underlying Ktor [HttpClient]; by default one on the OkHttp engine.
+   * @param httpClient The underlying Ktor [HttpClient]. Defaults to a process-shared OkHttp client
+   *   using daemon threads and an isolated connection pool; when you pass your own [HttpClient],
+   *   you retain ownership and lifecycle responsibility for it.
    * @param sessionTtl Lifetime applied to every session this service creates, including those the
    *   runner creates through the [SessionService] interface. A per-call `ttl` or `expireTime`
    *   overrides it; `null` leaves the backend default in place.
@@ -88,7 +90,7 @@ internal constructor(
     location: String,
     reasoningEngineId: String,
     credentials: GoogleCredentials = GoogleApiClient.defaultCredentials(),
-    httpClient: HttpClient = GoogleApiClient.defaultHttpClient(),
+    httpClient: HttpClient = GoogleApiClient.sharedHttpClient,
     sessionTtl: Duration? = null,
   ) : this(
     VertexAiSessionsClient(GoogleApiClient(httpClient, credentials)),
@@ -271,7 +273,7 @@ internal constructor(
             "VertexAiSessionService.Builder requires reasoningEngineId to be set."
           },
         credentials = credentials ?: GoogleApiClient.defaultCredentials(),
-        httpClient = httpClient ?: GoogleApiClient.defaultHttpClient(),
+        httpClient = httpClient ?: GoogleApiClient.sharedHttpClient,
         sessionTtl = sessionTtl,
       )
   }

@@ -26,6 +26,7 @@ import com.google.adk.kt.sessions.dto.TimestampDto
 import com.google.auth.oauth2.AccessToken
 import com.google.auth.oauth2.GoogleCredentials
 import com.google.common.truth.Truth.assertThat
+import io.ktor.client.HttpClient
 import java.io.IOException
 import java.util.Date
 import kotlin.time.Clock
@@ -55,21 +56,26 @@ import org.junit.runners.JUnit4
 class VertexAiSessionsClientTest {
 
   private lateinit var server: MockWebServer
+  private lateinit var httpClient: HttpClient
   private lateinit var client: VertexAiSessionsClient
 
   @Before
   fun setUp() {
     server = MockWebServer()
     server.start()
+    // Use an isolated per-test client so a closed MockWebServer's CLOSE_WAIT socket cannot be
+    // reused from sharedConnectionPool on ephemeral port reuse (GET skips extensive health checks).
+    httpClient = GoogleApiClient.defaultHttpClient()
     client =
       VertexAiSessionsClient(
-        apiClient = GoogleApiClient(credentials = fakeCredentials()),
+        apiClient = GoogleApiClient(httpClient = httpClient, credentials = fakeCredentials()),
         baseUrlOverride = server.url("/").toString(),
       )
   }
 
   @After
   fun tearDown() {
+    httpClient.close()
     server.close()
   }
 
