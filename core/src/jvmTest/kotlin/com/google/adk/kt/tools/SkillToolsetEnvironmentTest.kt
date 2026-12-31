@@ -40,10 +40,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.yield
+import kotlinx.coroutines.withTimeout
 
 /**
  * Tests for running skill scripts through a [LocalEnvironment]. Uses `runBlocking` because scripts
@@ -500,24 +501,24 @@ class SkillToolsetEnvironmentTest {
   }
 
   /**
-   * Environment that records every operation and yields inside each one.
+   * Environment whose first [writeFile] for each distinct skill waits until [expectedSkills]
+   * different skills have entered [writeFile] concurrently.
    *
-   * The yield hands control to another waiting coroutine at every operation boundary, so on
-   * `runBlocking`'s single thread, unserialized callers interleave deterministically rather than
-   * occasionally.
+   * If runs of different skills were serialized behind a global lock, the first skill would wait
+   * forever inside [writeFile] and fail the test's timeout instead of completing the rendezvous.
    */
-  private class RecordingEnvironment : Environment {
-    val operations = mutableListOf<String>()
+  private class OverlappingWriteEnvironment(private val expectedSkills: Int) : Environment {
+    private val lock = Any()
+    private val arrivedSkills = mutableSetOf<String>()
+    private val allArrived = CompletableDeferred<Unit>()
+
+    fun arrivedSkillsSnapshot(): Set<String> = synchronized(lock) { arrivedSkills.toSet() }
 
     override suspend fun execute(
       context: Context,
       command: String,
       timeout: Duration?,
-    ): Result<ExecutionResult> {
-      operations.add(command)
-      yield()
-      return Result.success(ExecutionResult())
-    }
+    ): Result<ExecutionResult> = Result.success(ExecutionResult())
 
     override suspend fun readFile(context: Context, path: String): Result<ByteArray> =
       Result.success(ByteArray(0))
@@ -527,19 +528,20 @@ class SkillToolsetEnvironmentTest {
       path: String,
       content: ByteArray,
     ): Result<Unit> {
-      operations.add(path)
-      yield()
+      val skillName = path.removePrefix("skills/").substringBefore('/')
+      val shouldWait =
+        synchronized(lock) {
+          val isFirstForSkill = arrivedSkills.add(skillName)
+          if (arrivedSkills.size >= expectedSkills) {
+            allArrived.complete(Unit)
+          }
+          isFirstForSkill
+        }
+      if (shouldWait) {
+        allArrived.await()
+      }
       return Result.success(Unit)
     }
-  }
-
-  /**
-   * Whether every operation mentioning [name] forms one unbroken run, which is what serializing on
-   * that name produces.
-   */
-  private fun List<String>.areContiguousFor(name: String): Boolean {
-    val positions = withIndex().filter { it.value.contains(name) }.map { it.index }
-    return positions.isEmpty() || positions.last() - positions.first() == positions.size - 1
   }
 
   @Test
@@ -556,23 +558,29 @@ class SkillToolsetEnvironmentTest {
   @Test
   fun runSkillScript_concurrentRunsOfDifferentSkills_overlap() = runBlocking {
     writeSkill(name = OTHER_SKILL_NAME, scripts = mapOf("hello.sh" to "#!/bin/bash\necho hi\n"))
-    val environment = RecordingEnvironment()
+    val environment = OverlappingWriteEnvironment(expectedSkills = 2)
     val toolset = newToolset(environment)
 
-    val unused =
-      listOf(SKILL_NAME, OTHER_SKILL_NAME)
-        .map { skill ->
-          async {
-            runScriptTool(toolset, mapOf("skill_name" to skill, "file_path" to "scripts/hello.sh"))
+    val results =
+      withTimeout(5.seconds) {
+        listOf(SKILL_NAME, OTHER_SKILL_NAME)
+          .map { skill ->
+            async {
+              runScriptTool(
+                toolset,
+                mapOf("skill_name" to skill, "file_path" to "scripts/hello.sh"),
+              )
+            }
           }
-        }
-        .awaitAll()
+          .awaitAll()
+      }
 
     // Guards against a global lock, which would let one slow skill block every other one.
-    assertFalse(
-      environment.operations.areContiguousFor(OTHER_SKILL_NAME),
-      "runs of different skills were serialized",
-    )
+    assertEquals(setOf(SKILL_NAME, OTHER_SKILL_NAME), environment.arrivedSkillsSnapshot())
+    for (result in results) {
+      assertEquals(0, result["exit_code"], "expected script run to succeed, got $result")
+      assertNull(result["error"], "unexpected error in $result")
+    }
   }
 
   @Test

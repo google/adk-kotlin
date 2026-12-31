@@ -20,6 +20,8 @@ import android.content.Context
 import android.content.res.AssetManager
 import java.io.FileNotFoundException
 import java.io.IOException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 
 /**
  * Android implementation of [SkillSource] backed by an [AssetManager].
@@ -27,6 +29,10 @@ import java.io.IOException
  * Use this source when skills are packaged inside an APK's `assets/` directory rather than unpacked
  * to the filesystem. Prefer building instances via [fromContext]; the primary constructor is
  * `internal`.
+ *
+ * All `suspend` methods are main-safe: blocking [AssetManager] reads and YAML parsing run on
+ * [Dispatchers.IO] with cooperative cancellation checks during multi-entry traversals. The shared
+ * application [AssetManager] is never closed or globally locked by this source.
  *
  * The implementation tolerates the differing semantics of [AssetManager.list] between real Android
  * (returns immediate children, mixing files and subdirectories) and Robolectric (returns all
@@ -41,71 +47,84 @@ class AssetSkillSource
 internal constructor(private val assets: AssetManager, private val skillsBaseDir: String) :
   SkillSource {
 
-  override suspend fun listFrontmatters(): Result<List<Frontmatter>> = sourceRunCatching {
-    val skillNames = listImmediateChildren(skillsBaseDir, requireExists = true)
-    skillNames
-      .filter { isAssetDirectory(joinAssetPath(skillsBaseDir, it)) }
-      .map { skillDirName ->
-        try {
-          parseSkillFromAssets(skillDirName).first
-        } catch (e: SkillSourceException) {
-          throw SkillSourceException("One of the skills is invalid: ${e.message}", e)
-        }
-      }
-  }
+  @Suppress("GlobalCoroutineDispatchers") // Blocking AssetManager I/O must run on Dispatchers.IO.
+  private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 
-  override suspend fun listResources(
-    skillName: String,
-    resourceDirectoryPath: String,
-  ): Result<List<String>> = sourceRunCatching {
-    validateBaseDir()
-    // Validates the skill.
-    val unused = parseSkillFromAssets(skillName)
-
-    val normalizedPath = normalizeRelativePath(resourceDirectoryPath)
-    if (normalizedPath == null) {
-      throw SkillSourceException("Invalid resource path: $resourceDirectoryPath")
-    }
-
-    val isRoot = normalizedPath.isEmpty()
-    if (!isRoot && firstSegment(normalizedPath) !in SkillSource.VALID_RESOURCE_DIRS) {
-      throw SkillSourceException(
-        "$resourceDirectoryPath must be empty, root (.), or within 'references/', 'assets/', or 'scripts/'"
-      )
-    }
-
-    val skillDirAssetPath = joinAssetPath(skillsBaseDir, skillName)
-    val fullResourceDirPath =
-      if (isRoot) skillDirAssetPath else joinAssetPath(skillDirAssetPath, normalizedPath)
-    if (!isAssetDirectory(fullResourceDirPath)) {
-      throw SkillSourceException("Resource not found: $resourceDirectoryPath")
-    }
-
-    val targets = if (isRoot) SkillSource.VALID_RESOURCE_DIRS else listOf(normalizedPath)
-    buildList {
-      for (target in targets) {
-        val targetAssetPath = joinAssetPath(skillDirAssetPath, target)
-        if (isAssetDirectory(targetAssetPath)) {
-          for (file in listAllFilesUnder(targetAssetPath)) {
-            add(joinAssetPath(target, file))
+  override suspend fun listFrontmatters(): Result<List<Frontmatter>> =
+    sourceRunCatchingIo(ioDispatcher) { checkCancelled ->
+      val skillNames = listImmediateChildren(skillsBaseDir, requireExists = true, checkCancelled)
+      buildList {
+        for (skillDirName in skillNames) {
+          checkCancelled()
+          if (!isAssetDirectory(joinAssetPath(skillsBaseDir, skillDirName))) continue
+          checkCancelled()
+          try {
+            add(parseSkillFromAssets(skillDirName).first)
+          } catch (e: SkillSourceException) {
+            throw SkillSourceException("One of the skills is invalid: ${e.message}", e)
           }
         }
       }
     }
-  }
 
-  override suspend fun loadFrontmatter(skillName: String): Result<Frontmatter> = sourceRunCatching {
-    validateBaseDir()
-    parseSkillFromAssets(skillName).first
-  }
+  override suspend fun listResources(
+    skillName: String,
+    resourceDirectoryPath: String,
+  ): Result<List<String>> =
+    sourceRunCatchingIo(ioDispatcher) { checkCancelled ->
+      validateBaseDir()
+      // Validates the skill.
+      val unused = parseSkillFromAssets(skillName)
 
-  override suspend fun loadInstructions(skillName: String): Result<String> = sourceRunCatching {
-    validateBaseDir()
-    parseSkillFromAssets(skillName).second
-  }
+      val normalizedPath = normalizeRelativePath(resourceDirectoryPath)
+      if (normalizedPath == null) {
+        throw SkillSourceException("Invalid resource path: $resourceDirectoryPath")
+      }
+
+      val isRoot = normalizedPath.isEmpty()
+      if (!isRoot && firstSegment(normalizedPath) !in SkillSource.VALID_RESOURCE_DIRS) {
+        throw SkillSourceException(
+          "$resourceDirectoryPath must be empty, root (.), or within 'references/', 'assets/', or 'scripts/'"
+        )
+      }
+
+      val skillDirAssetPath = joinAssetPath(skillsBaseDir, skillName)
+      val fullResourceDirPath =
+        if (isRoot) skillDirAssetPath else joinAssetPath(skillDirAssetPath, normalizedPath)
+      if (!isAssetDirectory(fullResourceDirPath)) {
+        throw SkillSourceException("Resource not found: $resourceDirectoryPath")
+      }
+
+      val targets = if (isRoot) SkillSource.VALID_RESOURCE_DIRS else listOf(normalizedPath)
+      buildList {
+        for (target in targets) {
+          checkCancelled()
+          val targetAssetPath = joinAssetPath(skillDirAssetPath, target)
+          if (isAssetDirectory(targetAssetPath)) {
+            checkCancelled()
+            for (file in listAllFilesUnder(targetAssetPath, checkCancelled)) {
+              checkCancelled()
+              add(joinAssetPath(target, file))
+            }
+          }
+        }
+      }
+    }
+
+  override suspend fun loadFrontmatter(skillName: String): Result<Frontmatter> =
+    sourceRunCatchingIo(ioDispatcher) {
+      validateBaseDir()
+      parseSkillFromAssets(skillName).first
+    }
+
+  override suspend fun loadInstructions(skillName: String): Result<String> =
+    sourceRunCatchingIo(ioDispatcher) {
+      validateBaseDir()
+      parseSkillFromAssets(skillName).second
+    }
 
   override suspend fun loadResource(skillName: String, resourcePath: String): Result<ByteArray> =
-    sourceRunCatching {
+    sourceRunCatchingIo(ioDispatcher) {
       validateBaseDir()
       // Validates the skill.
       val unused = parseSkillFromAssets(skillName)
@@ -184,8 +203,13 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
    * (Robolectric). When [requireExists] is `true`, throws [SkillSourceException] if [dirPath] does
    * not resolve to an asset directory.
    */
-  private fun listImmediateChildren(dirPath: String, requireExists: Boolean): List<String> {
+  private fun listImmediateChildren(
+    dirPath: String,
+    requireExists: Boolean,
+    checkCancelled: () -> Unit,
+  ): List<String> {
     val raw = safeList(dirPath)
+    checkCancelled()
     if (raw == null) {
       if (requireExists) {
         throw SkillSourceException("Configured skills base directory does not exist.")
@@ -201,22 +225,32 @@ internal constructor(private val assets: AssetManager, private val skillsBaseDir
         throw SkillSourceException("Configured skills base directory does not exist.")
       }
     }
-    return raw.map { it.substringBefore('/') }.distinct()
+    val seen = LinkedHashSet<String>()
+    for (entry in raw) {
+      checkCancelled()
+      seen.add(entry.substringBefore('/'))
+    }
+    return seen.toList()
   }
 
   /**
    * Returns paths of all regular files under [dirPath] (recursively), with paths relative to
    * [dirPath] and using `/` separators.
    */
-  private fun listAllFilesUnder(dirPath: String): List<String> {
+  private fun listAllFilesUnder(dirPath: String, checkCancelled: () -> Unit): List<String> {
+    checkCancelled()
     val entries = safeList(dirPath).orEmpty()
+    checkCancelled()
     return buildList {
       for (entry in entries) {
+        checkCancelled()
         val childPath = joinAssetPath(dirPath, entry)
         val childListing = safeList(childPath).orEmpty()
+        checkCancelled()
         if (childListing.isNotEmpty()) {
           // Subdirectory whose children Android (not Robolectric) is reporting; recurse.
-          for (descendant in listAllFilesUnder(childPath)) {
+          for (descendant in listAllFilesUnder(childPath, checkCancelled)) {
+            checkCancelled()
             add(joinAssetPath(entry, descendant))
           }
         } else if (isAssetFile(childPath)) {
